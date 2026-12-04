@@ -358,9 +358,13 @@ def _dropped_key(record) -> tuple:
 
 
 def _append_dropped(dropped: list, record) -> None:
-    """Append `record` unless an equivalent one is already present.
-    Delegates to `references.append_dropped_once` (issue #285)."""
-    _references.append_dropped_once(dropped, record)
+    """Append `record` unless an equivalent one (same `_dropped_key`) is
+    already present -- mirrors `categories._append_dropped_once`."""
+    key = _dropped_key(record)
+    for existing in dropped:
+        if _dropped_key(existing) == key:
+            return
+    dropped.append(record)
 
 
 def _enrich(record, owner_guid: str, owner_label: str):

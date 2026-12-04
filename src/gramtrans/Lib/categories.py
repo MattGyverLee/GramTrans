@@ -7222,13 +7222,14 @@ def _dropped_key(record) -> tuple:
 
 def _append_dropped_once(dropped: list, record) -> None:
     """Append `record` to the per-run `dropped` collector unless a record
-    with the same `_dropped_key` is already present. Delegates to
-    `references.append_dropped_once` (issue #285 -- one exactly-once seam)."""
-    if __package__:
-        from . import references as _references
-    else:
-        import references as _references  # type: ignore
-    _references.append_dropped_once(dropped, record)
+    with the same `_dropped_key` is already present. O(n) scan over the
+    (typically small) per-run drop list; simpler and more robust than
+    threading a parallel `seen` set through every closure-walk signature."""
+    key = _dropped_key(record)
+    for existing in dropped:
+        if _dropped_key(existing) == key:
+            return
+    dropped.append(record)
 
 
 def _enrich_dropped(owner_class: str, owner_guid: str, src_obj, record):

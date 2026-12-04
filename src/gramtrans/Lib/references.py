@@ -59,16 +59,18 @@ else:
 
 
 def append_dropped_once(dropped, record) -> None:
-    """Append ``record`` to ``dropped`` unless an equivalent record is already
-    present (``models.dropped_dedup_key`` -- losses and relocations keyed
-    apart). The single exactly-once seam for reference-module drops (#285).
+    """Append ``record`` to ``dropped`` unless an IDENTICAL record is already
+    present. Writer-side helper for reference-module drops (#285).
+
+    Distinct loss reasons on the same published drop identity are all kept
+    here; the collector-level first-loss collapse still happens at callers'
+    `_append_dropped_once` / `_append_dropped` seam.
 
     No-ops when ``dropped`` is None. Never raises."""
     if dropped is None or record is None:
         return
-    key = dropped_dedup_key(record)
     for existing in dropped:
-        if dropped_dedup_key(existing) == key:
+        if existing == record:
             return
     dropped.append(record)
 
