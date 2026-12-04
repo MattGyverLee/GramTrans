@@ -564,7 +564,12 @@ def test_the_171_subpass_no_longer_runs_the_new_pass():
         "the feature-structure owner pass is called from the 17.1 sub-pass "
         "again; that sub-pass runs at AFFIX_TEMPLATES, one category before "
         "STEMS creates the MoStemMsa owners it needs: %r" % (called,))
-    assert "_wire_msa_infl_feats" in body
+    # #291: InflFeats left the 17.1 sub-pass for deferred_links.apply — assert
+    # no live call remains (comments may still name the identifier).
+    infl_calls = [ln for ln in body.splitlines()
+                  if "_wire_msa_infl_feats" in ln
+                  and not ln.lstrip().startswith("#")]
+    assert infl_calls == [], infl_calls
 
 
 def test_the_owner_pass_runs_after_the_whole_leaf_loop():

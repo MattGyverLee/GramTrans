@@ -12537,39 +12537,23 @@ def _extend_171_subpass_skips(skips, *, phase, category, run):
         ))
 
 
-def _run_171_subpass(context, target, tag=None):
-    """Wire IMoInflAffMsa.SlotsRC from plan.msa_slot_bindings after affix MSAs
-    and slots are stable in target.
+def _wire_msa_slots(context, target, plan):
+    """Wire IMoInflAffMsa.SlotsRC from plan.msa_slot_bindings (#291 / FR-333).
 
-    Reads `context._run_plan.msa_slot_bindings` (a `{src_msa_guid:
-    [src_slot_guid, ...]}` dict) and `context._run_plan.identity_remap`.
-    Resolves each MSA via identity_remap then `_resolve_target_by_guid`, then
-    each slot via `_resolve_target_by_guid` (offline fakes: `get_object_by_guid`;
-    live: LCM object repository). Slots are GUID-preserved (E8).
+    Extracted from `_run_171_subpass` so Deferred Links (`Lib/deferred_links.py`)
+    own the single post-leaf apply for slots. Returns a list of Skip.
 
-    Returns a list of Skip(DEPENDENCY_UNRESOLVED) — one per affix whose MSA is
-    missing from a destination that HAS the affix, and one per unresolved slot
-    reference. Idempotent: an already-present slot on an MSA's SlotsRC is not
-    re-Added (membership guard).
+    Reads `plan.msa_slot_bindings` (a `{src_msa_guid: [src_slot_guid, ...]}`
+    dict) and `plan.identity_remap`. Resolves each MSA via identity_remap then
+    `_resolve_target_by_guid`, then each slot via `_resolve_target_by_guid`
+    (offline fakes: `get_object_by_guid`; live: LCM object repository). Slots
+    are GUID-preserved (E8).
 
-    T074 (FR-019) changed WHICH bindings this pass will report on, and added
-    the record it reports THROUGH. `msa_slot_bindings` is a claim about the
-    SOURCE -- its producer walks the whole source lexicon regardless of the
-    selection, deliberately, so `transfer._ensure_171_subpass` can run this
-    pass on a selection with no AFFIX_TEMPLATES actions. Treating every source
-    binding as a promise THIS RUN made produced, measured on `Mbugwe LizzieHC
-    practice` under an AFFIX_TEMPLATES-only selection, 203 reported link
-    failures of which 0 were real -- the entire run report. A binding whose
-    affix is not in the destination at all is now `NOT_IN_RUN`: recorded, not
-    skipped. See `_affix_is_in_destination`.
-
-    Issue #33: on a partial selection an affix the run never touched could
-    still be IN the destination (an earlier run), and its missing slot was
-    then reported here. `preview._scope_msa_slot_bindings` now drops such
-    bindings before the plan is built, so this pass only sees links with an
-    end in the run's scope."""
+    T074 (FR-019): a binding whose affix is not in the destination at all is
+    `NOT_IN_RUN` (recorded, not skipped). Issue #33: Preview scopes the
+    binding dict before the plan is built.
+    """
     skips = []
-    plan = getattr(context, "_run_plan", None)
     if plan is not None:
         bindings = getattr(plan, "msa_slot_bindings", None) or {}
         remap = getattr(plan, "identity_remap", None) or {}
@@ -12717,37 +12701,27 @@ def _run_171_subpass(context, target, tag=None):
             detail="; ".join(write_errors),
         ))
 
-    _extend_171_subpass_skips(
-        skips, phase="infl-feats", category=GrammarCategory.AFFIXES,
-        run=lambda: _wire_msa_infl_feats(context, target, plan))
+    return skips
+
+
+def _run_171_subpass(context, target, tag=None):
+    """Legacy 17.1 tail / safety-net hook — prod-restrictions only after #291.
+
+    SlotsRC + InflFeatsOA wiring moved to ``Lib/deferred_links.apply`` (issue
+    #291). This function keeps the AFFIX_TEMPLATES `_run_tail_once` and
+    ``transfer._ensure_171_subpass`` latch surface for not-yet-migrated
+    phases (T122 prod-restrict). Dual fire for slots / InflFeats is gone:
+    those kinds run once via deferred_links after the leaf walk.
+    """
+    del tag  # retained for call-site compatibility
+    skips = []
     # -----------------------------------------------------------------------
     # T119's `_wire_owner_feat_strucs` USED TO BE CALLED HERE AND MUST NOT BE.
     # Moved to `transfer._ensure_owner_feat_strucs` 2026-08-28.
     #
-    # The reasoning that put it here was "they need exactly the same thing to
-    # be true first -- the feature DEFINITIONS resolvable in target". True, and
-    # insufficient: they also need their OWNERS to exist. This sub-pass is
-    # anchored by `_run_tail_once` to the last AFFIX_TEMPLATES action, and the
-    # execute order is `... AFFIXES -> ADHOC_COMPOUND_RULES -> SLOTS ->
-    # AFFIX_TEMPLATES -> STEMS`. `MoInflAffMsa`, `MoDerivAffMsa` and
-    # `MoAffixAllomorph` hang off AFFIX entries and already exist by then --
-    # which is exactly why those owners were measured working. `MoStemMsa`
-    # hangs off STEM entries, created one category LATER, so every one of its
-    # 1,003 feature structures was asked for before its owner existed.
-    #
-    # MEASURED (T124, three pairs): `MoStemMsa.MsFeatures` 117 / 782 / 104 ->
-    # 0 / 0 / 0, the single largest block in the P5 residue, with `MoStemMsa`
-    # itself count-MATCHED so no counts-only gate could see it. The producer
-    # was never at fault -- it yields all 1,003 bindings, correctly keyed --
-    # and neither was the cast. It was the schedule.
-    #
-    # `_ensure_171_subpass`'s own docstring already describes the SELECTION
-    # version of this bug ("quietly makes it conditional on the USER'S
-    # SELECTION"). This was the ORDERING version of the same thing, and the
-    # safety net that would have caught it was disarmed by the shared
-    # `_did_171_subpass` latch: the tail had already set the flag, so the
-    # post-loop call returned immediately. The new pass gets its OWN latch for
-    # that reason.
+    # Slots + InflFeats USED TO BE CALLED HERE AND MUST NOT BE (#291).
+    # They now live on `deferred_links.SCHEDULE` and run once via
+    # `deferred_links.apply` after the leaf walk.
     # -----------------------------------------------------------------------
     # T122: MoMorphData.ProdRestrict. Runs here for the HOOK, not for the
     # ordering -- it is a project-level list with no dependency on affixes.
@@ -12759,6 +12733,7 @@ def _run_171_subpass(context, target, tag=None):
         category=GrammarCategory.INFLECTION_FEATURES,
         run=lambda: _wire_prod_restrictions(context, target))
     return skips
+
 
 
 def _slots_absent_on_readback(target_msa, resolved_slots, errors):
@@ -15428,7 +15403,9 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
         _outcome = ActionOutcome.skipped(
             "source affix template %s not found in the source project" % src_guid)
 
-    # Tail block (17.1 sub-pass) — run once after all templates complete.
+    # Tail block — residual 17.1 hook (prod-restrict only after #291).
+    # Slots + InflFeats are Deferred Links applied once post-leaf; this latch
+    # remains so `_ensure_171_subpass` does not double-run prod-restrict.
     _run_tail_once(context, target, tag, "_did_171_subpass",
                    GrammarCategory.AFFIX_TEMPLATES, _run_171_subpass)
     return _outcome

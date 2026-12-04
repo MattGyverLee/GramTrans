@@ -1823,6 +1823,29 @@ def build_run_plan(
         _run_scope_guids((GrammarCategory.SLOTS,), actions, overwrites, skips),
     )
 
+    # Issue #291: emit Deferred Links for MSA slots + InflFeats from the
+    # scoped binding dicts. Preview surfaces them via preview_lines; Move
+    # applies them once after the leaf walk (no dual fire with the 17.1 tail).
+    if __package__:
+        from . import deferred_links as _deferred_links
+    else:
+        import deferred_links as _deferred_links  # type: ignore
+    _entry_scope = _run_scope_guids(
+        _MSA_OWNER_ENTRY_CATEGORIES, actions, overwrites, skips)
+    # InflFeats: keep only MSAs whose owning entry this run touched (same
+    # entry-scope half as issue #33 slot scoping). Empty scope → none.
+    if _entry_scope:
+        _scoped_infl = {
+            msa: binding
+            for msa, binding in _msa_infl_feat_bindings.items()
+            if _norm_guid(_msa_owner_entry.get(_norm_guid(msa), ""))
+            in _entry_scope
+        }
+    else:
+        _scoped_infl = {}
+    _deferred_link_tuple = _deferred_links.links_from_bindings(
+        _msa_slot_bindings, _scoped_infl, _msa_owner_entry)
+
     # Issue #108: the struct-type `FeaturesRS` edges the post-loop Move pass
     # repairs. Gathered HERE, after the closure pull-in, because a pull-in
     # plans struct-types without switching their category on; and gathered
@@ -1888,6 +1911,8 @@ def build_run_plan(
         msa_slot_bindings=_msa_slot_bindings,
         # Feature 033: gathered InflFeatsOA bindings for affix MSAs.
         msa_infl_feat_bindings=_msa_infl_feat_bindings,
+        # Issue #291: Deferred Links (slots + InflFeats) for Preview/Move.
+        deferred_links=_deferred_link_tuple,
         # T119: the stem / derivational / allomorph feature structures.
         msa_feat_struc_bindings=_msa_feat_struc_bindings,
         # T074 (FR-019): which entry owns each of those MSAs.
@@ -2752,6 +2777,10 @@ def render_preview_extra_lines(plan: RunPlan) -> Tuple[str, ...]:
     render fn already returns `()` for an empty plan, so this composition
     is a clean no-op when the plan carries neither.
     """
+    if __package__:
+        from . import deferred_links as _deferred_links
+    else:
+        import deferred_links as _deferred_links  # type: ignore
     return (
         tuple(render_reversal_decisions(plan))
         + tuple(render_config_view_records(plan))
@@ -2764,6 +2793,9 @@ def render_preview_extra_lines(plan: RunPlan) -> Tuple[str, ...]:
         + tuple(render_reversal_and_text_decisions(plan))
         + tuple(render_lexical_relation_decisions(plan))
         + tuple(render_entryref_update_decisions(plan))
+        # Issue #291 / #282: own Deferred Links Preview section.
+        + tuple(_deferred_links.preview_lines(
+            getattr(plan, "deferred_links", ()) or ()))
     )
 
 
