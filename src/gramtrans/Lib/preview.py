@@ -13,6 +13,7 @@ this builder with the full FR-004 category set.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import Iterable, List, Optional, Tuple
 
@@ -22,6 +23,7 @@ if __package__:
     from .models import (
         CategoryScope,
         ClosureEdge,
+        ConflictMode,
         CreateDefinitionAction,
         ExcludedLossy,
         GrammarCategory,
@@ -38,15 +40,18 @@ if __package__:
         WSMapping,
     )
     from .ws_mapping import to_ws_map_dict
+    from .lcm_unwrap import unwrap as _shared_unwrap
     from . import census as _census
     from . import matcher as _matcher
 else:
     from ws_mapping import to_ws_map_dict  # type: ignore
+    from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
     import census as _census  # type: ignore
     import matcher as _matcher  # type: ignore
     from models import (
         CategoryScope,
         ClosureEdge,
+        ConflictMode,
         CreateDefinitionAction,
         ExcludedLossy,
         GrammarCategory,
@@ -334,7 +339,7 @@ _OVERWRITE_ENTRY_REF_FIELDS = frozenset(
 
 
 def _overwrite_reference_decisions(owner_class, owner_guid, src_obj, target,
-                                    keep_fields, source=None):
+                                    keep_fields, source=None, resolver_cache=None):
     """Read-only `decide_reference` pass over `keep_fields` only (the
     OVERWRITE-path resolver's actual scope, see `_OVERWRITE_*_REF_FIELDS`
     above) for a single ENTRY/SENSE `PlannedOverwrite` -- populates
@@ -342,7 +347,8 @@ def _overwrite_reference_decisions(owner_class, owner_guid, src_obj, target,
     Update/Report *before* Move ever writes (Principle III), the same
     guarantee `PlannedAction.reference_decisions` gives the ADD path.
 
-    Uses a call-local `resolver_cache`/`dropped` (this function has no
+    Uses the caller's run-wide `resolver_cache` when given (issue #165; else a
+    call-local one) and a call-local `dropped` (this function has no
     `RunContext` to read a per-run collector from -- the verb-vertical
     planner functions that call this predate the context-based leaf-category
     plan_action functions). Never raises: any resolver failure yields an
@@ -361,7 +367,8 @@ def _overwrite_reference_decisions(owner_class, owner_guid, src_obj, target,
         ) - keep_fields
         return _decide_reference_fields(
             owner_class, owner_guid, src_obj, target,
-            resolver_cache={}, dropped=[], skip_fields=skip_fields, source=source,
+            resolver_cache=resolver_cache if resolver_cache is not None else {},
+            dropped=[], skip_fields=skip_fields, source=source,
         )
     except (AttributeError, TypeError, KeyError):
         return ()
@@ -462,6 +469,44 @@ def _materialise_closure_edges(visit_order, pulled_in_by, registry) -> tuple:
                 verified_by=verified_by,
             ))
     return tuple(edges)
+
+
+def _link_mode_skip(result, selection):
+    """Issue #22 Part 3 (preview/move agreement under LINK).
+
+    A GUID-matched ``write_mode="merge"`` overwrite is what the category
+    planners emit whenever source and target fields differ; it is the right
+    plan under UPDATE (Merge). Under ``ConflictMode.LINK`` Move writes nothing
+    to an existing item (``transfer.execute``: "LINK mode -- item present, no
+    field writes"), so Preview must not promise the merge. Returns a
+    ``Skip(ALREADY_PRESENT_BY_GUID)`` that says the item is linked and that
+    the compared differences are deliberately not written, or ``None`` when
+    the overwrite must stay in the plan (any other mode, or a match that is
+    not a plain GUID merge: natural-key matches carry the identity the
+    executor resolves references through, and other write modes are not
+    field merges).
+    """
+    if getattr(result, "write_mode", "") != "merge":
+        return None
+    if getattr(result, "match_via", "guid") != "guid":
+        return None
+    try:
+        mode = selection.conflict_mode_for(result.category)
+    except Exception:  # noqa: BLE001 -- unknown category: leave the plan alone
+        return None
+    if mode != ConflictMode.LINK:
+        return None
+    return Skip(
+        category=result.category,
+        source_guid=result.source_guid,
+        reason=SkipReason.ALREADY_PRESENT_BY_GUID,
+        detail=(
+            f"GUID {str(result.source_guid)[:8]}... present in target; LINK "
+            "mode links by GUID and writes no fields, so the differences "
+            f"found are NOT applied ({result.summary})"
+        ),
+    )
+
 
 
 def _walk_verified_closure(context, selection, actions, overwrites) -> tuple:
@@ -1100,6 +1145,142 @@ def _plan_incompleteness(edges, actions, overwrites, skips, label_of=None,
     return tuple(records)
 
 
+#: Issue #84: the lexicon categories a FLEx user picks expecting entries to
+#: transfer. None has a planner of its own -- the verb-vertical closure that
+#: owned them is retired (see `_VERB_VERTICAL_ENABLED` in `build_run_plan`) --
+#: because an entry, with its senses, MSAs and allomorphs, travels whole
+#: inside AFFIXES or STEMS (partitioned by morph type, not by these names).
+LEXICON_ALIAS_CATEGORIES = (
+    GrammarCategory.ENTRY,
+    GrammarCategory.SENSE,
+    GrammarCategory.MSA,
+    GrammarCategory.ALLOMORPH,
+)
+#: Issue #84: the categories that actually carry lexicon entries.
+LEXICON_CARRIER_CATEGORIES = (GrammarCategory.AFFIXES, GrammarCategory.STEMS)
+
+
+def expand_lexicon_categories(selection: Selection):
+    """Issue #84: map ENTRY/SENSE/MSA/ALLOMORPH onto the categories that carry
+    lexicon entries, before dispatch. Returns ``(selection, notes)``.
+
+    * None of the four selected: the selection unchanged, no notes.
+    * Neither AFFIXES nor STEMS selected: both are switched on. An MSA or an
+      allomorph cannot travel without its owning entry, and each of the four
+      belongs to affix AND stem entries alike, so there is no narrower
+      reading.
+    * AFFIXES and/or STEMS already selected: they are the caller's explicit,
+      more specific lexicon choice and are kept as they are -- a carrier the
+      caller left off is NOT switched on (the full-selection harness, for
+      one, deliberately excludes STEMS).
+
+    Either way the four are switched OFF in the returned selection, so no
+    other code mistakes them for a planned category, and a note says what
+    happened. `pos_picks` does not narrow AFFIXES/STEMS (nor, already,
+    AFFIX_TEMPLATES/SLOTS); the note says so when picks are present.
+    """
+    requested = [c for c in LEXICON_ALIAS_CATEGORIES if selection.is_on(c)]
+    if not requested:
+        return selection, ()
+    names = ", ".join(c.value for c in requested)
+    carriers_on = [c for c in LEXICON_CARRIER_CATEGORIES if selection.is_on(c)]
+    categories = {c: on for c, on in selection.categories.items()
+                  if c not in LEXICON_ALIAS_CATEGORIES}
+    if carriers_on:
+        left_off = [c for c in LEXICON_CARRIER_CATEGORIES if c not in carriers_on]
+        note = (f"{names}: transferred inside the selected "
+                f"{' + '.join(c.value for c in carriers_on)} (these have no "
+                "planner of their own)")
+        if left_off:
+            note += (f"; {left_off[0].value} is not selected, so those "
+                     "entries are not transferred")
+    else:
+        for c in LEXICON_CARRIER_CATEGORIES:
+            categories[c] = True
+        note = (f"{names}: dispatched as affixes + stems -- every affix and "
+                "stem entry in the source is planned, each with its senses, "
+                "MSAs and allomorphs (these categories have no planner of "
+                "their own)")
+    if getattr(selection, "pos_picks", None):
+        note += ("; the POS picks choose which parts of speech transfer, they "
+                 "do not narrow the lexicon entries")
+    import dataclasses
+    return dataclasses.replace(selection, categories=categories), (note,)
+
+
+def lexicon_pick_notes(selection: Selection) -> tuple:
+    """Issue #117: say, in Preview, whether AFFIXES / STEMS are narrowed.
+
+    Per-item picks (`affix_picks` / `stem_picks` / `leaf_item_picks`) filter
+    `affixes_enumerate_source` / `stems_enumerate_source`. A selected lexicon
+    carrier with NO picks transfers every entry; that is stated, so an empty
+    pick set is never mistaken for "nothing picked, nothing transferred" or
+    for a filter that silently failed.
+    """
+    notes = []
+    for cat, noun in ((GrammarCategory.AFFIXES, "affix"),
+                      (GrammarCategory.STEMS, "stem")):
+        if not selection.is_on(cat):
+            continue
+        picks = selection.leaf_picks_for(cat)
+        if picks is None:
+            notes.append(
+                f"{cat.value}: no {noun} picks set -- every {noun} entry in "
+                "the source is planned")
+        else:
+            n = len(picks)
+            notes.append(
+                f"{cat.value}: only the {n} picked {noun} "
+                f"entr{'y' if n == 1 else 'ies'} planned (plus the "
+                "dependencies they need); other source entries are left out")
+    return tuple(notes)
+
+
+# Issue #126: mirrors `transfer._ENRICHMENT_CATEGORIES` (POS is aliased to
+# gram_categories); the categories whose ADD runs `_fill_created_pos_collections`.
+_POS_ADD_CATEGORIES = frozenset({
+    GrammarCategory.GRAM_CATEGORIES,
+    GrammarCategory.POS,
+})
+
+
+def _attach_created_pos_children(actions: list, context) -> None:
+    """Issue #126: stamp `PlannedAction.owned_children` on every POS ADD, in
+    place. Read-only on both projects; never breaks Preview (logged)."""
+    if __package__:
+        from . import categories as _cats126
+    else:
+        import categories as _cats126  # type: ignore
+    idx = [i for i, a in enumerate(actions)
+           if isinstance(a, PlannedAction)
+           and a.category in _POS_ADD_CATEGORIES]
+    if not idx:
+        return
+    try:
+        wanted = {str(actions[i].source_guid or "").lower() for i in idx}
+        found = {}
+        for pos in context.source_handle.POS.GetAll(recursive=True):
+            g = (_cats126._guid_str_from(pos) or "").lower()
+            if g in wanted:
+                found[g] = pos
+    except Exception:  # noqa: BLE001 -- Preview must survive; logged
+        _log.exception("build_run_plan: created-POS children gather failed")
+        return
+    for i in idx:
+        a = actions[i]
+        src = found.get(str(a.source_guid or "").lower())
+        if src is None:
+            continue
+        try:
+            rows = _cats126.project_created_pos_children(src, context)
+        except Exception:  # noqa: BLE001
+            _log.exception("build_run_plan: created-POS children projection "
+                           "failed guid=%s", a.source_guid)
+            continue
+        if rows:
+            actions[i] = dataclasses.replace(a, owned_children=rows)
+
+
 def build_run_plan(
     context: RunContext,
     selection: Selection,
@@ -1118,12 +1299,28 @@ def build_run_plan(
        consumes verbatim.
 
     MUST NOT mutate target. (SC-006)
+
+    Issue #84: ENTRY/SENSE/MSA/ALLOMORPH are first rewritten onto
+    AFFIXES/STEMS (`expand_lexicon_categories`); the plan carries that
+    effective selection and a note saying so (`RunPlan.category_notes`).
     """
+    selection, _category_notes = expand_lexicon_categories(selection)
+    _category_notes = tuple(_category_notes) + lexicon_pick_notes(selection)
     actions: List[PlannedAction] = []
     skips: List[Skip] = []
     overwrites: List[PlannedOverwrite] = []
     excluded_lossy: List[ExcludedLossy] = []
     identity_remap: dict = {}
+
+    # Issue #146/#165: the run's marked planning cache. Created BEFORE the
+    # (legacy) verb-vertical walk so its overwrite-decision pass shares it
+    # instead of a per-call `{}` (which re-reported repeated CREATEs).
+    _resolver_cache: dict = {}
+    if __package__:
+        from .references import mark_planning_cache as _mark_planning_cache
+    else:
+        from references import mark_planning_cache as _mark_planning_cache  # type: ignore
+    _mark_planning_cache(_resolver_cache)
 
     # Walk every selected POS (or all top-level POSes when categories[POS]
     # is True and pos_picks is empty). For each POS, walk its closure:
@@ -1144,7 +1341,8 @@ def build_run_plan(
         for src_pos in _select_source_poses(source, selection):
             _pos_count += 1
             _plan_pos_closure(source, target, src_pos, selection, actions, skips, overwrites)
-            _plan_layer3_for_pos(source, target, src_pos, selection, actions, skips, overwrites, excluded_lossy, identity_remap=identity_remap)
+            _plan_layer3_for_pos(source, target, src_pos, selection, actions, skips, overwrites, excluded_lossy, identity_remap=identity_remap,
+                                  resolver_cache=_resolver_cache)
     _log.debug(
         "build_run_plan: verb-vertical closure enabled=%s over %d source POS(es); "
         "actions so far=%d", _VERB_VERTICAL_ENABLED, _pos_count, len(actions),
@@ -1192,6 +1390,12 @@ def build_run_plan(
     # tail block on the last INFLECTION_FEATURES execute_action).
     _feature_category_links: dict = {}
     object.__setattr__(context, '_feature_category_links', _feature_category_links)
+    # Issue #37: complex-feature TypeRA edges, written by
+    # `categories.inflection_features_plan_action` and consumed by the
+    # post-loop Move tail `_run_complex_feature_type_ra_pass`.
+    _complex_feature_type_refs: dict = {}
+    object.__setattr__(context, '_complex_feature_type_refs',
+                       _complex_feature_type_refs)
     # Phase 3c FR-338: thread the live Selection so entry-shaped leaf
     # plan_actions (AFFIXES/STEMS) can honor enable_overwrite by emitting a
     # PlannedOverwrite instead of a Skip when the target already has the GUID.
@@ -1234,7 +1438,6 @@ def build_run_plan(
     # item cache for the resolver, mirroring `_dropped` above. Shared across
     # every reference field/owner so a possibility already resolved earlier
     # in the walk short-circuits to LINK without re-deciding.
-    _resolver_cache: dict = {}
     object.__setattr__(context, '_resolver_cache', _resolver_cache)
 
     # Feature 024 (T029/T030, US3, FR-009a): per-run copy-set dict
@@ -1310,17 +1513,59 @@ def build_run_plan(
         from .categories import for_category
     else:
         from categories import for_category  # type: ignore
+    # Issue #49 (defect 2): a category the caller switched ON that no planner
+    # owns must be REPORTED, never silently dropped. ENTRY/SENSE/MSA/ALLOMORPH
+    # used to land here; since issue #84 `expand_lexicon_categories` (top of
+    # this function) has already rewritten them onto AFFIXES/STEMS, so this is
+    # the safety net for any category added later without a planner.
+    _NON_LEAF_HANDLED = (GrammarCategory.TEXTS, GrammarCategory.WRITING_SYSTEMS_CHECK)
+    for _cat in GrammarCategory:
+        if (_cat in _LEAF_DISPATCH_CATEGORIES or _cat in _NON_LEAF_HANDLED
+                or not selection.is_on(_cat)):
+            continue
+        skips.append(Skip(
+            category=_cat,
+            source_guid=_cat.value,
+            reason=SkipReason.UNSUPPORTED_LCM_TYPE,
+            detail=(
+                f"not dispatched: {_cat.value} has no planner in the default "
+                "path (the verb-vertical closure that owned it is retired); "
+                "select AFFIXES and/or STEMS to transfer lexicon entries, "
+                "senses, MSAs and allomorphs"
+            ),
+        ))
     for cat in _LEAF_DISPATCH_CATEGORIES:
         if not selection.is_on(cat):
             continue
         try:
             bundle = for_category(cat)
         except KeyError:
+            skips.append(Skip(
+                category=cat, source_guid=cat.value,
+                reason=SkipReason.UNSUPPORTED_LCM_TYPE,
+                detail=f"not dispatched: no handler registered for {cat.value}",
+            ))
             continue
         try:
             pieces = list(bundle["enumerate_source"](context, selection))
-        except Exception:
+        except Exception as _exc:
             pieces = []
+            skips.append(Skip(
+                category=cat, source_guid=cat.value,
+                reason=SkipReason.UNSUPPORTED_LCM_TYPE,
+                detail=(f"enumeration failed, category planned nothing: "
+                        f"{type(_exc).__name__}: {_exc}"),
+            ))
+        if (cat == GrammarCategory.POS and not pieces
+                and not (getattr(selection, "pos_picks", None) or ())
+                and not selection.is_on(GrammarCategory.GRAM_CATEGORIES)):
+            skips.append(Skip(
+                category=cat, source_guid=cat.value,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=("POS selected but pos_picks is empty: POS is pick-driven "
+                        "and planned nothing; supply pos_picks or select "
+                        "GRAM_CATEGORIES"),
+            ))
         # Persist/over-transfer diagnostics: how many items this category
         # enumerated and how many actions it contributes to the plan.
         _cat_actions_before = len(actions)
@@ -1328,18 +1573,25 @@ def build_run_plan(
             try:
                 result = bundle["plan_action"](piece, context, ws_mapping)
             except Exception as exc:  # planner-level failures become skips
-                from .models import SkipReason as _SR  # noqa
-                actions.append(PlannedAction(
+                # Cycle 3 P2-b: a planner failure is a SKIP with the reason,
+                # never a PlannedAction with no intended target (which Preview
+                # would show as an add and Move would try to write).
+                skips.append(Skip(
                     category=cat,
                     source_guid=str(getattr(piece, "Guid", "?")),
-                    intended_target_guid="",
-                    summary=f"plan_action raised {type(exc).__name__}: {exc}",
+                    reason=SkipReason.UNSUPPORTED_LCM_TYPE,
+                    detail=(f"plan_action raised {type(exc).__name__}: {exc}; "
+                            f"item not planned"),
                 ))
                 continue
             if isinstance(result, Skip):
                 skips.append(result)
             elif isinstance(result, PlannedOverwrite):
-                overwrites.append(result)
+                _linked = _link_mode_skip(result, selection)
+                if _linked is not None:
+                    skips.append(_linked)
+                else:
+                    overwrites.append(result)
             elif isinstance(result, (PlannedAction, CreateDefinitionAction)):
                 # CreateDefinitionAction (custom-field schema create) is a
                 # standalone dataclass, NOT a PlannedAction subclass. Without
@@ -1373,7 +1625,10 @@ def build_run_plan(
         from .categories import plan_all_lexical_relations
     else:
         from categories import plan_all_lexical_relations  # type: ignore
-    plan_all_lexical_relations(context, _resolver_cache, _dropped)
+    # Issue #141: keep the CREATE records (relations + issue #142's new
+    # relation types) for the plan; they were discarded here before.
+    _lexical_relation_records = plan_all_lexical_relations(
+        context, _resolver_cache, _dropped)
 
     # Feature 025 (full reversals, US1 T018/T019): the reversal closure
     # walk -- SAME single-final-pass timing as `plan_all_lexical_relations`
@@ -1397,6 +1652,16 @@ def build_run_plan(
     # real mapping.
     object.__setattr__(context, '_ws_map', to_ws_map_dict(ws_mapping))
 
+    # Issue #78: a `create_in_target` writing system the target already holds
+    # in its store but not active will be ACTIVATED (not created) at Move --
+    # announce that here (read-only) as an INFO notice so Preview shows it
+    # BEFORE Move. Only an undeterminable tag yields a warning.
+    if __package__:
+        from .ws_mapping import preflight_ws_creates
+    else:
+        from ws_mapping import preflight_ws_creates  # type: ignore
+    _dropped.extend(preflight_ws_creates(target, ws_mapping))
+
     if __package__:
         from .categories import plan_reversal_decisions
     else:
@@ -1414,7 +1679,7 @@ def build_run_plan(
     # remediation -- the plain, non-directory-creating path helper), which
     # raises `ValueError` for a duck-typed test double that exposes none of
     # the expected accessors
-    # (`Lib/ui/main_window.py._safe_path`'s `ProjectPath`/`ProjectFilename`/
+    # (`Lib/ui/selection_wizard.py._safe_path`'s `ProjectPath`/`ProjectFilename`/
     # `ProjectFolder` convention, or the real `project.project.ProjectId
     # .Path`) -- e.g. `tests/unit/test_preview_no_writes.py`'s `_FakeProject`.
     # Swallowing that (and any other duck-typing gap) to an empty tuple
@@ -1427,7 +1692,8 @@ def build_run_plan(
     else:
         from config_views import plan_config_views  # type: ignore
     try:
-        _config_view_records = plan_config_views(source, target)
+        _config_view_records = plan_config_views(
+            source, target, ws_map=getattr(context, "_ws_map", None))
     except Exception:  # noqa: BLE001 -- fail-soft, see docstring above
         _config_view_records = []
     for _cv_record in _config_view_records:
@@ -1439,9 +1705,9 @@ def build_run_plan(
     # silently returns None for base-typed IMoMorphSynAnalysis refs from live
     # LCM (pythonnet hides SlotsRC on the base interface). This explicit pass
     # uses IMoInflAffMsa casting — the same approach as _msa_fingerprint — so
-    # it works for both live LCM and duck-typed fakes. It runs unconditionally
-    # after the leaf dispatch so all enumerated affix entries are covered,
-    # regardless of whether they were newly added or already present in target.
+    # it works for both live LCM and duck-typed fakes. It walks the whole
+    # source lexicon; the result is narrowed to this run's scope by
+    # `_scope_msa_slot_bindings` after the closure pull-in below (issue #33).
     _populate_msa_slot_bindings(source, _msa_slot_bindings)
 
     # T074 (FR-019): the owner map for both binding dicts. Runs beside them,
@@ -1477,14 +1743,41 @@ def build_run_plan(
     # `_resolver_cache` (genres/tags) and `_dropped` collectors as the rest of
     # the walk so the never-silent guarantee is uniform (FR-023).
     _text_plans: list = []
+    # Issue #166: the source GUIDs of every POS this run will CREATE, so a
+    # wordform analysis whose CategoryRA is one of them plans a LINK (rebound at
+    # Move once the grammar leg has created it) instead of a drop. POS creation
+    # preserves the source GUID, so the GUID is the join key.
+    object.__setattr__(context, '_planned_pos_guids', {
+        str(a.source_guid).lower() for a in actions
+        if getattr(a, 'category', None) in (GrammarCategory.GRAM_CATEGORIES,
+                                            GrammarCategory.POS)
+        and getattr(a, 'source_guid', None)})
     if selection.is_on(GrammarCategory.TEXTS):
         if __package__:
             from .texts import plan_texts as _plan_texts
         else:
             from texts import plan_texts as _plan_texts  # type: ignore
+        _n_before_texts = len(_dropped)
         _text_plans = list(_plan_texts(
             selection, source, target, context, _resolver_cache, _dropped
         ))
+        # WARNING (#167): `origin` is provenance that lives ONLY on these in-memory
+        # records. Any future plan serialisation round-trip (save/load of a
+        # RunPlan) MUST carry `origin`, or `move_blind_plan_drops` finds nothing
+        # and #167 silently regresses to Moves reporting 0 planned drops.
+        # Issue #167: Move applies these decisions without re-deciding them,
+        # so it never re-emits their drops. Stamp the walk's records (in
+        # place: `context._dropped` is this same list) so `transfer.execute`
+        # folds exactly these -- and no other leg's -- into the Move report.
+        if __package__:
+            from .models import DROP_ORIGIN_PREVIEW_TEXTS as _ORIGIN_TEXTS
+        else:
+            from models import DROP_ORIGIN_PREVIEW_TEXTS as _ORIGIN_TEXTS  # type: ignore
+        _dropped[_n_before_texts:] = [
+            dataclasses.replace(d, origin=_ORIGIN_TEXTS)
+            if dataclasses.is_dataclass(d) else d
+            for d in _dropped[_n_before_texts:]
+        ]
         _log.debug("build_run_plan: TEXTS on; plan_texts produced %d text plan(s)",
                    len(_text_plans))
 
@@ -1511,6 +1804,43 @@ def build_run_plan(
         actions, overwrites, skips, _LEAF_DISPATCH_CATEGORIES,
         _pull_in_pieces, _deselected_but_present,
     )
+
+    # Issue #126 (Principle III): project the owned children each created POS
+    # will receive, so Preview lists what `_fill_created_pos_collections`
+    # writes. After the pull-in: a pulled-in POS is an ADD too.
+    _attach_created_pos_children(actions, context)
+
+    # Issue #33: narrow `msa_slot_bindings` from "every bound MSA in the
+    # source" to "the bindings THIS RUN touches". Runs here, after the
+    # pull-in, because the run's scope is only settled once closure pull-ins
+    # are in the plan. In place: the dict is the one already attached to the
+    # context. A full selection dispatches every slot, so it keeps every
+    # binding (see `_scope_msa_slot_bindings`).
+    _scope_msa_slot_bindings(
+        _msa_slot_bindings,
+        _msa_owner_entry,
+        _run_scope_guids(_MSA_OWNER_ENTRY_CATEGORIES, actions, overwrites, skips),
+        _run_scope_guids((GrammarCategory.SLOTS,), actions, overwrites, skips),
+    )
+
+    # Issue #108: the struct-type `FeaturesRS` edges the post-loop Move pass
+    # repairs. Gathered HERE, after the closure pull-in, because a pull-in
+    # plans struct-types without switching their category on; and gathered
+    # from the source rather than inside a planner, because the repairing
+    # re-run plans no action for the (already present) type. The drops it
+    # projects go into `_dropped` so Preview reports what Move will report.
+    if __package__:
+        from . import categories as _cats108
+    else:
+        import categories as _cats108  # type: ignore
+    try:
+        _struct_type_feature_refs = _cats108.gather_struct_type_feature_refs(
+            context, selection, actions)
+        _cats108.plan_struct_type_features_rs_drops(
+            _struct_type_feature_refs, target, actions, _dropped)
+    except Exception:  # noqa: BLE001 -- never break Preview; logged
+        _log.exception("build_run_plan: struct-type FeaturesRS gather failed")
+        _struct_type_feature_refs = {}
 
     # Feature 038 (T073, FR-017, SC-010): the edges now say what was refused
     # or unreachable; this is what tells the user which items therefore ARRIVE
@@ -1547,7 +1877,7 @@ def build_run_plan(
         len(actions), len(skips), len(overwrites), len(excluded_lossy), len(_dropped),
         len(_closure_edges), len(_incompleteness), len(_enrichments),
     )
-    return RunPlan(
+    _plan = RunPlan(
         context=context,
         selection=selection,
         ws_mapping=ws_mapping,
@@ -1568,6 +1898,10 @@ def build_run_plan(
         entryref_create_bindings=_entryref_create_bindings,
         # Feature 031 (US1, T009): gathered feature->category link bindings.
         feature_category_links=_feature_category_links,
+        # Issue #37: gathered complex-feature TypeRA edges.
+        complex_feature_type_refs=_complex_feature_type_refs,
+        # Issue #108: gathered struct-type FeaturesRS edges.
+        struct_type_feature_refs=_struct_type_feature_refs,
         excluded_lossy=tuple(excluded_lossy),
         # QC P1 (cycle-1 review, feature 024): carry the read-only resolver's
         # projected drops into the plan so Preview is symmetric with Move
@@ -1600,7 +1934,18 @@ def build_run_plan(
         # reproduced, each with the reason naming its specific blocker (see
         # the `_process_rules` accumulator attachment above).
         process_rules=tuple(_process_rules),
+        # Issue #84: how the selection was reinterpreted before dispatch.
+        category_notes=tuple(_category_notes),
+        # Issues #141/#142: lexical-relation + new relation-type CREATEs.
+        lexical_relation_decisions=tuple(_lexical_relation_records or ()),
     )
+    # Issue #139: remember Preview's Wire count so the Move tail can check it.
+    try:
+        object.__setattr__(_plan, "expected_type_ra_writes",
+                           count_complex_feature_type_ra_wires(_plan))
+    except Exception:  # noqa: BLE001 -- bookkeeping must never break planning
+        pass
+    return _plan
 
 
 # ============================================================================
@@ -1636,7 +1981,7 @@ def render_reversal_decisions(plan: RunPlan) -> Tuple[str, ...]:
     This is a plain-text rendering surface (mirrors `report.
     render_text_summary`'s own line-based contract) -- wiring an actual
     interactive PyQt widget onto it is a separate UI concern, not part of
-    this feature's US1 scope (`Lib/ui/main_window.py`/the stats panel can
+    this feature's US1 scope (`Lib/ui/selection_wizard.py`/the stats panel can
     call this the same way they already consume `report.render_text_summary`
     for the run-report pane).
     """
@@ -1644,6 +1989,11 @@ def render_reversal_decisions(plan: RunPlan) -> Tuple[str, ...]:
         return ()
     by_ws: dict = {}
     for decision in plan.reversal_decisions:
+        if not decision.reversal_form_alts:
+            # Issue #188 parity: Move drops a formless top-level entry
+            # before creating/linking its index, so Preview must not
+            # announce an index (or an entry) that Move will never write.
+            continue
         by_ws.setdefault(decision.target_ws_id, []).append(decision)
 
     lines: List[str] = []
@@ -1707,38 +2057,87 @@ def render_config_view_records(plan: RunPlan) -> Tuple[str, ...]:
 # Feature 031 (US1, T010) -- feature->category link Preview rendering
 # ============================================================================
 
-def _target_pos_infl_feat_guids(target, pos_guid):
+def _target_pos_infl_feat_guids(target, pos_guid, *, src_pos=None,
+                                source_handle=None):
     """Return the set of feature GUIDs already in a target POS's
     InflectableFeatsRC, or None when the target can't answer (fail-soft ->
     render as 'Link'). Used only to label already-linked pairs as SKIP (C1
-    DEDUP); never mutates the target."""
-    getter = getattr(target, "get_object_by_guid", None)
-    if getter is None:
-        return None
+    DEDUP); never mutates the target.
+
+    Issue #133: the POS is resolved with `_target_pos_for_source_guid` (a
+    `target.POS.GetAll(recursive=True)` GUID scan, then the roster-admitted
+    natural key) -- the same idiom every other Preview probe uses. The old
+    `target.get_object_by_guid` exists only on offline fakes, so against a
+    live project object `getter is None` made EVERY pair render as "Link"
+    even when it was already wired. `pos_guid` is the SOURCE category GUID, so
+    a category the run reuses by natural key resolves too."""
     try:
-        pos = getter(pos_guid)
-    except Exception:  # noqa: BLE001
+        pos = _target_pos_for_source_guid(
+            target, pos_guid, src_pos=src_pos, source_handle=source_handle)
+    except Exception:  # noqa: BLE001 -- fail-soft, never break Preview
         return None
     if pos is None:
         return None
-    pos_typed = pos
+    pos_typed = _unwrap(pos)
     try:
         from SIL.LCModel import IPartOfSpeech  # noqa: PLC0415
-        pos_typed = IPartOfSpeech(pos)
+        pos_typed = IPartOfSpeech(pos_typed)
     except Exception:  # noqa: BLE001
-        pos_typed = pos
+        pass
     feats_rc = getattr(pos_typed, "InflectableFeatsRC", None)
     if feats_rc is None:
         return None
     out = set()
     try:
         for feat in feats_rc:
-            g = str(getattr(feat, "Guid", getattr(feat, "guid", ""))).lower()
+            g = _guid_str(_unwrap(feat))
             if g:
-                out.add(g)
+                out.add(str(g).lower())
     except (AttributeError, TypeError):
         return None
     return out
+
+
+def _target_feature_present(target, plan, feature_guid) -> bool:
+    """Issue #133: will Move be able to resolve this feature? True when the
+    target already holds it (by GUID, via the same resolver the link pass
+    uses) or this run plans to create it."""
+    fg = str(feature_guid).lower()
+    for a in getattr(plan, "actions", ()) or ():
+        if (getattr(a, "category", None) == GrammarCategory.INFLECTION_FEATURES
+                and str(getattr(a, "source_guid", "")).lower() == fg):
+            return True
+    if target is None:
+        return False
+    if __package__:
+        from . import categories as _cats
+    else:
+        import categories as _cats  # type: ignore
+    try:
+        return _cats._resolve_target_by_guid(target, feature_guid) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _target_pos_present(target, plan, pos_guid, *, src_pos=None,
+                        source_handle=None) -> bool:
+    """Issue #178 item 4: will Move be able to resolve this POS? True when this
+    run plans to create it (GRAM_CATEGORIES action) or the target already holds
+    it (GUID or natural key, the link pass's own resolver). Fail-soft: a probe
+    that raises answers True so Preview never over-reports a drop."""
+    pg = str(pos_guid).lower()
+    for a in getattr(plan, "actions", ()) or ():
+        if (getattr(a, "category", None) == GrammarCategory.GRAM_CATEGORIES
+                and str(getattr(a, "source_guid", "")).lower() == pg):
+            return True
+    if target is None:
+        return True
+    try:
+        return _target_pos_for_source_guid(
+            target, pos_guid, src_pos=src_pos,
+            source_handle=source_handle) is not None
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def render_feature_category_links(plan: RunPlan) -> Tuple[str, ...]:
@@ -1754,14 +2153,585 @@ def render_feature_category_links(plan: RunPlan) -> Tuple[str, ...]:
     links = getattr(plan, "feature_category_links", None) or {}
     if not links:
         return ()
-    target = getattr(getattr(plan, "context", None), "target_handle", None)
+    context = getattr(plan, "context", None)
+    target = getattr(context, "target_handle", None)
+    source = getattr(context, "source_handle", None)
     lines: List[str] = ["  Inflection feature -> category links:"]
     for pos_guid in sorted(links):
-        present = _target_pos_infl_feat_guids(target, pos_guid)
+        src_pos = None
+        if source is not None:
+            try:
+                src_pos = _find_pos_by_guid(source, pos_guid)
+            except Exception:  # noqa: BLE001
+                src_pos = None
+        present = _target_pos_infl_feat_guids(
+            target, pos_guid, src_pos=src_pos, source_handle=source)
         for feature_guid in links[pos_guid]:
             already = present is not None and str(feature_guid).lower() in present
-            action = "SKIP (already linked)" if already else "Link"
+            if already:
+                action = "SKIP (already linked)"
+            elif not _target_pos_present(
+                    target, plan, pos_guid, src_pos=src_pos,
+                    source_handle=source):
+                # Issue #178 item 4: neither in the target nor planned, so
+                # Move gives a POS-unresolved skip, not a link.
+                action = "DROP (part of speech absent from target)"
+            elif _target_feature_present(target, plan, feature_guid):
+                action = "Link"
+            else:
+                # Move reports this pair as a dependency drop and writes
+                # nothing; Preview must not promise a Link it cannot make.
+                # Known limit (issue #178 item 4, accepted): a feature that is
+                # PLANNED here counts as present, but if its create fails in
+                # Move the link becomes a reported dependency drop. Preview
+                # cannot know a create will fail without running it; the
+                # failure is reported by Move (DroppedItemRecord), never silent.
+                action = "DROP (feature absent from target)"
             lines.append(f"    {action}  POS {pos_guid} <- feature {feature_guid}")
+    return tuple(lines)
+
+
+def render_complex_feature_type_refs(plan: RunPlan) -> Tuple[str, ...]:
+    """Issue #37 (Principle III): render `plan.complex_feature_type_refs` --
+    one row per complex feature whose `TypeRA` Move's post-loop tail will
+    consider. Each row is classified by the SAME
+    `categories._classify_complex_type_ra` the Move tail runs, with this
+    run's planned creates counted as present, so the number of **Wire** rows
+    equals the number of `TypeRA` writes Move makes. Returns `()` for a plan
+    with no complex features."""
+    refs = getattr(plan, "complex_feature_type_refs", None) or {}
+    if not refs:
+        return ()
+    if __package__:
+        from . import categories as _cats
+    else:
+        import categories as _cats  # type: ignore
+    target = getattr(getattr(plan, "context", None), "target_handle", None)
+    actions = getattr(plan, "actions", ()) or ()
+    planned_feats = frozenset(
+        a.source_guid for a in actions
+        if a.category == GrammarCategory.INFLECTION_FEATURES)
+    planned_types = frozenset(
+        a.source_guid for a in actions
+        if a.category == GrammarCategory.FEATURE_STRUCT_TYPES)
+    labels = {
+        _cats.TYPE_RA_WIRE: "Wire",
+        _cats.TYPE_RA_ALREADY_WIRED: "SKIP (already wired)",
+        _cats.TYPE_RA_CONFLICT: "REPORT (not overwritten)",
+        _cats.TYPE_RA_TYPE_MISSING: "REPORT (struct-type unavailable)",
+        _cats.TYPE_RA_FEATURE_MISSING: "REPORT (feature unavailable)",
+    }
+    lines: List[str] = ["  Complex feature -> struct-type (TypeRA) wiring:"]
+    for feat_guid in sorted(refs):
+        type_guid = refs[feat_guid]
+        try:
+            outcome = _cats._classify_complex_type_ra(
+                target, feat_guid, type_guid,
+                planned_feat_guids=planned_feats,
+                planned_type_guids=planned_types)[0]
+        except Exception:  # noqa: BLE001 -- render must never break Preview
+            outcome = None
+        label = labels.get(outcome, "REPORT (could not classify)")
+        lines.append(f"    {label}  feature {feat_guid}"
+                     f" -> type {type_guid}")
+    return tuple(lines)
+
+
+def count_complex_feature_type_ra_wires(plan: RunPlan) -> int:
+    """Number of "Wire" rows `render_complex_feature_type_refs` shows (issue
+    #139): the TypeRA write count Preview promises Move."""
+    return sum(1 for r in render_complex_feature_type_refs(plan)
+               if r.strip().startswith("Wire"))
+
+
+def render_ref_repoints(plan: RunPlan) -> Tuple[str, ...]:
+    """Issue #15 / spec 041 (Principle III): render the stale-reference
+    re-point rows, from the SAME `categories.compute_ref_repoints` the Move
+    pass applies. The number of **Re-point** rows equals the writes Move
+    makes. `()` unless `selection.repoint_stale_refs` is on."""
+    selection = getattr(plan, "selection", None)
+    if not getattr(selection, "repoint_stale_refs", False):
+        return ()
+    if __package__:
+        from . import categories as _cats
+    else:
+        import categories as _cats  # type: ignore
+    ctx = getattr(plan, "context", None)
+    try:
+        rows = _cats.compute_ref_repoints(
+            ctx.source_handle, ctx.target_handle, selection)
+    except Exception:  # noqa: BLE001 -- render must never break Preview
+        return ("  Stale reference re-point: REPORT (could not classify)",)
+    lines: List[str] = ["  Stale reference re-point (MsEnvPartOfSpeechRA):"]
+    for g, label, outcome, _ref, _tgt in rows:
+        if outcome == _cats.REPOINT:
+            lines.append(f"    Re-point  allomorph {label or g} ({g})")
+        else:
+            lines.append(f"    SKIP ({_cats.REPOINT_REASONS[outcome]})  "
+                         f"allomorph {label or g} ({g})")
+    return tuple(lines) if len(lines) > 1 else ()
+
+
+def count_ref_repoints(plan: RunPlan) -> int:
+    """Number of "Re-point" rows Preview promises Move."""
+    return sum(1 for r in render_ref_repoints(plan)
+               if r.strip().startswith("Re-point"))
+
+
+def render_struct_type_features_rs(plan: RunPlan) -> Tuple[str, ...]:
+    """Issue #108 (Principle III): render `plan.struct_type_feature_refs` --
+    one row per in-scope struct-type (both feature systems), classified by
+    the SAME `categories._classify_struct_type_features_rs` the Move pass
+    runs, with this run's planned creates counted as present. The number of
+    **Repair** rows equals the number of `FeaturesRS` rewrites Move makes.
+    Unresolvable members and preserved target-only members get their own
+    REPORT rows. Returns `()` when nothing is in scope."""
+    refs = getattr(plan, "struct_type_feature_refs", None) or {}
+    if not refs:
+        return ()
+    if __package__:
+        from . import categories as _cats
+    else:
+        import categories as _cats  # type: ignore
+    target = getattr(getattr(plan, "context", None), "target_handle", None)
+    planned_feats, planned_types = _cats._planned_feature_system_guids(
+        getattr(plan, "actions", ()) or ())
+    labels = {
+        _cats.FEATURES_RS_REPAIR: "Repair",
+        _cats.FEATURES_RS_COMPLETE: "SKIP (already complete)",
+        _cats.FEATURES_RS_CREATE_WIRED: "Wire at create",
+    }
+    lines: List[str] = ["  Struct-type FeaturesRS (member features, source order):"]
+    for type_guid in sorted(refs):
+        ref = refs[type_guid]
+        try:
+            outcome, tgt_type, desired, unresolved, target_only = (
+                _cats._classify_struct_type_features_rs(
+                    target, ref["system"], type_guid, ref["members"],
+                    planned_feat_guids=planned_feats,
+                    planned_type_guids=planned_types))
+        except Exception:  # noqa: BLE001 -- render must never break Preview
+            lines.append(f"    REPORT (could not classify)  type {type_guid}")
+            continue
+        if outcome == _cats.FEATURES_RS_TYPE_ABSENT:
+            continue
+        # Never print a target sequence we do not write: Repair lists only
+        # the members it INSERTS (insert-only; existing members untouched);
+        # Wire-at-create shows source order; the rest name just the type.
+        if outcome == _cats.FEATURES_RS_REPAIR:
+            tail = f" insert {list(desired)}"
+            if tgt_type is not None:
+                current = [g for g, _ in _cats._features_rs_guids(tgt_type)]
+                source_order = [g for g, _ in ref["members"]]
+                if _cats._features_rs_present_shared_order_differs(
+                        current, source_order):
+                    tail += (f"; shared members already "
+                             f"{_cats.FEATURES_RS_REORDERED_NOTE}")
+        elif outcome == _cats.FEATURES_RS_CREATE_WIRED:
+            tail = f" -> {list(desired)} (source order)"
+        else:
+            tail = ""
+        if outcome == _cats.FEATURES_RS_REORDERED:
+            head = (f"SKIP ({_cats.features_rs_reordered_skip_detail(type_guid)})")
+        else:
+            head = labels.get(outcome, outcome)
+        lines.append(f"    {head}  "
+                     f"[{ref['system']}] type {type_guid}{tail}")
+        for g, _label in unresolved:
+            lines.append(f"    REPORT (member feature unavailable)  "
+                         f"type {type_guid} member {g}")
+        for g in target_only:
+            lines.append(f"    REPORT (target-only member kept)  "
+                         f"type {type_guid} member {g}")
+    if len(lines) == 1:
+        return ()
+    return tuple(lines)
+
+
+# Issue #116: the sense fields whose resolver decisions the Preview pane
+# itemizes. Feature 030's two fields only -- they are the ones that can CREATE
+# new possibility-list items (thesaurus) or LINK project-level appendixes the
+# user may not know are shared. The other reference-decision rows on the same
+# `PlannedAction.reference_decisions` tuple (they include one owned-object
+# CREATE row per example/pronunciation) are NOT itemized per row; issue #143
+# renders them as a per-(owner, field, action) count summary
+# (`render_other_reference_decisions`) and serializes every row in the run
+# report JSON.
+_SENSE_LIST_REF_FIELDS = ("AppendixesRC", "ThesaurusItemsRC")
+
+# Shared by the #116/#147 sense-list renderer and the #144 reversal/text
+# renderer (issue #164: one vocabulary, one order).
+_REF_ACTION_LABELS = (
+    ("create", "Create"),
+    ("update", "Update"),
+    ("link", "Link"),
+    ("report_dropped", "Not transferred"),
+)
+
+# Issue #147: the most rows the sense-list renderer itemizes PER ACTION KIND
+# (create / update / link / not transferred). Per kind, not overall, so a
+# flood of LINK rows can never crowd CREATE or not-transferred rows out of
+# the pane. 25 matches `merge_preview._LIST_ITEM_LIMIT`, the other Preview
+# list cap. Rows held back are counted on an explicit "... and N more" line
+# (`_capped_rows`); nothing is dropped silently.
+SENSE_LIST_REF_ROW_CAP = 25
+
+# Issue #146 follow-up (domain ruling A, wording approved): a LINK whose item
+# THIS RUN creates (`planned`) must not read like a LINK to an item already
+# in the target. All user-visible strings for that distinction live here.
+PLANNED_LINK_ROW_SUFFIX = " -- links to the item created above in this run"
+SENSE_LIST_LINK_EXISTING_LINE = (
+    "    {label}  {field}: {n} item{n_s} already in the target  "
+    "({m} sense{m_s})")
+SENSE_LIST_LINK_PLANNED_LINE = (
+    "    {label}  {field}: {n} item{n_s} created by this run, linked from "
+    "later references  ({m} sense{m_s})")
+REVERSAL_TEXT_NEW_IN_RUN_NOTE = (
+    "    (New in this run: created once, and the other references link to "
+    "it.)")
+
+
+def _capped_rows(lines, cap: int, noun: str, indent: str = "    ",
+                 suffix: str = "") -> List[str]:
+    """Return at most `cap` of `lines`, plus -- if and only if some were held
+    back -- one line saying how many, e.g.
+    ``"    ... and 7 more Create rows not shown here (32 total)"``.
+
+    The count is computed from the very sequence that was sliced, so it
+    cannot drift (the same property `report._rows` documents). `suffix` is
+    appended inside the parentheses and must only name a place that really
+    lists every held-back row. Unlike `report._rows`, this promises no
+    run-report JSON artifact, which Preview-only lines do not have."""
+    lines = list(lines)
+    total = len(lines)
+    out = lines[:cap]
+    omitted = total - len(out)
+    if omitted:
+        out.append(f"{indent}... and {omitted} more {noun} not shown here "
+                   f"({total} total{suffix})")
+    return out
+
+
+def _aggregate_ref_rows(decisions, extract) -> dict:
+    """Shared aggregator (issue #164) behind both Preview renderers: one row
+    per ``(field, action, guid)``.
+
+    `extract(d)` returns ``((field, guid), name, ancestors, owner)``. `owner`
+    is added to the row's `owners` set; when None the row's `count` is bumped
+    instead (decisions without a stable owner GUID)."""
+    rows: dict = {}
+    for d in decisions:
+        act = getattr(getattr(d, "action", None), "value", "")
+        (field, guid), name, ancestors, owner = extract(d)
+        key = (field, act, guid)
+        row = rows.get(key)
+        if row is None:
+            rows[key] = row = {
+                "name": name,
+                "ancestors": ancestors,
+                "owners": set(),
+                "count": 0,
+                "planned": False,
+            }
+        if owner is None:
+            row["count"] += 1
+        else:
+            row["owners"].add(owner)
+        row["planned"] = row["planned"] or bool(getattr(d, "planned", False))
+    return rows
+
+
+def render_sense_list_reference_decisions(plan: RunPlan) -> Tuple[str, ...]:
+    """Issue #116 (030 FR-008, Principle III): render the CREATE / LINK /
+    UPDATE / not-transferred decisions the 030 sense resolvers
+    (`categories._resolve_sense_appendixes` /
+    `_resolve_sense_thesaurus_items`) recorded on
+    `PlannedAction.reference_decisions`, so the user sees BEFORE Move that
+    new possibility-list items will be created in their project.
+
+    One row per distinct (field, action, item), with the number of source
+    senses that reference it; a CREATE row names any ancestors the CREATE
+    also creates (`ReferenceDecisionRecord.new_ancestors`). Not-transferred
+    rows point at the dropped-items list, which carries the reason. Returns
+    `()` when no action carries a decision for these fields.
+
+    Issue #147: rows are capped at `SENSE_LIST_REF_ROW_CAP` per action kind.
+    Create / Update / Not-transferred rows beyond the cap are counted on one
+    "... and N more" line. LINK rows (no change to the target) are itemized
+    while they fit under the cap -- so a small run still shows which shared
+    appendixes it links -- and above it collapse to one count line per field.
+
+    A LINK to an item this run creates (`planned`) is labelled as such, and
+    counted on its own collapse line, so it never reads as already in the
+    target."""
+    decisions = [
+        d for action in getattr(plan, "actions", ()) or ()
+        for d in getattr(action, "reference_decisions", ()) or ()
+        if getattr(d, "field_name", "") in _SENSE_LIST_REF_FIELDS]
+    rows = _aggregate_ref_rows(decisions, lambda d: (
+        (d.field_name, d.item_guid), d.item_name,
+        tuple(getattr(d, "new_ancestors", ()) or ()), d.owner_guid))
+    if not rows:
+        return ()
+    lines: List[str] = ["  Sense appendix / thesaurus references:"]
+    for act, label in _REF_ACTION_LABELS:
+        keys = sorted(k for k in rows if k[1] == act)
+        if act == "link" and len(keys) > SENSE_LIST_REF_ROW_CAP:
+            # Issue #147: collapse to one count line per field. Items this
+            # run creates (planned) are counted on their own line so they are
+            # never read as items already in the target.
+            for field in _SENSE_LIST_REF_FIELDS:
+                for planned, template in (
+                        (False, SENSE_LIST_LINK_EXISTING_LINE),
+                        (True, SENSE_LIST_LINK_PLANNED_LINE)):
+                    fkeys = [k for k in keys if k[0] == field
+                             and rows[k]["planned"] == planned]
+                    if not fkeys:
+                        continue
+                    owners = set().union(*(rows[k]["owners"] for k in fkeys))
+                    n, m = len(fkeys), len(owners)
+                    lines.append(template.format(
+                        label=label, field=field, n=n,
+                        n_s="s" if n != 1 else "", m=m,
+                        m_s="s" if m != 1 else ""))
+            continue
+        kind_lines: List[str] = []
+        for (field, a, guid) in keys:
+            row = rows[(field, a, guid)]
+            n = len(row["owners"])
+            line = (f"    {label}  {field} '{row['name']}' {{{guid}}}"
+                    f"  ({n} sense{'s' if n != 1 else ''})")
+            if row["ancestors"]:
+                line += " -- also creates ancestor(s) " + ", ".join(
+                    f"'{name}' {{{g}}}" for name, g in row["ancestors"])
+            if act == "link" and row["planned"]:
+                line += PLANNED_LINK_ROW_SUFFIX
+            if act == "report_dropped":
+                line += " -- see dropped items for the reason"
+            kind_lines.append(line)
+        lines.extend(_capped_rows(
+            kind_lines, SENSE_LIST_REF_ROW_CAP, f"{label} rows",
+            suffix=("; the dropped-items list names every one"
+                    if act == "report_dropped" else "")))
+    return tuple(lines)
+
+
+# ============================================================================
+# Issue #144 (Principle III) -- reversal-category and text genre / markup-tag
+# reference decisions
+# ============================================================================
+
+# Row cap: shares `SENSE_LIST_REF_ROW_CAP` and `_capped_rows` with the #147
+# sense-list renderer, PER ACTION KIND (issue #164), so a flood of Link rows
+# cannot push Create / Not-transferred rows (which carry reasons) out of the
+# pane. Both renderers emit the same "... and N more ... not shown here" line.
+
+def _ref_decision_rows(decisions) -> dict:
+    """Aggregate live `ReferenceDecision`s to one row per (action, item GUID)
+    with the number of owners that reference it. The item is named from
+    `source_item` (a CREATE has no `target_item`); a CREATE row also carries
+    the ancestors in its chain (`ancestors_to_create[:-1]`), which Move
+    creates only when the target lacks them.
+
+    Issue #164: same aggregation core as the sense-list renderer
+    (`_aggregate_ref_rows`); only the key/name extraction differs."""
+    if __package__:
+        from . import references as _references
+    else:
+        import references as _references  # type: ignore
+
+    def _extract(d):
+        item = getattr(d, "source_item", None)
+        guid = _references._guid_str(item) if item is not None else ""
+        if not guid and getattr(d, "dropped", None) is not None:
+            guid = d.dropped.item_guid
+        name = _references._item_label(item) if item is not None else ""
+        if not name and getattr(d, "dropped", None) is not None:
+            name = d.dropped.item_name
+        chain = tuple(getattr(d, "ancestors_to_create", ()) or ())[:-1]
+        return (("", guid), name,
+                tuple(_references._item_label(x) for x in chain), None)
+
+    rows = _aggregate_ref_rows(decisions, _extract)
+    return {(k[1], k[2]): v for k, v in rows.items()}
+
+
+def _render_ref_decision_section(title: str, rows: dict, unit: str,
+                                 units: str) -> List[str]:
+    """One titled block of Create/Update/Link/Not-transferred rows, capped at
+    `SENSE_LIST_REF_ROW_CAP` rows PER ACTION KIND (issue #164)."""
+    if not rows:
+        return []
+    body: List[str] = []
+    for act, label in _REF_ACTION_LABELS:
+        kind_lines: List[str] = []
+        for key in sorted(k for k in rows if k[0] == act):
+            row = rows[key]
+            n = row["count"]
+            line = (f"    {label}  '{row['name']}' {{{key[1]}}}"
+                    f"  ({n} {unit if n == 1 else units})")
+            if act == "create" and row["ancestors"]:
+                line += (" -- under " + " > ".join(f"'{x}'" for x in row["ancestors"])
+                         + " (created too if absent)")
+            if act == "link" and row["planned"]:
+                line += PLANNED_LINK_ROW_SUFFIX
+            if act == "report_dropped":
+                line += " -- see dropped items for the reason"
+            kind_lines.append(line)
+        body.extend(_capped_rows(
+            kind_lines, SENSE_LIST_REF_ROW_CAP, f"{label} rows",
+            suffix=("; the dropped-items list names every one"
+                    if act == "report_dropped" else "")))
+    lines = [f"  {title}:"] + body
+    # A Create row with planned Link rows for the same GUID: Move creates the
+    # item once and the other references link to it.
+    planned_guids = {k[1] for k in rows if k[0] == "link" and rows[k]["planned"]}
+    if any(k[0] == "create" and k[1] in planned_guids for k in rows):
+        lines.append(REVERSAL_TEXT_NEW_IN_RUN_NOTE)
+    return lines
+
+
+def _iter_reversal_pos_decisions(decisions):
+    """Yield every non-None `pos_decision` in a reversal decision tree."""
+    for decision in decisions:
+        if decision.pos_decision is not None:
+            yield decision.pos_decision
+        yield from _iter_reversal_pos_decisions(decision.sub_entry_decisions)
+
+
+def render_other_reference_decisions(plan: RunPlan) -> Tuple[str, ...]:
+    """Issue #143 (Principle III): per-category SUMMARY of the reference
+    decisions on `PlannedAction` / `PlannedOverwrite.reference_decisions`
+    that no other renderer shows -- owned children, pictures, entry-ref
+    types, allomorph refs, relation types.
+
+    Design decision: a count per (owner kind, field, action), NOT one row per
+    decision. These rows are one-per-example/pronunciation/picture and would
+    swamp the pane; the complete per-row list is serialized in the run
+    report JSON (`reference_decisions`). Row count is bounded by the number
+    of distinct field names, so no cap is needed. The 030 sense appendix /
+    thesaurus fields are excluded (`render_sense_list_reference_decisions`
+    itemizes them). Returns `()` when there are none."""
+    counts: dict = {}
+    items = (tuple(getattr(plan, "actions", ()) or ())
+             + tuple(getattr(plan, "overwrites", ()) or ()))
+    for item in items:
+        for d in getattr(item, "reference_decisions", ()) or ():
+            if getattr(d, "field_name", "") in _SENSE_LIST_REF_FIELDS:
+                continue
+            act = getattr(getattr(d, "action", None), "value", "")
+            key = (getattr(d, "owner_kind", ""), getattr(d, "field_name", ""),
+                   act)
+            counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return ()
+    labels = dict(_REF_ACTION_LABELS)
+    lines: List[str] = ["  Other reference decisions (summary; the run report "
+                        "JSON lists every one):"]
+    for (owner, field_name, act) in sorted(counts):
+        n = counts[(owner, field_name, act)]
+        lines.append(f"    {labels.get(act, act)}  {owner}.{field_name}: "
+                     f"{n} reference{'s' if n != 1 else ''}")
+    return tuple(lines)
+
+
+def render_reversal_and_text_decisions(plan: RunPlan) -> Tuple[str, ...]:
+    """Issue #144 (Principle III): render the reference decisions Move applies
+    but Preview never showed --
+
+    * `ReversalDecision.pos_decision` (recursing sub-entries): the reversal
+      entry's `PartOfSpeechRA`, resolved against the reversal index's OWN
+      category list (`reversals._apply_pos_decision`), not the lexicon's
+      parts of speech. An entry with no source category has no decision
+      and no row.
+    * `TextTransferPlan.genre_decisions`: each text's `GenresRC`
+      (`texts._apply_genres`).
+    * `SegmentPlan.tag_decisions`: the text-markup tag each source tag
+      references (`texts._apply_segment_tags`). Move writes tags only into
+      paragraphs it creates, so a text already in the target (UPDATE) gets
+      none -- a note says so when the plan holds one.
+
+    Not-transferred rows point at the dropped-items list, which carries the
+    reason. Returns `()` when the plan holds no such decision."""
+    lines: List[str] = []
+    lines += _render_ref_decision_section(
+        "Reversal categories (each reversal index's own category list)",
+        _ref_decision_rows(_iter_reversal_pos_decisions(
+            getattr(plan, "reversal_decisions", ()) or ())),
+        "reversal entry", "reversal entries")
+    text_plans = getattr(plan, "text_plans", ()) or ()
+    lines += _render_ref_decision_section(
+        "Text genres",
+        _ref_decision_rows(d for tp in text_plans for d in tp.genre_decisions),
+        "text", "texts")
+    tag_rows = _ref_decision_rows(
+        d for tp in text_plans for para in tp.paragraphs
+        for seg in para.segments for d in seg.tag_decisions)
+    tag_lines = _render_ref_decision_section("Text markup tags", tag_rows, "tag", "tags")
+    if tag_lines:
+        matched = sum(
+            1 for tp in text_plans
+            if getattr(tp.disposition, "value", "") == "update"
+            and any(seg.tag_decisions for para in tp.paragraphs
+                    for seg in para.segments))
+        if matched:
+            tag_lines.append(
+                f"    ({matched} text{'s' if matched != 1 else ''} already in "
+                "the target: tags are added only if the target text has no "
+                "paragraphs yet; Move leaves an existing text's structure as-is.)")
+    lines += tag_lines
+    return tuple(lines)
+
+
+def render_entryref_update_decisions(plan: RunPlan) -> Tuple[str, ...]:
+    """Issue #127 (Principle III): one Update row per change Move will make to
+    a LexEntryRef already present in the target (value merge of
+    HideMinorEntry/Summary, and C2 lexeme link additions), from the UPDATE
+    `ReferenceDecisionRecord`s of owner_kind "LexEntryRef"."""
+    rows = [
+        f"    Update  LexEntryRef {{{d.owner_guid}}}  {d.field_name}: {d.item_name}"
+        for action in getattr(plan, "actions", ()) or ()
+        for d in getattr(action, "reference_decisions", ()) or ()
+        if getattr(d, "owner_kind", "") == "LexEntryRef"
+        and getattr(getattr(d, "action", None), "value", "") == "update"]
+    if not rows:
+        return ()
+    return tuple(["  Existing entry references (updated in the target):"]
+                 + _capped_rows(rows, SENSE_LIST_REF_ROW_CAP, "Update rows"))
+
+
+def render_lexical_relation_decisions(plan: RunPlan) -> Tuple[str, ...]:
+    """Issues #141/#142 (Principle III): show the lexical relations Move will
+    create, and any relation type it must create first, BEFORE Move writes.
+
+    Reads `plan.lexical_relation_decisions`. One line per new relation type,
+    then one line per relation type with the number of relations of that
+    type to be created (grouped, so a large lexicon stays readable). Returns
+    `()` when the plan holds no such decision."""
+    decisions = tuple(getattr(plan, "lexical_relation_decisions", ()) or ())
+    if not decisions:
+        return ()
+    new_types = [d for d in decisions if d.owner_kind == "LexRefType"]
+    # Issue #165: group by type GUID (+ label), not label alone, so two
+    # distinct types that share a name stay separate lines. A record with no
+    # type GUID falls back to label-only grouping.
+    per_type: dict = {}
+    for d in decisions:
+        if d.owner_kind == "LexReference":
+            name = d.item_name or "(unnamed type)"
+            key = (name, getattr(d, "type_guid", "") or "")
+            per_type[key] = per_type.get(key, 0) + 1
+    lines: List[str] = ["  Lexical relations:"]
+    for d in new_types:
+        lines.append(f"    Create relation type '{d.item_name or '(unnamed)'}'"
+                     f" {{{d.item_guid}}}")
+    for key in sorted(per_type):
+        name, type_guid = key
+        n = per_type[key]
+        same_label = sum(1 for k in per_type if k[0] == name)
+        suffix = f" {{{type_guid}}}" if type_guid and same_label > 1 else ""
+        lines.append(f"    Create {n} relation{'s' if n != 1 else ''} of type "
+                     f"'{name}'{suffix}")
     return tuple(lines)
 
 
@@ -1769,8 +2739,8 @@ def render_preview_extra_lines(plan: RunPlan) -> Tuple[str, ...]:
     """Compose the Preview-only extra lines -- the reversal Add/Link plan
     (`render_reversal_decisions`), the config-view Add/Overwrite/Skip
     list (`render_config_view_records`), and the feature->category link plan
-    (`render_feature_category_links`) -- that `Lib/ui/main_window.py.
-    _on_preview` displays alongside the existing stats-panel report text
+    (`render_feature_category_links`) -- that `Lib/ui/selection_wizard.py.
+    _PageFinish._on_dry_run` displays alongside the existing stats-panel report text
     BEFORE Move ever writes (Principle III).
 
     Before this fix neither render function had any call site in the
@@ -1786,7 +2756,43 @@ def render_preview_extra_lines(plan: RunPlan) -> Tuple[str, ...]:
         tuple(render_reversal_decisions(plan))
         + tuple(render_config_view_records(plan))
         + tuple(render_feature_category_links(plan))
+        + tuple(render_complex_feature_type_refs(plan))
+        + tuple(render_struct_type_features_rs(plan))
+        + tuple(render_ref_repoints(plan))
+        + tuple(render_sense_list_reference_decisions(plan))
+        + tuple(render_other_reference_decisions(plan))
+        + tuple(render_reversal_and_text_decisions(plan))
+        + tuple(render_lexical_relation_decisions(plan))
+        + tuple(render_entryref_update_decisions(plan))
     )
+
+
+def safe_preview_extra_lines(plan: RunPlan, render=None) -> Tuple[Tuple[str, ...], str]:
+    """Issue #164 (Principle I): run the Preview extra-lines renderer without
+    letting a renderer bug abort the Preview -- and, on the module paths, the
+    Move that follows it.
+
+    Returns ``(lines, warning)``: `lines` is the renderer's output (``()`` on
+    failure) and `warning` is ``""`` on success, else one line naming the
+    failure for the caller to surface (`report.Warning` / the stats panel).
+    `render` defaults to `render_preview_extra_lines`; callers pass their own
+    module-level name so a patched renderer is honoured. Preview is
+    read-only, so degrading to "no extra lines + a warning" loses nothing
+    that Move depends on."""
+    renderer = render if render is not None else render_preview_extra_lines
+    try:
+        return tuple(renderer(plan)), ""
+    except Exception as exc:  # noqa: BLE001 - boundary: report, don't abort
+        return (), (f"Preview detail lines could not be rendered "
+                    f"({type(exc).__name__}: {exc}); the preview above is "
+                    f"incomplete.")
+
+
+def preview_extra_lines_or_warning(plan: RunPlan, render=None) -> Tuple[str, ...]:
+    """GUI form of `safe_preview_extra_lines` (issue #164): the extra lines,
+    with a trailing ``[WARN]`` line when the renderer failed."""
+    lines, warning = safe_preview_extra_lines(plan, render)
+    return lines + (("[WARN] " + warning,) if warning else ())
 
 
 # ============================================================================
@@ -1910,7 +2916,7 @@ def _rules_missing_ref_warnings(
         """Guess stranded_ref_kind from the rule subclass fields."""
         try:
             from SIL.LCModel import ICmObject
-            class_name = ICmObject(getattr(rule_obj, "concrete", rule_obj)).ClassName
+            class_name = ICmObject(_shared_unwrap(rule_obj)).ClassName
         except Exception:
             class_name = getattr(rule_obj, "class_name",
                                  getattr(rule_obj, "ClassName", "")) or ""
@@ -1991,79 +2997,17 @@ def _populate_msa_slot_bindings(source, msa_slot_bindings: dict) -> None:
     """
     if source is None:
         return
-    # Iterate source LexEntries via the two paths _iter_lex_entries uses:
-    # live LCM (Cache.LangProject.LexDbOA) and flexicon/duck-typed handle
-    # (LangProject.LexDbOA or direct Cache.LangProject.LexDbOA).
-    lexdb = None
-    for nav in (
-        lambda h: h.Cache.LangProject.LexDbOA,
-        lambda h: h.LangProject.LexDbOA,
-    ):
-        try:
-            lexdb = nav(source)
-        except (AttributeError, TypeError):
-            lexdb = None
-        if lexdb is not None:
-            break
-    if lexdb is None:
+    # Navigation (Cache.LangProject.LexDbOA, then LangProject.LexDbOA) is
+    # shared with the sibling passes via `_iter_source_entries`.
+    entry_list = _iter_source_entries(source)
+    if not entry_list:
         return
 
-    entries = None
-    for attr in ("EntriesOC", "Entries"):
-        coll = getattr(lexdb, attr, None)
-        if coll is not None:
-            entries = coll
-            break
-    if entries is None:
+    casts = _resolve_slot_binding_casts(entry_list)
+    if casts is None:
+        _populate_msa_slot_bindings_duck(entry_list, msa_slot_bindings)
         return
-
-    # Determine whether to use LCM interface casts (live FLEx) or duck-typed
-    # attribute access (unit-test fakes).
-    #
-    # Strategy: try to import the three cast helpers.  If they are importable
-    # AND callable (not None stubs injected by test_entry_types_*.py), probe
-    # the first entry with ILexEntry().  If that cast raises TypeError it means
-    # the entries are duck-typed fakes (e.g. from flexicon's own test helpers
-    # that are available but cannot wrap plain Python objects), so we fall back
-    # to duck-typed access for all entries.  If the cast succeeds we are in
-    # live LCM mode and use interface casts throughout.
-    #
-    # This covers three scenarios:
-    #   A. No SIL.LCModel in sys.modules (ImportError) -> duck-typed.
-    #   B. SIL.LCModel stub with None types (unit tests) -> duck-typed.
-    #   C. flexicon loaded SIL.LCModel with real types but entries are fakes
-    #      (test_013_fill_gaps.py imports flexicon) -> probe fails -> duck-typed.
-    #   D. Live FlexTools session with real LCM objects -> LCM cast path.
-    _ILexEntry = None
-    _IMoInflAffMsa = None
-    _ICmObject = None
-    try:
-        from SIL.LCModel import ILexEntry as _ILE, IMoInflAffMsa as _IMIA, ICmObject as _ICO  # noqa: N813
-        if callable(_ILE) and callable(_IMIA) and callable(_ICO):
-            _ILexEntry, _IMoInflAffMsa, _ICmObject = _ILE, _IMIA, _ICO
-    except (ImportError, Exception):  # noqa: BLE001
-        pass
-
-    # If cast helpers are unavailable, go straight to duck-typed path.
-    if _ILexEntry is None:
-        _populate_msa_slot_bindings_duck(entries, msa_slot_bindings)
-        return
-
-    # Probe the first entry to distinguish live LCM from duck-typed fakes
-    # (scenario C above).  Convert to list once so we can iterate twice if
-    # needed without exhausting a generator.
-    entry_list = list(entries)
-    if entry_list:
-        try:
-            _ILexEntry(entry_list[0])
-        except TypeError:
-            # First entry is a duck-typed fake — treat all as duck-typed.
-            _populate_msa_slot_bindings_duck(entry_list, msa_slot_bindings)
-            return
-        except Exception:  # noqa: BLE001
-            # Some other error on the first entry; try LCM path anyway and let
-            # per-entry exception handling skip problem entries.
-            pass
+    _ILexEntry, _IMoInflAffMsa, _ICmObject = casts
 
     for raw_entry in entry_list:
         try:
@@ -2086,9 +3030,127 @@ def _populate_msa_slot_bindings(source, msa_slot_bindings: dict) -> None:
                 msa_slot_bindings[msa_guid] = slot_guids
 
 
+#: Leaf categories whose pieces are the LexEntries that own MSAs -- the same
+#: two whose `plan_action` calls `categories._stash_entry_bindings`.
+_MSA_OWNER_ENTRY_CATEGORIES = (GrammarCategory.AFFIXES, GrammarCategory.STEMS)
+
+
+def _norm_guid(guid) -> str:
+    """Lowercase, brace-free GUID text ("" for None), so plan GUIDs and the
+    binding producers' GUIDs compare equal whatever shape they arrived in."""
+    return str(guid or "").strip().strip("{}").lower()
+
+
+def _run_scope_guids(categories, actions, overwrites, skips) -> frozenset:
+    """Source GUIDs of the `categories` items this run dispatched (issue #33).
+
+    Read off the PLAN, not off a plan_action side effect: T093's presence
+    probe (`_deselected_dependency_is_in_the_destination`) calls plan_action
+    on deselected pieces and throws the result away, so a stash would count
+    those as in scope.
+
+    An item is in scope if it came back as an action, an overwrite, or any
+    skip except `DEPENDENCY_DESELECTED` -- an already-present affix is still
+    one the user chose, and its column may legitimately need wiring (FR-020).
+    """
+    cats = set(categories)
+    scope = set()
+    for item in list(actions) + list(overwrites):
+        if getattr(item, "category", None) in cats:
+            guid = _norm_guid(getattr(item, "source_guid", ""))
+            if guid:
+                scope.add(guid)
+    for skip in skips:
+        if getattr(skip, "category", None) not in cats:
+            continue
+        if getattr(skip, "reason", None) is SkipReason.DEPENDENCY_DESELECTED:
+            continue
+        guid = _norm_guid(getattr(skip, "source_guid", ""))
+        if guid:
+            scope.add(guid)
+    return frozenset(scope)
+
+
+def _scope_msa_slot_bindings(msa_slot_bindings: dict, msa_owner_entry: dict,
+                             entry_scope, slot_scope) -> None:
+    """Narrow `msa_slot_bindings` in place to the links this run touches
+    (issue #33).
+
+    `_populate_msa_slot_bindings` reports every bound MSA in the SOURCE. On a
+    partial selection that included affixes the user never picked, and any
+    of them already sitting in the destination (an earlier run, a shared
+    ancestor) reached the 17.1 sub-pass as an MSA whose slot was missing --
+    a `DEPENDENCY_UNRESOLVED` for an affix this run never touched.
+
+    A link has two ends; it is this run's business if either end is:
+
+      * owning entry in `entry_scope` -> kept whole. Every column that
+        affix occupied is this run's promise, so a missing slot is a real
+        loss and must still be reported (FR-019).
+      * otherwise, slots in `slot_scope` -> kept, trimmed to those slots.
+        Linking an affix the destination already holds to a slot this run
+        is transferring is FR-020 enrichment; `_run_171_subpass` still
+        records an absent affix as `NOT_IN_RUN`, not as a failure.
+      * neither -> dropped.
+
+    A full selection dispatches every slot, so every binding passes the
+    second test and the dict is unchanged.
+    """
+    for msa_guid in list(msa_slot_bindings):
+        owner = _norm_guid(msa_owner_entry.get(_norm_guid(msa_guid)))
+        if owner and owner in entry_scope:
+            continue
+        kept = [g for g in msa_slot_bindings[msa_guid]
+                if _norm_guid(g) in slot_scope]
+        if kept:
+            msa_slot_bindings[msa_guid] = kept
+        else:
+            del msa_slot_bindings[msa_guid]
+
+
+def _resolve_slot_binding_casts(entry_list):
+    """Decide live-LCM vs duck-typed mode for `_populate_msa_slot_bindings`.
+
+    Returns `(ILexEntry, IMoInflAffMsa, ICmObject)` when the entries should
+    be read through LCM interface casts, or None when the caller must fall
+    back to `_populate_msa_slot_bindings_duck`.
+
+    Strategy: import the three cast helpers.  If they are importable AND
+    callable (not None stubs injected by test_entry_types_*.py), probe the
+    first entry with ILexEntry().  A TypeError from that probe means the
+    entries are duck-typed fakes (e.g. flexicon's own test helpers loaded the
+    real types but cannot wrap plain Python objects).  Any other probe error
+    still selects the LCM path; per-entry handling skips problem entries.
+
+    Scenarios:
+      A. No SIL.LCModel in sys.modules (ImportError) -> duck-typed.
+      B. SIL.LCModel stub with None types (unit tests) -> duck-typed.
+      C. flexicon loaded SIL.LCModel with real types but entries are fakes
+         (test_013_fill_gaps.py imports flexicon) -> probe fails -> duck-typed.
+      D. Live FlexTools session with real LCM objects -> LCM cast path.
+    """
+    try:
+        from SIL.LCModel import ILexEntry as _ILE, IMoInflAffMsa as _IMIA, ICmObject as _ICO  # noqa: N813
+    except Exception as exc:  # noqa: BLE001 -- pythonnet can raise non-ImportError (.NET load errors)
+        _log.debug("msa slot bindings: SIL.LCModel casts unavailable (%s); duck-typed mode", exc)
+        return None
+    if not (callable(_ILE) and callable(_IMIA) and callable(_ICO)):
+        return None
+    if entry_list:
+        try:
+            _ILE(entry_list[0])
+        except TypeError:
+            # First entry is a duck-typed fake -- treat all as duck-typed.
+            return None
+        except Exception:  # noqa: BLE001
+            # Some other error on the first entry; try the LCM path anyway.
+            pass
+    return _ILE, _IMIA, _ICO
+
+
 def _iter_source_entries(source):
-    """Yield source LexEntries via the same two navigations
-    `_populate_msa_slot_bindings` uses (live LCM vs duck-typed handle).
+    """Return source LexEntries as a list, trying the live-LCM navigation
+    (Cache.LangProject.LexDbOA) then the duck-typed handle (LangProject.LexDbOA).
     Returns an empty list when the lexicon is unreachable."""
     if source is None:
         return []
@@ -2117,7 +3179,8 @@ def _populate_msa_owner_entry(source, msa_owner_entry: dict) -> None:
 
     WHAT THIS IS FOR. `_populate_msa_slot_bindings` and
     `_populate_msa_infl_feat_bindings` both walk the whole source lexicon
-    regardless of the selection, on purpose. That makes their output a claim
+    regardless of the selection (the slot bindings are narrowed afterwards,
+    issue #33, using this very map). That makes their output a claim
     about the SOURCE; the 17.1 sub-pass in categories.py has to turn each
     binding into a claim about THIS RUN, and the question that does so is "is
     this MSA's affix in the destination at all". The sub-pass has a target
@@ -2335,7 +3398,7 @@ def _populate_msa_infl_feat_bindings(source, bindings: dict) -> None:
             _ILexEntry, _IMoInflAffMsa, _ICmObject = _ILE, _IMIA, _ICO
             _IFsFeatStruc, _IFsClosedValue = _IFS, _IFCV
             _IFsComplexValue = _IFXV
-    except (ImportError, Exception):  # noqa: BLE001
+    except Exception:  # noqa: BLE001 -- pythonnet can raise non-ImportError (.NET load errors)
         pass
 
     if _ILexEntry is None:
@@ -2361,7 +3424,7 @@ def _populate_msa_infl_feat_bindings(source, bindings: dict) -> None:
         try:
             entry = _ILexEntry(raw_entry)
             msas = entry.MorphoSyntaxAnalysesOC
-        except (AttributeError, TypeError, Exception):  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             continue
         for raw_msa in msas:
             try:
@@ -2504,12 +3567,11 @@ def _populate_msa_feat_struc_bindings(source, bindings: dict) -> None:
         on all three pairs (feature 037); `PhPhoneme` transfers for CREATED
         phonemes and not for those matched to the starter inventory, which is
         an enrichment gap owned by T121, not a missing create path.
-      * `PartOfSpeech.ReferenceForms` (5049010) and `CmAnnotation.Features`
-        (34008) -- `ReferenceFormsOC` already has a create path in
-        `transfer.py` that is documented to produce an empty shell (T045's
-        acknowledged depth limit), and annotations are outside this feature's
-        Assumptions. Both are left to be ruled on explicitly rather than
-        half-transferred here.
+      * `PartOfSpeech.ReferenceForms` (5049010) -- issue #137: its structure
+        is filled by `transfer._complete_reference_form_structs` (post-pass,
+        reusing `_read_feat_struc_live` / the shared resolver), not by this
+        producer. `CmAnnotation.Features` (34008) -- annotations are outside
+        this feature's Assumptions; left to be ruled on explicitly.
 
     Keyed by `feat_struc_binding_key(owner_guid, attr)`; see that function for
     why the owner GUID alone would have been a silent bug.
@@ -2530,7 +3592,7 @@ def _populate_msa_feat_struc_bindings(source, bindings: dict) -> None:
             _ILexEntry, _ICmObject = _ILE, _ICO
             _IFsFeatStruc, _IFsClosedValue = _IFS, _IFCV
             _IFsComplexValue = _IFXV
-    except (ImportError, Exception):  # noqa: BLE001
+    except Exception:  # noqa: BLE001 -- pythonnet can raise non-ImportError (.NET load errors)
         pass
 
     if _ILexEntry is None:
@@ -2814,6 +3876,7 @@ def _plan_layer3_for_pos(
     overwrites: List[PlannedOverwrite],
     excluded_lossy: Optional[List[ExcludedLossy]] = None,
     identity_remap: dict = None,
+    resolver_cache: Optional[dict] = None,
 ) -> None:
     """Layer 3 (LexEntry / Sense / MSA / Allomorph / PhEnvironment) walk for
     affix entries whose IMoInflAffMsa.PartOfSpeechRA points at `src_pos`."""
@@ -2821,6 +3884,7 @@ def _plan_layer3_for_pos(
         source, target, src_pos, selection, actions, skips, overwrites,
         excluded_lossy=excluded_lossy,
         identity_remap=identity_remap if identity_remap is not None else {},
+        resolver_cache=resolver_cache,
     )
 
 
@@ -2900,7 +3964,7 @@ def _plan_verb_vertical_inner(
 
     # ----- Templates + slots -----
     for src_template_wrap in source.MorphRules.GetAllAffixTemplatesForPOS(src_verb):
-        src_template = src_template_wrap.concrete
+        src_template = _shared_unwrap(src_template_wrap)
         tpl_guid = _guid_str(src_template)
 
         slots_present = any(
@@ -3000,6 +4064,7 @@ def _plan_layer3_verb_affixes_inner(
     overwrites: Optional[List[PlannedOverwrite]] = None,
     excluded_lossy: Optional[List[ExcludedLossy]] = None,
     identity_remap: dict = None,
+    resolver_cache: Optional[dict] = None,
 ) -> None:
     """Walk Layer 3 for a single source POS: every source LexEntry whose
     Sense's MSA is an IMoInflAffMsa pointing at this POS. Each yields
@@ -3020,6 +4085,10 @@ def _plan_layer3_verb_affixes_inner(
 
     if identity_remap is None:
         identity_remap = {}
+
+    # Issue #165: run-wide planning cache for the overwrite-decision passes.
+    if resolver_cache is None:
+        resolver_cache = {}
 
     # Per-scope closure for Layer 3 categories.
     # NONE -> closure off for that category; AS_NEEDED or ALL -> closure on.
@@ -3142,6 +4211,7 @@ def _plan_layer3_verb_affixes_inner(
                     reference_decisions=_overwrite_reference_decisions(
                         "LexEntry", entry_guid, entry, target,
                         _OVERWRITE_ENTRY_REF_FIELDS, source=source,
+                    resolver_cache=resolver_cache,
                     ),
                 ))
                 identity_remap[entry_guid] = resolution.target_guid
@@ -3166,6 +4236,7 @@ def _plan_layer3_verb_affixes_inner(
                 reference_decisions=_overwrite_reference_decisions(
                     "LexEntry", entry_guid, entry, target,
                     _OVERWRITE_ENTRY_REF_FIELDS, source=source,
+                resolver_cache=resolver_cache,
                 ),
             ))
             for _sense, sense_guid in sense_actions:
@@ -3180,6 +4251,7 @@ def _plan_layer3_verb_affixes_inner(
                     reference_decisions=_overwrite_reference_decisions(
                         "LexSense", sense_guid, _sense, target,
                         _OVERWRITE_SENSE_REF_FIELDS, source=source,
+                    resolver_cache=resolver_cache,
                     ),
                 ))
             # Phase 1.2 (FR-104): MSAs and Allomorphs are matched by
@@ -3867,7 +4939,7 @@ def _guid_str(obj) -> str:
 
 def _unwrap(obj):
     """Strip a flexicon wrapper to the concrete LCM object if present."""
-    return obj.concrete if hasattr(obj, "concrete") else obj
+    return _shared_unwrap(obj)
 
 
 def _slot_name(slot) -> str:

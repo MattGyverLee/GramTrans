@@ -146,6 +146,10 @@ CATEGORY_FIELD_ROLES = {
     # A strict subset of `skipped` too -- one per Skip(NOT_REPRODUCIBLE), which
     # `RunReport.__post_init__` already reconciles.
     "not_reproducible": ANNOTATION,
+    # Issue #85: a strict subset of `skipped` as well -- one per blocked Skip
+    # (`is_blocked_skip`), reconciled by `RunReport.__post_init__`. It labels
+    # a skip as "did not arrive"; the item is still in the SKIP bucket.
+    "blocked": ANNOTATION,
     # A MATCH BASIS, not a disposition: the object was matched by natural key
     # rather than by GUID and then went on to UPDATE or SKIP (FR-006/FR-187).
     "identity_substitution": ANNOTATION,
@@ -180,10 +184,26 @@ REPORT_FIELD_ROLES = {
     # the ADD bucket's outcome (`add_created_written`); it does not sit outside
     # the four.
     "leaf_execution_failures": ANNOTATION,
+    # Issue #50: per-item explanations a leaf handler gave via its report
+    # sink. Diagnostic text about items already counted elsewhere.
+    "leaf_warnings": ANNOTATION,
     "closure_edges": PROVENANCE,
     # The item ADDED, knowingly incomplete, and said so -- an outcome with a
     # caveat, not a fifth outcome.
     "incompleteness": ANNOTATION,
+    # Issue #169: a relocation WROTE the text, in a different writing system,
+    # and lost no data -- a caveat on an ADD/UPDATE (like `incompleteness`),
+    # not a fifth outcome and not BUCKET_DROPPED.
+    "relocated_items": ANNOTATION,
+    # Issue #84 (pre-existing): human-readable notes about how the lexicon
+    # category selection was expanded. Text about the selection, not an item.
+    "category_notes": NOT_AN_ITEM,
+    # Issue #126: owned children of each created POS. Detail about items
+    # already counted as ADDs -- an annotation, not a fifth outcome.
+    "created_pos_children": ANNOTATION,
+    # Issue #143: per-reference decisions the plan/overwrites carry. Diagnostic
+    # detail about items already counted elsewhere.
+    "reference_decisions": ANNOTATION,
     # THE ONE THAT NEEDED WORK. `reproduced=True` is an ADD; `reproduced=False`
     # must be named by a Skip or a dropped record, and until T080 nothing
     # checked that it was. See `TestTheFifthOutcomeWasReal`.
@@ -192,6 +212,9 @@ REPORT_FIELD_ROLES = {
     "census": NOT_AN_ITEM,
     "matched_by_class": NOT_AN_ITEM,
     "matches_unattributed": NOT_AN_ITEM,
+    # Issue #68: a flag saying `added` was built from dispatch outcomes rather
+    # than the plan's count. It is a provenance bit on a counter, not an item.
+    "outcome_counted": NOT_AN_ITEM,
 }
 
 #: The four, by the key each is counted under in `disposition_totals`.
@@ -508,6 +531,33 @@ class TestTheInvariantCoversAllFour:
         totals = report_module.disposition_totals(_all_four_buckets())
         assert all(totals[k] >= 1 for k in FOUR_BUCKET_KEYS)
 
+    def test_a_relocated_record_is_an_annotation_outside_the_four_buckets(self):
+        """Issue #169: `relocated` rides in `disposition_totals` but is NOT a
+        fifth bucket -- the four keys are unchanged by it, it never lands in
+        `dropped_items`, and it is counted exactly once."""
+        base = report_module.disposition_totals(_all_four_buckets())
+        assert "relocated" not in base
+        record = _enrichment()
+        relocated = DroppedItemRecord(
+            owner_kind="LexEntry", owner_guid="entry-4", owner_label="-PL",
+            field_name="Gloss", item_name="Sense", item_guid="sense-1",
+            reason="relocated: text written to default analysis WS",
+            relocated=True,
+        )
+        report = RunReport.build_from_plan(
+            _plan(actions=(_action(),), skips=(_skip(),),
+                  overwrites=(_overwrite(record),), enrichments=(record,)),
+            RunMode.MOVE,
+            extra_dropped_items=(_dropped(), relocated),
+        )
+        totals = report_module.disposition_totals(report)
+        assert totals["relocated"] == 1
+        assert len(report.relocated_items) == 1
+        assert relocated not in report.dropped_items
+        for key in FOUR_BUCKET_KEYS:
+            assert totals[key] == base[key], key
+        assert "relocated" not in FOUR_BUCKET_KEYS
+
 
 # ---------------------------------------------------------------------------
 # 4. The fifth outcome
@@ -673,3 +723,42 @@ class TestTheDeliberateNonInvariants:
         payload = _payload(RunReport.build_from_plan(
             _plan(actions=(_action(),)), RunMode.MOVE))
         assert "disposition" not in payload
+
+
+# ---------------------------------------------------------------------------
+# 6. Issue #185: a lazily created relation type the sweep removes is reported
+# ---------------------------------------------------------------------------
+
+class TestSweptLexRefTypeReachesTheReport:
+    """Preview announces a new relation type as a create; when every relation
+    of it fails, the end-of-run sweep deletes the empty type. That is a
+    divergence from Preview, so it must reach the run report, not just the log."""
+
+    def test_deleted_type_is_a_reported_drop(self):
+        from gramtrans.Lib import categories
+
+        class _T:
+            Guid = "type-new"
+            MembersOC = []
+
+        class _Ops:
+            deleted = []
+
+            def DeleteType(self, t):
+                self.deleted.append(t.Guid)
+
+        class _Target:
+            LexReferences = _Ops()
+
+        created = {"type-new": _T()}
+        dropped: list = []
+        categories._sweep_empty_lazy_lex_ref_types(_Target(), created, dropped)
+        assert _Target.LexReferences.deleted == ["type-new"]
+
+        report = RunReport.build_from_plan(
+            _plan(), RunMode.MOVE, extra_dropped_items=tuple(dropped))
+        assert len(report.dropped_items) == 1
+        rec = report.dropped_items[0]
+        assert (rec.owner_kind, rec.owner_guid) == ("LexRefType", "type-new")
+        assert "was not created" in rec.reason
+        assert any("was not created" in ln for ln in _lines(report))

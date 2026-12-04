@@ -506,6 +506,9 @@ the comparator's verdict for each -- no corpus-wide run needed.
 > to T045a's wiring. **SUPERSEDED 2026-08-19** -- the reconnaissance recorded under
 > "Wave 3b-bis" below found four further prerequisites, and the chain is now
 > **T044 → T045d → T045e → T045f → T045a(c) → T045b → T045c → T045 → T035**.
+> **SUPERSEDED AGAIN 2026-09-24** by the cycle-6 ruling (see T045d's note): the chain is
+> now **T044 → T045d → T045h → T045e → T045f → T045g → T045a(c) → T045b → T045 → T035**
+> (T045c already done).
 > T045c is last of the wiring tasks on purpose: it is unreachable until the answering
 > set is complete, and it is the thing that fires when it is.
 
@@ -1030,6 +1033,73 @@ points, then the corrections to claims already written in this file.
       target-side read must NOT inherit, since reading `Target<N>` is the sweep's whole job.
       · `debug/fullsweep/census.py`, new dispatch module, `debug/probe_field_census_api.py`
 
+  > **RE-SCOPED 2026-09-24 -- cycle 6, user-ratified. The task text above is
+  > superseded in its approach; its goal (a working `field_source`) stands.**
+  > Live probes (Ejagham Mini, `op-133436809-002`, `op-133459014-003`) found the
+  > accessor-dispatch design unworkable: accessors are duck-typed (~45 accept any
+  > object), uncast `ICmObject` proxies make `GetSyncableProperties` return `{}`
+  > **silently** for six classes, its keys are not model field names, its surface is
+  > sparse per object, and the engine uses it for only 12 of 69 classes. Ruling
+  > (research.md **D-02a**, spec **FR-052/FR-056/FR-065/FR-066 amended, FR-190 new**;
+  > reviews/cycle6-domain.md, cycle6-author.md, cycle6-lead-synthesis.md):
+  > the census reads **every stored, non-virtual model field** through one
+  > class-agnostic metadata reader; `GetSyncableProperties` leaves the census path.
+  > Feasibility measured live: 6,880 objects, 126,064 reads, 1.42 s, 0 errors, no casts.
+  > **Scope now:**
+  > (a) new `debug/fullsweep/field_reader.py` -- `GetFields(clsid, True, All)` minus
+  > `get_IsVirtual` (the `flid<200` heuristic is dropped), cached per class; typed read
+  > by hvo+flid via `DomainDataByFlid`; Binary via `get_UnknownProp`; **any unknown
+  > type raises** (the probe's `_SKIP` is NOT inherited -- it silently dropped
+  > `StPara.StyleRules`); hvo -> GUID with 0 -> None; ws handle -> language tag
+  > (including inside run props); collections compared as sets, sequences in order;
+  > custom fields keyed by **(class, name)**, never flid (flids differ per project);
+  > owner placement derived as owner GUID + owning field name (FR-060); base flids
+  > Guid 101 (join key), ClassID 102, OwningFlid 104, OwnOrd 105 not compared as raw
+  > values. The probe's `^Target([0-9]+)?$` refusal is NOT inherited.
+  > (b) `census.py` -- drop `syncable_fields`/`engine_omitted`;
+  > `compared = model - roster_excluded`; a roster entry naming a non-model field
+  > raises; an object whose keys differ from the class field set raises (reader bug);
+  > emit a per-field lost / ledger-covered block; `omitted_growth` reused on both.
+  > (c) `expected-divergent.json` -- entries for FR-059/FR-060 and all Time fields
+  > across all in-scope classes (roster was measured over 66); **add
+  > `StTxtPara.ParseIsCurrent`** (recomputed parser bookkeeping, FR-061 analogue);
+  > `WfiWordform.SpellingStatus` stays compared; `governs` lines rewritten.
+  > (d) hyperlink / object-data run properties that embed the source project name are
+  > **compared verbatim** -- a link still pointing at the source is a real defect.
+  > (e) rework `tests/unit/test_035_compare.py` (~14 `engine_omitted`/syncable
+  > references) + new tests: sparse objects don't raise, non-model roster entry
+  > raises, virtual excluded, unknown type raises, GUID/ws-tag/set-vs-sequence
+  > canonicalisation, custom (class, name) keying, loss-set growth reported.
+  > (f) live checks (read-only; `Target<N>` only after restore): full read of Ejagham
+  > Mini + timing on Mbugwe LizzieHC practice; one `Target<N>` read; a pilot pair
+  > where a carried field matches and an uncarried custom field shows LOST; the
+  > unverified points (Time epoch/UTC, magic ws ids -1..-4, empty alternatives).
+  > · `debug/fullsweep/field_reader.py` (new), `debug/fullsweep/census.py`,
+  > `contracts/expected-divergent.json`, `tests/unit/test_035_compare.py`,
+  > `debug/run_fullcopy_sweep.py` (comments at :28, :353)
+
+- [ ] **T045g** [US2] **NEW 2026-09-24 (cycle 6).** The engine-gap ledger (FR-190):
+      new tracked contract `contracts/engine-gap-ledger.json`, loader, exact
+      (class, field) match with no patterns, evidence + open-issue checks (FR-119
+      terms), stale entry (zero matches in a run) invalidates the run, engine-bug
+      signatures refused (FR-121), and wiring into
+      `verdict_for_guard_results(allowlist_consumed=...)` so any consumed entry caps the
+      verdict at `PASS_WITH_ALLOWLIST` (exit 0). Built **empty**; seeded only from the
+      first pilot's measured lost-field list after human review. Distinct from
+      `loss-allowlist.json` (FR-122's caps would be exceeded on the first run).
+      · `contracts/engine-gap-ledger.json` (new), `debug/fullsweep/allowlist.py` or a new
+      module, `debug/fullsweep/verdict.py`, `debug/run_fullcopy_sweep.py`
+
+- [ ] **T045h** [US2] **NEW 2026-09-24 (cycle 6).** Owned-class coverage. Classes owned
+      by in-scope objects but outside the 69 are GUID-recorded and never field-read
+      (cycle6-domain.md). Ruling: **add at minimum `PhCode` (phoneme graphemes) and
+      `CmTranslation` (example translations) to `in_scope_classes`, and record an
+      explicit, reasoned exclusion for every other one** (CmDomainQ, the Fs*Value
+      family, MoAffixProcess, MoDerivStepMsa, Note, CmMedia, ...). Contract-only: T045d's
+      reader is class-agnostic, so no code change should be needed. Must precede T045e,
+      whose category map needs the final class list.
+      · `contracts/coverage-floor.json`, `object-inventory.md`
+
   > **DONE 2026-09-19** (`00627d6`, branch `035-fullsweep-fidelity`).
   > `debug/fullsweep/field_dispatch.py` (526 lines) implements the real
   > `field_source(cls, guid) -> (model_fields, syncable_props)` that
@@ -1530,6 +1600,59 @@ Four were ruled; three remain open and are marked as such.
 
   > **GATED 2026-08-22 (the 038 cut).** Text unchanged. Blocked on 038 T085 and on an
   > explicit go/no-go for the full corpus run; see the amendment's GATED bucket.
+  >
+  > **GATE DISCHARGED 2026-09-20 -- RE-RUN ATTEMPTED, BATCH INCOMPLETE, BOX STAYS
+  > UNCHECKED.** The explicit human go/no-go was given this session, scoped to
+  > **batch 1 only** (the three pilots), NOT the full corpus -- so T046, T049,
+  > T054-T057, T062, T066 and T067 remain gated. With 038 T085 (`562cb53`) and the
+  > T023 fingerprint re-pin (`245eed9`, preflight now exit 0) already discharged,
+  > every precondition on T035 was met for the first time.
+  >
+  > Two same-day batch invocations were both killed by the agent harness for HOST
+  > MEMORY PRESSURE, not by any fault of the sweep. The first completed Ejagham Mini
+  > and Esperanto (7/7 phases each, sources `UNCHANGED`, artifacts flushed) and
+  > stopped before Mbugwe; the second was killed during its first project and
+  > overwrote nothing. Artifacts preserved at
+  > `scratchpad/035_sweep/batch01-prior-20260920/`. Full measurement in
+  > [batch01-results.md](./batch01-results.md), addendum dated 2026-09-20.
+  >
+  > **What the re-run PROVED (the reason this task was relocated here):** the
+  > ordering defect is FIXED. The guards now answer -- **10 pass, 5 fail, ZERO
+  > not-evaluated**, against 15/15 not-evaluated in August -- and no finding carries
+  > `NOT_YET_CLASSIFIED_MISSING_FROM_TARGET` any more. Both runs print `VACUOUS`,
+  > but it is no longer the empty-`RunContext` `VACUOUS` of T045a: it is now
+  > `COMPARISONS-PERFORMED` genuinely failing and outranking the concurrent
+  > `COVERAGE_REDUCED` and `UNEXPLAINED_LOSS` under the published severity ordering.
+  >
+  > **Why the box stays unchecked, on two independent grounds:**
+  > 1. **Incompleteness.** Only 2 of 3 pilots hold artifacts at the current
+  >    revision pair. Mbugwe was never reached.
+  > 2. **FR-161 still fails, by a WIDER margin.** `alignment token had no copied
+  >    target referent` measures **37,767** against its historical 27,844 (+35.6%),
+  >    and the first-transfer total is 61,422 against 27,929 in August. This is NOT
+  >    recorded as a regression: the rise is concentrated in classes showing the
+  >    engine now ATTEMPTS far more (wordform-WS drops 2 -> 8,310), and a drop is
+  >    only recorded for work attempted. Distinguishing new loss from newly-visible
+  >    attempt needs a trustworthy denominator, which `TOTAL-ACCOUNTING`'s 459,914
+  >    unaccounted objects says we do not yet have. **Open question, not a verdict.**
+  >    One genuine improvement did land: Esperanto's second transfer drops **2**,
+  >    where in August it re-dropped all 27,929 identically.
+  >
+  > **NEW BLOCKER for the next attempt -- `Mbugwe LizzieHC practice` SOURCE DRIFT.**
+  > Its live `.fwdata` hashes `3fb29a29...` against the `fb6aadab...` recorded in
+  > the August artifact, with an mtime of **2026-09-06**. The sweep did not do this
+  > (it never reached Mbugwe today, and both August runs fingerprinted that source
+  > `UNCHANGED`). The August Mbugwe artifact is therefore stale **by source
+  > content**, not merely by revision pair as FR-158 contemplates -- so batch 1
+  > cannot be completed by re-running Mbugwe alone and splicing. **Wants a recorded
+  > ruling before the next attempt.**
+  >
+  > **FR-149 is NOT a blocker** -- the (c) note above and August's finding 5.3 both
+  > overstate it. FR-149 scopes trackedness to the evidence BASE (driver, rosters,
+  > allowlist, capability expectation, ledger), not to the per-run RESULT; all of
+  > those were verified tracked and unignored this session, and the untracked
+  > `scratchpad/` artifact location is the recorded storage-split decision. The
+  > narrower real gap -- nothing ASSERTS the split -- stays with T049/T050.
 
 **Checkpoint**: User Story 2 is independently functional. "Faithful" now means every
 field the engine exposes, with a reviewed, tracked exclusion list and an honest count

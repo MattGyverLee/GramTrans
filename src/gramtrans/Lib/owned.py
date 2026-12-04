@@ -56,6 +56,7 @@ import logging
 
 if __package__:
     from .models import (
+        dropped_identity as _dropped_identity,
         DroppedItemRecord,
         OwnedCreateKind,
         OwnedObjectSpec,
@@ -67,6 +68,7 @@ if __package__:
     from . import references as _references
 else:
     from models import (  # type: ignore
+        dropped_identity as _dropped_identity,
         DroppedItemRecord,
         OwnedCreateKind,
         OwnedObjectSpec,
@@ -352,7 +354,7 @@ def _matches_owner_class(spec, src_owner) -> bool:
 def _dropped_key(record) -> tuple:
     """Same dedup identity key as `categories._dropped_key` (contract:
     "emitted exactly once per (owner, field, item) triple")."""
-    return (record.owner_guid, record.field_name, record.item_guid)
+    return _dropped_identity(record)
 
 
 def _append_dropped(dropped: list, record) -> None:
@@ -451,9 +453,25 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                 owner_coll = getattr(new_child, spec.field_name, None)
                 if owner_coll is not None:
                     try:
-                        owner_coll.Add(resolved)
-                    except (AttributeError, TypeError):
-                        pass
+                        if __package__:
+                            from . import categories as _categories
+                        else:
+                            import categories as _categories  # type: ignore
+                    except ImportError:  # pragma: no cover
+                        _log.warning(
+                            "owned._apply_child_refs: categories import "
+                            "failed -- cannot Add to %s.%s",
+                            spec.owner_class, spec.field_name,
+                        )
+                    else:
+                        _categories._add_resolved_to_reference_collection(
+                            owner_coll, resolved, dropped=dropped,
+                            owner_class=spec.owner_class,
+                            owner_guid=owner_guid,
+                            src_obj=src_child,
+                            field_name=spec.field_name,
+                            source_item=item,
+                        )
 
 
 def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, tag,
@@ -494,6 +512,25 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
         resolver_cache, dropped, ws_map=ws_map, source=ctx.source_handle,
         owner_guid=owner_guid,
     )
+    # Issue #136: the 030 appendix/thesaurus resolvers and the 029 picture
+    # seam are NOT part of `_apply_reference_fields`; top-level senses get
+    # them from `_walk_lex_entry_closure`, so a sub-sense must get the SAME
+    # three calls here (any depth: this runs once per recursed sub-sense).
+    _categories._resolve_sense_appendixes(
+        src_child, new_child, ctx.target_handle, dropped)
+    _categories._resolve_sense_thesaurus_items(
+        src_child, new_child, ctx.target_handle, resolver_cache, dropped,
+        tag=tag, ws_map=ws_map, source=ctx.source_handle)
+    _categories._report_dropped_sense_scope_gaps(src_child, dropped)
+    try:
+        if __package__:
+            from . import pictures as _pictures
+        else:
+            import pictures as _pictures  # type: ignore
+    except ImportError:  # pragma: no cover
+        return
+    _pictures.reproduce_sense_pictures(
+        src_child, new_child, ctx, tag, resolver_cache, dropped)
 
 
 def _register_copy_set(ctx, guid: str, value) -> None:
@@ -732,6 +769,16 @@ def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, 
             reason=f"child content not copied: {exc}",
         ))
 
+    # Issue #135: text fields GetSyncableProperties omits (sub-senses,
+    # pronunciations, etymologies).
+    if __package__:
+        from .scalar_fields import copy_supplemental_fields as _copy_supp
+    else:
+        from scalar_fields import copy_supplemental_fields as _copy_supp  # type: ignore
+    _copy_supp(child_class_name, src_child, new_child, source=source,
+               target=target, ws_map=ws_map, dropped=dropped, owner_guid=guid,
+               owner_label=_references._item_label(src_child))
+
     child_refs = spec.child_refs
     if spec.create_kind == OwnedCreateKind.OWNER_PLUS_TYPE and spec.type_ref_field:
         # The type-determining ref was already resolved BEFORE create
@@ -955,10 +1002,28 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
         )
         return ()
     owner_guid = _references._guid_str(src_child)
-    return _categories._decide_reference_fields(
+    records = list(_categories._decide_reference_fields(
         owner_class, owner_guid, src_child, ctx.target_handle, resolver_cache,
         dropped, source=ctx.source_handle,
-    )
+    ))
+    # Issue #136: Preview twin of the three extra calls the Move twin makes
+    # (same calls top-level senses get in `_plan_entry_reference_decisions`).
+    records.extend(_categories._resolve_sense_appendixes(
+        src_child, None, ctx.target_handle, dropped))
+    records.extend(_categories._resolve_sense_thesaurus_items(
+        src_child, None, ctx.target_handle, resolver_cache, dropped,
+        tag=None, ws_map=None, source=ctx.source_handle))
+    _categories._report_dropped_sense_scope_gaps(src_child, dropped)
+    try:
+        if __package__:
+            from . import pictures as _pictures
+        else:
+            import pictures as _pictures  # type: ignore
+    except ImportError:  # pragma: no cover
+        return tuple(records)
+    records.extend(_pictures.plan_sense_picture_decisions(
+        src_child, ctx, resolver_cache, dropped))
+    return tuple(records)
 
 
 def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
@@ -1222,10 +1287,14 @@ def _reproduce_stem_name_ra(src_allo, new_allo, ctx, dropped) -> None:
                 target_sn = sn
                 break
     if target_sn is not None:
-        try:
-            new_allo.StemNameRA = target_sn
-        except (AttributeError, TypeError):
-            pass
+        if __package__:
+            from . import categories as _categories
+        else:
+            import categories as _categories  # type: ignore
+        if _categories._try_wire_allomorph_stem_name_ra(
+                new_allo, target_sn, sn_guid,
+                owner_guid=owner_guid, src_allo=src_allo, dropped=dropped):
+            return
         return
     reason = (
         "stem name not found in target POS's StemNamesOC" if target_pos is not None
@@ -1488,6 +1557,17 @@ _MSENV_REPRODUCED_FIELDS: frozenset = frozenset(
 # Per-run dedup keys (SC-005/G4): source GUID -> resolved/created target item.
 _MSENV_POS_RESOLVED_KEY = "__owned_msenv_pos_resolved__"
 _MSENV_INFLCLASS_RESOLVED_KEY = "__owned_msenv_inflclass_resolved__"
+# Issue #146: the Preview twins' run-wide "already planned for CREATE" sets --
+# Move's dedup caches above turn a second reference into a reuse (LINK), so
+# Preview must too. Only ever written into the Preview run's resolver cache.
+_MSENV_POS_PLANNED_KEY = "__owned_msenv_pos_planned__"
+_MSENV_INFLCLASS_PLANNED_KEY = "__owned_msenv_inflclass_planned__"
+
+
+def _planned_set(resolver_cache, key) -> set:
+    if not isinstance(resolver_cache, dict):
+        return set()
+    return resolver_cache.setdefault(key, set())
 
 
 def _categories():
@@ -1570,7 +1650,7 @@ def _reproduce_msenv_pos_ra(src_allo, new_allo, ctx, tag, resolver_cache,
     ))
 
 
-def _plan_msenv_pos_ra(src_allo, ctx, dropped) -> list:
+def _plan_msenv_pos_ra(src_allo, ctx, dropped, resolver_cache=None) -> list:
     """Preview twin of `_reproduce_msenv_pos_ra` (G6): LINK when the POS is
     already present, CREATE when absent-but-creatable, REPORT_DROPPED when
     uncreatable. Writes nothing."""
@@ -1593,7 +1673,19 @@ def _plan_msenv_pos_ra(src_allo, ctx, dropped) -> list:
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
             field_name="MsEnvPartOfSpeechRA", action=ReferenceAction.LINK,
             item_name=pos_name, item_guid=pos_guid)]
+    planned = _planned_set(resolver_cache, _MSENV_POS_PLANNED_KEY)
+    if pos_guid and pos_guid in planned:
+        # Issue #146: Move created it for an earlier allomorph this run.
+        return [ReferenceDecisionRecord(
+            owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
+            field_name="MsEnvPartOfSpeechRA", action=ReferenceAction.LINK,
+            item_name=pos_name, item_guid=pos_guid)]
     if _categories().target_has_pos_create_infra(ctx.target_handle):
+        if pos_guid:
+            planned.add(pos_guid)
+        # Issue #172: Move creates this POS (and any absent ancestors) and
+        # links its inflectable features; make Preview's link map say so.
+        _categories().stash_feature_links_for_creatable_pos(ctx, src_pos)
         return [ReferenceDecisionRecord(
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
             field_name="MsEnvPartOfSpeechRA", action=ReferenceAction.CREATE,
@@ -1669,7 +1761,7 @@ def _reproduce_inflection_classes_rc(src_allo, new_allo, ctx, tag,
         ))
 
 
-def _plan_inflection_classes_rc(src_allo, ctx, dropped) -> list:
+def _plan_inflection_classes_rc(src_allo, ctx, dropped, resolver_cache=None) -> list:
     """Preview twin of `_reproduce_inflection_classes_rc` (G6): per class LINK
     when present, CREATE when absent-but-owning-POS-present, REPORT_DROPPED
     when the owning POS is out-of-closure."""
@@ -1682,10 +1774,11 @@ def _plan_inflection_classes_rc(src_allo, ctx, dropped) -> list:
     cats = _categories()
     target = ctx.target_handle
     records: list = []
+    planned = _planned_set(resolver_cache, _MSENV_INFLCLASS_PLANNED_KEY)
     for src_class in src_classes:
         class_guid = _references._guid_str(src_class)
         class_name = _references._item_label(src_class)
-        if cats.resolve_target_inflection_class(target, class_guid) is not None:
+        if (class_guid and class_guid in planned) or                 cats.resolve_target_inflection_class(target, class_guid) is not None:
             records.append(ReferenceDecisionRecord(
                 owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
                 field_name="InflectionClassesRC", action=ReferenceAction.LINK,
@@ -1694,6 +1787,8 @@ def _plan_inflection_classes_rc(src_allo, ctx, dropped) -> list:
         if cats.can_create_inflection_class(
                 target, src_class,
                 source_handle=getattr(ctx, "source_handle", None)):
+            if class_guid:
+                planned.add(class_guid)
             records.append(ReferenceDecisionRecord(
                 owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
                 field_name="InflectionClassesRC", action=ReferenceAction.CREATE,
@@ -2095,9 +2190,10 @@ def _plan_moaffix_msenv_decisions(src_allo, ctx, resolver_cache, dropped) -> lis
         return records
     # --- field decision legs land here (US1-US4) ---
     if "MsEnvPartOfSpeechRA" in _MSENV_REPRODUCED_FIELDS:  # US1 (T007)
-        records.extend(_plan_msenv_pos_ra(src_allo, ctx, dropped))
+        records.extend(_plan_msenv_pos_ra(src_allo, ctx, dropped, resolver_cache))
     if "InflectionClassesRC" in _MSENV_REPRODUCED_FIELDS:  # US2 (T009)
-        records.extend(_plan_inflection_classes_rc(src_allo, ctx, dropped))
+        records.extend(_plan_inflection_classes_rc(
+            src_allo, ctx, dropped, resolver_cache))
     if "MsEnvFeaturesOA" in _MSENV_REPRODUCED_FIELDS:  # US3 (T011)
         records.extend(_plan_msenv_features_oa(src_allo, ctx, dropped))
     if "PositionRS" in _MSENV_REPRODUCED_FIELDS:  # US4 (T013)

@@ -19,8 +19,8 @@ shape with fakes; the offline suite runs without flexicon on the path).
 
 flexicon accessors (grounded live via FLExTools MCP static surface, 2026-07-12):
 `source.Texts` (TextOperations: `GetAll`, `GetName`, `GetAbbreviation`,
-`GetGenre`, `GetIsTranslated`, `GetContents`, `GetParagraphs`, `Create`,
-`Find`, `SetName`, `SetAbbreviation`, `SetGenre`, `SetIsTranslated`),
+`GetGenres`, `GetIsTranslated`, `GetContents`, `GetParagraphs`, `Create`,
+`Find`, `SetName`, `SetAbbreviation`, `SetIsTranslated`),
 `source.Paragraphs` (ParagraphOperations: `GetAll`, `GetText`, `Create`),
 `source.Segments` (SegmentOperations: `GetAll`, `GetBaselineText`,
 `GetFreeTranslation`, `GetLiteralTranslation`, `GetNotes`, `AppendSentence`,
@@ -28,6 +28,7 @@ flexicon accessors (grounded live via FLExTools MCP static surface, 2026-07-12):
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import logging
 from typing import List, Optional
@@ -35,11 +36,14 @@ from typing import List, Optional
 if __package__:
     from .models import (
         DroppedItemRecord,
+        GrammarCategory,
         ParagraphPlan,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceFieldSpec,
         SegmentPlan,
+        Skip,
+        SkipReason,
         TextTransferPlan,
     )
     from . import references as _references
@@ -47,11 +51,14 @@ if __package__:
 else:  # pragma: no cover - executed only when run as a bare script
     from models import (  # type: ignore
         DroppedItemRecord,
+        GrammarCategory,
         ParagraphPlan,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceFieldSpec,
         SegmentPlan,
+        Skip,
+        SkipReason,
         TextTransferPlan,
     )
     import references as _references  # type: ignore
@@ -486,32 +493,65 @@ def _text_fingerprint(project, text) -> Optional[tuple]:
     return (len(paras), hashlib.sha1(first_text.encode("utf-8")).hexdigest())
 
 
+def _source_genres(source, source_text) -> list:
+    """Every genre on a source text's `GenresRC`, as a list. Raises on failure.
+
+    Issue #161: uses flexicon `Texts.GetGenres` (4.9.0+), which reads the whole
+    reference collection. `Texts.GetGenre` must NOT be used: it calls the LINQ
+    extension `FirstOrDefault()`, which pythonnet does not expose, so it raises
+    `AttributeError` live on every text that has a genre (and it returned only
+    the first genre anyway). On a flexicon older than 4.9.0, where `GetGenres`
+    is absent, the raw `IText.GenresRC` collection is read instead -- the same
+    data `GetGenres` returns."""
+    text_ops = getattr(source, "Texts", None)
+    get_genres = getattr(text_ops, "GetGenres", None)
+    if callable(get_genres):
+        return list(get_genres(source_text) or [])
+    coll = getattr(source_text, "GenresRC", None)
+    if coll is None:
+        from SIL.LCModel import IText  # lazy -- absent offline
+        coll = IText(source_text).GenresRC
+    return list(coll)
+
+
 def _decide_genres(source_text, source, target, resolver_cache, dropped):
     """Resolve `GenresRC` via the shared resolver → tuple[ReferenceDecision].
 
     Each source genre possibility is decided (LINK/CREATE/UPDATE/REPORT_DROPPED)
     against `LangProject.GenreListOA`; a shared cache dedups genres reused across
-    texts (FR-005). Never raises — a genre the source cannot enumerate is
-    skipped (no throw), a genre that cannot resolve is a REPORT_DROPPED decision
+    texts (FR-005). Never raises. Never silent (issue #161): a text whose genres
+    cannot be read, or a genre the resolver cannot decide, appends a
+    DroppedItemRecord; a genre that cannot resolve is a REPORT_DROPPED decision
     carrying its own DroppedItemRecord.
     """
     spec = _genre_spec()
     decisions = []
-    genres = []
+    text_guid = _guid_str(source_text) or "?"
     try:
-        genres = list(source.Texts.GetGenre(source_text) or [])
-    except Exception:
-        # GetGenre may return a single possibility or raise; tolerate both.
-        try:
-            one = source.Texts.GetGenre(source_text)
-            genres = [one] if one is not None else []
-        except Exception:
-            genres = []
+        genres = _source_genres(source, source_text)
+    except Exception as e:
+        _log.warning("texts.plan: genres of text %s could not be read: %s: %s",
+                     text_guid, type(e).__name__, e)
+        dropped.append(DroppedItemRecord(
+            owner_kind="Text", owner_guid=text_guid, owner_label="",
+            field_name=spec.field_name, item_name="", item_guid="",
+            reason=f"text genres could not be read from the source: {type(e).__name__}: {e}",
+        ))
+        return ()
     for g in genres:
         try:
             decision = _references.decide_reference(g, target, spec, resolver_cache, source=source)
-        except Exception:
-            decision = None
+        except Exception as e:
+            _log.warning("texts.plan: genre %s of text %s could not be decided: %s: %s",
+                         _guid_str(g), text_guid, type(e).__name__, e)
+            dropped.append(DroppedItemRecord(
+                owner_kind="Text", owner_guid=text_guid, owner_label="",
+                field_name=spec.field_name, item_name=_references._item_label(g),
+                item_guid=_guid_str(g),
+                reason=("text genre could not be resolved against the target: "
+                        f"{type(e).__name__}: {e}"),
+            ))
+            continue
         if decision is None:
             continue
         decisions.append(decision)
@@ -697,6 +737,7 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
             is_translated = None
         source_text_str = _best_str(text_ops, text, "GetSource") or ""
 
+        _n_drops_before = len(dropped)
         action, target_guid = _text_disposition(
             target, src_guid, title, source=source, source_text=text)
         genre_decisions = _decide_genres(text, source, target, resolver_cache, dropped)
@@ -706,6 +747,14 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
             resolver_cache, dropped, src_guid, title,
             tags_by_seg=tags_by_seg,
         )
+        # Issue #192: stamp this text's drops with its GUID so Move can leave
+        # out the planned drops of a text it skips whole.
+        if src_guid:
+            dropped[_n_drops_before:] = [
+                dataclasses.replace(d, text_guid=src_guid)
+                if dataclasses.is_dataclass(d) else d
+                for d in dropped[_n_drops_before:]
+            ]
 
         plans.append(TextTransferPlan(
             source_guid=src_guid,
@@ -738,7 +787,7 @@ def _best_str(ops, obj, method: str) -> str:
 
 
 def apply_texts(plans, source, target, ctx, tag, report_sink,
-                resolver_cache, dropped) -> None:
+                resolver_cache, dropped) -> dict:
     """US1 Move-mode apply — execute the TextTransferPlans.
 
     See contracts/text-structure-walk.md. Creates/updates each text, its
@@ -749,9 +798,17 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
     Segment notes are captured in the plan but currently reported rather than
     reproduced — no confirmed note write path (see `_apply_segment_notes`,
     deferred to the R5-class live probe, T039).
+
+    Returns ``{"added": int, "updated": int, "already": int, "skips": [Skip]}``
+    (issue #45): `execute` folds it into `RunReport.per_category[TEXTS]` so
+    text adds and skips are visible in the report. `added` counts only real
+    creates; `updated` counts texts resolved to an existing target text; one
+    `Skip` is returned per source text that could be neither created nor
+    resolved.
     """
+    _empty = {"added": 0, "updated": 0, "already": 0, "skips": []}
     if not plans:
-        return None
+        return _empty
     if __package__:
         from . import wordforms as _wordforms
         from .residue import apply_residue
@@ -763,7 +820,7 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
     para_ops = getattr(target, "Paragraphs", None)
     seg_ops = getattr(target, "Segments", None)
     if text_ops is None:
-        return None
+        return _empty
 
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
     tgt_id2h = id_to_handle(target)
@@ -775,26 +832,43 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
     _wordforms.apply_agent(agent_decision, target, ctx)
 
     _added = _updated = _already = 0
+    _skips: list = []
     for plan in plans:
-        target_text = _resolve_or_create_text(plan, text_ops, ws_map, tgt_id2h, dropped)
+        target_text, _created = _resolve_or_create_text_ex(
+            plan, text_ops, ws_map, tgt_id2h, dropped)
         if target_text is None:
+            _skips.append(Skip(
+                category=GrammarCategory.TEXTS,
+                source_guid=plan.source_guid or "?",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=("text %r could not be created or resolved in the "
+                        "target (see dropped items)"
+                        % (plan.title or UNTITLED_LABEL)),
+            ))
             continue
-        if plan.disposition == ReferenceAction.UPDATE:
-            _updated += 1
-        else:
+        if _created:
             _added += 1
+        else:
+            _updated += 1
         # Non-string container props (FR-002).
         _set_if(text_ops, "SetAbbreviation", target_text, plan.abbreviation)
+        if _created:
+            _copy_text_source(plan, source, target, target_text, ws_map, dropped)
         if plan.is_translated is not None:
             _safe(lambda: text_ops.SetIsTranslated(target_text, plan.is_translated))
         # Genres (FR-005) via the shared resolver.
         _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map, dropped)
-        # Residue-tag the container (R8).
-        _safe(lambda: apply_residue(target_text, default_vern_handle, tag, class_name="Text"))
-
-        already = _apply_paragraphs(plan, target, target_text, para_ops, seg_ops,
-                                    ctx, tag, ws_map, tgt_id2h, default_vern_handle,
-                                    _wordforms, apply_residue, resolver_cache, source, dropped)
+        already, _paras_created = _apply_paragraphs(
+            plan, target, target_text, para_ops, seg_ops,
+            ctx, tag, ws_map, tgt_id2h, default_vern_handle,
+            _wordforms, apply_residue, resolver_cache, source, dropped)
+        # Residue-tag the container (R8) -- only when THIS run created it or
+        # actually created >= 1 paragraph in it (a previously empty text). A
+        # text matched to an existing target text whose structure is left
+        # as-is (`already`) is a no-op and must not be re-stamped: that
+        # appended a fresh run-id line on every re-run (issue #87).
+        if _created or _paras_created > 0:
+            _safe(lambda: apply_residue(target_text, default_vern_handle, tag, class_name="Text"))
         if already:
             _already += 1
     if report_sink is not None and hasattr(report_sink, "Info"):
@@ -802,7 +876,31 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
             f"[Move] Texts: {_added} added, {_updated} updated, "
             f"{_already} already reproduced (structure left as-is) "
             f"(dropped items so far: {len(dropped)})."))
-    return None
+    return {"added": _added, "updated": _updated, "already": _already,
+            "skips": _skips}
+
+
+def _copy_text_source(plan, source, target, target_text, ws_map, dropped):
+    """Issue #135: IText.Source (IMultiString) -- flexicon's TextOperations has
+    no Get/SetSource, so `plan.source_text` was always empty. Copied only onto
+    a text THIS run created (an existing target text is never overwritten).
+    Never raises."""
+    try:
+        from SIL.LCModel import ICmObjectRepository
+        from System import Guid
+        repo = source.ObjectRepository(ICmObjectRepository)
+        src_text = repo.GetObject(Guid.Parse(plan.source_guid))
+    except Exception as exc:  # noqa: BLE001 -- offline / unresolved
+        _log.debug("texts: Source copy skipped, source text unresolved: %s", exc)
+        return
+    if __package__:
+        from .scalar_fields import copy_supplemental_fields
+    else:  # pragma: no cover
+        from scalar_fields import copy_supplemental_fields  # type: ignore
+    copy_supplemental_fields(
+        "Text", src_text, target_text, source=source, target=target,
+        ws_map=ws_map, dropped=dropped, owner_guid=plan.source_guid or "",
+        owner_label=plan.title or UNTITLED_LABEL)
 
 
 def _default_vern_handle(project):
@@ -812,49 +910,74 @@ def _default_vern_handle(project):
         return None
 
 
+# Display wording for a source text that has no name in its default analysis
+# WS. Matches the selection inventory label (Lib/selection.py `_text_title`).
+# NEVER a lookup key: a nameless text has no name-based identity.
+UNTITLED_LABEL = "(untitled text)"
+
+
+def _untitled_create_name(plan):
+    """Unique, non-empty Create() name for a nameless source text.
+
+    `TextOperations.Create` requires a unique, non-empty name (it raises
+    FP_ParameterError on a duplicate -- verified against flexicon
+    TextsWords/TextOperations.py), so an untitled text needs *some* distinct
+    string. The first 8 hex digits of the source GUID keep every untitled
+    text distinct while staying readable in the FLEx Texts list (issue #45;
+    the full 36-character GUID was user-visible noise). Identity is the
+    GUID, not this string. The result is only ever passed to Create -- never
+    to Exists/Find.
+    """
+    short = (plan.source_guid or "").replace("-", "").replace("{", "")[:8]
+    return f"{UNTITLED_LABEL} {short}".rstrip()
+
+
 def _resolve_or_create_text(plan, text_ops, ws_map, tgt_id2h, dropped):
     """UPDATE (by GUID/title) or ADD a target text; returns the target object."""
+    return _resolve_or_create_text_ex(plan, text_ops, ws_map, tgt_id2h, dropped)[0]
+
+
+def _resolve_or_create_text_ex(plan, text_ops, ws_map, tgt_id2h, dropped):
+    """As `_resolve_or_create_text` but returns `(text, created)`.
+
+    `created` is True only when a new target text was really created, so the
+    caller counts `_added` once per source text and only on a real create.
+    """
     if plan.disposition == ReferenceAction.UPDATE and plan.target_guid:
         try:
             for t in (text_ops.GetAll() or []):
                 if _guid_str(t) == plan.target_guid:
-                    return t
+                    return t, False
         except Exception:
             pass
-    # ADD: create by name. Genre attached separately (create with None genre).
-    name = plan.title or "(untitled)"
-    # Site-1 duplicate-name collision (finding #1): `TextOperations.Create`
-    # requires a UNIQUE name and raises the generic `FP_ParameterError("A
-    # text with the name '...' already exists.")` otherwise -- e.g. two
-    # distinct source texts sharing a title, or a name-normalization gap
-    # between this Create and the disposition-time `Find` (:_text_disposition)
-    # that missed the match. That generic exception used to surface as a
-    # misleading "text create failed" drop, silently discarding the whole
-    # text. Check `Exists(name)` first; on a hit, reuse the existing text
-    # (treat it as an UPDATE-by-name) instead of letting Create blow up.
-    exists = getattr(text_ops, "Exists", None)
-    if exists is not None:
-        try:
-            already_exists = exists(name)
-        except Exception:
-            already_exists = False
-        if already_exists:
-            find = getattr(text_ops, "Find", None)
-            existing = None
-            if find is not None:
-                try:
-                    existing = find(name)
-                except Exception:
-                    existing = None
+    if not plan.title:
+        # Untitled ADD (issue #45): identity was already decided by
+        # `_text_disposition` (GUID / fingerprint). Skip the name path
+        # entirely -- no Exists/Find -- and create under the source GUID.
+        name = _untitled_create_name(plan)
+    else:
+        name = plan.title
+        # Site-1 duplicate-name collision (finding #1): reuse an existing
+        # same-named text instead of letting Create raise. The guard and the
+        # write use ONE key function: `Find(name)` (target DefaultAnalWs).
+        # `Exists` is deliberately NOT used -- it reads BestAnalysisAlternative
+        # and can say True for a text `Find` cannot see (name only in a
+        # non-default analysis WS), which defeated the guard (issue #45).
+        find = getattr(text_ops, "Find", None)
+        if find is not None:
+            try:
+                existing = find(name)
+            except Exception:
+                existing = None
             if existing is not None:
-                return existing
+                return existing, False
     try:
         # GUID-preserved (033): the Text and its owned StText contents both
         # carry their source identity, so a re-run resolves them instead of
         # minting a second copy.
         return text_ops.Create(name, None,
                                guid=plan.source_guid or None,
-                               contents_guid=getattr(plan, "contents_guid", None) or None)
+                               contents_guid=getattr(plan, "contents_guid", None) or None), True
     except Exception as e:  # never silent
         dropped.append(DroppedItemRecord(
             owner_kind="Text", owner_guid=plan.source_guid or "?",
@@ -862,16 +985,117 @@ def _resolve_or_create_text(plan, text_ops, ws_map, tgt_id2h, dropped):
             item_name=plan.title, item_guid="",
             reason=f"text create failed: {type(e).__name__}",
         ))
-        return None
+        return None, False
+
+
+def _rebind_or_drop(decision, target, spec, resolver_cache, source, dropped,
+                    owner_kind, owner_guid, field_name):
+    """Issue #146: re-decide a Preview-planned LINK against Move's cache.
+    Returns the rebound decision, or None after appending a DroppedItemRecord
+    when the rebind raises or yields nothing -- never a silent fall-back to the
+    target-less placeholder."""
+    try:
+        rebound = _references.rebind_planned_link(
+            decision, target, spec, resolver_cache, source)
+    except Exception as e:
+        _log.warning("texts.apply: rebind of planned %s link failed: %s: %s",
+                     field_name, type(e).__name__, e)
+        rebound = None
+    if rebound is None:
+        src = getattr(decision, "source_item", None)
+        dropped.append(DroppedItemRecord(
+            owner_kind=owner_kind,
+            owner_guid=owner_guid or "?",
+            owner_label="",
+            field_name=field_name,
+            item_name=_references._item_label(src) if src is not None else "",
+            item_guid=_guid_str(src) if src is not None else "",
+            reason="planned reference could not be rebound against the target",
+        ))
+    return rebound
+
+
+def _text_genres_rc(target_text):
+    """The target text's `GenresRC` reference collection. Raises on failure.
+
+    `GenresRC` is defined on `IText` only; a proxy typed as a base interface
+    hides it, so fall back to an explicit `IText` cast (lazy import)."""
+    coll = getattr(target_text, "GenresRC", None)
+    if coll is None:
+        from SIL.LCModel import IText  # lazy -- absent offline
+        coll = IText(target_text).GenresRC
+    return coll
 
 
 def _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map, dropped):
+    """Move-mode: attach each planned genre to the target text's `GenresRC`.
+
+    Issue #161: `GenresRC` is a reference COLLECTION, so `apply_reference` is
+    called with `owner_obj=None` (its arms would otherwise `setattr` a single
+    item onto the collection, which fails) and the resolved possibility is
+    `.Add()`-ed here unless a member with the same GUID is already present
+    (re-runs stay idempotent; existing target genres are never removed --
+    flexicon `SetGenre` is deliberately NOT used, it clears the collection).
+    Every failure appends a DroppedItemRecord; a REPORT_DROPPED decision with
+    no target item was already reported at plan time and is skipped."""
     spec = _genre_spec()
-    for decision in plan.genre_decisions:
-        _safe(lambda d=decision: _references.apply_reference(
-            d, target, target_text, spec, resolver_cache, tag,
-            ws_map=ws_map or None, source=source, dropped=dropped,
+    text_guid = getattr(plan, "source_guid", "") or "?"
+
+    def _drop(src, reason):
+        dropped.append(DroppedItemRecord(
+            owner_kind="Text", owner_guid=text_guid, owner_label="",
+            field_name=spec.field_name,
+            item_name=_references._item_label(src) if src is not None else "",
+            item_guid=_guid_str(src) if src is not None else "",
+            reason=reason,
         ))
+
+    coll = None
+    for decision in plan.genre_decisions:
+        if (getattr(decision, "action", None) == ReferenceAction.REPORT_DROPPED
+                and getattr(decision, "target_item", None) is None):
+            continue  # unresolvable -- already reported at plan time
+        # Issue #146: a Preview-planned LINK is re-decided against Move's cache.
+        rebound = _rebind_or_drop(
+            decision, target, spec, resolver_cache, source, dropped,
+            "Text", text_guid, spec.field_name)
+        if rebound is None:
+            continue
+        if rebound is not decision and getattr(rebound, "dropped", None) is not None:
+            # A rebind that re-decided to REPORT_DROPPED carries its own record.
+            dropped.append(rebound.dropped)
+            if getattr(rebound, "target_item", None) is None:
+                continue
+        src = getattr(rebound, "source_item", None)
+        try:
+            genre = _references.apply_reference(
+                rebound, target, None, spec, resolver_cache, tag,
+                ws_map=ws_map or None, source=source, dropped=dropped,
+            )
+        except _references.UnmappedItemClassError as exc:
+            dropped.append(exc.dropped)  # its own, more specific record
+            continue
+        except Exception as e:
+            _log.warning("texts.apply: genre apply failed for text %s: %s: %s",
+                         text_guid, type(e).__name__, e)
+            _drop(src, "text genre could not be linked or created in the target: "
+                       f"{type(e).__name__}: {e}")
+            continue
+        if genre is None:
+            _drop(src, "text genre could not be linked or created in the target")
+            continue
+        try:
+            if coll is None:
+                coll = _text_genres_rc(target_text)
+            genre_guid = _guid_str(genre)
+            if genre_guid and any(_guid_str(g) == genre_guid for g in coll):
+                continue  # already attached -- idempotent
+            coll.Add(genre)
+        except Exception as e:
+            _log.warning("texts.apply: adding genre %s to text %s failed: %s: %s",
+                         _guid_str(genre), text_guid, type(e).__name__, e)
+            _drop(src, "text genre could not be added to the target text's "
+                       f"GenresRC: {type(e).__name__}: {e}")
 
 
 def _apply_segment_notes(seg_plan, tgt_seg, dropped):
@@ -915,6 +1139,13 @@ def _apply_segment_tags(seg_plan, target, target_text, tgt_seg, resolver_cache,
     for idx, decision in enumerate(seg_plan.tag_decisions):
         if getattr(decision, "action", None) == ReferenceAction.REPORT_DROPPED:
             continue  # unresolvable — already reported (FR-017/023)
+        # Issue #146: a Preview-planned LINK is re-decided against Move's cache.
+        decision = _rebind_or_drop(
+            decision, target, spec, resolver_cache, source, dropped,
+            "TextTag", src_tag_guids[idx] if idx < len(src_tag_guids) else "",
+            spec.field_name)
+        if decision is None:
+            continue
         possibility = _safe(lambda d=decision: _references.apply_reference(
             d, target, None, spec, resolver_cache, tag,
             ws_map=ws_map or None, source=source, dropped=dropped,
@@ -1247,11 +1478,13 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
                       apply_residue, resolver_cache, source, dropped):
     """Reproduce the text's paragraphs/segments (+ analyses + alignment).
 
-    Returns True when the text was already reproduced by a prior run and its
-    structure is left as-is (SC-005 idempotent no-op); False when paragraphs
-    were created this run."""
+    Returns `(already, created)`: `already` is True when the text was already
+    reproduced by a prior run and its structure is left as-is (SC-005
+    idempotent no-op); `created` is the number of paragraphs ACTUALLY created
+    this run (0 when ops are unavailable or every create failed) -- the caller
+    stamps a matched text only when this is positive (issue #87)."""
     if para_ops is None or seg_ops is None:
-        return False
+        return False, 0
     # Idempotency (SC-005): never re-append paragraphs/segments to a text a
     # prior run already reproduced. Segment, analysis and gloss creation all
     # cascade from this paragraph loop, so a re-Move against an already-
@@ -1264,7 +1497,8 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
         _log.info("apply_texts: %r already reproduced (%d paragraph(s)); "
                   "re-Move leaves its structure as-is (SC-005)",
                   plan.title, len(existing))
-        return True
+        return True, 0
+    _created_paras = 0
     for para_plan in plan.paragraphs:
         content = _first_mapped(para_plan.baseline, ws_map, tgt_id2h)
         if content is None:
@@ -1296,6 +1530,7 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
                 reason="paragraph has no mappable baseline text",
             ))
             continue
+        _created_paras += 1
         _safe(lambda: apply_residue(new_para, default_vern_handle, tag, class_name="StTxtPara"))
 
         # Align target segments to source segments positionally; append
@@ -1338,12 +1573,12 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
             # US2: analyses + AnalysesRS alignment.
             _wordforms.apply_analyses(
                 seg_plan.analyses, source_of(ctx), target, ctx, tag,
-                None, dropped)
+                resolver_cache, dropped)
             _wordforms.apply_alignment(tgt_seg, seg_plan.alignment, ctx, dropped)
             # US5 (T035): per-segment text-markup tag references.
             _apply_segment_tags(seg_plan, target, target_text, tgt_seg,
                                 resolver_cache, tag, source, ws_map, dropped)
-    return False
+    return False, _created_paras
 
 
 def source_of(ctx):

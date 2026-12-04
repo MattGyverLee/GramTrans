@@ -15,7 +15,8 @@ from __future__ import annotations
 import enum
 import logging as _logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass
+from dataclasses import replace as _dc_replace
 from typing import Any, Callable, Optional
 
 
@@ -90,12 +91,15 @@ class ConflictMode(enum.Enum):
 
     ADD_NEW   : always create a new copy, even if a matching object exists.
     LINK      : link-if-present-by-GUID else ADD.  No field-level update is
-                performed (formerly MERGE; renamed 022-disposition-model).
-                The persisted value "merge" is shimmed to LINK at read time
-                in `conflict_mode_for` for one release of backward compat.
-    UPDATE    : non-destructive field update for existing items.  Source wins
-                on diverged fields; a target field is NEVER blanked from an
-                empty source (FR-003).  New items are always added regardless.
+                performed.
+    UPDATE    : the real Merge write semantic (issue #22 Part 1): for existing
+                items, source wins on diverged fields AND fills empty / absent
+                target fields; a target field is NEVER blanked from an empty
+                source and a target-only writing-system alternative is never
+                removed (FR-003).  New items are always added regardless.
+                The legacy persisted value "merge" (pre-022 configs) resolves
+                to UPDATE through `_missing_` below, so `ConflictMode("merge")`
+                is UPDATE wherever a persisted string is parsed.
     OVERWRITE : overwrite the target's existing object with source values,
                 including blanking a target field from an empty source (offered
                 when structurally possible per the Layer-1 kind; v7.0.0 GOLD
@@ -105,6 +109,46 @@ class ConflictMode(enum.Enum):
     LINK = "link"
     UPDATE = "update"
     OVERWRITE = "overwrite"
+
+    @classmethod
+    def _missing_(cls, value):
+        """Parse a persisted mode string (issue #22 Part 1).
+
+        Accepts the enum values case-insensitively, and the legacy value
+        "merge" (written by pre-022 code), which IS the non-destructive Merge
+        semantic -- UPDATE, never LINK (LINK writes no fields at all).
+        Anything else stays a ValueError: an unknown mode must fail loudly,
+        not fall through to a destructive executor branch.
+        """
+        if not isinstance(value, str):
+            return None
+        key = value.strip().lower()
+        if key == "merge":
+            _logging.getLogger(__name__).warning(
+                "Deprecated persisted ConflictMode value 'merge'; resolving "
+                "to UPDATE (real Merge). Re-save the selection to update.",
+            )
+            return cls.UPDATE
+        for member in cls:
+            if member.value == key:
+                return member
+        return None
+
+
+def _coerce_conflict_modes(modes: dict) -> dict:
+    """Normalise a `category_conflict_modes` mapping to enum keys/values.
+
+    Persisted configs carry plain strings ("pos" -> "merge"); every reader
+    (`Selection.conflict_mode_for`, the Move dispatch in `Lib/transfer.py`)
+    compares against `ConflictMode` members, so a raw string would silently
+    miss every branch. Coercing once, at construction, means Preview and Move
+    see the same member by construction. Raises ValueError on an unknown
+    category or mode.
+    """
+    out = {}
+    for cat, mode in modes.items():
+        out[GrammarCategory(cat)] = ConflictMode(mode)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +298,23 @@ class SkipReason(enum.Enum):
     DEPENDENCY_DESELECTED = "dependency_deselected"
 
 
+#: Issue #85: skip reasons a user would call BLOCKED, not benignly skipped --
+#: the item was selected (or pulled in) and did not arrive because something
+#: it needs is missing. DEPENDENCY_UNRESOLVED covers every such decline today:
+#: an owner POS absent from the destination (affix templates, stem names,
+#: slots, ...), and a source object the handler could not find (a source data
+#: error; `ActionOutcome.skipped`'s default reason). The skip itself is
+#: unchanged; this only decides how the report LABELS it, and
+#: `CategoryReport.blocked` counts it as a subset of `skipped`.
+BLOCKED_SKIP_REASONS = frozenset({SkipReason.DEPENDENCY_UNRESOLVED})
+
+
+def is_blocked_skip(skip) -> bool:
+    """True when `skip` is a BLOCKED outcome (issue #85), see
+    `BLOCKED_SKIP_REASONS`."""
+    return getattr(skip, "reason", None) in BLOCKED_SKIP_REASONS
+
+
 class MatchBasis(enum.Enum):
     """Feature 038 (FR-001, FR-006) -- HOW a source object was matched to a
     destination object.
@@ -290,6 +351,23 @@ class WSChoice(enum.Enum):
     MAP = "map"
     CREATE = "create"
     SKIP = "skip"
+
+
+def coerce_enum(enum_cls, value):
+    """Return `value` as a member of `enum_cls`, matching by `.value`.
+
+    Issue #75: this module loads under two names (flat `models` and
+    `gramtrans.Lib.models`), so an enum member from the other copy is a
+    different object and `==` against this copy's member is False. Values
+    that are not enum members (a raw "map" string) are accepted too; a
+    value that matches no member is returned unchanged so the caller's own
+    validation reports it."""
+    if isinstance(value, enum_cls):
+        return value
+    try:
+        return enum_cls(getattr(value, "value", value))
+    except ValueError:
+        return value
 
 
 # ============================================================================
@@ -428,6 +506,9 @@ class Selection:
     text_picks: frozenset = field(default_factory=frozenset)  # frozenset[str] — IText GUIDs
     enable_overwrite: bool = False  # Phase 1 (FR-101/FR-108): when True,
     # already-present-by-GUID items become PlannedOverwrites instead of skips.
+    # Issue #15 / spec 041: opt-in LINK stale-reference re-point. Default OFF so
+    # LINK stays write-nothing. See categories.compute_ref_repoints.
+    repoint_stale_refs: bool = False
     interactive_merge: bool = False  # Phase 2 (FR-201): when True, per-field
     # conflicts on overwrite-candidate objects raise a ConflictPrompt instead
     # of falling through to FR-109 source-wins.
@@ -461,6 +542,13 @@ class Selection:
     similar_resolutions: dict = field(default_factory=dict)  # dict[str, SimilarResolution]
 
     def __post_init__(self) -> None:
+        # Issue #22 Part 1: legacy/persisted string modes ("merge", "update",
+        # ...) become ConflictMode members here, once, for every consumer.
+        if self.category_conflict_modes:
+            object.__setattr__(
+                self, "category_conflict_modes",
+                _coerce_conflict_modes(self.category_conflict_modes),
+            )
         if self.affix_picks and self.categories.get(GrammarCategory.AFFIXES) is not True:
             raise ValueError(
                 "affix_picks non-empty requires categories[AFFIXES] to be True"
@@ -519,7 +607,21 @@ class Selection:
         back-compatible). A frozenset ⇒ transfer only those GUIDs; an empty
         frozenset ⇒ transfer none. See `leaf_item_picks`.
         """
-        return self.leaf_item_picks.get(category)
+        explicit = self.leaf_item_picks.get(category)
+        if explicit is not None:
+            return explicit
+        # Issue #117: the dedicated pick sets are honoured by the same
+        # enumeration filter. A non-empty `stem_picks` / `affix_picks` narrows
+        # STEMS / AFFIXES to those entries; empty means "no picks set" and
+        # keeps the transfer-all default. (An explicit `leaf_item_picks`
+        # entry, e.g. the wizard's STEMS fold, wins.)
+        dedicated = {
+            GrammarCategory.STEMS: self.stem_picks,
+            GrammarCategory.AFFIXES: self.affix_picks,
+        }.get(category)
+        if dedicated:
+            return frozenset(str(g).lower() for g in dedicated)
+        return None
 
     def similar_resolution_for(self, guid: str) -> "Optional[SimilarResolution]":
         """FR-008 — return the SimilarResolution for source `guid`, or None.
@@ -538,25 +640,15 @@ class Selection:
         2. Layer-1 default from `_DEFAULT_CONFLICT_MODES`.
         3. LINK as ultimate fallback (safest, non-destructive).
 
-        Backward-compat shim (022-disposition-model, T004):
-        A persisted value of "merge" (written by pre-022 code) is remapped to
-        UPDATE at this single read point.  Log a deprecation notice so operators
-        can identify and re-save stale selections.  (Under constitution v7.0.0
-        the "merge" semantic is the non-destructive UPDATE, not LINK.)
+        Persisted strings (including the legacy "merge" -> UPDATE) are
+        normalised once in `__post_init__` via `ConflictMode._missing_`; the
+        `ConflictMode(...)` call here only guards a dict mutated after
+        construction. (The residue.py "merge=" wire format is a DISTINCT
+        MergeDecisionLog encoding and is unrelated.)
         """
         explicit = self.category_conflict_modes.get(category)
         if explicit is not None:
-            # Backward-compat shim: persisted "merge" -> UPDATE (one shim point only).
-            # The residue.py "merge=" wire format is a DISTINCT MergeDecisionLog
-            # encoding and is NOT touched here -- see residue.py:27,96,179.
-            if isinstance(explicit, str) and explicit == "merge":
-                _logging.getLogger(__name__).warning(
-                    "Deprecated persisted ConflictMode value 'merge' for %s; "
-                    "resolving to UPDATE.  Re-save the selection to update.",
-                    category,
-                )
-                return ConflictMode.UPDATE
-            return explicit
+            return ConflictMode(explicit)
         return _DEFAULT_CONFLICT_MODES.get(category, ConflictMode.LINK)
 
     def _replace_conflict_modes(self, category_conflict_modes: dict) -> "Selection":
@@ -583,6 +675,12 @@ class WSMappingEntry:
     source_ws_kind: WSKind
     target_ws_id: str
     create_in_target: bool = False
+
+    def __post_init__(self) -> None:
+        # Issue #75: normalize a `WSKind` from the other import path of this
+        # module, so `source_ws_kind == WSKind.VERNACULAR` holds for it.
+        object.__setattr__(self, "source_ws_kind",
+                           coerce_enum(WSKind, self.source_ws_kind))
 
 
 @dataclass(frozen=True)
@@ -1711,6 +1809,10 @@ CENSUS_OWNING_LIST_RULINGS: dict = {
 #     `census_cli.accounted_for_owning_fields` with no run evidence needed.
 #     Only mbugwe holds any (0/39, -39); ejagham and ngoreme are NO_DATA.
 #
+#   * [Issue #137: `PartOfSpeech.ReferenceForms` structures are now copied with
+#     type + specs (`transfer._complete_reference_form_structs`); the -44 /
+#     -26 figures below predate that fix and are to be re-measured by the next
+#     census run, not re-derived here.]
 #   * `PartOfSpeech.ReferenceForms` and `FsComplexValue.Value` -- BOTH LEFT
 #     UNROSTERED, and NOT because the ruling is wrong. T119 correctly rules
 #     both to T045's (CHECKED) create-path, which produces an empty shell
@@ -2700,6 +2802,34 @@ class DependencyKind(enum.Enum):
     MSA_TO_FEAT_STRUC_TYPE = "msa_to_feat_struc_type"
     PROCESS_RULE_TO_PHONEME = "process_rule_to_phoneme"
     PROCESS_RULE_TO_NATURAL_CLASS = "process_rule_to_natural_class"
+    #: Issue #67. Per-POS owned objects -- `IMoStemName` (`StemNamesOC`),
+    #: `IMoInflClass` (`InflectionClassesOC`) and the POS-scoped ref-wiring
+    #: `InflectableFeatsRC` -- depend on their owning `IPartOfSpeech` existing
+    #: first. The producers have emitted `(GRAM_CATEGORIES, owner_pos_guid)`
+    #: since #36 but the walker only reads the registry, so the edges were
+    #: latent. One member per source category (the `_closure_kind_lookup` key
+    #: is `(source, far)`), mirroring `SLOT_TO_POS`. `ExceptionFeaturesOC` has
+    #: deliberately NO member: the audit found no corpus holding one (NO_DATA
+    #: everywhere), so FR-018 forbids registering it; add the member together
+    #: with the evidence.
+    STEM_NAME_TO_POS = "stem_name_to_pos"
+    INFLECTION_CLASS_TO_POS = "inflection_class_to_pos"
+    POS_INFLECTABLE_FEAT_TO_POS = "pos_inflectable_feat_to_pos"
+    #: Issue #109. A complex `IFsComplexFeature`'s `TypeRA` names an
+    #: `IFsFeatStrucType` owned by FEATURE_STRUCT_TYPES. SELECTION edge only:
+    #: dispatch order stays INFLECTION_FEATURES before FEATURE_STRUCT_TYPES
+    #: (the types' `FeaturesRS` points back at feature defns); `TypeRA` is
+    #: wired by the #37 Move tail once both exist.
+    INFLECTION_FEATURE_TO_STRUCT_TYPE = "inflection_feature_to_struct_type"
+    #: Issue #138 (FR-018). The reverse of the #109 arrow: an
+    #: `IFsFeatStrucType`'s `FeaturesRS` names the feature defns it lists. One
+    #: member per far category (the `_closure_kind_lookup` key is
+    #: `(source, far)`): analysis side and phonology side. SELECTION edge only;
+    #: together with #109 this makes INFLECTION_FEATURES <-> FEATURE_STRUCT_TYPES
+    #: a 2-cycle in the pull-in graph, which `closure.walk` (visited set)
+    #: handles; dispatch order is category-fixed and never derived from it.
+    STRUCT_TYPE_TO_INFL_FEATURE = "struct_type_to_infl_feature"
+    PHON_STRUCT_TYPE_TO_PHON_FEATURE = "phon_struct_type_to_phon_feature"
 
 
 @dataclass(frozen=True)
@@ -2864,6 +2994,11 @@ class EnrichedCollection:
     already_present: int = 0
     dropped: int = 0
     dropped_records: tuple = ()  # tuple[DroppedItemRecord, ...]
+    #: Issue #133: children this pass deliberately did NOT write because a
+    #: single dedicated writer owns the field (`InflectableFeatsRC` ->
+    #: `categories._run_infl_feature_link_pass`). Not `added`: nothing was
+    #: written, and the one count of linked pairs comes from that writer.
+    deferred: int = 0
 
     def __post_init__(self) -> None:
         if not self.field_name:
@@ -2872,7 +3007,7 @@ class EnrichedCollection:
             canonical_pos_collection_field(self.field_name)
         except ValueError as exc:
             raise ValueError("EnrichedCollection." + str(exc)) from None
-        for name in ("added", "already_present", "dropped"):
+        for name in ("added", "already_present", "dropped", "deferred"):
             if getattr(self, name) < 0:
                 raise ValueError(
                     "EnrichedCollection." + name + " must be >= 0, got "
@@ -2897,7 +3032,8 @@ class EnrichedCollection:
         """How many source children this collection accounted for: added +
         already_present + dropped. `dropped == 0` is what "every source child
         arrived" means for this collection (see `EnrichmentRecord.fidelity`)."""
-        return self.added + self.already_present + self.dropped
+        return (self.added + self.already_present + self.dropped
+                + self.deferred)
 
 
 @dataclass(frozen=True)
@@ -3082,9 +3218,10 @@ class AffixSlotLinkOutcome(enum.Enum):
 
     `NOT_IN_RUN` is the member that makes the other three trustworthy. The
     producer (`preview._populate_msa_slot_bindings`) walks the WHOLE SOURCE
-    LEXICON on purpose -- it must, or the selection-independent safety net in
-    `transfer._ensure_171_subpass` would have nothing to work from -- so the
-    binding set is a claim about the SOURCE, not about the run. Measured on
+    LEXICON, so the raw binding set is a claim about the SOURCE, not about the
+    run. Issue #33 narrows it at plan time (`preview._scope_msa_slot_bindings`)
+    to links with an end in this run's scope; `NOT_IN_RUN` still covers a kept
+    link whose affix is not in the destination. Measured on
     `Mbugwe LizzieHC practice` under an AFFIX_TEMPLATES-only selection, reading
     it as a claim about the run produced 203 reported failures of which 0 were
     real. A run that transfers no affixes has not failed to link any.
@@ -3105,6 +3242,14 @@ class AffixSlotLinkOutcome(enum.Enum):
     #: as a record rather than dropped so the count remains auditable and the
     #: suppression can never be mistaken for silence.
     NOT_IN_RUN = "not_in_run"
+    #: Issue #111: the MSA AND every slot it references resolved in the
+    #: destination, yet at least one slot is NOT in the MSA's `SlotsRC` when it
+    #: is read back after the write -- the `Add` raised, or returned normally
+    #: and wrote nothing. Before #111 this was reported as LINKED (a mutation
+    #: check with a no-op `Add` produced "LINKED 128" with 0 pairs landed).
+    #: Takes precedence over SLOT_MISSING: a resolved write that did not land
+    #: is the more serious loss, and one record per MSA is SC-003's contract.
+    WRITE_FAILED = "write_failed"
 
 
 @dataclass(frozen=True)
@@ -3128,8 +3273,15 @@ class AffixSlotLinkRecord:
     #: Source slot GUIDs this MSA occupied -- the column(s) being claimed.
     source_slot_guids: tuple = ()
     #: The subset of `source_slot_guids` that could not be resolved in the
-    #: destination. Non-empty exactly when `outcome is SLOT_MISSING`.
+    #: destination. Non-empty when `outcome is SLOT_MISSING`; may also be
+    #: non-empty on WRITE_FAILED (an MSA can lose both ways at once).
     unresolved_slot_guids: tuple = ()
+    #: Issue #111: target slot GUIDs that resolved but are absent from the
+    #: MSA's `SlotsRC` on read-back. Non-empty exactly when WRITE_FAILED.
+    unwritten_slot_guids: tuple = ()
+    #: Issue #111: why the write did not land, when known (e.g. the exception
+    #: an `Add` or the read-back raised). Free text for the report.
+    detail: str = ""
 
     def __post_init__(self) -> None:
         if not self.msa_guid:
@@ -3142,7 +3294,20 @@ class AffixSlotLinkRecord:
                 "about -- an MSA with no source slots is not an FR-019 case "
                 "and must not occupy a row in SC-003's denominator"
             )
-        if self.outcome is AffixSlotLinkOutcome.SLOT_MISSING:
+        if self.outcome is AffixSlotLinkOutcome.WRITE_FAILED:
+            if not self.unwritten_slot_guids:
+                raise ValueError(
+                    "AffixSlotLinkRecord(WRITE_FAILED) MUST name the slot(s) "
+                    "absent on read-back -- an unexplained failure to link "
+                    "is the silent loss FR-019 exists to prevent"
+                )
+        elif self.unwritten_slot_guids:
+            raise ValueError(
+                "AffixSlotLinkRecord names unwritten slots but its outcome "
+                f"is {self.outcome.value!r}, not WRITE_FAILED -- a write that "
+                "did not land must not be reported under another verdict"
+            )
+        elif self.outcome is AffixSlotLinkOutcome.SLOT_MISSING:
             if not self.unresolved_slot_guids:
                 raise ValueError(
                     "AffixSlotLinkRecord(SLOT_MISSING) MUST name the slot(s) "
@@ -3180,6 +3345,22 @@ class PlannedAction:
     # Add/Link/Update/Report *before* Move ever writes. Empty for categories
     # that don't (yet) route through the resolver.
     reference_decisions: tuple = ()  # tuple[ReferenceDecisionRecord, ...]
+    # Issue #126 (Principle III): for a POS/GRAM_CATEGORIES ADD, the owned
+    # children (slots, templates, ReferenceForms FsFeatStruc, ...) Move will
+    # create under it in the same run, projected read-only at plan time as one
+    # `EnrichedCollection` per non-empty source collection (target side empty:
+    # the POS does not exist yet). Empty for every other action.
+    owned_children: tuple = ()  # tuple[EnrichedCollection, ...]
+
+
+@dataclass(frozen=True)
+class CreatedPosChildren:
+    """Issue #126: the owned children of ONE created POS, projected (Preview)
+    or measured (Move). Not an `EnrichmentRecord` -- FR-022 reserves that for an
+    object that already existed; these children are part of the create."""
+    owner_guid: str
+    owner_label: str
+    collections: tuple = ()  # tuple[EnrichedCollection, ...]
 
 
 @dataclass(frozen=True)
@@ -3409,16 +3590,20 @@ class RunPlan:
     # additive sibling keyed the same way costs them nothing.
     # Ephemeral per run; not serialised into the run snapshot.
     msa_owner_entry: dict = field(default_factory=dict)  # Guid -> Guid
-    # Phase 3c (FR-340): LexEntryRef component-lexeme bindings deferred
-    # to post-pass A. Shape: {src_entry_guid: {"ComponentLexemesRS": [...],
-    # "PrimaryLexemesRS": [...]}}.
+    # Phase 3c (FR-340): LexEntryRef component-lexeme bindings, one UNION
+    # dict per entry. Shape: {src_entry_guid: {"ComponentLexemesRS": [...],
+    # "PrimaryLexemesRS": [...]}}. Since issue #32 post-pass A (C2,
+    # `_run_post_pass_a`) wires each target ref from its own per-ref record
+    # in `entryref_create_bindings` (matched by ref GUID); this union dict
+    # is only the FALLBACK for a plan without per-ref records.
     lexentry_ref_bindings: dict = field(default_factory=dict)
     # Feature 027 (Complex Forms & Variants, US1/US2/US3, contract C1):
     # per-ref LexEntryRef CREATION bindings -- a parallel, richer sibling of
     # `lexentry_ref_bindings` above (data-model.md's binding extension). One
     # source entry may own multiple refs, so the value is a LIST of per-ref
-    # records (`lexentry_ref_bindings` above stays a single dict per entry
-    # and is kept unchanged so `_run_post_pass_a` (C2) needs no migration).
+    # records (`lexentry_ref_bindings` above stays a single dict per entry;
+    # `_run_post_pass_a` (C2) now prefers these per-ref records and falls
+    # back to that dict only when none exist, see issue #32).
     # Gathered read-only at plan time (`Lib/categories.py._stash_entry_
     # bindings`, extended) and consumed by the Move wiring post-pass
     # `Lib/categories.py._run_entryref_create_pass` (C1, registered via
@@ -3431,7 +3616,11 @@ class RunPlan:
     #        "primaries":  [src_lex_guid, ...],
     #        "variant_entry_types":   [src ILexEntryType obj, ...],  # RefType 0
     #        "complex_entry_types":   [src ILexEntryType obj, ...],  # RefType 1
-    #        "show_complex_forms_in": [src ICmPossibility obj, ...]},
+    #        "show_complex_forms_in": [src_lex_guid, ...],  # #32: lexemes
+    #        "hide_minor_entry": int | None,                # #114
+    #        "summary": {src_ws_id: text},                  # #114
+    #        "summary_tss": {src_ws_id: ITsString},         # #128: runs kept
+    #        "summary_src_ws_ids": {src_handle: src_ws_id}},  # #128
     #       ...
     #   ]}
     # Ephemeral per run; not serialised into the run snapshot. See
@@ -3462,8 +3651,8 @@ class RunPlan:
     # `dropped_items` above (the single unified 024 channel); this field
     # carries the Add/Link decisions themselves so Preview renders them
     # (`Lib/preview.py.render_reversal_decisions`, wrapped by
-    # `render_preview_extra_lines` and displayed via `Lib/ui/main_window.py.
-    # _on_preview` -> `Lib/ui/stats_panel.py.StatsPanel.set_report`'s
+    # `render_preview_extra_lines` and displayed via `Lib/ui/selection_wizard.py.
+    # _PageFinish._on_dry_run` -> `Lib/ui/stats_panel.py.StatsPanel.set_report`'s
     # `extra_lines` param -- P0-2, feature-025 cycle-6 remediation) before
     # Move ever writes.
     reversal_decisions: tuple = ()  # tuple[ReversalDecision, ...]
@@ -3500,7 +3689,7 @@ class RunPlan:
     # this field carries the Add/Overwrite/Skip actions themselves so
     # Preview renders them (`Lib/preview.py.render_config_view_records`,
     # wrapped by `render_preview_extra_lines` and displayed via `Lib/ui/
-    # main_window.py._on_preview` -> `Lib/ui/stats_panel.py.StatsPanel.
+    # selection_wizard.py._PageFinish._on_dry_run` -> `Lib/ui/stats_panel.py.StatsPanel.
     # set_report`'s `extra_lines` param -- P0-2, feature-025 cycle-6
     # remediation) before Move's `Lib/transfer.py.execute` calls
     # `apply_config_views`.
@@ -3508,12 +3697,45 @@ class RunPlan:
     # Feature 031 (US1, T005/T009): feature->category link bindings gathered
     # during Preview plan-building from each in-scope source
     # `IPartOfSpeech.InflectableFeatsRC` and consumed by the Move wiring
-    # post-pass (`Lib/categories.py._run_infl_feature_link_pass`, registered via
-    # `_run_tail_once`) that populates the target POS `InflectableFeatsRC`. Shape
-    # mirrors `lexentry_ref_bindings`: {target_pos_guid: [feature_guid, ...]}.
+    # post-pass (`Lib/categories.py._run_infl_feature_link_pass`, run once after
+    # the leaf loop by `transfer._ensure_infl_feature_links` -- issue #133) that
+    # populates the target POS `InflectableFeatsRC`. Shape mirrors
+    # `lexentry_ref_bindings`: {source_pos_guid: [feature_guid, ...]}.
     # Ephemeral per run; not serialised into the run snapshot. See
     # specs/031-fix-inflection-feature-linking/data-model.md (FeatureCategoryLink).
     feature_category_links: dict = field(default_factory=dict)  # str -> list[str]
+    # Issue #37: `{complex_feature_guid: struct_type_guid}` -- the source
+    # `IFsComplexFeature.TypeRA` edge of every in-scope complex feature,
+    # recorded by `categories.inflection_features_plan_action` whether the
+    # feature is planned as an add, a merge or a skip. Consumed by the
+    # post-loop Move tail `categories._run_complex_feature_type_ra_pass` and
+    # rendered by `preview.render_complex_feature_type_refs`. Ephemeral per run.
+    complex_feature_type_refs: dict = field(default_factory=dict)  # str -> str
+    # Issue #139: how many TYPE_RA "Wire" rows Preview classified at plan time;
+    # the Move tail logs a warning if its write count differs. None = unknown
+    # (hand-built plan), no check.
+    expected_type_ra_writes: Optional[int] = None
+    # Issue #84: how build_run_plan reinterpreted the caller's selection
+    # before dispatch (ENTRY/SENSE/MSA/ALLOMORPH -> AFFIXES/STEMS, see
+    # `preview.expand_lexicon_categories`). One plain sentence per note;
+    # rendered as [INFO] lines so the substitution is never silent.
+    category_notes: tuple = ()  # tuple[str, ...]
+    # Issue #108: `{type_guid: {"system": "ms"|"ph", "label": str,
+    # "members": ((member_guid, member_label), ...)}}` -- the source
+    # `IFsFeatStrucType.FeaturesRS` of every in-scope struct-type (in the
+    # target already, or planned for create), members in source order.
+    # Gathered by `categories.gather_struct_type_feature_refs` after the
+    # closure pull-in, consumed by the post-loop Move pass
+    # `categories._run_struct_type_features_rs_pass` and rendered by
+    # `preview.render_struct_type_features_rs`. Ephemeral per run.
+    struct_type_feature_refs: dict = field(default_factory=dict)
+    # Issues #141/#142: the `ReferenceDecisionRecord`s returned by
+    # `categories.plan_all_lexical_relations` -- one CREATE per lexical
+    # relation (`owner_kind="LexReference"`) Move will reproduce, plus one
+    # CREATE per relation type (`owner_kind="LexRefType"`) absent from the
+    # target that Move will create. Rendered by
+    # `preview.render_lexical_relation_decisions`.
+    lexical_relation_decisions: tuple = ()  # tuple[ReferenceDecisionRecord, ...]
 
     def category_count(self, category: GrammarCategory) -> int:
         return sum(1 for a in self.actions if a.category == category)
@@ -3645,6 +3867,14 @@ class WSMappingChoice:
     target_ws_id: str = ""
 
     def __post_init__(self) -> None:
+        # Issue #75: `models` is importable both flat and as
+        # `gramtrans.Lib.models`, and each import path builds its OWN
+        # `WSChoice`/`WSKind` classes, whose members compare unequal across
+        # the two. Coerce by value to THIS module's enums so a choice built
+        # from either path folds, validates and keys the same way.
+        object.__setattr__(self, "choice", coerce_enum(WSChoice, self.choice))
+        object.__setattr__(self, "source_ws_kind",
+                           coerce_enum(WSKind, self.source_ws_kind))
         if self.choice == WSChoice.MAP:
             if not self.target_ws_id:
                 raise ValueError("WSChoice.MAP requires target_ws_id")
@@ -3714,6 +3944,31 @@ class ReferenceCardinality(enum.Enum):
     SEQUENCE = "sequence"    # ordered list, e.g. DialectLabelsRS
 
 
+#: Valid `DroppedItemRecord.severity` values (issue #78).
+DROP_SEVERITIES = ("info", "warning")
+
+#: Issue #167: `DroppedItemRecord.origin` of a drop the text walk decided at
+#: Preview time and Move applies without re-deciding (see the class docstring).
+DROP_ORIGIN_PREVIEW_TEXTS = "preview:texts"
+
+
+def move_blind_plan_drops(plan, skipped_text_guids=()) -> tuple:
+    """Issue #167: the `plan.dropped_items` a Move never re-emits itself --
+    the Preview-decided text-walk drops (`origin == DROP_ORIGIN_PREVIEW_TEXTS`).
+    Every other plan drop is re-decided at Move, so folding it would report a
+    drop Move may have resolved.
+
+    Issue #192: a drop whose owning text (`text_guid`) is in
+    `skipped_text_guids` is NOT carried -- Move skipped that whole text, and
+    its Skip already says so. Records with no `text_guid` are always carried."""
+    skipped = {str(g).lower() for g in (skipped_text_guids or ()) if g}
+    return tuple(
+        d for d in (getattr(plan, "dropped_items", ()) or ())
+        if getattr(d, "origin", "") == DROP_ORIGIN_PREVIEW_TEXTS
+        and not (skipped and str(getattr(d, "text_guid", "") or "").lower()
+                 in skipped))
+
+
 @dataclass(frozen=True)
 class DroppedItemRecord:
     """FR-010 — the never-silent report unit.
@@ -3738,7 +3993,9 @@ class DroppedItemRecord:
     ``(owner_guid, field_name, item_guid)`` — deliberately EXCLUDES `reason`,
     so two records for the same (owner, field, item) triple with different
     reason text still collapse to one (see `categories._dropped_key` /
-    `_append_dropped_once`, the enforcement point).
+    `_append_dropped_once`, the enforcement point). Issue #169: that contract
+    is a LOSS contract -- a `relocated=True` record is keyed apart from losses
+    (`dropped_dedup_key`), so it can never mask or be masked by one.
 
     Feature 025 (full reversals) `owner_kind` note: `owner_kind` is a
     free-form non-empty string (see `__post_init__` below) — there is no
@@ -3770,6 +4027,42 @@ class DroppedItemRecord:
           rule is the OWNER of the thing lost.
         - "MoInflAffixSlot"     — an affix slot's own contents.
         - "MoInflAffixTemplate" — a template's slot sequence.
+
+    GUID-less owners/items (issue #76): a writing system (owner_kind
+    "WritingSystem") or a `.fwdictconfig` file ("ConfigView") has no LCM GUID.
+    Such records leave `owner_guid` / `item_guid` EMPTY -- never a tag or file
+    name standing in for a GUID -- and carry the identity in `owner_label` /
+    `item_name`. `dropped_identity` falls back to those labels when a GUID is
+    empty, so two GUID-less records for different files or tags never
+    collapse into one.
+
+    severity (issue #78): "info" (the default -- an ordinary dropped item) or
+    "warning" -- a drop that loses a whole class of content (a target
+    writing system that cannot be created, a whole reversal index skipped).
+    Renderers flag warnings so they stand out in Preview and the run report.
+
+    origin (issue #167): which path DECIDED the drop. "" (the default) for
+    every drop a Move re-decides or re-emits on its own; `DROP_ORIGIN_
+    PREVIEW_TEXTS` for a drop the text walk (`texts.plan_texts`: texts,
+    analyses, glosses, morph bundles, alignment, segment notes/tags, genres,
+    wordform categories) decided at Preview time. Move applies those stored
+    decisions without re-deciding them, so it never re-emits the drop --
+    `transfer.execute` folds exactly these records from `plan.dropped_items`
+    into the Move report. Provenance only: excluded from `dropped_identity`
+    and from equality, so a stamped record still equals (and de-duplicates
+    against) the same drop without a stamp.
+
+    text_guid (issue #192): source GUID of the text whose walk decided a
+    `preview:texts` drop ("" otherwise). Lets Move leave out the planned drops
+    of a text it skipped whole. Provenance only (compare=False).
+
+    relocated (issue #169): True for a `relocated:` record (#158) -- text that
+    was NOT lost but written into the target default analysis writing system
+    because none of its source writing systems exists in the target. It is a
+    fidelity note, not a loss: `RunReport.build_from_plan` routes it to
+    `RunReport.relocated_items`, never `dropped_items`, and
+    `dropped_dedup_key` keeps it from colliding with (and so masking, or being
+    masked by) a loss on the same `(owner, field, item)` triple.
     """
     owner_kind: str
     owner_guid: str
@@ -3778,6 +4071,10 @@ class DroppedItemRecord:
     item_name: str
     item_guid: str
     reason: str
+    severity: str = "info"
+    origin: str = field(default="", compare=False)
+    relocated: bool = False
+    text_guid: str = field(default="", compare=False)
 
     def __post_init__(self) -> None:
         if not self.owner_kind:
@@ -3786,6 +4083,133 @@ class DroppedItemRecord:
             raise ValueError("DroppedItemRecord.field_name must be non-empty")
         if not self.reason:
             raise ValueError("DroppedItemRecord.reason must be non-empty")
+        if self.severity not in DROP_SEVERITIES:
+            raise ValueError(
+                f"DroppedItemRecord.severity must be one of {DROP_SEVERITIES}, "
+                f"got {self.severity!r}")
+
+
+
+def dropped_identity(record) -> tuple:
+    """Issue #76: the "emitted exactly once" identity of a `DroppedItemRecord`.
+
+    `(owner_guid, field_name, item_guid)` as the dedup contract publishes,
+    with each EMPTY GUID replaced by the label that identifies a GUID-less
+    owner/item (`owner_kind:owner_label`, `item_name`). For any record that
+    carries both GUIDs the key is unchanged; GUID-less records (writing
+    systems, config-view files) are keyed by what they are instead of all
+    collapsing onto `("", field_name, "")`."""
+    owner = getattr(record, "owner_guid", "") or (
+        f"{getattr(record, 'owner_kind', '')}:{getattr(record, 'owner_label', '')}")
+    item = getattr(record, "item_guid", "") or getattr(record, "item_name", "")
+    return (owner, getattr(record, "field_name", ""), item)
+
+
+def is_relocated_record(record) -> bool:
+    """Issue #169: True for a `relocated:` record (see
+    `DroppedItemRecord.relocated`). Duck-typed, so a stand-in without the
+    field reads as an ordinary loss."""
+    return bool(getattr(record, "relocated", False))
+
+
+def dropped_dedup_key(record) -> tuple:
+    """Issue #169: the collector-level dedup key.
+
+    A LOSS keeps the published `dropped_identity` contract unchanged (first
+    loss per `(owner, field, item)` wins). A RELOCATION is keyed in its own
+    namespace and includes `reason`, which names the inner field (Name /
+    Abbreviation / Description) and the source/target WS: so a relocation
+    never collides with a loss on the same item (in either direction), sibling
+    relocations of different fields are all kept, and only an identical
+    relocation repeated by a closure re-visit is suppressed."""
+    identity = dropped_identity(record)
+    if is_relocated_record(record):
+        return ("relocated",) + identity + (getattr(record, "reason", ""),)
+    return identity
+
+
+def merge_dropped_records(existing, incoming) -> list:
+    """Append `incoming` to `existing` (both iterables of `DroppedItemRecord`),
+    de-duplicated on `dropped_identity`. On a collision the FIRST record is
+    kept, except that an "info" record is upgraded to "warning" when a later
+    colliding record is a warning -- severity must never be lost to ordering.
+    Returns a new list; inputs are not mutated."""
+    merged = list(existing)
+    index = {}
+    for i, d in enumerate(merged):
+        index.setdefault(dropped_dedup_key(d), i)
+    for rec in incoming:
+        key = dropped_dedup_key(rec)
+        if key not in index:
+            index[key] = len(merged)
+            merged.append(rec)
+            continue
+        i = index[key]
+        cur = merged[i]
+        if (getattr(cur, "severity", "info") != "warning"
+                and getattr(rec, "severity", "info") == "warning"
+                and is_dataclass(cur)):
+            merged[i] = _dc_replace(cur, severity="warning")
+    return merged
+
+
+#: Issue #68: the three dispositions a leaf `execute_action` can report.
+OUTCOME_ADDED = "added"
+OUTCOME_SKIPPED = "skipped"
+OUTCOME_FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class ActionOutcome:
+    """Issue #68: an explicit per-action result for a leaf `execute_action`.
+
+    Before this existed `transfer.execute` discarded every handler's return
+    value and `RunReport` counted the PLAN, so a handler that declined to
+    write (`return None` on an unresolved owner POS) was still reported as
+    "added". Handlers now return one of these when they decline.
+
+    Backward-compatible contract (what `transfer.execute` does with a return
+    value): an `ActionOutcome` whose `status` is skipped/failed is honoured;
+    ANYTHING else (None, the created object, a legacy sentinel) counts as
+    added, exactly as before. A raised exception is a failure (existing
+    `LeafExecutionFailure` path) and, as of #68, is also removed from `added`.
+
+    Fields
+    ------
+    status      : OUTCOME_ADDED | OUTCOME_SKIPPED | OUTCOME_FAILED.
+    reason      : human-readable explanation; required for skipped/failed.
+    skip_reason : the `SkipReason` used when the engine records the skip
+                  (skipped only; default DEPENDENCY_UNRESOLVED).
+    recorded    : True when the handler already appended a `Skip` to
+                  `context._exec_skips` itself (e.g. via
+                  `_report_owner_pos_unresolved`), so the engine must not
+                  record a second one -- it only removes the item from
+                  `added`.
+    """
+    status: str = OUTCOME_ADDED
+    reason: str = ""
+    skip_reason: Optional["SkipReason"] = None
+    recorded: bool = False
+
+    def __post_init__(self) -> None:
+        if self.status not in (OUTCOME_ADDED, OUTCOME_SKIPPED, OUTCOME_FAILED):
+            raise ValueError(f"ActionOutcome.status invalid: {self.status!r}")
+        if self.status != OUTCOME_ADDED and not self.reason:
+            raise ValueError("ActionOutcome skipped/failed requires a reason")
+
+    @classmethod
+    def added(cls) -> "ActionOutcome":
+        return cls(OUTCOME_ADDED)
+
+    @classmethod
+    def skipped(cls, reason: str, skip_reason: Optional["SkipReason"] = None,
+                recorded: bool = False) -> "ActionOutcome":
+        return cls(OUTCOME_SKIPPED, reason,
+                   skip_reason or SkipReason.DEPENDENCY_UNRESOLVED, recorded)
+
+    @classmethod
+    def failed(cls, reason: str) -> "ActionOutcome":
+        return cls(OUTCOME_FAILED, reason)
 
 
 @dataclass(frozen=True)
@@ -3826,6 +4250,26 @@ class LeafExecutionFailure:
             raise ValueError("LeafExecutionFailure.source_guid must be non-empty")
         if not self.exception_type:
             raise ValueError("LeafExecutionFailure.exception_type must be non-empty")
+
+
+@dataclass(frozen=True)
+class LeafSinkMessage:
+    """Issue #50: one per-item explanation a leaf handler reported through
+    ``report_sink.Warning(...)`` / ``report_sink.Error(...)`` during Move.
+
+    Before this existed, ``api.execute_move`` handed ``transfer.execute`` a
+    ``_NullReportSink`` and every such explanation was discarded -- the same
+    invisible-failure shape feature 037 fixed for RAISED exceptions with
+    ``LeafExecutionFailure``. ``execute_move`` now collects them onto
+    ``RunReport.leaf_warnings``.
+
+    Fields
+    ------
+    level   : "WARNING" or "ERROR" -- the sink method the handler called.
+    message : the text, exactly as passed to the sink.
+    """
+    level: str
+    message: str
 
 
 @dataclass(frozen=True)
@@ -3884,6 +4328,10 @@ class ReferenceDecision:
     ancestors_to_create: tuple = ()  # tuple of source items, root -> leaf
     dropped: Optional[DroppedItemRecord] = None
     source_item: Any = None
+    # Issue #146: True when this LINK was produced from a Preview `PlannedCreate`
+    # placeholder (the item does not exist yet; `target_item` is None). Move
+    # must never treat such a decision as a real link.
+    planned: bool = False
 
     def __post_init__(self) -> None:
         if self.action == ReferenceAction.REPORT_DROPPED and self.dropped is None:
@@ -3915,6 +4363,14 @@ class ReferenceDecisionRecord:
     action      : ReferenceAction (LINK/CREATE/UPDATE/REPORT_DROPPED).
     item_name   : source item's best-effort display name (may be "").
     item_guid   : source item's GUID (may be "" when unresolvable).
+    new_ancestors : issue #116 -- for a CREATE of a nested possibility item,
+                  the ancestors (root -> leaf, excluding the item itself) the
+                  CREATE will ALSO create because the target lacks them, as
+                  `(item_name, item_guid)` pairs. Lets Preview say "creates P,
+                  then C under it" instead of only "creates C". Empty for every
+                  other decision, and for a CREATE whose ancestors already
+                  exist in the target. Currently populated by the 030
+                  `ThesaurusItemsRC` resolver only.
     """
     owner_kind: str
     owner_guid: str
@@ -3922,6 +4378,9 @@ class ReferenceDecisionRecord:
     action: ReferenceAction
     item_name: str = ""
     item_guid: str = ""
+    new_ancestors: tuple = ()  # tuple[tuple[str, str], ...]
+    planned: bool = False  # issue #146: LINK produced from a PlannedCreate
+    type_guid: str = ""  # issue #165: LexReference records -- source GUID of the relation type
 
 
 # ============================================================================
@@ -4058,6 +4517,11 @@ class ConfigViewRecord:
                    references in the file that are absent in the target
                    (R9); owner_kind "ConfigView", `field_name` carries the
                    reference kind, `item_name` the referenced label.
+    ws_renames   : dict[str, str] -- issue #53: source WS id -> target WS id
+                   for every WS reference in the file that the run's
+                   WSMapping renames. `apply_config_views` rewrites those
+                   ids in the copied file so it never references the
+                   source-side id. Empty -> the file is copied byte-for-byte.
     """
     kind: str
     filename: str
@@ -4065,6 +4529,7 @@ class ConfigViewRecord:
     tgt_path: str
     action: ConfigViewAction
     missing_refs: list = field(default_factory=list)
+    ws_renames: dict = field(default_factory=dict)
 
 
 class OwnedCreateKind(enum.Enum):
@@ -4242,6 +4707,10 @@ class CategoryReport:
     # rebuild, reported via Skip(NOT_REPRODUCIBLE) instead of being written
     # in a degraded form.
     not_reproducible: int = 0
+    # Issue #85: the subset of `skipped` that is BLOCKED (`is_blocked_skip`)
+    # -- selected, did not arrive, because a dependency or the source object
+    # is missing. Reconciled against the skips like `not_reproducible`.
+    blocked: int = 0
 
 
 #: T080 (SC-010) -- every counter `CategoryReport` carries, by name.
@@ -4272,6 +4741,7 @@ CATEGORY_REPORT_COUNTERS = (
     "identity_substitution",
     "enriched",
     "not_reproducible",
+    "blocked",
 )
 
 
@@ -4302,12 +4772,22 @@ class RunReport:
     # pass these get the empty defaults below (snapshot compatibility).
     dropped_items: tuple = ()  # tuple[DroppedItemRecord, ...]
     fidelity_by_guid: dict = field(default_factory=dict)  # owner_guid -> FidelityStatus
+    # Issue #169 (cycle-4 domain ruling c): `relocated:` records (#158) -- text
+    # kept but moved into the target default analysis WS. Reported in their
+    # own section, apart from losses, so a reader triaging `dropped_items`
+    # sees only what was actually lost. NOT lossless: the owner is still
+    # PARTIAL in `fidelity_by_guid`. Additive, empty default.
+    relocated_items: tuple = ()  # tuple[DroppedItemRecord, ...] (relocated=True)
     # Feature 037 (defect C): leaf-dispatch execute_action failures that were
     # caught and logged (swallow-and-continue is intentional -- see
     # LeafExecutionFailure's docstring) rather than aborting the run. Additive
     # field -- old callers that never pass this get the empty default
     # (snapshot compatibility), same pattern as dropped_items above.
     leaf_execution_failures: tuple = ()  # tuple[LeafExecutionFailure, ...]
+    # Issue #50: per-item report_sink.Warning/.Error explanations from leaf
+    # handlers, collected by api.execute_move instead of discarded by a null
+    # sink. Additive field with an empty default (snapshot compatibility).
+    leaf_warnings: tuple = ()  # tuple[LeafSinkMessage, ...]
     # ---- Feature 038 (transfer fidelity gaps) ---------------------------
     # The same four tuples RunPlan carries, plus the census. Additive with
     # empty defaults, so pre-038 callers and snapshots are unaffected.
@@ -4347,6 +4827,23 @@ class RunReport:
     # not claim the `baseline_matched` basis while its category carries
     # unattributed matches -- see `matched_class_is_complete`.
     matches_unattributed: dict = field(default_factory=dict)  # category -> count
+    # Issue #68: True when `per_category[*].added` was built from dispatch
+    # OUTCOMES (raised/declined leaf actions already excluded), False when it
+    # is the plan's count (Preview, or a caller that never passed
+    # `not_added`). `disposition_totals` reads it so a swallowed failure is
+    # not subtracted from `added` twice.
+    outcome_counted: bool = False
+    # Issue #84: `RunPlan.category_notes`, carried through so Preview and
+    # Move reports both say how the selection was dispatched.
+    category_notes: tuple = ()  # tuple[str, ...]
+    # Issue #126: owned children of each created POS. Preview projects it from
+    # `PlannedAction.owned_children`; Move overwrites it with the counts the
+    # writes measured. Additive, empty default.
+    created_pos_children: tuple = ()  # tuple[CreatedPosChildren, ...]
+    # Issue #143: every ReferenceDecisionRecord the plan's actions/overwrites
+    # carry, flattened, so the run-report JSON serializes them (Preview
+    # computed them but nothing rendered or serialized them).
+    reference_decisions: tuple = ()  # tuple[ReferenceDecisionRecord, ...]
 
     def __post_init__(self) -> None:
         # ---- T080 (SC-010 audit): the ADD bucket's first invariant.
@@ -4414,6 +4911,17 @@ class RunReport:
                 "sum(per_category[*].not_reproducible)="
                 f"{cat_not_reproducible_total} != number of "
                 f"Skip(NOT_REPRODUCIBLE)={skips_not_reproducible}"
+            )
+        # Issue #85: same reconciliation for the BLOCKED subset of skipped.
+        cat_blocked_total = sum(
+            getattr(r, "blocked", 0) for r in self.per_category.values()
+        )
+        skips_blocked = sum(1 for sk in self.skips if is_blocked_skip(sk))
+        if cat_blocked_total != skips_blocked:
+            raise ValueError(
+                "Issue #85 accounting violation: "
+                f"sum(per_category[*].blocked)={cat_blocked_total} != number "
+                f"of blocked skips={skips_blocked}"
             )
         # ---- T080 (SC-010 audit): the DROPPED bucket's first invariant.
         #

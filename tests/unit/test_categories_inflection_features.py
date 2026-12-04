@@ -367,8 +367,19 @@ class _FakeComplexFeatureB1:
 class _FakeOpenFeatureB1:
     ClassName = "FsOpenFeature"
 
-    def __init__(self, guid: str) -> None:
+    def __init__(self, guid: str, writing_system="en", ws_selector=-2) -> None:
         self.guid = guid
+        self.WritingSystem = writing_system
+        self.WsSelector = ws_selector
+
+
+class _FakeNewOpenFeatB1:
+    def __init__(self) -> None:
+        self.Name = _FakeMultiStringB1()
+        self.Abbreviation = _FakeMultiStringB1()
+        self.Description = _FakeMultiStringB1()
+        self.WritingSystem = None
+        self.WsSelector = None
 
 
 class _FakeValueB1:
@@ -541,6 +552,8 @@ def _patch_lcm_b1(monkeypatch):
     fake_lcm.IFsSymFeatVal = lambda x: x
     fake_lcm.IFsComplexFeatureFactory = object()
     fake_lcm.IFsComplexFeature = lambda x: x
+    fake_lcm.IFsOpenFeatureFactory = object()
+    fake_lcm.IFsOpenFeature = lambda x: x
 
     fake_kernel = types.ModuleType("SIL.LCModel.Core.KernelInterfaces")
     fake_kernel.ITsString = lambda x: x
@@ -579,8 +592,12 @@ def _patch_lcm_b1(monkeypatch):
 
 def test_execute_action_complex_feature_creates_object_not_skipped(_patch_lcm_b1) -> None:
     """(a) FsComplexFeature -> feature IS created, not routed to the
-    Skip(UNSUPPORTED_LCM_TYPE) refusal. TypeRA wired when the target
-    struct-type is resolvable by GUID."""
+    Skip(UNSUPPORTED_LCM_TYPE) refusal.
+
+    Issue #110: the create path leaves TypeRA unset EVEN WHEN the target
+    struct-type already exists. The post-loop tail
+    (`_run_complex_feature_type_ra_pass`) is TypeRA's only writer, so its
+    write count is the one Preview's "Wire" rows promise."""
     fake_lcm = _patch_lcm_b1
     src_type = _FakeFeatStrucTypeB1(guid=_TYPE_GUID_B1)
     src_feat = _FakeComplexFeatureB1(guid=_FEAT_GUID_B1, type_ra=src_type)
@@ -602,7 +619,53 @@ def test_execute_action_complex_feature_creates_object_not_skipped(_patch_lcm_b1
     assert result is new_complex_feat, "complex feature was not created"
     assert ctx._exec_skips == [], "complex feature must not be reported as a skip"
     assert complex_factory.create_calls, "IFsComplexFeatureFactory.Create was not called"
-    assert result.TypeRA is tgt_type, "TypeRA not wired to matching target struct-type"
+    assert result.TypeRA is None, (
+        "create path must not write TypeRA (issue #110: the tail owns it)")
+
+
+def test_preexisting_struct_type_move_writes_equal_preview_wire_rows(_patch_lcm_b1) -> None:
+    """Issue #110 acceptance: the target ALREADY holds the struct-type, the
+    complex feature is created this run. Preview shows one "Wire" row; Move's
+    reported TypeRA write count (`_complex_type_ra_writes`) must equal it,
+    and the feature ends up wired to the matching type."""
+    from types import SimpleNamespace
+
+    from gramtrans.Lib import preview
+
+    fake_lcm = _patch_lcm_b1
+    src_type = _FakeFeatStrucTypeB1(guid=_TYPE_GUID_B1)
+    src_feat = _FakeComplexFeatureB1(guid=_FEAT_GUID_B1, type_ra=src_type)
+
+    tgt_type = _FakeFeatStrucTypeB1(guid=_TYPE_GUID_B1)
+    feat_sys = _FakeFeatureSystemB1(types_oc=[tgt_type])  # type pre-exists
+    new_complex_feat = _FakeNewComplexFeatB1()
+    new_complex_feat.guid = _FEAT_GUID_B1
+    new_complex_feat.ClassName = "FsComplexFeature"
+    complex_factory = _FakeFactoryB1(new_complex_feat)
+    sl = _FakeServiceLocatorB1({id(fake_lcm.IFsComplexFeatureFactory): complex_factory})
+    tgt_proj = _FakeTgtProjectB1(feat_sys, sl)
+    ctx = _ctx_b1(_FakeSrcProjectB1(src_feat), tgt_proj)
+    refs = {_FEAT_GUID_B1: _TYPE_GUID_B1}
+    object.__setattr__(ctx, "_complex_feature_type_refs", dict(refs))
+
+    # Preview, against the target BEFORE Move writes.
+    action = _action_b1(_FEAT_GUID_B1)
+    plan = SimpleNamespace(
+        context=SimpleNamespace(target_handle=tgt_proj), actions=(action,),
+        complex_feature_type_refs=dict(refs))
+    lines = preview.render_complex_feature_type_refs(plan)
+    wire_rows = [ln for ln in lines if ln.strip().startswith("Wire")]
+    assert len(wire_rows) == 1
+
+    # Move: the leaf create, then the post-loop tail.
+    result = categories.inflection_features_execute_action(
+        action, ctx, WSMapping(), tag=None)
+    assert result is new_complex_feat
+    skips = categories._run_complex_feature_type_ra_pass(ctx, tgt_proj)
+
+    assert skips == []
+    assert ctx._complex_type_ra_writes == len(wire_rows) == 1
+    assert new_complex_feat.TypeRA is tgt_type
 
 
 def test_execute_action_complex_feature_type_ra_absent_degrades_gracefully(_patch_lcm_b1) -> None:
@@ -666,27 +729,25 @@ def test_execute_action_closed_feature_still_works(_patch_lcm_b1) -> None:
     assert value_factory.create_calls, "IFsSymFeatValFactory.Create was not called"
 
 
-def test_execute_action_open_feature_clean_skip(_patch_lcm_b1) -> None:
-    """(c) FsOpenFeature -> clean documented skip: returns None, attaches
-    nothing to FeaturesOC (no orphan), and records a single NEEDS_MANUAL
-    Skip for the category."""
-    src_feat = _FakeOpenFeatureB1(guid=_FEAT_GUID_B1)
+def test_execute_action_open_feature_creates_with_ws_fields(_patch_lcm_b1) -> None:
+    """Issue #29: FsOpenFeature is created GUID-preserved, owned by the
+    feature system, with WritingSystem (WS-mapped) and WsSelector copied."""
+    fake_lcm = _patch_lcm_b1
+    src_feat = _FakeOpenFeatureB1(guid=_FEAT_GUID_B1, writing_system="en", ws_selector=-3)
     feat_sys = _FakeFeatureSystemB1()
-    sl = _FakeServiceLocatorB1({})  # no factory should be requested at all
+    new_open = _FakeNewOpenFeatB1()
+    factory = _FakeFactoryB1(new_open)
+    sl = _FakeServiceLocatorB1({id(fake_lcm.IFsOpenFeatureFactory): factory})
 
-    tgt_proj = _FakeTgtProjectB1(feat_sys, sl)
-    src_proj = _FakeSrcProjectB1(src_feat)
-    ctx = _ctx_b1(src_proj, tgt_proj)
-
+    ctx = _ctx_b1(_FakeSrcProjectB1(src_feat), _FakeTgtProjectB1(feat_sys, sl))
     result = categories.inflection_features_execute_action(
-        _action_b1(_FEAT_GUID_B1), ctx, WSMapping(), tag=None,
+        _action_b1(_FEAT_GUID_B1), ctx, {"en": "en-x-tgt"}, tag=None,
     )
 
-    assert result is None, "FsOpenFeature should return None (clean skip)"
-    assert len(feat_sys.FeaturesOC) == 0, "FsOpenFeature must not attach anything to FeaturesOC"
-    assert len(ctx._exec_skips) == 1
-    skip = ctx._exec_skips[0]
-    assert skip.category == GrammarCategory.INFLECTION_FEATURES
-    assert skip.source_guid == _FEAT_GUID_B1
-    assert skip.reason == SkipReason.NEEDS_MANUAL
+    assert result is new_open
+    assert ctx._exec_skips == []
+    assert factory.create_calls == [(_FEAT_GUID_B1,)]
+    assert list(feat_sys.FeaturesOC) == [new_open]
+    assert new_open.WritingSystem == "en-x-tgt"
+    assert new_open.WsSelector == -3
 

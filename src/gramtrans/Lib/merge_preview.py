@@ -43,8 +43,12 @@ from typing import Any, Callable
 # Reused from ws_fonts.py (confirmed Qt-free).
 if __package__:
     from .ws_fonts import WsFont, WsFontRegistry, WsRole  # noqa: F401
+    from .residue import strip_residue_props
+    from .lcm_unwrap import unwrap as _shared_unwrap
 else:
     from ws_fonts import WsFont, WsFontRegistry, WsRole  # type: ignore  # noqa: F401
+    from residue import strip_residue_props  # type: ignore
+    from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
 
 
 # ============================================================================
@@ -947,8 +951,8 @@ def _safe_ws_id(ws: Any) -> str:
 
 
 def _unwrap(obj: Any) -> Any:
-    """Unwrap flexicon wrapper objects (mirrors conflict.py._unwrap)."""
-    return obj.concrete if hasattr(obj, "concrete") else obj
+    """Unwrap flexicon wrapper objects (see lcm_unwrap.unwrap)."""
+    return _shared_unwrap(obj)
 
 
 def _guid_eq(a: str, b: str) -> bool:
@@ -1165,6 +1169,27 @@ def _find_target_template_by_guid(target: Any, guid: str, owner_pos_guid: str) -
 # ---- Direct-read fallbacks for gap categories (T026) -----------------------
 
 
+def _lcm_read_errors() -> tuple[type[BaseException], ...]:
+    """Exception classes a direct LCM attribute read may legitimately raise.
+
+    pythonnet surfaces .NET/COM failures as ``System.Exception`` subclasses
+    (which derive from Python's ``Exception``); ordinary Python read failures
+    are ``AttributeError`` / ``TypeError`` / ``ValueError`` / ``LookupError``.
+    Programming errors (``NameError``, ``ImportError``, ...) are deliberately
+    NOT included so they propagate instead of being masked (issue #7 item 1).
+    ``System`` is imported lazily: it is unavailable without a CLR.
+    """
+    errs: tuple[type[BaseException], ...] = (
+        AttributeError, TypeError, ValueError, LookupError,
+    )
+    try:
+        from System import Exception as _NetException  # type: ignore
+        errs = errs + (_NetException,)
+    except Exception:  # noqa: BLE001 -- no CLR (unit tests / no pythonnet)
+        pass
+    return errs
+
+
 def _direct_read_gap(
     obj: Any,
     include_optional_bool: bool = False,
@@ -1196,7 +1221,7 @@ def _direct_read_gap(
             if opt_val is not None:
                 result["Optional"] = bool(opt_val)
 
-    except Exception as _exc:  # noqa: BLE001 — LCM exception types not statically known
+    except _lcm_read_errors() as _exc:
         logging.debug("_direct_read_gap: hard failure reading gap object %r: %s", obj, _exc)
         return None
 
@@ -1231,7 +1256,10 @@ def _ws_defs(handle: Any) -> list[tuple[str, Any]]:
 # Each entry: (ops_attr, finder_fn, needs_owner, is_gap)
 # ops_attr: attribute name on the project handle (flexicon project accessor).
 # finder_fn: callable(target, guid[, owner_guid]) -> obj | None
-# needs_owner: True for template (two-level finder).
+# needs_owner: True when the finder is owner-scoped. Sense/allomorph take
+#   ``owner_entry_guid`` as OPTIONAL (falls back to a global scan, O(N*M) on
+#   large projects); template/slot owners are mandatory but those are gap
+#   categories read via ``_find_gap_object`` (the finder_fn is not used).
 # is_gap: True for Slots / PhonologicalFeatures / StemNames (direct-read fallback).
 #
 # Accessor names flagged "confirm" in data-model.md are CONFIRMED from the
@@ -1470,9 +1498,9 @@ def props_for(
 
     # -- Covered / finder-needed categories via GetSyncableProperties ---------
     try:
-        if needs_owner and resolved == "template":
-            obj = finder_fn(handle, guid, owner_guid)
-        elif needs_owner:
+        # Template is a gap category (handled above), so only the optional-owner
+        # sense/allomorph finders reach here.
+        if needs_owner:
             obj = finder_fn(handle, guid, owner_guid) if owner_guid else finder_fn(handle, guid)
         else:
             obj = finder_fn(handle, guid)
@@ -2100,31 +2128,116 @@ def _enrich_natural_class(nc: Any, raw: dict[str, Any]) -> None:
         logging.debug("_enrich_natural_class: features failed: %s", _e)
 
 
-def _closed_value_label(spec: Any) -> str:
-    """Human ``"feature:value"`` label for one ``IFsClosedValue`` feature spec.
+_MAX_FS_LABEL_DEPTH = 8  # guard against pathological / cyclic nesting
 
-    Prefers FieldWorks' own ``LongName`` (e.g. ``"high:+"``) — the exact string
-    FLEx shows for a spec in a phoneme's feature structure.  Falls back to
-    reconstructing ``<feat-abbr>:<value-abbr>`` (or names) from
-    ``FeatureRA``/``ValueRA`` when ``LongName`` is unreadable (headless fakes /
-    edge objects).  Returns ``""`` when nothing is readable.
+
+def _feature_defn_label(feat: Any) -> str:
+    """Abbreviation (else Name) of a feature / symbolic value definition."""
+    try:
+        return (_best_analysis_text(getattr(feat, "Abbreviation", None))
+                or _best_analysis_text(getattr(feat, "Name", None)))
+    except Exception:
+        return ""
+
+
+def _is_complex_value(spec: Any) -> bool:
+    """True when ``spec`` is an ``FsComplexValue`` (live or duck-typed).
+
+    Live specs come out of ``FeatureSpecsOC`` as base
+    ``IFsFeatureSpecification`` proxies, so the derived-only ``ValueOA`` is
+    invisible until cast -- discriminate on ``ClassName`` first.  Duck-typed
+    fakes without ``ClassName`` are recognised by carrying ``ValueOA`` (an
+    owned nested feature structure) rather than ``ValueRA``.
     """
-    cv = _lcm_cast(spec, "IFsClosedValue")
+    try:
+        cls = getattr(spec, "ClassName", None)
+    except Exception:
+        cls = None
+    if isinstance(cls, str) and cls:
+        return cls == "FsComplexValue"
+    try:
+        return hasattr(spec, "ValueOA") and not hasattr(spec, "ValueRA")
+    except Exception:
+        return False
+
+
+def _complex_value_label(spec: Any, depth: int) -> str:
+    """Human ``"feature:[sub:val ...]"`` label for one ``IFsComplexValue``.
+
+    Prefers FieldWorks' own ``LongName`` (e.g. ``"nagr:[BantuSG:3 BantuPl:4]"``)
+    once the spec is cast to ``IFsComplexValue``.  Falls back to the
+    ``FeatureRA`` abbreviation plus the nested ``ValueOA`` feature structure
+    (its own ``LongName``, else its ``FeatureSpecsOC`` labelled recursively and
+    sorted -- the collection is unordered).  Returns ``""`` when nothing is
+    readable.
+    """
+    cv = _lcm_cast(spec, "IFsComplexValue")
     try:
         ln = getattr(cv, "LongName", None)
         if isinstance(ln, str) and ln.strip():
             return ln.strip()
     except Exception:
         pass
-    feat = getattr(cv, "FeatureRA", None)
-    val = getattr(cv, "ValueRA", None)
-    fname = (_best_analysis_text(getattr(feat, "Abbreviation", None))
-             or _best_analysis_text(getattr(feat, "Name", None)))
-    vname = (_best_analysis_text(getattr(val, "Abbreviation", None))
-             or _best_analysis_text(getattr(val, "Name", None)))
-    if fname and vname:
-        return f"{fname}:{vname}"
-    return fname or vname
+    fname = _feature_defn_label(getattr(cv, "FeatureRA", None))
+    inner = ""
+    try:
+        fs = _lcm_cast(getattr(cv, "ValueOA", None), "IFsFeatStruc")
+        if fs is not None:
+            fs_ln = getattr(fs, "LongName", None)
+            if isinstance(fs_ln, str) and fs_ln.strip():
+                inner = fs_ln.strip()
+            elif depth < _MAX_FS_LABEL_DEPTH:
+                parts = sorted(
+                    lbl for lbl in (
+                        _closed_value_label(s, _depth=depth + 1)
+                        for s in (getattr(fs, "FeatureSpecsOC", None) or [])
+                    ) if lbl
+                )
+                if parts:
+                    inner = "[" + " ".join(parts) + "]"
+    except Exception as _e:
+        logging.debug("_complex_value_label: nested read failed: %s", _e)
+    if fname and inner:
+        return f"{fname}:{inner}"
+    return fname or inner
+
+
+def _closed_value_label(spec: Any, _depth: int = 0) -> str:
+    """Human label for one feature spec (``IFsClosedValue`` / ``IFsComplexValue``).
+
+    Closed values: prefers FieldWorks' own ``LongName`` (e.g. ``"high:+"``) —
+    the exact string FLEx shows for a spec in a phoneme's feature structure.
+    Falls back to reconstructing ``<feat-abbr>:<value-abbr>`` (or names) from
+    ``FeatureRA``/``ValueRA`` when ``LongName`` is unreadable (headless fakes /
+    edge objects).
+
+    Complex values (issue #38): rendered as ``"feature:[sub:val ...]"`` via
+    ``_complex_value_label`` -- previously the blind ``IFsClosedValue`` cast
+    failed on them and the label degraded to the bare feature name (live) or
+    ``""`` (fakes).
+
+    Display-only; never raises.  Returns ``""`` when nothing is readable.
+    """
+    if spec is None:
+        return ""
+    try:
+        if _is_complex_value(spec):
+            return _complex_value_label(spec, _depth)
+        cv = _lcm_cast(spec, "IFsClosedValue")
+        try:
+            ln = getattr(cv, "LongName", None)
+            if isinstance(ln, str) and ln.strip():
+                return ln.strip()
+        except Exception:
+            pass
+        fname = _feature_defn_label(getattr(cv, "FeatureRA", None))
+        vname = _feature_defn_label(getattr(cv, "ValueRA", None))
+        if fname and vname:
+            return f"{fname}:{vname}"
+        return fname or vname
+    except Exception as _e:
+        logging.debug("_closed_value_label: read failed: %s", _e)
+        return ""
 
 
 def _phoneme_feature_labels(ph: Any) -> list[str]:
@@ -3599,6 +3712,11 @@ class MergePreviewService:
             ops_table=self._ops_table,
             meta_out=meta_buf,
         )
+        # Issue #87: the TARGET's own `[GT-Tag]` residue line is not user
+        # content; leaving it in made a re-run preview show a Description
+        # "change" on objects the run would not touch.
+        if side != "source":
+            result = strip_residue_props(result)
         # Cache dicts only; never retain LCM handles (FR-012)
         self._props_cache[cache_key] = result
         self._meta_cache[cache_key] = meta_buf if meta_buf else None

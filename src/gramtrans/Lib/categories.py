@@ -51,11 +51,15 @@ LCM API notes (discovered during implementation):
 """
 from __future__ import annotations
 
+import dataclasses
 import types
-from typing import Iterable, Tuple
+from typing import Iterable, Optional, Tuple
 
 if __package__:
     from .models import (
+        dropped_identity as _dropped_identity,
+        dropped_dedup_key as _dropped_dedup_key,
+        ActionOutcome,
         AffixSlotLinkOutcome,
         AffixSlotLinkRecord,
         CreateDefinitionAction,
@@ -82,11 +86,15 @@ if __package__:
         WSKind,
         WSMapping,
     )
-    from .residue import ImportResidueTag
+    from .residue import ImportResidueTag, strip_residue_text
     from . import matcher as _matcher
+    from .lcm_unwrap import unwrap as _shared_unwrap
     from .models import MatchBasis as _MatchBasis
 else:
     from models import (  # type: ignore
+        dropped_identity as _dropped_identity,
+        dropped_dedup_key as _dropped_dedup_key,
+        ActionOutcome,
         AffixSlotLinkOutcome,
         AffixSlotLinkRecord,
         CreateDefinitionAction,
@@ -113,8 +121,9 @@ else:
         WSKind,
         WSMapping,
     )
-    from residue import ImportResidueTag  # type: ignore
+    from residue import ImportResidueTag, strip_residue_text  # type: ignore
     import matcher as _matcher  # type: ignore
+    from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
     from models import MatchBasis as _MatchBasis  # type: ignore
 
 
@@ -261,15 +270,16 @@ _FEAT_STRUC_MAX_DEPTH = 8
 
 
 def _unwrap_lcm(obj):
-    """The LCM object behind a flexicon wrapper (`._obj`), else `obj` itself.
+    """The LCM object behind a flexicon wrapper, else `obj` itself (#173).
+
+    Delegates to `lcm_unwrap.unwrap` (`.concrete` -> `_concrete` -> `_obj`).
 
     `*_enumerate_source` yields raw LCM objects for some categories and
     flexicon `RuleCollection`-style wrappers for others (see `_guid_str_from`'s
     branch 2). A wrapper does not forward `Cache` or the typed `Fs*` members,
     so unwrap before any structural `getattr`.
     """
-    inner = getattr(obj, "_obj", None)
-    return obj if inner is None else inner
+    return _shared_unwrap(obj)
 
 
 def _cast_to_concrete(obj):
@@ -542,6 +552,11 @@ def _compare_multistring_per_ws(src_ms, tgt_ms, ws_list):
             tgt_text = getattr(tgt_ts, "Text", None) or None
         except Exception:
             tgt_text = None
+        # Issue #87: our own `[GT-Tag]` residue line is not user content.
+        # Compare the target without it, or a re-run plans an UPDATE for an
+        # object that is identical except for our tag.
+        if tgt_text is not None:
+            tgt_text = strip_residue_text(tgt_text) or None
 
         if src_text is None:
             continue  # source empty -> skip
@@ -779,6 +794,24 @@ def _compare_pos_owned_collections(piece, tgt_obj, context):
             dropped_records=(),
         ))
     return tuple(rows)
+
+
+def project_created_pos_children(src_pos, context):
+    """Issue #126 (Principle III): the owned children Move will create under a
+    POS this run ADDs, as `tuple[EnrichedCollection, ...]`.
+
+    A created POS has no target counterpart, so this is
+    `_compare_pos_owned_collections` against an EMPTY destination, minus what
+    `transfer._fill_created_pos_collections` does not create: the
+    `InflectableFeatsRC` reference collection (written by the single
+    feature-link writer and previewed by `render_feature_category_links`).
+    Rows that would add nothing are dropped, exactly as the fill drops them,
+    so Preview rows and Move rows compare field for field.
+    """
+    return tuple(
+        r for r in _compare_pos_owned_collections(src_pos, None, context)
+        if r.added and r.field_name != "InflectableFeatsRC"
+    )
 
 
 def _lcm_class_for_category(category) -> str:
@@ -1133,7 +1166,10 @@ def gram_categories_enumerate_source(context: RunContext, selection: Selection):
 
 def gram_categories_dependencies(piece):
     """POS is a leaf for OWNERSHIP -- it owns its inflection classes, stem
-    names and exception features outright, so none of those is a closure edge.
+    names and exception features outright, so the POS has no edge TO its owned
+    items. The owned items carry the edge the other way, to the POS (see
+    `inflection_classes_dependencies`, `stem_names_dependencies`,
+    `pos_inflectable_feats_dependencies`, `exception_features_dependencies`).
 
     It is NOT a leaf for REFERENCE (feature 038, T034). `IPartOfSpeech`
     carries `DefaultFeaturesOA`, an `IFsFeatStruc` whose `TypeRA` REFERENCES an
@@ -1352,7 +1388,7 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
             src_obj = pos
             break
     if src_obj is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
@@ -1434,7 +1470,7 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
                 context, action.category, src_guid, src_owner_guid,
                 "part of speech",
             )
-            return None
+            return ActionOutcome.skipped("owner part of speech not present in the destination (reported via exec_skips)", recorded=getattr(context, "_exec_skips", None) is not None)
         try:
             new_pos = factory.Create(parsed_guid, target_parent)
         except Exception as e:
@@ -1474,7 +1510,10 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
 # swallowed TypeError before the 1-arg path ran anyway.
 
 def inflection_features_enumerate_source(context: RunContext, selection: Selection):
-    """Walk source.InflectionFeatures.FeatureGetAll()."""
+    """Walk source.InflectionFeatures.FeatureGetAll().
+
+    Deliberately NOT filtered by `leaf_picks_for(INFLECTION_FEATURES)`; see the
+    "PICKS ASYMMETRY" note in `_stash_complex_feature_type_ref` (issue #139)."""
     source = context.source_handle
     if not hasattr(source, "InflectionFeatures"):
         return ()
@@ -1494,6 +1533,23 @@ def inflection_features_dependencies(piece):
     return ()
 
 
+def inflection_features_type_dependencies(piece):
+    """NARROW producer for `DependencyKind.INFLECTION_FEATURE_TO_STRUCT_TYPE`
+    (issue #109): `(FEATURE_STRUCT_TYPES, type_guid)` for a complex feature
+    whose `TypeRA` is set; nothing for any other feature class.
+
+    CAST DISCIPLINE: `FeatureGetAll()` yields base `IFsFeatDefn` proxies, on
+    which the complex-only `TypeRA` is invisible until cast."""
+    raw = _unwrap_lcm(piece)
+    if getattr(raw, "ClassName", None) != "FsComplexFeature":
+        return ()
+    src_type = getattr(_cast_lcm(raw, "IFsComplexFeature"), "TypeRA", None)
+    type_guid = _guid_str_from(src_type) if src_type is not None else ""
+    if not type_guid:
+        return ()
+    return ((GrammarCategory.FEATURE_STRUCT_TYPES, type_guid),)
+
+
 def inflection_features_required_writing_systems(piece) -> Iterable[Tuple[str, WSKind]]:
     return ()
 
@@ -1502,7 +1558,13 @@ def inflection_features_plan_action(piece, context: RunContext, ws_mapping: WSMa
     """GOLD-aware: Skip GOLD features; edit-copy merge for present custom; Add for absent.
 
     Uses the shared _plan_gold_reserved_edit helper (spec 017 FR-E10).
+
+    Issue #37: a complex feature's `TypeRA` edge is recorded FIRST, before the
+    GOLD-aware helper can return a Skip or an overwrite -- the already-present
+    case is exactly the one whose null `TypeRA` the Move tail must repair.
     """
+    _stash_complex_feature_type_ref(piece, context)
+
     def _target_iter(target):
         if hasattr(target, "InflectionFeatures"):
             return target.InflectionFeatures.FeatureGetAll()
@@ -1660,13 +1722,15 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
       IFsComplexFeatureFactory -- 1-arg Create(Guid) then guarded Add
       (feature 038, T035). Copies
       Name/Abbreviation/Description via the WS-mapped Operations surface
-      (falling back to `_copy_multistrings_ws_mapped`). Wires TypeRA by
-      GUID lookup in `MsFeatureSystemOA.TypesOC` if the target struct-type
-      already exists; otherwise leaves TypeRA unset (FEATURE_STRUCT_TYPES
-      is a LATER coverage sub-part -- graceful degradation, no crash).
+      (falling back to `_copy_multistrings_ws_mapped`). Never writes
+      TypeRA: the post-loop tail (`_run_complex_feature_type_ra_pass`,
+      issue #37) is its ONLY writer, even when the target struct-type
+      already exists (issue #110 -- a second writer here made the tail see
+      ALREADY_WIRED, so Move reported fewer writes than Preview's Wire rows).
       No ValuesOC loop -- complex features have no symbolic values.
-    - "FsOpenFeature": documented clean skip (Skip(NEEDS_MANUAL)) -- open
-      features have no closed value set to sync; no crash, no orphan.
+    - "FsOpenFeature": created via IFsOpenFeatureFactory (issue #29);
+      Name/Abbreviation/Description plus WritingSystem (WS-mapped) and
+      WsSelector. No values, no TypeRA.
 
     Feature 038 (T035) -- FACTORY CALL ORDER. All three Fs* creates below
     (IFsComplexFeature, IFsClosedFeature, IFsSymFeatVal) call the CONCRETE
@@ -1690,10 +1754,9 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
     the raw SOURCE handle, landing them on a wrong/absent target WS -- the
     bare-GUID-feature defect (research.md T004-B).
 
-    031 US1: after the LAST INFLECTION_FEATURES action, the feature->category
-    wiring post-pass runs exactly once (via `_run_tail_once`), populating each
-    target POS `InflectableFeatsRC`. The tail is invoked from a `finally` so it
-    still fires when an individual feature action returns early or raises.
+    Issue #133: the feature->category wiring (target POS `InflectableFeatsRC`)
+    is NOT done here; `_run_infl_feature_link_pass` is its single writer and
+    `transfer._ensure_infl_feature_links` runs it once after the leaf loop.
     """
     from SIL.LCModel import IFsClosedFeatureFactory, IFsClosedFeature, IFsSymFeatValFactory, IFsSymFeatVal
     from System import Guid as DotNetGuid
@@ -1707,153 +1770,36 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
     target = context.target_handle
     src_guid = action.source_guid
 
-    try:
-        # Locate source feature.
-        src_feat = None
-        for f in source.InflectionFeatures.FeatureGetAll():
-            if _guid_str_from(f) == src_guid:
-                src_feat = f
-                break
-        if src_feat is None:
-            return None
+    # Locate source feature.
+    src_feat = None
+    for f in source.InflectionFeatures.FeatureGetAll():
+        if _guid_str_from(f) == src_guid:
+            src_feat = f
+            break
+    if src_feat is None:
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
-        cache = getattr(target, "Cache")
-        ws = cache.DefaultAnalWs
-        feature_system = cache.LangProject.MsFeatureSystemOA
-        parsed_guid = DotNetGuid.Parse(src_guid)
-        sl = cache.ServiceLocator
-        ws_map = _ws_map_dict(ws_mapping)
+    cache = getattr(target, "Cache")
+    ws = cache.DefaultAnalWs
+    feature_system = cache.LangProject.MsFeatureSystemOA
+    parsed_guid = DotNetGuid.Parse(src_guid)
+    sl = cache.ServiceLocator
+    ws_map = _ws_map_dict(ws_mapping)
 
-        src_class = getattr(src_feat, "ClassName", None)
+    src_class = getattr(src_feat, "ClassName", None)
 
-        # ------------------------------------------------------------
-        # COMPLEX FEATURE branch (coverage-content-fidelity-v2 Part B.1)
-        # ------------------------------------------------------------
-        if src_class == "FsComplexFeature":
-            try:
-                from SIL.LCModel import IFsComplexFeatureFactory, IFsComplexFeature
-            except Exception as _imp_exc:  # noqa: BLE001 -- offline/older LCM build
-                import logging as _logging
-                _logging.getLogger("gramtrans.Lib.categories").warning(
-                    "inflection_features_execute_action: IFsComplexFeatureFactory "
-                    "not importable -- skipping complex feature guid=%s: %s",
-                    src_guid, _imp_exc, exc_info=True,
-                )
-                exec_skips = getattr(context, "_exec_skips", None)
-                if exec_skips is not None:
-                    exec_skips.append(Skip(
-                        category=GrammarCategory.INFLECTION_FEATURES,
-                        source_guid=src_guid,
-                        reason=SkipReason.UNSUPPORTED_LCM_TYPE,
-                        detail=(f"IFsComplexFeatureFactory not importable on this "
-                                f"LCM build; cannot create complex feature {src_guid}"),
-                    ))
-                return None
-
-            complex_factory = sl.GetService(IFsComplexFeatureFactory)
-
-            # Feature 038 (T035): 1-arg Create(Guid), THEN Add(), in that
-            # order. `IFsComplexFeatureFactory.Create(Guid, IFsFeatureSystem)`
-            # is declared on the INTERFACE; `GetService` returns the CONCRETE
-            # factory and pythonnet cannot bind the 2-arg form against it. The
-            # removed "Path A first" attempt therefore raised on every create
-            # and had its exception swallowed by a bare `except Exception:`
-            # before this same 1-arg path ran. Fail loud if even the 1-arg
-            # overload is unavailable rather than silently produce a
-            # fresh-GUID duplicate on re-run (C4/VR-1).
-            try:
-                new_feat_raw = complex_factory.Create(parsed_guid)
-            except Exception as e:
-                raise RuntimeError(
-                    f"IFsComplexFeatureFactory does not support "
-                    f"Create(Guid); cannot align complex feature GUID "
-                    f"{src_guid}"
-                ) from e
-            _safe_add_to_owner(new_feat_raw, feature_system.FeaturesOC,
-                               "IFsComplexFeatureFactory", src_guid)
-
-            new_feat = IFsComplexFeature(new_feat_raw)
-            src_feat_typed = IFsComplexFeature(src_feat)
-
-            # Name/Abbreviation/Description via the WS-mapped Operations
-            # surface, falling back to the explicit handle-translation copy
-            # (mirrors the closed-feature path immediately below).
-            try:
-                src_props = source.InflectionFeatures.GetSyncableProperties(src_feat_typed)
-                target.InflectionFeatures.ApplySyncableProperties(
-                    new_feat, src_props, ws_map=ws_map)
-            except Exception:
-                _copy_multistrings_ws_mapped(
-                    src_feat_typed, new_feat, ("Name", "Abbreviation", "Description"),
-                    source=source, target=target, ws_map=ws_map)
-
-            # Wire TypeRA by GUID if the target struct-type already exists.
-            # FEATURE_STRUCT_TYPES is a LATER coverage sub-part, so on a bare
-            # main checkout MsFeatureSystemOA.TypesOC is commonly empty --
-            # degrade gracefully (leave TypeRA unset) rather than crash.
-            src_type_ra = getattr(src_feat_typed, "TypeRA", None)
-            if src_type_ra is not None:
-                src_type_guid = _guid_str_from(src_type_ra)
-                wired = False
-                for tgt_type in getattr(feature_system, "TypesOC", ()) or ():
-                    if _guid_str_from(tgt_type) == src_type_guid:
-                        new_feat.TypeRA = tgt_type
-                        wired = True
-                        break
-                if not wired:
-                    import logging as _logging
-                    _logging.getLogger("gramtrans.Lib.categories").info(
-                        "inflection_features_execute_action: complex feature "
-                        "%s references struct-type %s not (yet) present in "
-                        "target MsFeatureSystemOA.TypesOC -- TypeRA left "
-                        "unset (FEATURE_STRUCT_TYPES coverage sub-part "
-                        "pending)", src_guid, src_type_guid,
-                    )
-
-            # NO ValuesOC loop -- complex features have no symbolic values.
-            apply_carrier_b(new_feat, ws, tag)
-            return new_feat
-
-        # ------------------------------------------------------------
-        # OPEN FEATURE branch -- documented clean skip; no crash, no orphan.
-        # Open features have no closed value set to sync.
-        # ------------------------------------------------------------
-        if src_class == "FsOpenFeature":
-            import logging as _logging
-            _logging.getLogger("gramtrans.Lib.categories").info(
-                "inflection_features_execute_action: FsOpenFeature has no "
-                "closed value set to sync -- skipping guid=%s", src_guid,
-            )
-            exec_skips = getattr(context, "_exec_skips", None)
-            if exec_skips is not None:
-                exec_skips.append(Skip(
-                    category=GrammarCategory.INFLECTION_FEATURES,
-                    source_guid=src_guid,
-                    reason=SkipReason.NEEDS_MANUAL,
-                    detail=(f"source feature {src_guid} is FsOpenFeature; open "
-                            "inflection features have no closed value set and "
-                            "are not supported by this transfer path"),
-                ))
-            return None
-
-        # ------------------------------------------------------------
-        # CLOSED FEATURE branch (default / existing GOLD working path).
-        # Any other/unknown ClassName also lands here; if the cast fails
-        # it is reported as UNSUPPORTED_LCM_TYPE below (no crash, no orphan).
-        # ------------------------------------------------------------
+    # ------------------------------------------------------------
+    # COMPLEX FEATURE branch (coverage-content-fidelity-v2 Part B.1)
+    # ------------------------------------------------------------
+    if src_class == "FsComplexFeature":
         try:
-            IFsClosedFeature(src_feat)
-        except Exception as _cast_exc:
-            try:
-                _src_cls = src_feat.GetType().Name
-            except Exception:  # noqa: BLE001
-                _src_cls = type(src_feat).__name__
+            from SIL.LCModel import IFsComplexFeatureFactory, IFsComplexFeature
+        except Exception as _imp_exc:  # noqa: BLE001 -- offline/older LCM build
             import logging as _logging
             _logging.getLogger("gramtrans.Lib.categories").warning(
-                "inflection_features_execute_action: IFsClosedFeature(src_feat) "
-                "cast failed for source feature %s (class=%s) -- treating as "
-                "UNSUPPORTED_LCM_TYPE: %s",
-                src_guid, _src_cls, _cast_exc, exc_info=True,
+                "inflection_features_execute_action: IFsComplexFeatureFactory "
+                "not importable -- skipping complex feature guid=%s: %s",
+                src_guid, _imp_exc, exc_info=True,
             )
             exec_skips = getattr(context, "_exec_skips", None)
             if exec_skips is not None:
@@ -1861,40 +1807,38 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
                     category=GrammarCategory.INFLECTION_FEATURES,
                     source_guid=src_guid,
                     reason=SkipReason.UNSUPPORTED_LCM_TYPE,
-                    detail=(f"source feature {src_guid} is {_src_cls}, not "
-                            "IFsClosedFeature; complex/open feature transfer is "
-                            "not supported by this path"),
+                    detail=(f"IFsComplexFeatureFactory not importable on this "
+                            f"LCM build; cannot create complex feature {src_guid}"),
                 ))
-            return None
+            return ActionOutcome.skipped("IFsComplexFeatureFactory not importable on this LCM build", skip_reason=SkipReason.UNSUPPORTED_LCM_TYPE, recorded=exec_skips is not None)
 
-        factory = sl.GetService(IFsClosedFeatureFactory)
+        complex_factory = sl.GetService(IFsComplexFeatureFactory)
 
-        # Feature 038 (T035): 1-arg Create(Guid), THEN Add() -- same reason as
-        # the complex-feature branch above (the 2-arg overload is
-        # interface-only and unbindable from pythonnet, so trying it first
-        # only manufactured a swallowed exception). No no-arg fallback: if
-        # Create(Guid) is unsupported we fail loud rather than silently produce
-        # a fresh-GUID duplicate feature on re-run (031 US2, C4/VR-1;
-        # research.md R3 dedup). Mirrors the value path's fail-loud posture.
+        # Feature 038 (T035): 1-arg Create(Guid), THEN Add(), in that
+        # order. `IFsComplexFeatureFactory.Create(Guid, IFsFeatureSystem)`
+        # is declared on the INTERFACE; `GetService` returns the CONCRETE
+        # factory and pythonnet cannot bind the 2-arg form against it. The
+        # removed "Path A first" attempt therefore raised on every create
+        # and had its exception swallowed by a bare `except Exception:`
+        # before this same 1-arg path ran. Fail loud if even the 1-arg
+        # overload is unavailable rather than silently produce a
+        # fresh-GUID duplicate on re-run (C4/VR-1).
         try:
-            new_feat = factory.Create(parsed_guid)
+            new_feat_raw = complex_factory.Create(parsed_guid)
         except Exception as e:
-            raise RuntimeError(
-                f"IFsClosedFeatureFactory does not support Create(Guid); "
-                f"cannot align feature GUID {src_guid} (a no-GUID create "
-                f"would produce a duplicate feature on re-run)"
+            raise _create_guid_failure(
+                "IFsComplexFeatureFactory", src_guid, e,
+                detail="(complex feature)",
             ) from e
-        _safe_add_to_owner(new_feat, feature_system.FeaturesOC,
-                           "IFsClosedFeatureFactory", src_guid)
+        _safe_add_to_owner(new_feat_raw, feature_system.FeaturesOC,
+                           "IFsComplexFeatureFactory", src_guid)
 
-        new_feat = IFsClosedFeature(new_feat)
+        new_feat = IFsComplexFeature(new_feat_raw)
+        src_feat_typed = IFsComplexFeature(src_feat)
 
-        # Apply syncable properties (Name, Abbreviation, Description) with WS
-        # mapping via the Operations surface -- the same call the POS path uses
-        # (categories.py gram_categories create path). Falls back to the explicit
-        # handle-translation copy if that surface is unavailable on this build.
-        src_feat_typed = IFsClosedFeature(src_feat)
-        # ws_map already computed above (shared by all ClassName branches).
+        # Name/Abbreviation/Description via the WS-mapped Operations
+        # surface, falling back to the explicit handle-translation copy
+        # (mirrors the closed-feature path immediately below).
         try:
             src_props = source.InflectionFeatures.GetSyncableProperties(src_feat_typed)
             target.InflectionFeatures.ApplySyncableProperties(
@@ -1904,48 +1848,474 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
                 src_feat_typed, new_feat, ("Name", "Abbreviation", "Description"),
                 source=source, target=target, ws_map=ws_map)
 
-        # Co-create values (IFsSymFeatVal) with their canonical GUIDs.
-        # Feature 038 (T035): 1-arg Create(Guid) THEN ValuesOC.Add(), guarded
-        # by _safe_add_to_owner. The interface-declared 2-arg
-        # Create(Guid, IFsClosedFeature) is not bindable on the concrete
-        # factory, so the removed attempt raised once PER VALUE and was
-        # swallowed. No no-arg fallback -- if Create(Guid) is unsupported on
-        # this LCM build we fail loud rather than silently produce
-        # GUID-misaligned values.
-        val_factory = sl.GetService(IFsSymFeatValFactory)
-        if hasattr(src_feat_typed, "ValuesOC"):
-            for src_val in src_feat_typed.ValuesOC:
-                val_guid = _guid_str_from(src_val)
-                parsed_val_guid = DotNetGuid.Parse(val_guid)
-                try:
-                    new_val = val_factory.Create(parsed_val_guid)
-                except Exception as e:
-                    raise RuntimeError(
-                        f"IFsSymFeatValFactory does not support Create(Guid); "
-                        f"cannot align value GUID {val_guid} on feature {src_guid}"
-                    ) from e
-                _safe_add_to_owner(new_val, new_feat.ValuesOC,
-                                   "IFsSymFeatValFactory", val_guid)
-                new_val = IFsSymFeatVal(new_val)
-                src_val_typed = IFsSymFeatVal(src_val)
-                # C3: values copy via the explicit ws-mapped handle translation
-                # (Operations GetSyncableProperties is unconfirmed for values).
-                _copy_multistrings_ws_mapped(
-                    src_val_typed, new_val, ("Name", "Abbreviation", "Description"),
-                    source=source, target=target, ws_map=ws_map)
+        # TypeRA is NOT written here (issue #110). The post-loop tail
+        # (`transfer._ensure_complex_feature_type_ra`, issue #37) is its
+        # one writer and one count: it runs after every Move, wires the
+        # edge Preview recorded for this feature, and is what Preview's
+        # "Wire" rows count. Wiring here too when the struct-type already
+        # existed made the tail see ALREADY_WIRED and under-report.
 
-        # Carrier B: Description-append on the feature.
+        # NO ValuesOC loop -- complex features have no symbolic values.
+        _copy_fs_gloss_fields("FsFeatDefn", src_feat_typed, new_feat, context,
+                              ws_map, src_guid)
         apply_carrier_b(new_feat, ws, tag)
         return new_feat
-    finally:
-        # 031 US1 (T012, contract C2): wire feature->category links exactly once,
-        # on the last INFLECTION_FEATURES action (after every GRAM_CATEGORIES
-        # action has executed -- leaf-dispatch order). The `finally` guarantees
-        # the tail's per-call counter advances even on an early return / raise so
-        # the post-pass still fires on the final action.
-        _run_tail_once(context, target, tag, "_did_infl_feature_link_pass",
-                       GrammarCategory.INFLECTION_FEATURES,
-                       _run_infl_feature_link_pass)
+
+    # ------------------------------------------------------------
+    # OPEN FEATURE branch (issue #29). IFsOpenFeature adds only
+    # WritingSystem (string) and WsSelector (int) over IFsFeatDefn; it has
+    # no closed value set and no TypeRA. flexicon has no wrapper for
+    # IFsOpenFeatureFactory, so the LCM factory is used directly, with the
+    # same 1-arg Create(Guid) then Add() order as the other Fs* creates.
+    # ------------------------------------------------------------
+    if src_class == "FsOpenFeature":
+        try:
+            from SIL.LCModel import IFsOpenFeatureFactory, IFsOpenFeature
+        except Exception as _imp_exc:  # noqa: BLE001 -- offline/older LCM build
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "inflection_features_execute_action: IFsOpenFeatureFactory "
+                "not importable -- skipping open feature guid=%s: %s",
+                src_guid, _imp_exc, exc_info=True,
+            )
+            exec_skips = getattr(context, "_exec_skips", None)
+            if exec_skips is not None:
+                exec_skips.append(Skip(
+                    category=GrammarCategory.INFLECTION_FEATURES,
+                    source_guid=src_guid,
+                    reason=SkipReason.UNSUPPORTED_LCM_TYPE,
+                    detail=(f"IFsOpenFeatureFactory not importable on this "
+                            f"LCM build; cannot create open feature {src_guid}"),
+                ))
+            return ActionOutcome.skipped("IFsOpenFeatureFactory not importable on this LCM build", skip_reason=SkipReason.UNSUPPORTED_LCM_TYPE, recorded=exec_skips is not None)
+
+        open_factory = sl.GetService(IFsOpenFeatureFactory)
+        try:
+            new_feat_raw = open_factory.Create(parsed_guid)
+        except Exception as e:
+            raise _create_guid_failure(
+                "IFsOpenFeatureFactory", src_guid, e,
+                detail="(open feature)",
+            ) from e
+        _safe_add_to_owner(new_feat_raw, feature_system.FeaturesOC,
+                           "IFsOpenFeatureFactory", src_guid)
+
+        new_feat = IFsOpenFeature(new_feat_raw)
+        src_feat_typed = IFsOpenFeature(src_feat)
+
+        try:
+            src_props = source.InflectionFeatures.GetSyncableProperties(src_feat_typed)
+            target.InflectionFeatures.ApplySyncableProperties(
+                new_feat, src_props, ws_map=ws_map)
+        except Exception:
+            _copy_multistrings_ws_mapped(
+                src_feat_typed, new_feat, ("Name", "Abbreviation", "Description"),
+                source=source, target=target, ws_map=ws_map)
+
+        # Open-feature-specific scalars. WritingSystem is a WS id string:
+        # translate it through the WS mapping when one exists.
+        src_ws = getattr(src_feat_typed, "WritingSystem", None)
+        if src_ws:
+            new_feat.WritingSystem = ws_map.get(src_ws, src_ws) if ws_map else src_ws
+        src_sel = getattr(src_feat_typed, "WsSelector", None)
+        if src_sel is not None:
+            new_feat.WsSelector = src_sel
+
+        _copy_fs_gloss_fields("FsFeatDefn", src_feat_typed, new_feat, context,
+                              ws_map, src_guid)
+        apply_carrier_b(new_feat, ws, tag)
+        return new_feat
+
+    # ------------------------------------------------------------
+    # CLOSED FEATURE branch (default / existing GOLD working path).
+    # Any other/unknown ClassName also lands here; if the cast fails
+    # it is reported as UNSUPPORTED_LCM_TYPE below (no crash, no orphan).
+    # ------------------------------------------------------------
+    try:
+        IFsClosedFeature(src_feat)
+    except Exception as _cast_exc:
+        try:
+            _src_cls = src_feat.GetType().Name
+        except Exception:  # noqa: BLE001
+            _src_cls = type(src_feat).__name__
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "inflection_features_execute_action: IFsClosedFeature(src_feat) "
+            "cast failed for source feature %s (class=%s) -- treating as "
+            "UNSUPPORTED_LCM_TYPE: %s",
+            src_guid, _src_cls, _cast_exc, exc_info=True,
+        )
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.INFLECTION_FEATURES,
+                source_guid=src_guid,
+                reason=SkipReason.UNSUPPORTED_LCM_TYPE,
+                detail=(f"source feature {src_guid} is {_src_cls}, not "
+                        "IFsClosedFeature; complex/open feature transfer is "
+                        "not supported by this path"),
+            ))
+        return ActionOutcome.skipped("feature type not supported on this path (reported via exec_skips)", skip_reason=SkipReason.UNSUPPORTED_LCM_TYPE, recorded=exec_skips is not None)
+
+    factory = sl.GetService(IFsClosedFeatureFactory)
+
+    # Feature 038 (T035): 1-arg Create(Guid), THEN Add() -- same reason as
+    # the complex-feature branch above (the 2-arg overload is
+    # interface-only and unbindable from pythonnet, so trying it first
+    # only manufactured a swallowed exception). No no-arg fallback: if
+    # Create(Guid) is unsupported we fail loud rather than silently produce
+    # a fresh-GUID duplicate feature on re-run (031 US2, C4/VR-1;
+    # research.md R3 dedup). Mirrors the value path's fail-loud posture.
+    try:
+        new_feat = factory.Create(parsed_guid)
+    except Exception as e:
+        raise _create_guid_failure(
+            "IFsClosedFeatureFactory", src_guid, e,
+            detail="(a no-GUID create would produce a duplicate "
+                   "feature on re-run)",
+        ) from e
+    _safe_add_to_owner(new_feat, feature_system.FeaturesOC,
+                       "IFsClosedFeatureFactory", src_guid)
+
+    new_feat = IFsClosedFeature(new_feat)
+
+    # Apply syncable properties (Name, Abbreviation, Description) with WS
+    # mapping via the Operations surface -- the same call the POS path uses
+    # (categories.py gram_categories create path). Falls back to the explicit
+    # handle-translation copy if that surface is unavailable on this build.
+    src_feat_typed = IFsClosedFeature(src_feat)
+    # ws_map already computed above (shared by all ClassName branches).
+    try:
+        src_props = source.InflectionFeatures.GetSyncableProperties(src_feat_typed)
+        target.InflectionFeatures.ApplySyncableProperties(
+            new_feat, src_props, ws_map=ws_map)
+    except Exception:
+        _copy_multistrings_ws_mapped(
+            src_feat_typed, new_feat, ("Name", "Abbreviation", "Description"),
+            source=source, target=target, ws_map=ws_map)
+
+    # Co-create values (IFsSymFeatVal) with their canonical GUIDs.
+    # Feature 038 (T035): 1-arg Create(Guid) THEN ValuesOC.Add(), guarded
+    # by _safe_add_to_owner. The interface-declared 2-arg
+    # Create(Guid, IFsClosedFeature) is not bindable on the concrete
+    # factory, so the removed attempt raised once PER VALUE and was
+    # swallowed. No no-arg fallback -- if Create(Guid) is unsupported on
+    # this LCM build we fail loud rather than silently produce
+    # GUID-misaligned values.
+    val_factory = sl.GetService(IFsSymFeatValFactory)
+    if hasattr(src_feat_typed, "ValuesOC"):
+        for src_val in src_feat_typed.ValuesOC:
+            val_guid = _guid_str_from(src_val)
+            parsed_val_guid = DotNetGuid.Parse(val_guid)
+            try:
+                new_val = val_factory.Create(parsed_val_guid)
+            except Exception as e:
+                raise _create_guid_failure(
+                    "IFsSymFeatValFactory", val_guid, e,
+                    detail=f"(value GUID on feature {src_guid})",
+                ) from e
+            _safe_add_to_owner(new_val, new_feat.ValuesOC,
+                               "IFsSymFeatValFactory", val_guid)
+            new_val = IFsSymFeatVal(new_val)
+            src_val_typed = IFsSymFeatVal(src_val)
+            # C3: values copy via the explicit ws-mapped handle translation
+            # (Operations GetSyncableProperties is unconfirmed for values).
+            _copy_multistrings_ws_mapped(
+                src_val_typed, new_val, ("Name", "Abbreviation", "Description"),
+                source=source, target=target, ws_map=ws_map)
+            _copy_fs_gloss_fields("FsSymFeatVal", src_val_typed, new_val,
+                                  context, ws_map, val_guid)
+
+    _copy_fs_gloss_fields("FsFeatDefn", src_feat_typed, new_feat, context,
+                          ws_map, src_guid)
+    # Carrier B: Description-append on the feature.
+    apply_carrier_b(new_feat, ws, tag)
+    return new_feat
+    # Issue #133: the feature->category link pass is NOT anchored to the last
+    # INFLECTION_FEATURES action. It is the single InflectableFeatsRC writer and
+    # runs post-loop from `transfer._ensure_infl_feature_links`.
+
+
+# ----- complex-feature TypeRA tail wiring (issue #37) ----------------------
+#
+# `IFsComplexFeature.TypeRA` references an `IFsFeatStrucType` in the SAME
+# feature system's `TypesOC`. INFLECTION_FEATURES dispatches BEFORE
+# FEATURE_STRUCT_TYPES (the type's `FeaturesRS` resolves defns the feature
+# category lands, so the order cannot simply be flipped -- that only moves the
+# break to the other side). The create path above therefore usually finds no
+# type to point at, and before #37 left `TypeRA` null FOREVER: a re-run plans
+# the feature `ALREADY_PRESENT_BY_GUID` and never revisits it.
+#
+# Shell-create-then-tail-wire, the same shape as the `InflectableFeatsRC` /
+# `SlotsRC` passes: Preview records every in-scope source `TypeRA` edge in
+# `RunPlan.complex_feature_type_refs` (whether the feature is planned as an
+# add, a merge or a skip), and Move wires each one AFTER the leaf-dispatch
+# loop (`transfer._ensure_complex_feature_type_ra`). It is anchored post-loop,
+# NOT on `_run_tail_once`'s "last action of category X": the core repair case
+# -- feature and type both already present -- plans ZERO actions in either
+# category, so an action-anchored tail would never fire for it.
+#
+# ONE classifier, TWO consumers (Principle III): Preview's
+# `render_complex_feature_type_refs` and the Move pass both call
+# `_classify_complex_type_ra`, so each "Wire" row Preview shows is exactly one
+# `TypeRA` write Move makes. A non-null `TypeRA` naming a DIFFERENT type is
+# reported, never overwritten -- the target owns that decision.
+
+#: `_classify_complex_type_ra` outcomes.
+TYPE_RA_WIRE = "wire"
+TYPE_RA_ALREADY_WIRED = "already_wired"
+TYPE_RA_CONFLICT = "conflict"
+TYPE_RA_TYPE_MISSING = "type_missing"
+TYPE_RA_FEATURE_MISSING = "feature_missing"
+
+
+def _stash_complex_feature_type_ref(piece, context):
+    """Record `{complex_feature_guid: struct_type_guid}` for a source
+    `FsComplexFeature` whose `TypeRA` is set (issue #37).
+
+    No-op for any other feature class, for a null source `TypeRA` (nothing to
+    wire), when no accumulator is attached (a plan_action called outside
+    `build_run_plan`), and for a feature outside an INFLECTION_FEATURES
+    leaf-pick subset. Mirrors `_stash_feature_category_links`."""
+    ref_map = _binding_map(context, "complex_feature_type_refs")
+    if ref_map is None:
+        return
+    raw = _unwrap_lcm(piece)
+    if getattr(raw, "ClassName", None) != "FsComplexFeature":
+        return
+    feat_guid = _guid_str_from(piece)
+    if not feat_guid:
+        return
+    # PICKS ASYMMETRY (issue #139, latent): this stash honours an
+    # INFLECTION_FEATURES leaf-pick subset, but `inflection_features_enumerate_source`
+    # does NOT filter by picks. Nothing produces such picks today (selection.py
+    # / ui/ never write INFLECTION_FEATURES into `leaf_item_picks`), so the two
+    # agree. If picks are ever produced, a feature created outside them (e.g.
+    # pulled in by closure) would get no TypeRA edge from the tail. Change the
+    # stash and the enumerator TOGETHER; `test_picks_asymmetry_is_pinned`
+    # fails when either side moves alone.
+    selection = getattr(context, "_selection", None)
+    if selection is not None:
+        try:
+            picks = selection.leaf_picks_for(GrammarCategory.INFLECTION_FEATURES)
+        except (AttributeError, TypeError):
+            picks = None
+        if picks is not None and feat_guid not in picks:
+            return
+    # CAST DISCIPLINE: `FeatureGetAll()` yields base `IFsFeatDefn` proxies, on
+    # which the complex-only `TypeRA` is invisible until cast.
+    src_type = getattr(_cast_lcm(raw, "IFsComplexFeature"), "TypeRA", None)
+    if src_type is None:
+        return
+    type_guid = _guid_str_from(src_type)
+    if type_guid:
+        ref_map[feat_guid] = type_guid
+
+
+def _target_ms_feature_system(target):
+    """The target's `MsFeatureSystemOA`, or None when it cannot be reached
+    (no target bound, or a fake without a cache)."""
+    try:
+        return target.Cache.LangProject.MsFeatureSystemOA
+    except Exception:  # noqa: BLE001 -- unbound/duck-typed target
+        return None
+
+
+def _classify_complex_type_ra(target, feat_guid, type_guid, *,
+                              planned_feat_guids=(), planned_type_guids=()):
+    """Decide what the `TypeRA` tail does for one `(feature, type)` edge.
+
+    Returns `(outcome, target_feature, target_type, detail)`; outcome is one of
+    the `TYPE_RA_*` constants. Read-only. Both endpoints are looked up by GUID
+    in the target's `MsFeatureSystemOA` (`FeaturesOC` / `TypesOC`) -- never
+    the phonological system, whose types a `TypeRA` here must not name.
+
+    `planned_feat_guids` / `planned_type_guids` are the GUIDs this run will
+    CREATE; Preview passes them (the objects do not exist yet), Move passes
+    nothing (by the time the tail runs they either exist or failed)."""
+    fs = _target_ms_feature_system(target)
+    features = list(getattr(fs, "FeaturesOC", None) or ()) if fs is not None else []
+    types = list(getattr(fs, "TypesOC", None) or ()) if fs is not None else []
+    tgt_feat = _find_target_obj_by_guid(features, feat_guid)
+    tgt_type = _find_target_obj_by_guid(types, type_guid)
+
+    if tgt_feat is None:
+        if feat_guid not in planned_feat_guids:
+            return (TYPE_RA_FEATURE_MISSING, None, tgt_type,
+                    f"complex feature {feat_guid} is not in the target "
+                    "MsFeatureSystemOA.FeaturesOC; TypeRA not wired")
+    else:
+        cls = getattr(tgt_feat, "ClassName", None)
+        if cls is not None and cls != "FsComplexFeature":
+            return (TYPE_RA_CONFLICT, tgt_feat, tgt_type,
+                    f"target object {feat_guid} is {cls}, not FsComplexFeature;"
+                    " TypeRA not written")
+        current = getattr(_cast_lcm(tgt_feat, "IFsComplexFeature"), "TypeRA", None)
+        if current is not None:
+            current_guid = _guid_str_from(current)
+            if current_guid == type_guid:
+                return (TYPE_RA_ALREADY_WIRED, tgt_feat, tgt_type, "")
+            return (TYPE_RA_CONFLICT, tgt_feat, tgt_type,
+                    f"target complex feature {feat_guid} already has TypeRA "
+                    f"{current_guid}, source has {type_guid}; not overwritten")
+
+    if tgt_type is None and type_guid not in planned_type_guids:
+        return (TYPE_RA_TYPE_MISSING, tgt_feat, None,
+                f"struct-type {type_guid} referenced by complex feature "
+                f"{feat_guid} is not in the target MsFeatureSystemOA.TypesOC "
+                "(select FEATURE_STRUCT_TYPES); TypeRA left unset")
+    return (TYPE_RA_WIRE, tgt_feat, tgt_type, "")
+
+
+def _complex_type_ra_readback_matches(tgt_feat, type_guid):
+    """True when `tgt_feat.TypeRA` names `type_guid` (read-back for #132)."""
+    try:
+        ra = getattr(tgt_feat, "TypeRA", None)
+    except (AttributeError, TypeError):
+        return False
+    if ra is None:
+        return False
+    return _guid_str_from(ra) == type_guid
+
+
+def _try_wire_complex_feature_type_ra(tgt_feat, tgt_type, *, feat_guid, type_guid,
+                                      dropped, log):
+    """Issue #132: wire `IFsComplexFeature.TypeRA` with read-back and reporting.
+
+    Returns `(True, "")` when the target feature's `TypeRA` read-back confirms
+    `type_guid`. On failure, logs, optionally appends a `DroppedItemRecord`,
+    and returns `(False, detail)` (caller emits the matching Skip)."""
+    wire_error = None
+    try:
+        _cast_lcm(tgt_feat, "IFsComplexFeature").TypeRA = _cast_lcm(
+            tgt_type, "IFsFeatStrucType")
+    except (AttributeError, TypeError) as exc:
+        wire_error = f"{type(exc).__name__}: {exc}"
+        log.warning(
+            "complex feature %s: TypeRA assignment raised: %s",
+            feat_guid, wire_error, exc_info=True,
+        )
+    if wire_error is None and _complex_type_ra_readback_matches(tgt_feat, type_guid):
+        return True, ""
+    if wire_error is None:
+        wire_error = (
+            "TypeRA assignment returned normally but read-back does not "
+            f"confirm type_guid={type_guid}"
+        )
+        log.warning("complex feature %s: %s", feat_guid, wire_error)
+    detail = f"WRITE_FAILED: TypeRA -> {type_guid}: {wire_error}"
+    if dropped is not None:
+        _append_dropped_once(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="FsComplexFeature",
+                owner_guid=feat_guid,
+                owner_label="",
+                field_name="TypeRA",
+                item_name="",
+                item_guid=type_guid,
+                reason=detail,
+            ),
+        )
+    return False, detail
+
+
+def _derive_complex_feature_type_refs(context):
+    """Fallback for plans not built by `build_run_plan` (issue #139):
+    `{complex_feature_guid: struct_type_guid}` read straight from the source for
+    every INFLECTION_FEATURES action in `context._run_plan`. Never raises;
+    returns `{}` when the source or plan cannot be read."""
+    plan = getattr(context, "_run_plan", None)
+    source = getattr(context, "source_handle", None)
+    if plan is None or not hasattr(source, "InflectionFeatures"):
+        return {}
+    wanted = {str(a.source_guid).lower()
+              for a in (getattr(plan, "actions", ()) or ())
+              if a.category == GrammarCategory.INFLECTION_FEATURES}
+    if not wanted:
+        return {}
+    out = {}
+    try:
+        for piece in source.InflectionFeatures.FeatureGetAll():
+            guid = _guid_str_from(piece)
+            if not guid or str(guid).lower() not in wanted:
+                continue
+            scratch = {}
+            holder = type("_Scratch", (), {"_complex_feature_type_refs": scratch})()
+            _stash_complex_feature_type_ref(piece, holder)
+            out.update(scratch)
+    except Exception:  # noqa: BLE001 -- fallback must never break Move
+        return {}
+    return out
+
+
+def _run_complex_feature_type_ra_pass(context, target, tag=None):
+    """Wire `IFsComplexFeature.TypeRA` from `plan.complex_feature_type_refs`
+    once every feature and struct-type of the run exists (issue #37).
+
+    Writes ONLY a null `TypeRA` (a fresh shell or one an earlier run left
+    null); an already-correct one is a no-op, a different non-null one is a
+    `Skip(NEEDS_MANUAL)`, a missing endpoint a `Skip(DEPENDENCY_UNRESOLVED)`.
+    So a second run writes nothing. The number of writes is left on the
+    context as `_complex_type_ra_writes` (evidence for the live gate)."""
+    import logging as _logging
+    log = _logging.getLogger("gramtrans.Lib.categories")
+    refs = _binding_map(context, "complex_feature_type_refs") or {}
+    if not refs:
+        # A plan assembled by hand rather than by `build_run_plan` carries no
+        # gathered edges (issue #139). Derive them from the source for the
+        # INFLECTION_FEATURES actions the plan does carry, so TypeRA is not
+        # left null. A `build_run_plan` plan with no complex features derives
+        # nothing, so this is inert for production plans.
+        refs = _derive_complex_feature_type_refs(context)
+    skips = []
+    writes = 0
+    dropped = getattr(context, "_dropped", None)
+    for feat_guid in sorted(refs):
+        type_guid = refs[feat_guid]
+        outcome, tgt_feat, tgt_type, detail = _classify_complex_type_ra(
+            target, feat_guid, type_guid)
+        if outcome == TYPE_RA_ALREADY_WIRED:
+            continue
+        if outcome == TYPE_RA_WIRE:
+            wired, fail_detail = _try_wire_complex_feature_type_ra(
+                tgt_feat, tgt_type, feat_guid=feat_guid, type_guid=type_guid,
+                dropped=dropped, log=log)
+            if wired:
+                writes += 1
+                log.info("complex feature %s: TypeRA wired -> %s",
+                         feat_guid, type_guid)
+            else:
+                skips.append(Skip(
+                    category=GrammarCategory.INFLECTION_FEATURES,
+                    source_guid=feat_guid,
+                    reason=SkipReason.NOT_REPRODUCIBLE,
+                    detail=fail_detail,
+                ))
+            continue
+        log.warning("complex feature %s: %s", feat_guid, detail)
+        skips.append(Skip(
+            category=GrammarCategory.INFLECTION_FEATURES,
+            source_guid=feat_guid,
+            reason=(SkipReason.NEEDS_MANUAL if outcome == TYPE_RA_CONFLICT
+                    else SkipReason.DEPENDENCY_UNRESOLVED),
+            detail=detail,
+        ))
+    try:
+        object.__setattr__(context, "_complex_type_ra_writes", writes)
+    except (AttributeError, TypeError):
+        pass
+    # Runtime Preview-vs-Move check (issue #139). Preview recorded how many
+    # "Wire" rows it showed; a different number of writes means the two
+    # diverged (a second writer, or the target changed between Preview and
+    # Move). Warn rather than raise: the data is not at risk, the report is.
+    expected = getattr(getattr(context, "_run_plan", None),
+                       "expected_type_ra_writes", None)
+    if expected is not None and expected != writes:
+        log.warning(
+            "complex-feature TypeRA: Preview promised %d Wire row(s) but Move "
+            "wrote %d", expected, writes)
+    return skips
 
 
 # ----- custom_fields (Phase 3b US2: detect-and-report, no creation) --------
@@ -2390,7 +2760,8 @@ def inflection_classes_dependencies(piece):
     so the owning POS must be created in the target before this piece is
     executed. Yield a (GRAM_CATEGORIES, owner_pos_guid) edge so the closure
     walker orders POS creation ahead of its inflection classes; empty when
-    the owner cannot be determined (duck-typed piece with no Owner)."""
+    the owner cannot be determined (duck-typed piece with no Owner).
+    Registered as `DependencyKind.INFLECTION_CLASS_TO_POS` (issue #67)."""
     owner = getattr(piece, "Owner", None)
     if owner is None:
         return ()
@@ -2471,7 +2842,7 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
         if src_obj is not None:
             break
     if src_obj is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
     # Resolve the same POS on the target side: identity first, then the
     # roster-admitted natural key (T032). The source OBJECT is passed because
@@ -2485,7 +2856,7 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
             context, GrammarCategory.INFLECTION_CLASSES, src_guid,
             src_owner_pos_guid, "inflection class",
         )
-        return None
+        return ActionOutcome.skipped("owner part of speech not present in the destination (reported via exec_skips)", recorded=getattr(context, "_exec_skips", None) is not None)
 
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
@@ -2499,10 +2870,7 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
     try:
         new_ic = factory.Create(parsed_guid)
     except Exception as e:
-        raise RuntimeError(
-            f"IMoInflClassFactory does not support Create(Guid); "
-            f"cannot align GUID {src_guid}"
-        ) from e
+        raise _create_guid_failure("IMoInflClassFactory", src_guid, e) from e
     _safe_add_to_owner(new_ic, target_pos.InflectionClassesOC,
                        "IMoInflClassFactory", src_guid)
     new_ic = IMoInflClass(new_ic)
@@ -2520,9 +2888,9 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
 # Deep-copy MsFeatureSystemOA.TypesOC (IFsFeatStrucType) from source to
 # target, GUID-preserved, then wire FeaturesRS by resolving each source
 # member IFsFeatDefn GUID against the target's MsFeatureSystemOA.FeaturesOC
-# (populated earlier in the same run by INFLECTION_FEATURES -- see the
-# TypeRA-wiring comment in inflection_features_execute_action, which
-# documents the reverse cross-sub-part dependency).
+# (populated earlier in the same run by INFLECTION_FEATURES -- the reverse
+# cross-sub-part dependency, complex-feature TypeRA, is wired by the
+# post-loop tail; see "complex-feature TypeRA tail wiring (issue #37)").
 #
 # Not GOLD_RESERVED (MULTI_INSTANCE, default UPDATE) -- unlike the sibling
 # PHON_FEAT_TYPES category (PhFeatureSystemOA.TypesOC), which is a later,
@@ -2540,7 +2908,7 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
 # FeaturesRS.Add() is guarded per-member: a member whose GUID has no target
 # counterpart in FeaturesOC is logged and skipped, never crashing the whole
 # type's transfer (partial wiring tolerated, matching the sibling
-# TypeRA-absent degrade-gracefully posture in inflection_features).
+# TypeRA tail's report-and-continue posture for a missing struct-type).
 
 def feature_struct_types_enumerate_source(context: RunContext, selection: Selection):
     """Yield each IFsFeatStrucType from source MsFeatureSystemOA.TypesOC."""
@@ -2574,6 +2942,14 @@ def feature_struct_types_dependencies(piece):
     it (`affixes_dependencies` / `stems_dependencies` /
     `gram_categories_dependencies`); see the banner above `_unwrap_lcm`.
     """
+    return _feat_struc_type_member_deps(piece, GrammarCategory.INFLECTION_FEATURES)
+
+
+def feature_struct_types_infl_feature_dependencies(piece):
+    """NARROW producer for `DependencyKind.STRUCT_TYPE_TO_INFL_FEATURE`
+    (issue #138, FR-018): `(INFLECTION_FEATURES, defn_guid)` per `FeaturesRS`
+    member. Same edge set as `feature_struct_types_dependencies`, kept a
+    separate callable so no registry row names the category's composite."""
     return _feat_struc_type_member_deps(piece, GrammarCategory.INFLECTION_FEATURES)
 
 
@@ -2634,7 +3010,9 @@ def feature_struct_types_execute_action(
     4. Wire FeaturesRS: for each source member defn, resolve the target
        defn by GUID in MsFeatureSystemOA.FeaturesOC and call
        `FeaturesRS.Add()`. Any member whose GUID has no target
-       counterpart is logged and skipped (partial wiring tolerated).
+       counterpart is logged and skipped (partial wiring tolerated). A
+       resolved member whose ``Add`` raises becomes a ``DroppedItemRecord``
+       on ``context._dropped`` when a collector is present (issue #132).
 
     Returns the newly created IFsFeatStrucType on success, None on failure.
     """
@@ -2664,7 +3042,7 @@ def feature_struct_types_execute_action(
         log.warning(
             "feature_struct_types_execute_action: source type GUID %s not found.", src_guid
         )
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
     # Target feature system.
     try:
@@ -2674,7 +3052,7 @@ def feature_struct_types_execute_action(
         log.warning(
             "feature_struct_types_execute_action: LCM import failed: %s", e
         )
-        return None
+        return ActionOutcome.failed("LCM import failed; feature structure type %s not created" % src_guid)
 
     try:
         tgt_cache = getattr(target, "Cache")
@@ -2692,7 +3070,7 @@ def feature_struct_types_execute_action(
         log.error(
             "feature_struct_types_execute_action: failed to create type %s: %r", src_guid, e
         )
-        return None
+        return ActionOutcome.failed("failed to create feature structure type %s: %r" % (src_guid, e))
 
     # Copy Name / Abbreviation / Description multistrings (WS-mapped).
     ws_map = _ws_map_dict(ws_mapping)
@@ -2707,6 +3085,8 @@ def feature_struct_types_execute_action(
             "feature_struct_types_execute_action: multistring copy failed for %s: %r",
             src_guid, e,
         )
+
+    type_label = _references_item_label(_cast_lcm(src_type, "IFsFeatStrucType"))
 
     # Wire FeaturesRS: resolve each source member defn by GUID in target FeaturesOC.
     # Guarded per-member -- a member with no target counterpart is logged
@@ -2723,7 +3103,9 @@ def feature_struct_types_execute_action(
                 if tgt_defn is None:
                     log.warning(
                         "feature_struct_types_execute_action: source defn GUID %s "
-                        "has no target counterpart in FeaturesOC -- skipping member.",
+                        "has no target counterpart in FeaturesOC -- member deferred "
+                        "to the FeaturesRS repair pass (issue #108), which reports "
+                        "it as dropped if it is still missing.",
                         defn_guid,
                     )
                     continue
@@ -2735,6 +3117,12 @@ def feature_struct_types_execute_action(
                         "failed for defn %s in type %s: %r -- FeaturesRS left "
                         "partially wired.",
                         defn_guid, src_guid, add_err,
+                    )
+                    _record_features_rs_add_failure(
+                        context, type_guid=src_guid, type_label=type_label,
+                        member_guid=defn_guid,
+                        member_label=_references_item_label(src_defn),
+                        exc=add_err,
                     )
     except Exception as e:
         log.warning(
@@ -2812,6 +3200,13 @@ def phon_feat_types_dependencies(piece):
     owning side (`phonemes_dependencies` / `natural_classes_dependencies`),
     not here.
     """
+    return _feat_struc_type_member_deps(piece, GrammarCategory.PHONOLOGICAL_FEATURES)
+
+
+def phon_feat_types_phon_feature_dependencies(piece):
+    """NARROW producer for `DependencyKind.PHON_STRUCT_TYPE_TO_PHON_FEATURE`
+    (issue #138, FR-018): the phonological twin of
+    `feature_struct_types_infl_feature_dependencies`."""
     return _feat_struc_type_member_deps(piece, GrammarCategory.PHONOLOGICAL_FEATURES)
 
 
@@ -2904,7 +3299,7 @@ def phon_feat_types_execute_action(
         log.warning(
             "phon_feat_types_execute_action: source type GUID %s not found.", src_guid
         )
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
     # Target feature system.
     try:
@@ -2914,7 +3309,7 @@ def phon_feat_types_execute_action(
         log.warning(
             "phon_feat_types_execute_action: LCM import failed: %s", e
         )
-        return None
+        return ActionOutcome.failed("LCM import failed; feature structure type %s not created" % src_guid)
 
     try:
         tgt_cache = getattr(target, "Cache")
@@ -2932,7 +3327,7 @@ def phon_feat_types_execute_action(
         log.error(
             "phon_feat_types_execute_action: failed to create type %s: %r", src_guid, e
         )
-        return None
+        return ActionOutcome.failed("failed to create feature structure type %s: %r" % (src_guid, e))
 
     # Copy Name / Abbreviation / Description multistrings (WS-mapped).
     ws_map = _ws_map_dict(ws_mapping)
@@ -2947,6 +3342,8 @@ def phon_feat_types_execute_action(
             "phon_feat_types_execute_action: multistring copy failed for %s: %r",
             src_guid, e,
         )
+
+    type_label = _references_item_label(_cast_lcm(src_type, "IFsFeatStrucType"))
 
     # Wire FeaturesRS: resolve each source member defn by GUID in target FeaturesOC.
     # Guarded per-member -- a member with no target counterpart is logged
@@ -2963,7 +3360,9 @@ def phon_feat_types_execute_action(
                 if tgt_defn is None:
                     log.warning(
                         "phon_feat_types_execute_action: source defn GUID %s "
-                        "has no target counterpart in FeaturesOC -- skipping member.",
+                        "has no target counterpart in FeaturesOC -- member deferred "
+                        "to the FeaturesRS repair pass (issue #108), which reports "
+                        "it as dropped if it is still missing.",
                         defn_guid,
                     )
                     continue
@@ -2975,6 +3374,12 @@ def phon_feat_types_execute_action(
                         "failed for defn %s in type %s: %r -- FeaturesRS left "
                         "partially wired.",
                         defn_guid, src_guid, add_err,
+                    )
+                    _record_features_rs_add_failure(
+                        context, type_guid=src_guid, type_label=type_label,
+                        member_guid=defn_guid,
+                        member_label=_references_item_label(src_defn),
+                        exc=add_err,
                     )
     except Exception as e:
         log.warning(
@@ -2989,6 +3394,472 @@ def phon_feat_types_execute_action(
         pass
 
     return new_type
+
+
+# ----- struct-type FeaturesRS repair pass (issue #108) ----------------------
+#
+# `IFsFeatStrucType.FeaturesRS` (FEATURE_STRUCT_TYPES, and the phonological
+# twin PHON_FEAT_TYPES) is wired by the two create paths above and nowhere
+# else. A type created before its member feature definitions exist in the
+# target -- types selected without features, or (issue #108's comment) a
+# STEMS/AFFIXES run whose closure pulls the type through
+# MSA_TO_FEAT_STRUC_TYPE but not the defns its `FeaturesRS` names -- arrives
+# partially wired. Every later run plans that type ALREADY_PRESENT_BY_GUID, so
+# before #108 nothing ever completed it. Same shape as #37 (`TypeRA`), one
+# link over, and fixed the same way: Preview gathers the edges into
+# `RunPlan.struct_type_feature_refs`, Move repairs them in a pass that runs
+# AFTER the leaf-dispatch loop (`transfer._ensure_struct_type_features_rs`).
+# Not on `_run_tail_once`: the repairing re-run plans no action in either the
+# types or the features category, so an action-anchored tail never fires.
+#
+# ORDERING POLICY (insert-only, domain Q1). `FeaturesRS` is an ORDERED
+# reference sequence, but the target's existing order is the user's:
+#   S = the source type's members that resolve in the target (by GUID), in
+#       source order; C = the target type's current `FeaturesRS`.
+#   * REPAIR iff some member of S is absent from C: each missing member is
+#     INSERTED at its source-relative position (after its nearest present
+#     source predecessor, else before its nearest present successor, else at
+#     the start). Nothing already in C is moved or removed (no RemoveAt).
+#   * COMPLETE (no write) iff every member of S is in C and C restricted to S
+#     is in source order. Target-only members may sit anywhere in C.
+#   * REORDERED iff every member of S is in C but the shared members' order
+#     differs from source: NOT written; reported as a Skip in Preview and
+#     Move alike ("reordered in target, left as-is").
+#   * When REPAIR applies and shared members are already out of source order,
+#     only missing members are inserted; present shared members are not moved
+#     (same user-order preservation as REORDERED, without a separate Skip).
+#   * Target-only members (in C, not in the source type) are NEVER removed.
+#     Each one is REPORTED as Skip(NEEDS_MANUAL) on every run that touches
+#     the feature system -- the target owns that decision.
+#   * A source member whose defn is not in the target is reported as a
+#     `DroppedItemRecord` (field `FeaturesRS`), not only a log line, and is
+#     picked up by the first later run in which the defn exists.
+# Source [A, B], create-time target [B] (A arrived later): A is inserted
+# before B -> [A, B]; a complete sequence is never touched, so a third run
+# writes nothing.
+#
+# ONE classifier, TWO consumers (Principle III): Preview's
+# `render_struct_type_features_rs` and the Move pass both call
+# `_classify_struct_type_features_rs`, so each "Repair" row Preview shows is
+# exactly one `FeaturesRS` rewrite Move makes.
+
+#: system key -> (feature-system attr, types category, features category).
+STRUCT_TYPE_FEATURE_SYSTEMS = {
+    "ms": ("MsFeatureSystemOA", GrammarCategory.FEATURE_STRUCT_TYPES,
+           GrammarCategory.INFLECTION_FEATURES),
+    "ph": ("PhFeatureSystemOA", GrammarCategory.PHON_FEAT_TYPES,
+           GrammarCategory.PHONOLOGICAL_FEATURES),
+}
+
+#: `_classify_struct_type_features_rs` outcomes.
+FEATURES_RS_COMPLETE = "complete"
+FEATURES_RS_REPAIR = "repair"          # insert missing members (insert-only)
+FEATURES_RS_REORDERED = "reordered"    # complete, shared order differs: Skip
+# Shared Preview/Move wording (issue #138 cycle-3).
+FEATURES_RS_REORDERED_NOTE = "reordered in target, left as-is"
+FEATURES_RS_CREATE_WIRED = "create_wired"  # planned create; the create path wires it
+FEATURES_RS_TYPE_ABSENT = "type_absent"    # not in the target, not planned: out of scope
+
+
+def features_rs_reordered_skip_detail(type_guid: str) -> str:
+    """Shared Move Skip.detail and Preview REORDERED row body (issue #138)."""
+    return (f"struct-type {type_guid} FeaturesRS holds every source member but in a "
+            f"different order than the source; {FEATURES_RS_REORDERED_NOTE}")
+
+
+def features_rs_reordered_after_repair_skip_detail(type_guid: str) -> str:
+    """After insert-only repair, shared order may still differ (issue #138)."""
+    return (f"struct-type {type_guid} FeaturesRS missing members were inserted but "
+            f"shared members remain in a different order than the source; "
+            f"{FEATURES_RS_REORDERED_NOTE}")
+
+
+def _target_feature_system(target, attr):
+    """`target.Cache.LangProject.<attr>` (Ms/PhFeatureSystemOA), or None."""
+    try:
+        return getattr(target.Cache.LangProject, attr)
+    except Exception:  # noqa: BLE001 -- unbound/duck-typed target
+        return None
+
+
+def _features_rs_guids(struct_type):
+    """Current `FeaturesRS` of a target struct-type as (guid, obj) pairs."""
+    seq = getattr(_cast_lcm(struct_type, "IFsFeatStrucType"), "FeaturesRS",
+                  None)
+    out = []
+    for d in seq or ():
+        g = _guid_str_from(d)
+        if g:
+            out.append((g, d))
+    return out
+
+
+def gather_struct_type_feature_refs(context, selection, actions) -> dict:
+    """Preview: record every in-scope source struct-type's `FeaturesRS`.
+
+    Returns `{type_guid: {"system": "ms"|"ph", "label": str,
+    "members": ((member_guid, member_label), ...)}}` with members in source
+    order. Labels ride along because Move's pass only has the plan to build
+    its `DroppedItemRecord`s from.
+
+    A feature system is in scope when its types or features category is
+    selected OR has a planned action (a closure pull-in plans struct-types
+    without switching the category on). Within it, a type is recorded when the
+    target already holds it by GUID (the repair case) or this run plans to
+    create it. Any other source type is not this run's business.
+    """
+    source = getattr(context, "source_handle", None)
+    target = getattr(context, "target_handle", None)
+    refs: dict = {}
+    for system, (attr, types_cat, feats_cat) in STRUCT_TYPE_FEATURE_SYSTEMS.items():
+        planned_types = {a.source_guid for a in actions
+                         if getattr(a, "category", None) == types_cat}
+        planned_any = planned_types or any(
+            getattr(a, "category", None) == feats_cat for a in actions)
+        on = False
+        if selection is not None:
+            try:
+                on = selection.is_on(types_cat) or selection.is_on(feats_cat)
+            except AttributeError:
+                on = False
+        if not (on or planned_any):
+            continue
+        src_fs = _target_feature_system(source, attr)
+        if src_fs is None:
+            continue
+        tgt_fs = _target_feature_system(target, attr)
+        tgt_types = {_guid_str_from(t)
+                     for t in (getattr(tgt_fs, "TypesOC", None) or ())}
+        for src_type in getattr(src_fs, "TypesOC", None) or ():
+            type_guid = _guid_str_from(src_type)
+            if not type_guid or (type_guid not in tgt_types
+                                 and type_guid not in planned_types):
+                continue
+            members = []
+            seen = set()
+            for g, d in _features_rs_guids(src_type):
+                if g in seen:
+                    continue
+                seen.add(g)
+                members.append((g, _references_item_label(d)))
+            refs[type_guid] = {
+                "system": system,
+                "label": _references_item_label(
+                    _cast_lcm(src_type, "IFsFeatStrucType")),
+                "members": tuple(members),
+            }
+    return refs
+
+
+def _classify_struct_type_features_rs(target, system, type_guid, members, *,
+                                      planned_feat_guids=(),
+                                      planned_type_guids=()):
+    """Decide what the `FeaturesRS` pass does for one struct-type.
+
+    Returns `(outcome, target_type, desired_guids, unresolved, target_only)`:
+    outcome is a `FEATURES_RS_*` constant; `desired_guids` is, for REPAIR, the
+    MISSING members to insert (source order); for a planned create, the
+    resolvable source members; otherwise the current sequence (COMPLETE) or
+    `()` (REORDERED -- nothing is written). `unresolved` is the
+    `(guid, label)` source members with no target defn; `target_only` the
+    GUIDs in the target sequence that the source type does not hold.
+    Read-only.
+
+    INSERT-ONLY policy (domain Q1): REPAIR means "at least one resolvable
+    source member is absent from the target sequence"; the repair inserts it
+    and never moves or removes anything. When every resolvable member is
+    present but the shared members' relative order differs from source, the
+    outcome is REORDERED (a Skip in Preview AND Move -- the target's order
+    is a user decision).
+
+    `planned_feat_guids` / `planned_type_guids` are this run's creates; Preview
+    passes them (the objects do not exist yet), Move passes nothing.
+    """
+    attr = STRUCT_TYPE_FEATURE_SYSTEMS[system][0]
+    fs = _target_feature_system(target, attr)
+    feats = {_guid_str_from(f) for f in (getattr(fs, "FeaturesOC", None) or ())}
+    types = list(getattr(fs, "TypesOC", None) or ()) if fs is not None else []
+    tgt_type = _find_target_obj_by_guid(types, type_guid)
+    current = [g for g, _ in _features_rs_guids(tgt_type)] if tgt_type is not None else []
+    current_set = set(current)
+    resolvable, unresolved = [], []
+    for g, label in members:
+        if g in feats or g in current_set or g in planned_feat_guids:
+            resolvable.append(g)
+        else:
+            unresolved.append((g, label))
+    if tgt_type is None:
+        if type_guid in planned_type_guids:
+            return (FEATURES_RS_CREATE_WIRED, None, tuple(resolvable),
+                    tuple(unresolved), ())
+        return (FEATURES_RS_TYPE_ABSENT, None, (), (), ())
+    src_set = {g for g, _ in members}
+    target_only = tuple(g for g in current if g not in src_set)
+    missing = tuple(g for g in dict.fromkeys(resolvable)
+                    if g not in current_set)
+    if missing:
+        return (FEATURES_RS_REPAIR, tgt_type, missing,
+                tuple(unresolved), target_only)
+    res_set = set(resolvable)
+    # dict.fromkeys: compare first occurrences, so a (pathological) duplicate
+    # reference in the target cannot make every run look reordered.
+    if list(dict.fromkeys(g for g in current if g in res_set)) == \
+            list(dict.fromkeys(resolvable)):
+        return (FEATURES_RS_COMPLETE, tgt_type, tuple(current),
+                tuple(unresolved), target_only)
+    return (FEATURES_RS_REORDERED, tgt_type, (), tuple(unresolved),
+            target_only)
+
+
+def _features_rs_present_shared_order_differs(current, source_member_guids):
+    """True when source members already in `current` are not in source order.
+
+    Used when the classifier returns REPAIR (missing members mask REORDERED).
+    `source_member_guids`: member GUIDs in source order (all source members,
+    resolved or not). Read-only."""
+    src = list(dict.fromkeys(source_member_guids))
+    src_set = set(src)
+    current_set = set(current)
+    in_source_order = [g for g in src if g in current_set]
+    in_current_order = list(dict.fromkeys(g for g in current if g in src_set))
+    return len(in_source_order) > 1 and in_source_order != in_current_order
+
+
+def _rewrite_features_rs(tgt_type, source_order, defn_by_guid, inserted=None):
+    """INSERT-ONLY repair of `tgt_type.FeaturesRS`: every source member absent
+    from the sequence is inserted right after its nearest source predecessor
+    present in the sequence (else before its nearest present successor, else
+    at the start). No existing member is moved or removed (never RemoveAt).
+
+    `source_order`: resolvable source member GUIDs, source order. `inserted`
+    (optional list) is appended to after each successful Insert, so a caller
+    can state exactly what landed if a later Insert raises."""
+    seq = _cast_lcm(tgt_type, "IFsFeatStrucType").FeaturesRS
+    order = list(dict.fromkeys(source_order))
+    for pos, g in enumerate(order):
+        cur = [_guid_str_from(d) for d in seq]
+        if g in cur or g not in defn_by_guid:
+            continue
+        idx = None
+        for pred in reversed(order[:pos]):
+            if pred in cur:
+                idx = cur.index(pred) + 1
+                break
+        if idx is None:
+            for succ in order[pos + 1:]:
+                if succ in cur:
+                    idx = cur.index(succ)
+                    break
+        if idx is None:
+            idx = 0
+        seq.Insert(idx, defn_by_guid[g])
+        if inserted is not None:
+            inserted.append(g)
+
+
+def _features_rs_drop(type_guid, ref, member_guid, member_label):
+    attr, _types_cat, feats_cat = STRUCT_TYPE_FEATURE_SYSTEMS[ref["system"]]
+    return DroppedItemRecord(
+        owner_kind="FsFeatStrucType",
+        owner_guid=type_guid,
+        owner_label=ref.get("label", "") or "",
+        field_name="FeaturesRS",
+        item_name=member_label or "",
+        item_guid=member_guid,
+        reason=(f"member feature definition is not in the target "
+                f"{attr}.FeaturesOC; FeaturesRS left incomplete (select "
+                f"{feats_cat.value} -- a later run repairs the sequence)"),
+    )
+
+
+def _features_rs_add_failed_drop(type_guid, type_label, member_guid,
+                                 member_label, exc):
+    """Issue #132: create-time ``FeaturesRS.Add`` raised -- never log-only."""
+    return DroppedItemRecord(
+        owner_kind="FsFeatStrucType",
+        owner_guid=type_guid,
+        owner_label=type_label or "",
+        field_name="FeaturesRS",
+        item_name=member_label or "",
+        item_guid=member_guid or "",
+        reason=(f"FeaturesRS.Add() failed ({type(exc).__name__}: {exc}); "
+                "member left unwired at create"),
+    )
+
+
+def _record_features_rs_add_failure(context, *, type_guid, type_label,
+                                    member_guid, member_label, exc):
+    dropped = getattr(context, "_dropped", None)
+    if dropped is None:
+        return
+    _append_dropped_once(
+        dropped,
+        _features_rs_add_failed_drop(
+            type_guid, type_label, member_guid, member_label, exc),
+    )
+
+
+def plan_struct_type_features_rs_drops(refs, target, actions, dropped) -> None:
+    """Preview: append the `DroppedItemRecord`s the Move pass will emit, so
+    the drop is visible BEFORE Move (Principle III)."""
+    planned_feats, planned_types = _planned_feature_system_guids(actions)
+    for type_guid in sorted(refs):
+        ref = refs[type_guid]
+        outcome, _t, _d, unresolved, _o = _classify_struct_type_features_rs(
+            target, ref["system"], type_guid, ref["members"],
+            planned_feat_guids=planned_feats, planned_type_guids=planned_types)
+        if outcome == FEATURES_RS_TYPE_ABSENT:
+            continue
+        for g, label in unresolved:
+            _append_dropped_once(dropped, _features_rs_drop(type_guid, ref, g, label))
+
+
+def _planned_feature_system_guids(actions):
+    """(planned feature-defn GUIDs, planned struct-type GUIDs), both systems."""
+    feat_cats = {v[2] for v in STRUCT_TYPE_FEATURE_SYSTEMS.values()}
+    type_cats = {v[1] for v in STRUCT_TYPE_FEATURE_SYSTEMS.values()}
+    feats = frozenset(a.source_guid for a in actions
+                      if getattr(a, "category", None) in feat_cats)
+    types = frozenset(a.source_guid for a in actions
+                      if getattr(a, "category", None) in type_cats)
+    return feats, types
+
+
+def _run_struct_type_features_rs_pass(context, target, tag=None):
+    """Move: repair `FeaturesRS` from `plan.struct_type_feature_refs` once
+    every feature defn and struct-type of the run exists (issue #108).
+
+    INSERT-ONLY (see the banner): missing members are inserted at their
+    source-relative position; existing members are never moved or removed. A
+    complete-but-reordered sequence is left untouched and reported as a Skip.
+    Unresolvable source members become `DroppedItemRecord`s on
+    `context._dropped`; target-only members become `Skip(NEEDS_MANUAL)`
+    (returned). Each struct-type is processed in its own try, so one bad type
+    records a Skip and the pass continues. The rewrite count is left on the
+    context as `_struct_type_features_rs_writes` (evidence for the live gate)."""
+    import logging as _logging
+    log = _logging.getLogger("gramtrans.Lib.categories")
+    refs = _binding_map(context, "struct_type_feature_refs") or {}
+    dropped = getattr(context, "_dropped", None)
+    skips = []
+    writes = 0
+    for type_guid in sorted(refs):
+        ref = refs[type_guid]
+        types_cat = GrammarCategory.FEATURE_STRUCT_TYPES
+        inserted: list = []
+        try:
+            system = ref["system"]
+            attr, types_cat, _feats_cat = STRUCT_TYPE_FEATURE_SYSTEMS[system]
+            outcome, tgt_type, missing, unresolved, target_only = (
+                _classify_struct_type_features_rs(
+                    target, system, type_guid, ref["members"]))
+            if outcome == FEATURES_RS_TYPE_ABSENT:
+                continue
+            if outcome == FEATURES_RS_REORDERED:
+                skips.append(Skip(
+                    category=types_cat, source_guid=type_guid,
+                    reason=SkipReason.NEEDS_MANUAL,
+                    detail=features_rs_reordered_skip_detail(type_guid),
+                ))
+            elif outcome == FEATURES_RS_REPAIR:
+                fs = _target_feature_system(target, attr)
+                defn_by_guid = {_guid_str_from(f): f
+                                for f in (getattr(fs, "FeaturesOC", None) or ())}
+                source_order = [g for g, _ in ref["members"]]
+                current_before = [g for g, _ in _features_rs_guids(tgt_type)]
+                shared_reordered = _features_rs_present_shared_order_differs(
+                    current_before, source_order)
+                try:
+                    _rewrite_features_rs(tgt_type, source_order, defn_by_guid,
+                                         inserted)
+                except Exception as exc:  # noqa: BLE001 -- report, keep the run
+                    log.warning("struct-type %s: FeaturesRS repair failed "
+                                "after inserting %s: %r", type_guid,
+                                inserted, exc)
+                    skips.append(Skip(
+                        category=types_cat, source_guid=type_guid,
+                        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                        detail=(f"FeaturesRS repair failed "
+                                f"({type(exc).__name__}: {exc}); inserted "
+                                f"before the failure: "
+                                f"{inserted if inserted else 'nothing'}; no "
+                                "existing member was moved or removed"),
+                    ))
+                    # Issue #138: a partial repair still mutated the target;
+                    # the live gate counts writes from this tally, not from
+                    # the Skip alone.
+                    if inserted:
+                        writes += 1
+                else:
+                    writes += 1
+                    reorder_note = (
+                        f"; shared members already {FEATURES_RS_REORDERED_NOTE}"
+                        if shared_reordered else "")
+                    log.info("struct-type %s: FeaturesRS repaired, inserted "
+                             "%s%s", type_guid, inserted, reorder_note)
+                    # Issue #138 cycle-3: insert-only repair does not move
+                    # existing members, so a sequence that was both missing
+                    # members and reordered can still be reordered afterward.
+                    post_outcome, _, _, _, _ = _classify_struct_type_features_rs(
+                        target, system, type_guid, ref["members"])
+                    if post_outcome == FEATURES_RS_REORDERED:
+                        skips.append(Skip(
+                            category=types_cat, source_guid=type_guid,
+                            reason=SkipReason.NEEDS_MANUAL,
+                            detail=features_rs_reordered_after_repair_skip_detail(
+                                type_guid),
+                        ))
+            if unresolved:
+                for g, _label in unresolved:
+                    log.warning("struct-type %s: FeaturesRS member %s has no "
+                                "target defn in %s.FeaturesOC -- reported as "
+                                "dropped", type_guid, g, attr)
+                if dropped is not None:
+                    for g, label in unresolved:
+                        _append_dropped_once(
+                            dropped,
+                            _features_rs_drop(type_guid, ref, g, label))
+                else:
+                    # No drop sink on this context: a log line alone would let
+                    # Preview show drops the Move report never mentions.
+                    # Surface them as ONE Skip per type instead (issue #138).
+                    skips.append(Skip(
+                        category=types_cat, source_guid=type_guid,
+                        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                        detail=(f"struct-type {type_guid} FeaturesRS: "
+                                f"{len(unresolved)} member feature "
+                                f"definition(s) not in the target {attr}."
+                                f"FeaturesOC ("
+                                f"{', '.join(g for g, _ in unresolved)}); "
+                                "FeaturesRS left incomplete"),
+                    ))
+            if target_only:
+                # One Skip per type, not per member (issue #138): a target-only
+                # member is re-reported on every in-scope run, so per-member
+                # rows drown the report.
+                skips.append(Skip(
+                    category=types_cat, source_guid=type_guid,
+                    reason=SkipReason.NEEDS_MANUAL,
+                    detail=(f"target struct-type {type_guid} FeaturesRS holds "
+                            f"{len(target_only)} member(s) the source type "
+                            f"does not ({', '.join(target_only)}); preserved, "
+                            "not removed (review manually)"),
+                ))
+        except Exception as exc:  # noqa: BLE001 -- one bad type must not abort
+            log.warning("struct-type %s: FeaturesRS pass failed: %r",
+                        type_guid, exc)
+            skips.append(Skip(
+                category=types_cat, source_guid=type_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(f"FeaturesRS pass failed ({type(exc).__name__}: "
+                        f"{exc}); inserted before the failure: "
+                        f"{inserted if inserted else 'nothing'}"),
+            ))
+    try:
+        object.__setattr__(context, "_struct_type_features_rs_writes", writes)
+    except (AttributeError, TypeError):
+        pass
+    return skips
 
 
 # ----- pos_inflectable_feats (coverage-content-fidelity-v2 Part B.3) -------
@@ -3019,11 +3890,13 @@ def pos_inflectable_feats_enumerate_source(context: RunContext, selection: Selec
     source = context.source_handle
     results = []
     for pos in _iter_pos(source):
-        concrete = pos.concrete if hasattr(pos, "concrete") else pos
+        concrete = _shared_unwrap(pos)
         pos_guid = _guid_str_from(concrete)
+        # Issue #58: cast OUTSIDE the read's try, with a duck fallback
+        # (`_as_pos`). A cast inside the try silently dropped every fake POS
+        # whenever the real SIL assemblies happened to be loaded.
+        pos_obj = _as_pos(concrete)
         try:
-            from SIL.LCModel import IPartOfSpeech
-            pos_obj = IPartOfSpeech(concrete)
             for feat in pos_obj.InflectableFeatsRC:
                 results.append((pos_guid, feat))
         except Exception:
@@ -3032,10 +3905,19 @@ def pos_inflectable_feats_enumerate_source(context: RunContext, selection: Selec
 
 
 def pos_inflectable_feats_dependencies(piece):
-    """No additional closure deps -- inflection_features (Part B.1) already
-    runs earlier in the same pass and lands the feature defns this category
-    resolves against."""
-    return ()
+    """Yield (GRAM_CATEGORIES, owning_pos_guid): the executor wires the feature
+    onto the target POS, so that POS must exist first. `piece` is the
+    (pos_guid, feat_obj) tuple from enumerate_source. The feature defns
+    themselves need no edge -- inflection_features (Part B.1) already runs
+    earlier in the same pass. Empty when the piece is not such a tuple or has
+    no owner guid.
+
+    Registered as `DependencyKind.POS_INFLECTABLE_FEAT_TO_POS` via
+    `pos_inflectable_feats_pos_dependencies` (issue #67)."""
+    if not (isinstance(piece, tuple) and len(piece) == 2):
+        return ()
+    pos_guid = piece[0]
+    return ((GrammarCategory.GRAM_CATEGORIES, pos_guid),) if pos_guid else ()
 
 
 def pos_inflectable_feats_required_writing_systems(piece) -> Iterable[Tuple[str, WSKind]]:
@@ -3062,12 +3944,11 @@ def pos_inflectable_feats_plan_action(piece, context: RunContext, ws_mapping: WS
     # Check whether the target POS already has this feature defn wired.
     target = context.target_handle
     for pos in _iter_pos(target):
-        concrete = pos.concrete if hasattr(pos, "concrete") else pos
+        concrete = _shared_unwrap(pos)
         if _guid_str_from(concrete) != pos_guid:
             continue
+        pos_obj_tgt = _as_pos(concrete)  # #58: duck fallback, cast outside try
         try:
-            from SIL.LCModel import IPartOfSpeech
-            pos_obj_tgt = IPartOfSpeech(concrete)
             for existing_feat in pos_obj_tgt.InflectableFeatsRC:
                 if _guid_str_from(existing_feat) == feat_guid:
                     return Skip(
@@ -3105,14 +3986,12 @@ def pos_inflectable_feats_execute_action(action: PlannedAction, context: RunCont
     """
     import logging as _logging
 
-    from SIL.LCModel import IPartOfSpeech
-
     log = _logging.getLogger("gramtrans.Lib.categories")
 
     target = context.target_handle
     src_compound = action.source_guid
     if "::" not in src_compound:
-        return None
+        return ActionOutcome.skipped("malformed compound GUID %r (expected pos::feat)" % (src_compound,))
     pos_guid, feat_guid = src_compound.split("::", 1)
 
     # Resolve the target POS: identity first, then the natural key (T032).
@@ -3129,28 +4008,29 @@ def pos_inflectable_feats_execute_action(action: PlannedAction, context: RunCont
             context, GrammarCategory.POS_INFLECTABLE_FEATS, src_compound,
             pos_guid, "inflectable-feature link",
         )
-        return None
+        return ActionOutcome.skipped("owner part of speech not present in the destination (reported via exec_skips)", recorded=getattr(context, "_exec_skips", None) is not None)
 
-    # Resolve the target feature defn by GUID in MsFeatureSystemOA.FeaturesOC.
-    cache = getattr(target, "Cache")
-    feature_system = cache.LangProject.MsFeatureSystemOA
-    target_feat = None
-    for feat in feature_system.FeaturesOC:
-        if _guid_str_from(feat) == feat_guid:
-            target_feat = feat
-            break
-
-    if target_feat is None:
-        log.warning(
-            "pos_inflectable_feats_execute_action: source feat defn %s has no "
-            "matching target defn by GUID -- skipping (run inflection_features first).",
-            feat_guid,
-        )
-        return None
-
-    target_pos_obj = IPartOfSpeech(target_pos)
-    target_pos_obj.InflectableFeatsRC.Add(target_feat)
-    return target_feat
+    # Issue #133: SINGLE WRITER. This executor used to resolve the feature and
+    # `InflectableFeatsRC.Add(...)` it unchecked, returning the feature (counted
+    # as added) whether or not the write took. It now records INTENT only: the
+    # (pos, feature) pair goes into the run plan's `feature_category_links`
+    # binding and `_run_infl_feature_link_pass` -- the one writer, which skips
+    # existing pairs and counts only read-back-confirmed links -- performs and
+    # counts it after the leaf loop. The outcome is reported as not-added here
+    # so the leaf `added` count never claims a write this function did not make.
+    link_map = _binding_map(context, "feature_category_links")
+    if link_map is None:
+        return ActionOutcome.skipped(
+            "no feature_category_links binding available to record the link "
+            "intent for the single InflectableFeatsRC writer",
+            recorded=False)
+    bucket = link_map.setdefault(pos_guid, [])
+    if feat_guid not in bucket:
+        bucket.append(feat_guid)
+    return ActionOutcome.skipped(
+        "InflectableFeatsRC link %s -> %s recorded as intent; written and "
+        "counted by the single link pass" % (pos_guid, feat_guid),
+        recorded=True)
 
 
 # ----- stem_names ---------------------------------------------------------
@@ -3167,10 +4047,8 @@ def stem_names_enumerate_source(context: RunContext, selection: Selection):
         return ()
     results = []
     for pos in source.POS.GetAll(recursive=True):
-        concrete = pos.concrete if hasattr(pos, "concrete") else pos
+        pos_obj = _as_pos(pos)  # #58: duck fallback, cast outside the try
         try:
-            from SIL.LCModel import IPartOfSpeech
-            pos_obj = IPartOfSpeech(concrete)
             for sn in pos_obj.StemNamesOC:
                 results.append(sn)
         except Exception:
@@ -3179,7 +4057,20 @@ def stem_names_enumerate_source(context: RunContext, selection: Selection):
 
 
 def stem_names_dependencies(piece):
-    return ()  # leaf
+    """Stem names are owned by a POS (IPartOfSpeech.StemNamesOC), so the
+    owning POS must be created in the target before this piece is executed.
+    Yield a (GRAM_CATEGORIES, owner_pos_guid) edge so the closure walker pulls
+    in and orders POS creation ahead of its stem names; empty when the owner
+    cannot be determined (duck-typed piece with no Owner, or an owner with no
+    GUID). Same shape as `inflection_classes_dependencies` (issue #36).
+
+    Registered as `DependencyKind.STEM_NAME_TO_POS` via
+    `stem_names_pos_dependencies` (issue #67), so the walker consults it."""
+    owner = getattr(piece, "Owner", None)
+    if owner is None:
+        return ()
+    g = _guid_str_from(owner)
+    return ((GrammarCategory.GRAM_CATEGORIES, g),) if g else ()
 
 
 def stem_names_required_writing_systems(piece) -> Iterable[Tuple[str, WSKind]]:
@@ -3193,10 +4084,8 @@ def stem_names_plan_action(piece, context: RunContext, ws_mapping: WSMapping):
     target = context.target_handle
     if hasattr(target, "POS"):
         for pos in target.POS.GetAll(recursive=True):
-            concrete = pos.concrete if hasattr(pos, "concrete") else pos
+            pos_obj = _as_pos(pos)  # #58: duck fallback, cast outside try
             try:
-                from SIL.LCModel import IPartOfSpeech
-                pos_obj = IPartOfSpeech(concrete)
                 for sn in pos_obj.StemNamesOC:
                     if _guid_str_from(sn) == src_guid:
                         return Skip(
@@ -3225,7 +4114,7 @@ def stem_names_execute_action(action: PlannedAction, context: RunContext, ws_map
     IMoStemNameFactory.Create(Guid) + owner_pos.StemNamesOC.Add().
     Carrier B residue.
     """
-    from SIL.LCModel import IMoStemNameFactory, IMoStemName, IPartOfSpeech, ICmObject
+    from SIL.LCModel import IMoStemNameFactory, IMoStemName, ICmObject
     from System import Guid as DotNetGuid
 
     if __package__:
@@ -3242,9 +4131,9 @@ def stem_names_execute_action(action: PlannedAction, context: RunContext, ws_map
     src_owner_pos = None
     src_owner_pos_guid = None
     for pos in source.POS.GetAll(recursive=True):
-        concrete = pos.concrete if hasattr(pos, "concrete") else pos
+        concrete = _shared_unwrap(pos)
+        pos_obj = _as_pos(concrete)  # #58: duck fallback, cast outside try
         try:
-            pos_obj = IPartOfSpeech(concrete)
             for sn in pos_obj.StemNamesOC:
                 if _guid_str_from(sn) == src_guid:
                     src_obj = sn
@@ -3260,13 +4149,16 @@ def stem_names_execute_action(action: PlannedAction, context: RunContext, ws_map
         if src_obj is not None:
             break
     if src_obj is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
     # Find target owner POS -- identity first, then the natural key (T095).
     target_pos = _target_pos_for_source_guid(
         context, target, src_owner_pos_guid, src_pos=src_owner_pos)
     if target_pos is None:
-        return None  # Owner POS not in target; dependency unresolved.
+        return ActionOutcome.skipped(
+            "stem name %s was not transferred: its owner part of speech %s is "
+            "not present in the destination and could not be matched"
+            % (src_guid, src_owner_pos_guid))
 
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
@@ -3279,10 +4171,7 @@ def stem_names_execute_action(action: PlannedAction, context: RunContext, ws_map
     try:
         new_sn = factory.Create(parsed_guid)
     except Exception as e:
-        raise RuntimeError(
-            f"IMoStemNameFactory does not support Create(Guid); "
-            f"cannot align GUID {src_guid}"
-        ) from e
+        raise _create_guid_failure("IMoStemNameFactory", src_guid, e) from e
     _safe_add_to_owner(new_sn, target_pos.StemNamesOC,
                        "IMoStemNameFactory", src_guid)
     new_sn = IMoStemName(new_sn)
@@ -3325,10 +4214,9 @@ def exception_features_enumerate_source(context: RunContext, selection: Selectio
         return ()
     results = []
     for pos in source.POS.GetAll(recursive=True):
-        concrete = pos.concrete if hasattr(pos, "concrete") else pos
+        concrete = _shared_unwrap(pos)
+        pos_obj = _as_pos(concrete)  # #58: duck fallback, cast outside try
         try:
-            from SIL.LCModel import IPartOfSpeech
-            pos_obj = IPartOfSpeech(concrete)
             for val in pos_obj.ExceptionFeaturesOC:
                 results.append((_guid_str_from(concrete), val))
         except Exception:
@@ -3337,11 +4225,20 @@ def exception_features_enumerate_source(context: RunContext, selection: Selectio
 
 
 def exception_features_dependencies(piece):
-    """An exception feature depends on the owning POS and the value's parent
-    inflection feature.  Return empty for the Phase 0 leaf treatment;
-    the execute step does a live GUID lookup to wire the ref.
+    """Yield (GRAM_CATEGORIES, owning_pos_guid): the value is owned by
+    `IPartOfSpeech.ExceptionFeaturesOC`, so the POS must exist first. `piece`
+    is the (pos_guid, val_obj) tuple from enumerate_source. Empty when the
+    piece is not such a tuple or has no owner guid. The execute step still does
+    a live GUID lookup to wire the value's own reference.
+
+    NOT registered (issue #67): no audited corpus holds an exception-feature
+    value (NO_DATA everywhere), so FR-018 forbids it. Still latent; ordering is
+    NOT guaranteed by the walker for this category.
     """
-    return ()
+    if not (isinstance(piece, tuple) and len(piece) == 2):
+        return ()
+    pos_guid = piece[0]
+    return ((GrammarCategory.GRAM_CATEGORIES, pos_guid),) if pos_guid else ()
 
 
 def exception_features_required_writing_systems(piece) -> Iterable[Tuple[str, WSKind]]:
@@ -3400,6 +4297,55 @@ def exception_features_plan_action(piece, context: RunContext, ws_mapping: WSMap
     )
 
 
+def _try_add_exception_features_oc_member(exc_oc, target_val, *, pos_guid, val_guid,
+                                          dropped):
+    """Issue #132: never-silent `ExceptionFeaturesOC.Add` on POS wiring.
+
+    Read-back confirms membership (#111/#133 model). Returns True only when
+    the value is present after a clean Add; False when the link failed or
+    Add raised (even if read-back shows a partial apply -- reported, not
+    counted as added by the caller)."""
+    import logging as _logging
+
+    log = _logging.getLogger("gramtrans.Lib.categories")
+    confirmed, readback_error = _infl_feat_in_collection(exc_oc, target_val, val_guid)
+    if confirmed:
+        return True
+    error = None
+    try:
+        exc_oc.Add(target_val)
+    except Exception as exc:  # noqa: BLE001 -- reported, not swallowed
+        error = f"{type(exc).__name__}: {exc}"
+    confirmed, readback_error2 = _infl_feat_in_collection(exc_oc, target_val, val_guid)
+    readback_error = readback_error2 or readback_error
+    if confirmed and error is None:
+        return True
+    if confirmed:
+        error = (
+            "Add raised after partially applying (the value is present on "
+            "read-back, not counted as a clean link): " + error
+        )
+    detail = error or readback_error or (
+        "Add returned normally but the value is absent from "
+        "ExceptionFeaturesOC on read-back"
+    )
+    log.warning(
+        "ExceptionFeaturesOC link POS %s value %s failed: %s",
+        pos_guid, val_guid, detail,
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PartOfSpeech",
+            owner_guid=pos_guid,
+            owner_label="",
+            field_name="ExceptionFeaturesOC",
+            item_name="",
+            item_guid=val_guid,
+            reason=f"WRITE_FAILED: {detail}",
+        ))
+    return False
+
+
 def exception_features_execute_action(action: PlannedAction, context: RunContext, ws_mapping: WSMapping, tag: ImportResidueTag):
     """Wire the IFsSymFeatVal reference into the target POS.ExceptionFeaturesOC.
 
@@ -3410,19 +4356,17 @@ def exception_features_execute_action(action: PlannedAction, context: RunContext
     on IFsSymFeatVal reference wiring — the value itself was tagged when
     created as part of its parent feature).
     """
-    from SIL.LCModel import IPartOfSpeech, IFsSymFeatVal
-
     target = context.target_handle
     src_compound = action.source_guid
     if "::" not in src_compound:
-        return None
+        return ActionOutcome.skipped("malformed compound GUID %r (expected pos::value)" % (src_compound,))
     pos_guid, val_guid = src_compound.split("::", 1)
 
     # Find target POS -- identity first, then the natural key (T095), the
     # same resolution its plan-time twin above makes.
     target_pos = _target_pos_for_source_guid(context, target, pos_guid)
     if target_pos is None:
-        return None  # POS not yet in target.
+        return ActionOutcome.skipped("owner part of speech %s not present in the destination" % pos_guid)
 
     # Find target IFsSymFeatVal by GUID in the feature system.
     cache = getattr(target, "Cache")
@@ -3434,17 +4378,40 @@ def exception_features_execute_action(action: PlannedAction, context: RunContext
         try:
             for v in feat.ValuesOC:
                 if _guid_str_from(v) == val_guid:
-                    target_val = IFsSymFeatVal(v)
+                    target_val = v
                     break
         except Exception:
             pass
         if target_val is not None:
             break
+    if target_val is not None:
+        # #58: cast the MATCH, outside the compare's try, with a duck
+        # fallback. The cast used to sit inside the try, so on a duck-typed
+        # value with SIL loaded it raised, was swallowed, and the value was
+        # reported absent.
+        try:
+            from SIL.LCModel import IFsSymFeatVal
+            target_val = IFsSymFeatVal(target_val)
+        except Exception:
+            pass
     if target_val is None:
-        return None  # Value not in target; inflection_features must run first.
+        return ActionOutcome.skipped("feature value %s not present in the destination (inflection_features must run first)" % val_guid)
 
-    target_pos.ExceptionFeaturesOC.Add(target_val)
-    return target_val
+    exc_oc = getattr(target_pos, "ExceptionFeaturesOC", None)
+    if exc_oc is None:
+        return ActionOutcome.skipped(
+            "ExceptionFeaturesOC unavailable on target POS %s" % pos_guid,
+        )
+    dropped = getattr(context, "_dropped", None)
+    if _try_add_exception_features_oc_member(
+            exc_oc, target_val, pos_guid=pos_guid, val_guid=val_guid,
+            dropped=dropped):
+        return target_val
+    return ActionOutcome.skipped(
+        "ExceptionFeaturesOC link pos=%s val=%s not confirmed on read-back"
+        % (pos_guid, val_guid),
+        recorded=dropped is not None,
+    )
 
 
 # ----- shared possibility-list walker (Phase 3b) ---------------------------
@@ -3656,6 +4623,16 @@ _ENTRY_TYPE_MULTISTRINGS = (
 )
 
 
+def _copy_infl_type_glosses(src_obj, new_obj, factory_label, context,
+                            ws_mapping, src_guid):
+    """Issue #135: LexEntryInflType.GlossPrepend / GlossAppend, only for an
+    object created through `ILexEntryInflTypeFactory`."""
+    if factory_label != "ILexEntryInflTypeFactory":
+        return
+    _copy_supplemental_scalars_ctx(
+        "LexEntryInflType", src_obj, new_obj, context, ws_mapping, src_guid)
+
+
 def variant_types_execute_action(action, context, ws_mapping, tag):
     """Create variant type with GUID preserved.
 
@@ -3687,7 +4664,7 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
             src_obj = vt
             break
     if src_obj is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
@@ -3733,10 +4710,7 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
     try:
         new_vt = factory.Create(parsed_guid)
     except Exception as e:
-        raise RuntimeError(
-            f"{factory_label}.Create(Guid) failed for "
-            f"{src_guid}: {e!r}"
-        ) from e
+        raise _create_guid_failure(factory_label, src_guid, e) from e
 
     if src_owner_guid:
         target_parent_raw = None
@@ -3765,6 +4739,8 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
                 src_obj, new_vt, _ENTRY_TYPE_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
             )
+            _copy_infl_type_glosses(src_obj, new_vt, factory_label, context,
+                                    ws_mapping, src_guid)
             apply_carrier_b(new_vt, ws, tag)
             return new_vt
         _safe_add_to_owner(
@@ -3782,6 +4758,8 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
         src_obj, new_vt, _ENTRY_TYPE_MULTISTRINGS,
         source=source, target=target, ws_map=ws_mapping,
     )
+    _copy_infl_type_glosses(src_obj, new_vt, factory_label, context,
+                            ws_mapping, src_guid)
     apply_carrier_b(new_vt, ws, tag)
     return new_vt
 
@@ -3868,7 +4846,7 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
             src_obj = cft
             break
     if src_obj is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
@@ -3908,9 +4886,7 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     try:
         new_cft = factory.Create(parsed_guid)
     except Exception as e:
-        raise RuntimeError(
-            f"{factory_label}.Create(Guid) failed for {src_guid}: {e!r}"
-        ) from e
+        raise _create_guid_failure(factory_label, src_guid, e) from e
 
     if src_owner_guid:
         target_parent_raw = None
@@ -3959,6 +4935,8 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
         src_obj, new_cft, _ENTRY_TYPE_MULTISTRINGS,
         source=source, target=target, ws_map=ws_mapping,
     )
+    _copy_infl_type_glosses(src_obj, new_cft, factory_label, context,
+                            ws_mapping, src_guid)
     apply_carrier_b(new_cft, ws, tag)
     return new_cft
 
@@ -4000,6 +4978,12 @@ def semantic_domains_plan_action(piece, context, ws_mapping):
     )
 
 
+#: Issue #131: the text a created CmSemanticDomain must carry. All three are
+#: declared on `ICmPossibility`; the extra `ICmSemanticDomain`-only fields
+#: (OcmCodes, Questions, ...) are deliberately out of scope here.
+_SEMANTIC_DOMAIN_MULTISTRINGS = ("Name", "Abbreviation", "Description")
+
+
 def semantic_domains_execute_action(action, context, ws_mapping, tag):
     """Create custom semantic domain with GUID preserved.
 
@@ -4025,7 +5009,7 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
             src_obj = sd
             break
     if src_obj is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
@@ -4060,15 +5044,20 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
         pass
 
     parsed_guid = DotNetGuid.Parse(src_guid)
-    factory = ICmSemanticDomainFactory(target.GetFactory(ICmSemanticDomainFactory))
+    # UNCAST (issue #42): ICmSemanticDomainFactory declares its own
+    # owner-taking `Create` overloads, which hide the inherited
+    # `ILcmFactory<T>.Create(Guid)` from pythonnet's binder on the
+    # interface-cast wrapper (live: `TypeError: No method matches ...
+    # ICmSemanticDomainFactory.Create: (<class 'System.Guid'>)`). The concrete
+    # factory `GetFactory` returns exposes `Create(Guid)` publicly. See
+    # `references.apply_reference`'s CREATE arm for the full probe.
+    factory = target.GetFactory(ICmSemanticDomainFactory)
 
     # 1-arg Create(Guid) + manual Add (see variant_types for rationale).
     try:
         new_sd = factory.Create(parsed_guid)
     except Exception as e:
-        raise RuntimeError(
-            f"ICmSemanticDomainFactory.Create(Guid) failed for {src_guid}: {e!r}"
-        ) from e
+        raise _create_guid_failure("ICmSemanticDomainFactory", src_guid, e) from e
 
     if src_owner_guid:
         target_parent_raw = None
@@ -4093,6 +5082,10 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
                 new_sd, ICmPossibilityList(target_list).PossibilitiesOS,
                 "ICmSemanticDomainFactory", src_guid,
             )
+            _copy_multistrings_ws_mapped(  # issue #131
+                src_obj, new_sd, _SEMANTIC_DOMAIN_MULTISTRINGS,
+                source=source, target=target, ws_map=ws_mapping,
+            )
             apply_carrier_b(new_sd, ws, tag)
             return new_sd
         _safe_add_to_owner(
@@ -4105,6 +5098,13 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
             "ICmSemanticDomainFactory", src_guid,
         )
 
+    # Issue #131: same gap as #114/T127 -- create + owner-add + carrier B
+    # copied NO text, so a created domain arrived nameless. Copy BEFORE
+    # `apply_carrier_b` (the tag line must stay last in Description).
+    _copy_multistrings_ws_mapped(
+        src_obj, new_sd, _SEMANTIC_DOMAIN_MULTISTRINGS,
+        source=source, target=target, ws_map=ws_mapping,
+    )
     apply_carrier_b(new_sd, ws, tag)
     return new_sd
 
@@ -4149,7 +5149,7 @@ def _rule_subclass_info(obj):
     Raises RuntimeError loudly for any unrecognised ClassName (FR-006/SC-008).
     """
     # Unwrap flexicon wrapper if present
-    concrete = getattr(obj, "concrete", obj)
+    concrete = _shared_unwrap(obj)
     try:
         from SIL.LCModel import (
             ICmObject,
@@ -4323,7 +5323,7 @@ def _rules_enumerate_all(source):
     # LCM object to its concrete subclass so subclass-only slots are visible
     # (base-interface-typed OS/OC elements hide them — see _cast_rule_concrete).
     def _unwrap(obj):
-        return _cast_rule_concrete(getattr(obj, "concrete", obj))
+        return _cast_rule_concrete(_shared_unwrap(obj))
 
     # Recurse into an adhoc collection (list-like or OS)
     def _recurse_adhoc(coll):
@@ -4449,7 +5449,7 @@ def adhoc_compound_rules_dependencies(piece):
     # ExcludedLossy warnings, so while it read nothing, a rule referencing a
     # morpheme absent from the target transferred with NO warning -- a silent
     # incompleteness Principle I forbids.
-    concrete = _cast_to_concrete(getattr(piece, "concrete", piece))
+    concrete = _cast_to_concrete(_shared_unwrap(piece))
 
     def _pos_guid_from_msa(msa):
         """Return normalized POS GUID from an owned IMoStemMsa, or None."""
@@ -4598,6 +5598,109 @@ def adhoc_compound_rules_plan_action(piece, context, ws_mapping):
 
 # --- T008-T011 --------------------------------------------------------------
 
+
+def _report_adhoc_unresolved_member(dropped, *, owner_kind, rule_guid, field_name,
+                                    member_guid):
+    """Issue #132: source named a member GUID with no target object — report it.
+
+    Preview may already surface the same gap via ``_rules_missing_ref_warnings``;
+    Move must not finish quietly when ``context._dropped`` is wired."""
+    if dropped is None or not member_guid:
+        return
+    g = str(member_guid).lower()
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=rule_guid,
+        owner_label="",
+        field_name=field_name,
+        item_name=g,
+        item_guid=g,
+        reason=(f"{field_name} member {g} not in target after transfer "
+                "(dependency unresolved)"),
+    ))
+
+
+def _try_wire_adhoc_first_ra(new_rule, field_name, tgt_member, rule_guid, dropped,
+                             *, owner_kind: str) -> bool:
+    """Issue #132: never-silent ``FirstAllomorphRA`` / ``FirstMorphemeRA`` assign.
+
+    After GUID resolution succeeds, a rejected owning-atomic write must not
+    leave the adhoc rule with a null head reference and no report line."""
+    m_guid = _guid_str_from(tgt_member)
+    try:
+        setattr(new_rule, field_name, tgt_member)
+        return True
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "adhoc rule %s: %s assignment failed for member %s: %s",
+            rule_guid, field_name, m_guid, exc, exc_info=True,
+        )
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=owner_kind,
+                owner_guid=rule_guid,
+                owner_label="",
+                field_name=field_name,
+                item_name=m_guid or field_name,
+                item_guid=m_guid or "",
+                reason=f"{field_name} assignment failed: {exc}",
+            ))
+        return False
+
+
+def _try_add_adhoc_rest_rs_member(rule, field_name, member, rule_guid, dropped,
+                                  *, owner_kind: str):
+    """Issue #132: never-silent ``RestOfAllosRS`` / ``RestOfMorphsRS`` Add.
+
+    After GUID resolution succeeds, a pythonnet/LCM ``Add`` failure must not
+    leave the adhoc rule partially wired with no ``DroppedItemRecord``."""
+    m_guid = _guid_str_from(member)
+    coll = getattr(rule, field_name, None)
+    if coll is None:
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "adhoc rule %s: %s missing on target rule; member %s not wired",
+            rule_guid, field_name, m_guid,
+        )
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=owner_kind,
+                owner_guid=rule_guid,
+                owner_label="",
+                field_name=field_name,
+                item_name=m_guid or field_name,
+                item_guid=m_guid or "",
+                reason=(
+                    f"{field_name} collection missing on target rule; "
+                    "reference resolved in target but link not written"
+                ),
+            ))
+        return False
+    try:
+        coll.Add(member)
+        return True
+    except (AttributeError, TypeError) as exc:
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "adhoc rule %s %s.Add failed for member %s: %s",
+            rule_guid, field_name, m_guid, exc, exc_info=True,
+        )
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=owner_kind,
+                owner_guid=rule_guid,
+                owner_label="",
+                field_name=field_name,
+                item_name=m_guid or field_name,
+                item_guid=m_guid or "",
+                reason=f"{field_name}.Add failed: {exc}",
+            ))
+        return False
+
+
+
+
 def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
     """Create rule + apply syncable properties + wire references.
 
@@ -4663,18 +5766,18 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
         target.MorphRules.ApplySyncableProperties(new_rule, props, ws_map=ws_mapping)
     except (AttributeError, TypeError):
         pass
+    # Issue #135: adhoc prohibition Adjacency / Disabled (no-op for compound rules).
+    _copy_supplemental_scalars_ctx(
+        class_name, src_rule, new_rule, context, ws_mapping, src_guid)
 
-    # Wire StratumRA manually (mirrors phonological_rules_execute_action)
-    try:
-        src_stratum = getattr(src_rule, "StratumRA", None)
-        if src_stratum is not None:
-            src_stratum_guid = str(ICmObject(src_stratum).Guid).lower()
-            for tgt_stratum in target.Strata.GetAll():
-                if str(ICmObject(tgt_stratum).Guid).lower() == src_stratum_guid:
-                    new_rule.StratumRA = tgt_stratum
-                    break
-    except (AttributeError, TypeError):
-        pass
+    # StratumRA (FR-336) -- shared never-silent helper (issue #132 batch 2).
+    _wire_stratum(
+        src_rule, new_rule, target, context,
+        category=GrammarCategory.ADHOC_COMPOUND_RULES,
+        source_guid=src_guid,
+    )
+
+    dropped = getattr(context, "_dropped", None)
 
     # --- T009: adhoc reference wiring ----------------------------------------
     if class_name == "MoAlloAdhocProhib":
@@ -4686,7 +5789,16 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 tgt_allo = _find_target_obj_by_guid(
                     _iter_all_allomorphs(target), fa_guid)
                 if tgt_allo is not None:
-                    new_rule.FirstAllomorphRA = tgt_allo
+                    _try_wire_adhoc_first_ra(
+                        new_rule, "FirstAllomorphRA", tgt_allo, src_guid, dropped,
+                        owner_kind="MoAlloAdhocProhib",
+                    )
+                else:
+                    _report_adhoc_unresolved_member(
+                        dropped, owner_kind="MoAlloAdhocProhib",
+                        rule_guid=src_guid, field_name="FirstAllomorphRA",
+                        member_guid=fa_guid,
+                    )
         except (AttributeError, TypeError):
             pass
         # Wire AllomorphsRS (read-only seq; use RestOfAllosRS add pattern)
@@ -4699,10 +5811,16 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 tgt_allo = _find_target_obj_by_guid(
                     _iter_all_allomorphs(target), a_guid)
                 if tgt_allo is not None:
-                    try:
-                        new_rule.RestOfAllosRS.Add(tgt_allo)
-                    except (AttributeError, TypeError):
-                        pass
+                    _try_add_adhoc_rest_rs_member(
+                        new_rule, "RestOfAllosRS", tgt_allo, src_guid, dropped,
+                        owner_kind="MoAlloAdhocProhib",
+                    )
+                else:
+                    _report_adhoc_unresolved_member(
+                        dropped, owner_kind="MoAlloAdhocProhib",
+                        rule_guid=src_guid, field_name="RestOfAllosRS",
+                        member_guid=a_guid,
+                    )
         except (AttributeError, TypeError):
             pass
 
@@ -4715,7 +5833,16 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 tgt_msa = _find_target_obj_by_guid(
                     _iter_all_msas(target), fm_guid)
                 if tgt_msa is not None:
-                    new_rule.FirstMorphemeRA = tgt_msa
+                    _try_wire_adhoc_first_ra(
+                        new_rule, "FirstMorphemeRA", tgt_msa, src_guid, dropped,
+                        owner_kind="MoMorphAdhocProhib",
+                    )
+                else:
+                    _report_adhoc_unresolved_member(
+                        dropped, owner_kind="MoMorphAdhocProhib",
+                        rule_guid=src_guid, field_name="FirstMorphemeRA",
+                        member_guid=fm_guid,
+                    )
         except (AttributeError, TypeError):
             pass
         # Wire RestOfMorphsRS
@@ -4726,10 +5853,16 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 tgt_msa = _find_target_obj_by_guid(
                     _iter_all_msas(target), m_guid)
                 if tgt_msa is not None:
-                    try:
-                        new_rule.RestOfMorphsRS.Add(tgt_msa)
-                    except (AttributeError, TypeError):
-                        pass
+                    _try_add_adhoc_rest_rs_member(
+                        new_rule, "RestOfMorphsRS", tgt_msa, src_guid, dropped,
+                        owner_kind="MoMorphAdhocProhib",
+                    )
+                else:
+                    _report_adhoc_unresolved_member(
+                        dropped, owner_kind="MoMorphAdhocProhib",
+                        rule_guid=src_guid, field_name="RestOfMorphsRS",
+                        member_guid=m_guid,
+                    )
         except (AttributeError, TypeError):
             pass
 
@@ -5007,7 +6140,7 @@ def _as_pos(pos):
     """Unwrap a flexicon wrapper (`.concrete`) and cast to IPartOfSpeech when
     a live LCM host is present; otherwise return the concrete/duck object so
     callbacks run host-free."""
-    concrete = pos.concrete if hasattr(pos, "concrete") else pos
+    concrete = _shared_unwrap(pos)
     try:
         from SIL.LCModel import IPartOfSpeech
         return IPartOfSpeech(concrete)
@@ -5118,6 +6251,7 @@ def _stash_entry_bindings(entry, context):
     create_map = _binding_map(context, "entryref_create_bindings")
     if ref_map is not None or create_map is not None:
         entry_guid = _guid_str_from(entry)
+        src_ws_ids = None  # {handle: ws_id}, enumerated once, lazily
         for ref in getattr(entry, "EntryRefsOS", None) or []:
             comp = [_guid_str_from(x)
                     for x in (getattr(ref, "ComponentLexemesRS", None) or [])]
@@ -5143,9 +6277,32 @@ def _stash_entry_bindings(entry, context):
                         getattr(ref, "VariantEntryTypesRS", None) or []),
                     "complex_entry_types": list(
                         getattr(ref, "ComplexEntryTypesRS", None) or []),
-                    "show_complex_forms_in": list(
-                        getattr(ref, "ShowComplexFormsInRS", None) or []),
+                    # Issue #32: ShowComplexFormsInRS holds LEXEMES (the
+                    # LexEntry/LexSense components the complex form is shown
+                    # under), not publication possibilities -- confirmed live
+                    # on Korean-GIAL. Stashed as GUIDs like `components`, and
+                    # wired by C2 (`_run_post_pass_a`), not by C3.
+                    "show_complex_forms_in": [
+                        _guid_str_from(x)
+                        for x in (getattr(ref, "ShowComplexFormsInRS", None) or [])],
                 }
+                # Issue #114: the two VALUE fields of the ref, stashed as plain
+                # data (an int and a {source_ws_id: text} dict) so C1 can merge
+                # them with `conflict._merge_delta` -- see
+                # `_merge_entryref_value_fields`.
+                if src_ws_ids is None:
+                    src_ws_ids = _ws_id_by_handle(
+                        getattr(context, "source_handle", None))
+                ref_typed = _cast_lcm(ref, "ILexEntryRef")
+                hide = getattr(ref_typed, "HideMinorEntry", None)
+                record["hide_minor_entry"] = int(hide) if hide is not None else None
+                record["summary"] = _multistring_alts_by_ws_id(
+                    getattr(ref_typed, "Summary", None), src_ws_ids)
+                # Issue #128: the same alternatives as live ITsStrings (runs
+                # intact) + the source handle->id map their run WS props need.
+                record["summary_tss"] = _multistring_tss_by_ws_id(
+                    getattr(ref_typed, "Summary", None), src_ws_ids)
+                record["summary_src_ws_ids"] = src_ws_ids
                 create_map.setdefault(entry_guid, []).append(record)
 
 
@@ -5155,8 +6312,8 @@ def _stash_feature_category_links(pos_piece, context):
 
     Called from `gram_categories_plan_action` for every in-scope POS (created or
     matched). Records `{source_pos_guid: [feature_guid, ...]}`. Consumed by the
-    Move wiring post-pass `_run_infl_feature_link_pass` (registered via
-    `_run_tail_once`). Idempotent: a (pos, feature) pair already recorded is not
+    Move wiring post-pass `_run_infl_feature_link_pass` (run once, post-loop,
+    by `transfer._ensure_infl_feature_links`). Idempotent: a (pos, feature) pair already recorded is not
     duplicated.
 
     T095 CORRECTED WHAT THIS KEY IS. It used to be documented as
@@ -5168,24 +6325,28 @@ def _stash_feature_category_links(pos_piece, context):
     consumer, which now does it identity-first and key-second rather than
     assuming the two GUIDs are equal.
 
-    In-scope endpoints only: gathers nothing unless INFLECTION_FEATURES is
-    selected (no features transferred => no links to wire), and honors an
-    INFLECTION_FEATURES leaf-pick subset when one is present. Mirrors
+    Gathers for every in-scope POS (issue #133: no longer conditional on
+    INFLECTION_FEATURES being selected) and honors an INFLECTION_FEATURES
+    leaf-pick subset when that category is selected. Mirrors
     `_stash_entry_bindings`."""
     link_map = _binding_map(context, "feature_category_links")
     if link_map is None:
         return
+    # Issue #133: gathered REGARDLESS of whether INFLECTION_FEATURES is
+    # selected. The old gate meant a run that selected POS but not the
+    # features gathered nothing, so a feature ALREADY present in the target
+    # was never linked and the run said nothing. The rule now (see
+    # `_run_infl_feature_link_pass`): a feature that exists in the target (or
+    # is created this run) is linked; one that does not is a reported
+    # dependency drop, never silently deferred. Leaf-picks narrow the set only
+    # when INFLECTION_FEATURES is actually selected.
     selection = getattr(context, "_selection", None)
-    if selection is not None:
-        try:
-            if not selection.is_on(GrammarCategory.INFLECTION_FEATURES):
-                return
-        except (AttributeError, TypeError):
-            pass
     picks = None
     if selection is not None:
         try:
-            picks = selection.leaf_picks_for(GrammarCategory.INFLECTION_FEATURES)
+            if selection.is_on(GrammarCategory.INFLECTION_FEATURES):
+                picks = selection.leaf_picks_for(
+                    GrammarCategory.INFLECTION_FEATURES)
         except (AttributeError, TypeError):
             picks = None
     pos_guid = _guid_str_from(pos_piece)
@@ -5525,6 +6686,32 @@ def target_has_pos_create_infra(target) -> bool:
     return _get_pos_factory(target) is not None
 
 
+def stash_feature_links_for_creatable_pos(context, src_pos, _seen=None) -> None:
+    """Issue #172, Preview twin of the stash in `resolve_or_create_target_pos`
+    (G6): record the source InflectableFeatsRC links of `src_pos` AND of every
+    ancestor POS that Move would have to create with it, so the plan's
+    `feature_category_links` -- what Preview renders -- already names the pairs
+    Move will link. Identity/natural-key present POS are skipped (Move creates
+    nothing there). Idempotent; read-only on the target; never raises."""
+    try:
+        _seen = _seen if _seen is not None else set()
+        pos_guid = _guid_str_from(src_pos)
+        if not pos_guid or pos_guid in _seen:
+            return
+        _seen.add(pos_guid)
+        target = getattr(context, "target_handle", None)
+        if _resolve_target_pos(
+                target, pos_guid, src_pos=src_pos,
+                source_handle=getattr(context, "source_handle", None)) is not None:
+            return
+        _stash_feature_category_links(src_pos, context)
+        owner = getattr(src_pos, "Owner", None)
+        if _owner_is_pos(owner):
+            stash_feature_links_for_creatable_pos(context, owner, _seen)
+    except Exception:  # noqa: BLE001 -- planning bookkeeping, never fatal
+        pass
+
+
 def _guid_arg_for_create(guid_str: str):
     """`.NET Guid` for a factory `.Create(guid, owner)` call, falling back to
     the raw string host-free (matches `owned._guid_for_create`)."""
@@ -5617,6 +6804,18 @@ def resolve_or_create_target_pos(context, src_pos, ws_mapping, tag, _seen=None):
     except Exception:
         return None
     _sync_pos_properties(context, new_pos, src_pos, ws_mapping, tag)
+    # Issue #172: a POS created HERE (dependency closure: an owner/parent of a
+    # picked item, or a POS an allomorph's MsEnvPartOfSpeechRA needs) never
+    # went through `_plan_pos_piece`, so its source InflectableFeatsRC was
+    # never stashed and every (POS, feature) pair was reported as a drop.
+    # Stash it now; the single link pass (`_run_infl_feature_link_pass`, run
+    # post-loop) links to features that already exist in the target and
+    # creates/edits no feature. Runs per created POS, so each ancestor made by
+    # the recursion above is covered too. Never raises (best-effort bookkeeping).
+    try:
+        _stash_feature_category_links(src_pos, context)
+    except Exception:  # noqa: BLE001 -- must not undo a successful create
+        pass
     return new_pos
 
 
@@ -5953,6 +7152,7 @@ def _reference_decision_record(owner_kind, owner_guid, spec, decision):
         action=decision.action,
         item_name=item_name,
         item_guid=item_guid,
+        planned=bool(getattr(decision, "planned", False)),
     )
 
 
@@ -6012,9 +7212,16 @@ def _owner_label_for(owner_class: str, obj) -> str:
 def _dropped_key(record) -> tuple:
     """The contract's identity key for a `DroppedItemRecord`
     (contracts/dropped-item-report.md: "emitted exactly once per (owner,
-    field, item) triple") -- deliberately excludes `reason` so two records
-    for the same triple with different reason text still collapse to one."""
-    return (record.owner_guid, record.field_name, record.item_guid)
+    field, item) triple") -- deliberately excludes `reason` so two LOSSES
+    for the same triple with different reason text still collapse to one.
+
+    Issue #169: a `relocated:` record (#158) is not a loss and is keyed in its
+    own namespace (`models.dropped_dedup_key`). Before this, every record from
+    the possibility CREATE arm shared `field_name="ThesaurusItemsRC"`, so the
+    FIRST one won: a Name relocation hid a later Description LOSS (or an
+    ApplySyncableProperties failure), and Abbreviation/Description
+    relocations collapsed into the Name one."""
+    return _dropped_dedup_key(record)
 
 
 def _append_dropped_once(dropped: list, record) -> None:
@@ -6095,6 +7302,12 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
     without a trace. It is now logged AND surfaced as a `DroppedItemRecord`
     (enriched with the real owner identity below, same as every other
     record this function produces).
+
+    Issue #42: the `AttributeError`/`TypeError` arm is NO LONGER a silent
+    "benign duck-typing gap". Live, it was where every possibility CREATE
+    vanished (pythonnet could not bind `Create(Guid)` on the interface-cast
+    factory), so it now logs and records a `DroppedItemRecord` too. All three
+    arms still return `ok=False` and never raise.
     """
     before = len(dropped)
     resolved = None
@@ -6132,7 +7345,32 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             reason=f"apply_reference failed: {exc}",
         ))
         ok = False
-    except (AttributeError, TypeError):
+    except (AttributeError, TypeError) as exc:
+        # Issue #42: this used to be a bare `ok = False` -- NO log, NO record.
+        # Live, every thesaurus/possibility CREATE raised a TypeError here
+        # (pythonnet could not bind `Create(Guid)` on the interface-cast
+        # factory) and the reference vanished without a trace: the copied
+        # sense simply lacked the item and the report said nothing. A
+        # reference the decision said to reproduce that is NOT reproduced is a
+        # loss, whatever exception caused it (Principle I, 030 SC-004), so it
+        # is logged and recorded exactly like the RuntimeError arm above.
+        import logging as _logging
+        item = getattr(decision, "source_item", None)
+        item_guid = _guid_str_from(item) if item is not None else ""
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "_call_apply_reference: %s applying %s.%s (item=%s, action=%s): %s",
+            type(exc).__name__, owner_class, spec.field_name, item_guid,
+            getattr(decision, "action", None), exc, exc_info=True,
+        )
+        dropped.append(DroppedItemRecord(
+            owner_kind=owner_class,
+            owner_guid="",
+            owner_label="",
+            field_name=spec.field_name,
+            item_name=_references_item_label(item) if item is not None else "",
+            item_guid=item_guid,
+            reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
+        ))
         ok = False
     if len(dropped) > before:
         raw = dropped[before:]
@@ -6210,6 +7448,51 @@ def _collection_already_has(owner_coll, resolved) -> bool:
         return any(_guid_str_from(existing) == resolved_guid for existing in owner_coll)
     except (AttributeError, TypeError):
         return False
+
+
+def _add_resolved_to_reference_collection(
+    owner_coll, resolved, *, dropped, owner_class, owner_guid, src_obj,
+    field_name, source_item=None,
+):
+    """Issue #132 batch 2 (#161 GenresRC pattern): after `apply_reference`
+    resolves an item, `.Add` it onto the owner's reference collection.
+    Records a `DroppedItemRecord` when Add fails instead of swallowing."""
+    if owner_coll is None or resolved is None:
+        return
+    if _collection_already_has(owner_coll, resolved):
+        return
+    try:
+        owner_coll.Add(resolved)
+    except (AttributeError, TypeError) as exc:
+        import logging as _logging
+        item = source_item if source_item is not None else resolved
+        item_guid = _guid_str_from(item)
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "_add_resolved_to_reference_collection: %s adding %s.%s "
+            "(item=%s): %s",
+            type(exc).__name__, owner_class, field_name, item_guid, exc,
+            exc_info=True,
+        )
+        _append_dropped_once(
+            dropped,
+            _enrich_dropped(
+                owner_class,
+                owner_guid,
+                src_obj,
+                DroppedItemRecord(
+                    owner_kind=owner_class,
+                    owner_guid="",
+                    owner_label="",
+                    field_name=field_name,
+                    item_name=_references_item_label(item),
+                    item_guid=item_guid,
+                    reason=(
+                        f"reference collection Add failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                ),
+            ),
+        )
 
 
 def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
@@ -6290,6 +7573,7 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
     # never a re-clear on a later item of the SAME field within this same
     # pass.
     cleared_fields: set = set()
+    clear_failed_fields: set = set()
     for spec in _references.field_specs_for(owner_class):
         if spec.field_name in skip_fields:
             continue
@@ -6314,6 +7598,8 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
             if not atomic and resolved is not None:
                 owner_coll = getattr(new_obj, spec.field_name, None)
                 if owner_coll is not None:
+                    if spec.field_name in clear_failed_fields:
+                        continue
                     if clear_before_add and spec.field_name not in cleared_fields:
                         # FIX 3 (replace semantic, OVERWRITE-only): clear the
                         # target collection exactly once before the first
@@ -6326,14 +7612,46 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                         if callable(clear):
                             try:
                                 clear()
-                            except (AttributeError, TypeError):
-                                pass
+                            except (AttributeError, TypeError) as exc:
+                                import logging as _logging
+                                _logging.getLogger(
+                                    "gramtrans.Lib.categories",
+                                ).warning(
+                                    "_apply_reference_fields: %s clearing "
+                                    "%s.%s for OVERWRITE: %s",
+                                    type(exc).__name__, owner_class,
+                                    spec.field_name, exc, exc_info=True,
+                                )
+                                _append_dropped_once(
+                                    dropped,
+                                    _enrich_dropped(
+                                        owner_class,
+                                        owner_guid,
+                                        src_obj,
+                                        DroppedItemRecord(
+                                            owner_kind=owner_class,
+                                            owner_guid="",
+                                            owner_label="",
+                                            field_name=spec.field_name,
+                                            item_name=spec.field_name,
+                                            item_guid="",
+                                            reason=(
+                                                "reference collection Clear "
+                                                "failed during OVERWRITE: "
+                                                f"{type(exc).__name__}: {exc}"
+                                            ),
+                                        ),
+                                    ),
+                                )
+                                clear_failed_fields.add(spec.field_name)
+                                continue
                         cleared_fields.add(spec.field_name)
-                    if not _collection_already_has(owner_coll, resolved):
-                        try:
-                            owner_coll.Add(resolved)
-                        except (AttributeError, TypeError):
-                            pass
+                    _add_resolved_to_reference_collection(
+                        owner_coll, resolved, dropped=dropped,
+                        owner_class=owner_class, owner_guid=owner_guid,
+                        src_obj=src_obj, field_name=spec.field_name,
+                        source_item=item,
+                    )
 
 
 def _plan_entry_reference_decisions(src_entry, context, target):
@@ -6377,7 +7695,16 @@ def _plan_entry_reference_decisions(src_entry, context, target):
         # separate Preview decision logic exists for EntryRefsOS (no
         # CREATE/LINK leg, nothing is ever created either mode), so Move's
         # and Preview's drop sets are identical by construction.
-        _report_dropped_entry_refs(src_entry, dropped)
+        _report_dropped_entry_refs(src_entry, dropped, context)
+        # Issue #32 (C3 Preview twin): the entry-type decisions Move's
+        # `_run_entryref_create_pass` will apply to each ref it creates --
+        # surfaced here, read-only, so Preview shows them (and their drops)
+        # before Move writes.
+        records.extend(_plan_entryref_type_decisions(
+            src_entry, target, resolver_cache, dropped, source=source))
+        # Issue #127: Update rows for refs already on the target.
+        records.extend(_plan_entryref_update_decisions(
+            src_entry, context, target))
         # Feature 024 (T031, US3, FR-008): register the entry into
         # `ctx._copy_set` (the SAME convention `owned.py`'s APR gate uses --
         # `True` is a placeholder marker, Preview never needs a real target
@@ -6439,10 +7766,15 @@ def _plan_entry_reference_decisions(src_entry, context, target):
             # set matches Move by construction (FR-008). Feature 029 reproduces
             # PicturesOS via its own Preview twin below; nothing remains an
             # unconditional drop in `_report_dropped_sense_scope_gaps`.
-            _resolve_sense_appendixes(src_sense, None, target, dropped)
-            _resolve_sense_thesaurus_items(
+            #
+            # Issue #116: keep the CREATE/LINK decisions they compute, not just
+            # the drops, so Preview shows that new possibility-list items will
+            # be created (and which appendixes get linked) before Move writes.
+            records.extend(_resolve_sense_appendixes(
+                src_sense, None, target, dropped))
+            records.extend(_resolve_sense_thesaurus_items(
                 src_sense, None, target, resolver_cache, dropped,
-                tag=None, ws_map=None, source=source)
+                tag=None, ws_map=None, source=source))
             _report_dropped_sense_scope_gaps(src_sense, dropped)
             # Feature 029 (T006): read-only Preview twin of the Move sense
             # loop's `pictures.reproduce_sense_pictures` call -- emits the
@@ -6629,6 +7961,27 @@ _LEXICAL_RELATION_TREE_TYPES = frozenset({3, 8, 13})
 
 _LEXREL_REPRODUCED_KEY = "__categories_lexrel_reproduced__"
 _LEXREL_PLANNED_KEY = "__categories_lexrel_planned__"
+# Issue #142: `{source type guid: label}` of every relation type Preview
+# predicted as `PLAN_TIME_PENDING` (absent from the target, Move will create
+# it) AND that owns at least one relation surviving the structural guards --
+# issue #163: Move creates the type lazily, so a type whose relations all drop
+# is neither created nor recorded. Its own key so it never collides with
+# `_LEXREL_PLANNED_KEY`.
+_LEXREF_TYPE_PENDING_KEY = "__categories_lexreftype_pending__"
+
+# Move-mode bookkeeping (issue #163, QC cycle 1): `{type_guid: ILexRefType}`
+# for every relation type `_evaluate_lexical_relation` lazily CREATED during
+# THIS run. Only a type in this dict may be deleted by
+# `_discard_empty_lazy_lex_ref_type` -- a type that existed before the run
+# never enters it, so it can never be deleted. Its own key, like
+# `_LEXREF_TYPE_PENDING_KEY`, so it never collides with the relation caches.
+_LEXREF_TYPE_CREATED_KEY = "__categories_lexreftype_created__"
+
+# Issue #185: set the first time `reproduce_all_lexical_relations` runs against
+# a given `resolver_cache`; a second call raises. The end-of-run sweep deletes
+# an empty lazily-created type, and a later call that re-created that type
+# with the same GUID in the same unit of work loses the object (live, #163).
+_LEXREL_ALL_RAN_KEY = "__categories_lexrel_all_ran__"
 
 
 def _lex_ref_type_label(lex_ref_type) -> str:
@@ -6812,7 +8165,7 @@ def _target_lex_ref_types(target):
     return types, by_guid
 
 
-def _create_target_lex_ref_type(source_type, ctx, dropped):
+def _create_target_lex_ref_type(source_type, ctx, dropped, *, record_failure=True):
     """Create the destination counterpart of `source_type` -- the second half
     of T123's closing ruling, and the leg REACHED ONLY when the natural key
     found nothing.
@@ -6863,16 +8216,17 @@ def _create_target_lex_ref_type(source_type, ctx, dropped):
             "_create_target_lex_ref_type: create failed for %s: %s",
             type_guid, exc, exc_info=True,
         )
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="LexRefType",
-            owner_guid=type_guid,
-            owner_label=_lex_ref_type_label(source_type),
-            field_name="MembersOC",
-            item_name=_lex_ref_type_label(source_type),
-            item_guid=type_guid,
-            reason=(f"lexical relation type absent from target and could not "
-                    f"be created: {type(exc).__name__}"),
-        ))
+        if record_failure:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="LexRefType",
+                owner_guid=type_guid,
+                owner_label=_lex_ref_type_label(source_type),
+                field_name="MembersOC",
+                item_name=_lex_ref_type_label(source_type),
+                item_guid=type_guid,
+                reason=(f"lexical relation type absent from target and could not "
+                        f"be created: {type(exc).__name__}"),
+            ))
         return None
 
     typed = _as_lex_ref_type(new_type) or new_type
@@ -6898,8 +8252,7 @@ def _create_target_lex_ref_type(source_type, ctx, dropped):
 
 
 def _resolve_target_lex_ref_type(target, type_guid: str, *, source_type=None,
-                                 ctx=None, plan_time=False,
-                                 allow_create=False, dropped=None):
+                                 ctx=None, plan_time=False, dropped=None):
     """Resolve the target `ILexRefType` whose GUID is `type_guid` off
     `target.Cache.LangProject.LexDbOA.ReferencesOA` (an `ICmPossibilityList`
     of relation TYPES -- possibility-list-shaped, so this reuses
@@ -6955,15 +8308,16 @@ def _resolve_target_lex_ref_type(target, type_guid: str, *, source_type=None,
          overlap. AMBIGUITY IS NOT A PICK -- two destination types sharing one
          key leaves the relation unresolved with a reason, never a guess,
          exactly as `_resolve_scoped_referent` treats an ambiguous roster key.
-      4. **CREATE** (`_create_target_lex_ref_type`), and ONLY when leg 3 found
-         nothing -- i.e. a source type genuinely absent from the destination.
-         Reachable in Move only (`allow_create`); at plan time it is predicted
-         as `PLAN_TIME_PENDING` instead, so Preview neither writes nor
-         over-reports a loss Move will not take.
+      4. **CREATE** is NOT performed here. At plan time leg 4 is predicted as
+         `PLAN_TIME_PENDING` when leg 3 found nothing and `type_guid` is
+         non-empty; Move performs the actual create via
+         `_create_target_lex_ref_type` inside `_evaluate_lexical_relation`
+         only after structural guards pass (issue #163). Issue #187 removed
+         the obsolete `allow_create` keyword that duplicated that path.
 
-    **WHY 3 BEFORE 4 IS THE LOAD-BEARING HALF.** Create-first would mint a
-    second copy of all 7 FLEx default relation types on every pair, every run.
-    The key leg is what makes the create leg safe to have at all.
+    **WHY 3 BEFORE CREATE IS THE LOAD-BEARING HALF.** Create-first would mint
+    a second copy of all 7 FLEx default relation types on every pair, every
+    run. The key leg is what makes the lazy create safe to have at all.
 
     Backwards compatible: called with two positional arguments this is exactly
     the GUID-only lookup it was, because every fallback leg is gated on a
@@ -7038,7 +8392,7 @@ def _resolve_target_lex_ref_type(target, type_guid: str, *, source_type=None,
             ))
             return None
 
-    # LEG 4 -- create, reachable only now.
+    # LEG 4 -- predict-only here; Move creates via `_evaluate_lexical_relation`.
     if plan_time:
         # Predicted only when Move could really take the leg: a source type
         # with no GUID cannot be created GUID-preservingly, and predicting a
@@ -7046,17 +8400,48 @@ def _resolve_target_lex_ref_type(target, type_guid: str, *, source_type=None,
         # loss -- the one direction `_process_referent_will_be_created`'s
         # docstring names as the failure that must not happen.
         return PLAN_TIME_PENDING if type_guid else None
-    if not allow_create or ctx is None:
-        return None
-    if dropped is None:
-        raise ValueError(
-            "_resolve_target_lex_ref_type: allow_create requires a real "
-            "`dropped` list -- a create failure must be reported, not "
-            "silently discarded")
-    return _create_target_lex_ref_type(source_type, ctx, dropped)
+    return None
 
 
-def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False):
+def _append_type_not_found(dropped, source_type, type_guid, rel_guid):
+    """Report one relation lost because its `LexRefType` is absent from the
+    target and could not be resolved or created. Shared by the resolution
+    miss and (issue #163) the lazy post-guard create failing in Move."""
+    # THE RECORD USED TO NAME THE WRONG OBJECT (038 T123, 2026-08-28).
+    # `owner_kind` says `LexRefType` while `owner_guid` carried
+    # `rel_guid` -- the RELATION's guid, not the TYPE's -- so the one
+    # field that names the missing type was discarded, and the record
+    # said "a LexRefType whose guid is actually a LexReference".
+    # `owner_label` and `item_name` were both empty, so the report could
+    # not tell a reader WHICH relation type is absent (`Specific`,
+    # `Synonyms`, `Calendar`) -- which is precisely the question the next
+    # investigation had to ask, and had to re-derive live because the
+    # report would not say.
+    #
+    # DEDUP GRANULARITY IS PER-RELATION, BY DESIGN (038 QC carry-forward,
+    # cycle 3): `item_guid=rel_guid` varies per relation, so this reports
+    # once per RELATION of the absent type -- the mirror-image choice
+    # from the ambiguous-key record above (`item_guid=""`, per-TYPE).
+    # Both are intentional: a type genuinely absent from the target loses
+    # every relation of that type individually and each is worth its own
+    # record, whereas an ambiguous type is one unresolved fact, not N.
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexRefType",
+        owner_guid=type_guid,
+        owner_label=_lex_ref_type_label(source_type),
+        field_name="MembersOC",
+        item_name=_lex_ref_type_label(source_type),
+        item_guid=rel_guid,
+        reason=(
+            "lexical relation type not found in target by identity, by "
+            "identity_remap or by (Name, MappingType), and could not be "
+            "created; no relation of this type can be reproduced"
+        ),
+    ))
+
+
+def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
+                               pending_types=None, created_types=None):
     """Shared decision core for both `reproduce_lexical_relation` (Move) and
     `plan_lexical_relation_decision` (Preview): resolves the target
     `ILexRefType`, classifies every `TargetsRS` member against
@@ -7086,6 +8471,29 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False):
     keeps the pair-minimum and tree-root guards LIVE at plan time, where the
     target type may be `PLAN_TIME_PENDING`. Guards that read `None` are the
     dead code T123's second entry has already fixed once.
+
+    `pending_types` (issue #142, plan time only): a dict that receives
+    `{type_guid: label}` for every relation type resolved to
+    `PLAN_TIME_PENDING` whose relation SURVIVES the structural guards.
+
+    `created_types` (issue #163 QC cycle 1, Move only): a dict that receives
+    `{type_guid: target_type}` for every type this call lazily CREATED, so
+    `reproduce_lexical_relation` can tell a type minted this run from one
+    that already existed if the relation create then fails.
+
+    **THE TYPE CREATE IS LAZY (issue #163).** Resolution runs in predict mode
+    in BOTH modes (`plan_time=True` to `_resolve_target_lex_ref_type`, so leg
+    4 answers `PLAN_TIME_PENDING` instead of creating), the pair/tree/zero-
+    member guards run against the source mapping type, and only a relation
+    that clears every guard makes Move call `_create_target_lex_ref_type`.
+    Create-before-guards left an EMPTY relation type in the target whenever
+    every relation of a missing type was dropped -- a defect in its own right
+    (domain ruling, batch 141-147 C). Preview records `pending_types` at the
+    same post-guard point, so it announces exactly the types Move creates.
+    The GUID-preserving create makes the next relation of the same type hit
+    leg 1 (identity), so a type is still created at most once per run --
+    except that the end-of-run sweep may delete it again if every relation
+    create of that type failed.
     """
     if __package__:
         from . import references as _references
@@ -7127,42 +8535,15 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False):
         # shipped two dead structural guards.
         source_type = _as_lex_ref_type(source_type) or source_type
     type_guid = _guid_str_from(source_type) if source_type is not None else ""
+    # Issue #163: predict mode in BOTH modes -- an absent-but-creatable type
+    # comes back as PLAN_TIME_PENDING and is created (Move) or recorded
+    # (Preview) only after the structural guards below have passed.
     target_type = _resolve_target_lex_ref_type(
         target, type_guid, source_type=source_type, ctx=ctx,
-        plan_time=plan_time, allow_create=not plan_time, dropped=dropped,
+        plan_time=True, dropped=dropped,
     )
     if target_type is None:
-        # THE RECORD USED TO NAME THE WRONG OBJECT (038 T123, 2026-08-28).
-        # `owner_kind` says `LexRefType` while `owner_guid` carried
-        # `rel_guid` -- the RELATION's guid, not the TYPE's -- so the one
-        # field that names the missing type was discarded, and the record
-        # said "a LexRefType whose guid is actually a LexReference".
-        # `owner_label` and `item_name` were both empty, so the report could
-        # not tell a reader WHICH relation type is absent (`Specific`,
-        # `Synonyms`, `Calendar`) -- which is precisely the question the next
-        # investigation had to ask, and had to re-derive live because the
-        # report would not say.
-        #
-        # DEDUP GRANULARITY IS PER-RELATION, BY DESIGN (038 QC carry-forward,
-        # cycle 3): `item_guid=rel_guid` varies per relation, so this reports
-        # once per RELATION of the absent type -- the mirror-image choice
-        # from the ambiguous-key record above (`item_guid=""`, per-TYPE).
-        # Both are intentional: a type genuinely absent from the target loses
-        # every relation of that type individually and each is worth its own
-        # record, whereas an ambiguous type is one unresolved fact, not N.
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="LexRefType",
-            owner_guid=type_guid,
-            owner_label=_lex_ref_type_label(source_type),
-            field_name="MembersOC",
-            item_name=_lex_ref_type_label(source_type),
-            item_guid=rel_guid,
-            reason=(
-                "lexical relation type not found in target by identity, by "
-                "identity_remap or by (Name, MappingType), and could not be "
-                "created; no relation of this type can be reproduced"
-            ),
-        ))
+        _append_type_not_found(dropped, source_type, type_guid, rel_guid)
         return None
 
     mapping_type = _lex_ref_type_mapping_type(target_type)
@@ -7239,6 +8620,28 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False):
     # less-complete call was already wiped by the upfront clear at the top
     # of this function, so there is nothing further to retract here.
 
+    # Issue #163: the lazy type create. Only now -- with a relation known to
+    # survive -- does an absent type get created (Move) or announced
+    # (Preview). Before the member-loss records below, so a create failure
+    # never leaves per-member records for a relation that will not exist.
+    if target_type is PLAN_TIME_PENDING:
+        if plan_time:
+            if pending_types is not None and type_guid:
+                pending_types.setdefault(
+                    type_guid, _lex_ref_type_label(source_type))
+        else:
+            target_type = _create_target_lex_ref_type(
+                source_type, ctx, dropped, record_failure=False)
+            if target_type is None:
+                # Issue #186: lazy create failure is reported once via
+                # `_append_type_not_found` (per-relation key). The create
+                # helper must not also append its type-keyed record.
+                _append_type_not_found(dropped, source_type, type_guid,
+                                       rel_guid)
+                return None
+            if created_types is not None and type_guid:
+                created_types[type_guid] = target_type
+
     # Report every member NOT in the copy set (FR-008: never silently
     # include or drop) -- the relation itself IS still reproduced, just
     # with only the copied subset.
@@ -7256,7 +8659,42 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False):
     return (rel_guid, target_type, copied_members)
 
 
-def _rebuild_targets_rs_in_source_order(existing, copied_members) -> None:
+def _try_add_lex_rel_targets_rs_member(rel, member, rel_guid, dropped):
+    """Issue #132: never-silent `TargetsRS.Add` on lexical-relation reproduce.
+
+    When ``apply_reference``-style resolution has already succeeded but the
+    owning sequence rejects ``Add`` (pythonnet / LCM binding gaps), the
+    relation must not finish with a partial or empty ``TargetsRS`` and no
+    report line."""
+    if __package__:
+        from . import references as _references
+    else:
+        import references as _references  # type: ignore
+    m_guid = _guid_str_from(member)
+    try:
+        rel.TargetsRS.Add(member)
+        return True
+    except (AttributeError, TypeError) as exc:
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "LexReference %s TargetsRS.Add failed for member %s: %s",
+            rel_guid, m_guid, exc, exc_info=True,
+        )
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="LexReference",
+                owner_guid=rel_guid,
+                owner_label="",
+                field_name="TargetsRS",
+                item_name=_references._item_label(member),
+                item_guid=m_guid,
+                reason=f"TargetsRS.Add failed: {exc}",
+            ))
+        return False
+
+
+def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
+                                        dropped=None, rel_guid="") -> None:
     """Make `existing.TargetsRS` match `copied_members` (already source-
     ordered by `_evaluate_lexical_relation`) exactly, in place -- used ONLY
     by `reproduce_lexical_relation`'s cache-hit branch, which (per that
@@ -7275,17 +8713,131 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members) -> None:
         try:
             clear()
             for member in copied_members:
-                existing.TargetsRS.Add(member)
+                _try_add_lex_rel_targets_rs_member(
+                    existing, member, rel_guid, dropped)
             return
-        except (AttributeError, TypeError):
-            pass
+        except (AttributeError, TypeError) as exc:
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "LexReference %s TargetsRS rebuild (clear path) failed: %s",
+                rel_guid, exc, exc_info=True,
+            )
+            if dropped is not None and rel_guid:
+                _append_dropped_once(dropped, DroppedItemRecord(
+                    owner_kind="LexReference",
+                    owner_guid=rel_guid,
+                    owner_label="",
+                    field_name="TargetsRS",
+                    item_name="",
+                    item_guid=rel_guid,
+                    reason=f"TargetsRS rebuild failed: {exc}",
+                ))
     try:
         fresh = type(existing.TargetsRS)()
         for member in copied_members:
             fresh.Add(member)
         existing.TargetsRS = fresh
-    except (AttributeError, TypeError):
-        pass
+    except (AttributeError, TypeError) as exc:
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "LexReference %s TargetsRS rebuild (replace path) failed: %s",
+            rel_guid, exc, exc_info=True,
+        )
+        if dropped is not None and rel_guid:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="LexReference",
+                owner_guid=rel_guid,
+                owner_label="",
+                field_name="TargetsRS",
+                item_name="",
+                item_guid=rel_guid,
+                reason=f"TargetsRS rebuild failed: {exc}",
+            ))
+
+
+def _discard_empty_lazy_lex_ref_type(target, target_type, created_types,
+                                     dropped=None):
+    """Issue #163 (QC cycle 1): undo a lazy type create whose relation then
+    failed to be created, so the failure leaves no EMPTY relation type behind.
+
+    Deletes `target_type` ONLY when both hold: it was lazily created
+    during THIS run (its GUID is in `created_types` -- a pre-existing type
+    never is), and it still has zero `MembersOC` (an earlier relation of the
+    same new type that DID succeed keeps it alive). Unreadable members count
+    as "not empty" -- when in doubt, keep the type.
+
+    On a successful delete the GUID is popped from `created_types`, so Move's
+    bookkeeping records no create for the type. Called ONLY from the
+    end-of-run `_sweep_empty_lazy_lex_ref_types` (never inline mid-walk: a
+    delete followed by a same-GUID re-create in one run left a zombie type in
+    the live LCM).
+
+    Uses flexicon's `LexReferenceOperations.DeleteType` (`target.LexReferences`).
+    Fail-soft like `_discard_partial_process_rule`: a delete that raised must
+    not replace the relation's reported loss with a crash; it is logged and
+    the type is left as it was. Returns True only when the type was deleted.
+
+    Issue #185 (never silent): when `dropped` is given, a successful delete
+    appends an info `DroppedItemRecord` (Preview announced this type as a
+    create; Move did not create it), and a delete that raised appends a
+    warning record (an empty type was left in the target).
+    """
+    type_guid = _guid_str_from(target_type)
+    if not type_guid or created_types.get(type_guid) is None:
+        return False
+    try:
+        if len(list(getattr(target_type, "MembersOC", None) or [])) != 0:
+            return False
+    except Exception:  # noqa: BLE001 -- unreadable: keep the type
+        return False
+    try:
+        target.LexReferences.DeleteType(target_type)
+    except Exception as exc:  # noqa: BLE001 -- logged, never raised
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "_discard_empty_lazy_lex_ref_type: could not delete empty "
+            "lexical relation type %s created this run: %s",
+            type_guid, exc, exc_info=True,
+        )
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="LexRefType",
+                owner_guid=type_guid,
+                owner_label=_lex_ref_type_label(target_type),
+                field_name="MembersOC",
+                item_name=_lex_ref_type_label(target_type),
+                item_guid=type_guid,
+                reason=("lexical relation type created this run has no "
+                        "relations (all failed to create) and could not be "
+                        f"removed; an empty type remains: {type(exc).__name__}"),
+                severity="warning",
+            ))
+        return False
+    created_types.pop(type_guid, None)
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="LexRefType",
+            owner_guid=type_guid,
+            owner_label=_lex_ref_type_label(target_type),
+            field_name="MembersOC",
+            item_name=_lex_ref_type_label(target_type),
+            item_guid=type_guid,
+            reason=("lexical relation type was not created: none of its "
+                    "relations could be created, so the empty type was "
+                    "removed (Preview announced it as a create)"),
+        ))
+    return True
+
+
+def _sweep_empty_lazy_lex_ref_types(target, created_types, dropped=None) -> None:
+    """Issue #163: after the relation walk, delete every relation type
+    lazily created this run that STILL has no relations (all its relation
+    creates failed). Pre-existing types are never in `created_types`.
+    Issue #185: each deleted type is reported to `dropped`. Run ONCE per run
+    (`reproduce_all_lexical_relations` enforces it)."""
+    for type_guid, target_type in list(created_types.items()):
+        _discard_empty_lazy_lex_ref_type(
+            target, target_type, created_types, dropped)
 
 
 def reproduce_lexical_relation(src_relation, ctx, tag, resolver_cache, dropped):
@@ -7329,14 +8881,20 @@ def reproduce_lexical_relation(src_relation, ctx, tag, resolver_cache, dropped):
     reproduced = resolver_cache.setdefault(_LEXREL_REPRODUCED_KEY, {})
     rel_guid = _guid_str_from(src_relation)
 
-    evaluated = _evaluate_lexical_relation(src_relation, ctx, dropped)
+    created_types = resolver_cache.setdefault(_LEXREF_TYPE_CREATED_KEY, {})
+    evaluated = _evaluate_lexical_relation(
+        src_relation, ctx, dropped, created_types=created_types)
     if evaluated is None:
         return None
     rel_guid, target_type, copied_members = evaluated
 
     existing = reproduced.get(rel_guid) if rel_guid else None
     if existing is not None:
-        _rebuild_targets_rs_in_source_order(existing, copied_members)
+        _rebuild_targets_rs_in_source_order(
+            existing, copied_members, dropped=dropped, rel_guid=rel_guid)
+        _copy_supplemental_scalars(
+            "LexReference", src_relation, existing, ctx,
+            getattr(ctx, "_ws_map", None), dropped, rel_guid)
         return existing
 
     if __package__:
@@ -7366,13 +8924,19 @@ def reproduce_lexical_relation(src_relation, ctx, tag, resolver_cache, dropped):
             item_guid=rel_guid,
             reason=f"create failed: {exc}",
         ))
+        # No inline delete: a same-GUID delete-then-recreate inside one run
+        # leaves a zombie in LCM (live gate, issue #163). The still-empty
+        # type is swept ONCE after the whole relation walk instead
+        # (`_sweep_empty_lazy_lex_ref_types`).
         return None
 
     for member in copied_members:
-        try:
-            new_rel.TargetsRS.Add(member)
-        except (AttributeError, TypeError):
-            pass
+        _try_add_lex_rel_targets_rs_member(new_rel, member, rel_guid, dropped)
+
+    # Issue #135: LexReference.Name / Comment (flexicon never carries them).
+    _copy_supplemental_scalars(
+        "LexReference", src_relation, new_rel, ctx,
+        getattr(ctx, "_ws_map", None), dropped, rel_guid)
 
     try:
         cache = getattr(target, "Cache", None)
@@ -7413,8 +8977,9 @@ def plan_lexical_relation_decision(src_relation, ctx, resolver_cache, dropped):
     planned = resolver_cache.setdefault(_LEXREL_PLANNED_KEY, {})
     rel_guid = _guid_str_from(src_relation)
 
-    evaluated = _evaluate_lexical_relation(src_relation, ctx, dropped,
-                                           plan_time=True)
+    evaluated = _evaluate_lexical_relation(
+        src_relation, ctx, dropped, plan_time=True,
+        pending_types=resolver_cache.setdefault(_LEXREF_TYPE_PENDING_KEY, {}))
     if evaluated is None:
         return None
     rel_guid, _target_type, _copied_members = evaluated
@@ -7422,13 +8987,17 @@ def plan_lexical_relation_decision(src_relation, ctx, resolver_cache, dropped):
     if rel_guid and rel_guid in planned:
         return planned[rel_guid]
 
+    # Issue #141: name the relation so Preview can show it -- the relation
+    # type's label, the same one the drop records use.
+    src_type = _relation_type_of(src_relation)
     record = ReferenceDecisionRecord(
         owner_kind="LexReference",
         owner_guid=rel_guid,
         field_name="MembersOC",
         action=ReferenceAction.CREATE,
-        item_name="",
+        item_name=_lex_ref_type_label(src_type),
         item_guid=rel_guid,
+        type_guid=_guid_str_from(src_type) if src_type is not None else "",
     )
     if rel_guid:
         planned[rel_guid] = record
@@ -7478,6 +9047,17 @@ def _as_lex_ref_type(obj):
         return ILexRefType(obj)
     except Exception:
         return None
+
+
+def _relation_type_of(src_relation):
+    """The relation's owning `LexRefType`, cast via `_as_lex_ref_type` (raw
+    `Owner` when no cast is possible), or `None`. Single helper for the
+    Preview planners so the type GUID is derived the same way everywhere
+    (issue #165)."""
+    owner = getattr(src_relation, "Owner", None)
+    if owner is None:
+        return None
+    return _as_lex_ref_type(owner) or owner
 
 
 def _iter_lex_ref_types(ref_list):
@@ -7578,12 +9158,43 @@ def reproduce_all_lexical_relations(context, tag, resolver_cache, dropped):
     there is no other call site left anywhere in the closure walk. Per-
     MappingType structural rulings (pair exactly-2-else-drop-whole, tree
     root=TargetsRS[0], collection/sequence/unidirectional copied-subset) are
-    UNCHANGED."""
+    UNCHANGED.
+
+    Issue #185: the sweep runs in a `finally` so a raising walk still
+    cleans up empty types. The once-per-run rule is enforced at the
+    production call site by `reproduce_all_lexical_relations_once` (this
+    function stays re-callable because unit tests drive it repeatedly over a
+    growing copy_set)."""
     source = context.source_handle
     copy_set = getattr(context, "_copy_set", None) or {}
-    for src_relation in _iter_relations_touching_copy_set(
-            source, copy_set, dropped):
-        reproduce_lexical_relation(src_relation, context, tag, resolver_cache, dropped)
+    try:
+        for src_relation in _iter_relations_touching_copy_set(
+                source, copy_set, dropped):
+            reproduce_lexical_relation(
+                src_relation, context, tag, resolver_cache, dropped)
+    finally:
+        _sweep_empty_lazy_lex_ref_types(
+            context.target_handle,
+            resolver_cache.setdefault(_LEXREF_TYPE_CREATED_KEY, {}),
+            dropped)
+
+
+def reproduce_all_lexical_relations_once(context, tag, resolver_cache, dropped):
+    """Issue #185: the production entry point (`transfer.execute`) for
+    `reproduce_all_lexical_relations`. Enforces that it runs ONCE per run
+    (per `resolver_cache`): the end-of-run sweep deletes empty lazily-created
+    relation types, and a second pass that re-created one with the same GUID
+    in the same unit of work loses the object in LCM (shown live, #163).
+    A second call raises RuntimeError before touching the project."""
+    if resolver_cache.get(_LEXREL_ALL_RAN_KEY):
+        raise RuntimeError(
+            "reproduce_all_lexical_relations ran twice in one run: the "
+            "end-of-run sweep deletes empty lazily-created relation types, "
+            "and re-creating one with the same GUID in the same unit of work "
+            "loses the object (issue #185)")
+    resolver_cache[_LEXREL_ALL_RAN_KEY] = True
+    return reproduce_all_lexical_relations(
+        context, tag, resolver_cache, dropped)
 
 
 def plan_all_lexical_relations(context, resolver_cache, dropped) -> list:
@@ -7597,18 +9208,42 @@ def plan_all_lexical_relations(context, resolver_cache, dropped) -> list:
     Preview/Move-each-get-their-own-resolver_cache convention), so the two
     modes converge on the same relations in, same decisions out. Returns
     the list of `ReferenceDecisionRecord` for every relation that WOULD be
-    reproduced -- callers fold this into `RunPlan`-level bookkeeping
-    (`Lib/preview.py` currently threads reference decisions per-action; this
-    single pass is not owned by any one action, so its records are surfaced
-    via `context._dropped`/a dedicated plan-level collector at the call
-    site rather than one action's `reference_decisions` tuple)."""
+    reproduced. This single pass is not owned by any one action, so
+    `Lib/preview.py.build_run_plan` folds the list into
+    `RunPlan.lexical_relation_decisions` rather than one action's
+    `reference_decisions` tuple (drops go to `dropped`).
+
+    Issue #142: a relation type absent from the target (predicted
+    `PLAN_TIME_PENDING`, which Move will CREATE) also yields one
+    `ReferenceDecisionRecord(owner_kind="LexRefType", action=CREATE)`, once
+    per type, placed before the first record of that type's relations. Issue
+    #163: it is emitted ONLY when at least one relation of that type survives
+    the structural guards, because Move creates the type lazily at that same
+    point -- a type whose relations all drop is not created. Issue #141:
+    `Lib/preview.py.build_run_plan` folds the whole list into
+    `RunPlan.lexical_relation_decisions` and `render_lexical_relation_
+    decisions` shows it."""
     source = context.source_handle
     copy_set = getattr(context, "_copy_set", None) or {}
+    pending = resolver_cache.setdefault(_LEXREF_TYPE_PENDING_KEY, {})
+    announced = set()
     records = []
     for src_relation in _iter_relations_touching_copy_set(
             source, copy_set, dropped):
         record = plan_lexical_relation_decision(
             src_relation, context, resolver_cache, dropped)
+        src_type = _relation_type_of(src_relation)
+        type_guid = _guid_str_from(src_type) if src_type is not None else ""
+        if type_guid in pending and type_guid not in announced:
+            announced.add(type_guid)
+            records.append(ReferenceDecisionRecord(
+                owner_kind="LexRefType",
+                owner_guid=type_guid,
+                field_name="PossibilitiesOS",
+                action=ReferenceAction.CREATE,
+                item_name=pending[type_guid],
+                item_guid=type_guid,
+            ))
         if record is not None:
             records.append(record)
     return records
@@ -7661,7 +9296,7 @@ def reproduce_reversal_entries(context, tag, resolver_cache, dropped) -> None:
 
     Principle III (P0-2, feature-025 cycle-6 remediation): the SAME Add/Link
     decision this walk applies was already rendered on the Preview surface
-    the click before -- `Lib/ui/main_window.py._on_preview` calls
+    the click before -- `Lib/ui/selection_wizard.py._PageFinish._on_dry_run` calls
     `Lib/preview.py.render_preview_extra_lines(plan)` (which wraps
     `render_reversal_decisions`) and displays the result via `Lib/ui/
     stats_panel.py.StatsPanel.set_report`'s `extra_lines` parameter, BEFORE
@@ -7754,11 +9389,73 @@ def _class_name_of(obj):
 # function reporting the SAME ref again would reintroduce the double-booking
 # this flip removes.
 #
+# ISSUE #32 (run-scoped, member-class-aware): the eligibility test above is
+# now (a) applied to a member's OWNING ENTRY -- a ComponentLexemesRS/
+# PrimaryLexemesRS member may be a LexSense (live: Korean-GIAL
+# entry b135b153's first component is the sense 'eat'), which never has a
+# LexemeFormOA of its own, so testing the sense itself false-positive
+# reported a fully reproduced ref as dropped -- and (b) RUN-SCOPED when the
+# run's Selection is known: the owning entry's category (STEMS vs AFFIXES,
+# from `_affix_type_of`) must be on AND, under a leaf-pick subset, picked.
+# A member outside this run's scope is still reproducible when it ALREADY
+# exists on the target by GUID (C2 resolves members by GUID, so it will be
+# wired) -- otherwise it is not, and the ref is reported.
+#
 # A NOT-reproduced ref still gets exactly one `DroppedItemRecord` (naming the
 # relationship kind -- variant vs complex-form, from `RefType` -- plus its
 # component + variant/complex type), unchanged from the pre-027 shape.
 
 _LEX_ENTRY_REF_KIND_BY_TYPE = {0: "variant", 1: "complex-form"}
+
+
+def _entry_ref_member_entry(member):
+    """The owning `ILexEntry` of one ComponentLexemesRS/PrimaryLexemesRS/
+    ShowComplexFormsInRS member, cast. Those sequences are typed `ICmObject`
+    and hold EITHER a LexEntry or a LexSense (issue #32, live Korean-GIAL);
+    a sense is mapped to `ILexSense.Entry` (its owning entry, through any
+    sub-sense nesting). Offline fakes without a `ClassName` are treated as
+    entries, as before. Returns None when a sense's entry is unreachable."""
+    if member is None:
+        return None
+    if _class_name_of(member) == "LexSense":
+        entry = getattr(_cast_lcm(member, "ILexSense"), "Entry", None)
+        return _cast_lcm(entry, "ILexEntry") if entry is not None else None
+    return _cast_lcm(member, "ILexEntry")
+
+
+def _lexeme_label(member) -> str:
+    """Best-effort display label for a LexEntry/LexSense ref member (issue
+    #32 cosmetic fix): cast to the member's REAL class before reading --
+    an uncast `ICmObject` exposes neither `CitationForm` nor `Gloss`, so the
+    label always fell back to the GUID on live LCM. An entry with no
+    citation form falls back to its lexeme form; "" when nothing is set."""
+    if _class_name_of(member) == "LexSense":
+        return _owner_label_for("LexSense", _cast_lcm(member, "ILexSense"))
+    entry = _cast_lcm(member, "ILexEntry")
+    label = _owner_label_for("LexEntry", entry)
+    if label:
+        return label
+    if __package__:
+        from . import references as _references
+    else:
+        import references as _references  # type: ignore
+    lf = getattr(entry, "LexemeFormOA", None)
+    form = getattr(_cast_lcm(lf, "IMoForm"), "Form", None) if lf is not None else None
+    for text in _references._multistring_dict(form).values():
+        if text:
+            return text
+    return ""
+
+
+def _entryref_run_selection(context):
+    """The run's `Selection` for the run-scoped C4 check: the live one
+    `build_run_plan` threads onto the context (`_selection`), else the
+    executing plan's own (`_run_plan.selection`). None when neither is set
+    (offline unit fakes) -- C4 then falls back to the intrinsic check."""
+    selection = getattr(context, "_selection", None)
+    if selection is None:
+        selection = getattr(getattr(context, "_run_plan", None), "selection", None)
+    return selection
 
 
 def _lex_entry_ref_kind(ref) -> str:
@@ -7784,7 +9481,7 @@ def _lex_entry_ref_identity_label(ref, kind: str) -> str:
     comps = list(getattr(ref, "ComponentLexemesRS", None) or [])
     comp_label = ""
     if comps:
-        comp_label = _owner_label_for("LexEntry", comps[0]) or _guid_str_from(comps[0])
+        comp_label = _lexeme_label(comps[0]) or _guid_str_from(comps[0])
 
     type_field = "VariantEntryTypesRS" if kind == "variant" else "ComplexEntryTypesRS"
     types = list(getattr(ref, type_field, None) or [])
@@ -7796,26 +9493,51 @@ def _lex_entry_ref_identity_label(ref, kind: str) -> str:
     return f"{kind}: " + ", ".join(parts)
 
 
-def _entry_ref_is_reproducible(ref) -> bool:
+def _entry_ref_member_reproducible(member, selection=None, target=None) -> bool:
+    """C4, one member: will `member` exist on the target once this run's
+    STEMS/AFFIXES tail completes (so C2 can wire it)?
+
+    Judged on the member's OWNING ENTRY (`_entry_ref_member_entry` -- a
+    LexSense member rides on its entry). With no `selection` (offline
+    callers) this is the pre-#32 intrinsic test, `_affix_type_of(...)[0]`.
+    With one, the entry must also be in THIS run's scope: its category
+    (AFFIXES if `is_affix` else STEMS -- the same partition
+    `affixes_enumerate_source`/`stems_enumerate_source` use) is on and,
+    under a leaf-pick subset (`selection.leaf_picks_for`), picked. A member
+    outside the run's scope still counts when it is already on the target
+    by GUID -- C2 resolves members by GUID, so it will be wired."""
+    entry = _entry_ref_member_entry(member)
+    if entry is not None:
+        has_form, is_affix = _affix_type_of(entry)
+        if has_form:
+            if selection is None:
+                return True
+            category = GrammarCategory.AFFIXES if is_affix else GrammarCategory.STEMS
+            try:
+                in_scope = selection.is_on(category)
+                picks = selection.leaf_picks_for(category) if in_scope else None
+            except (AttributeError, TypeError):
+                in_scope, picks = True, None  # not a real Selection -- intrinsic
+            if in_scope and (picks is None or _guid_str_from(entry) in picks):
+                return True
+    if target is None or selection is None:
+        return False
+    member_guid = _guid_str_from(member)
+    return bool(member_guid) and _resolve_target_by_guid(target, member_guid) is not None
+
+
+def _entry_ref_is_reproducible(ref, selection=None, target=None) -> bool:
     """027 contract C4: True iff every ComponentLexemesRS/PrimaryLexemesRS
-    member of `ref` is itself STEMS/AFFIXES-eligible (`_affix_type_of`).
+    member of `ref` is reproducible (`_entry_ref_member_reproducible`).
     A ref with 0 components/primaries is trivially True.
 
-    CAVEAT (known limitation, deferred post-merge): this check is
-    INTRINSIC/type-scoped only -- it asks "could this member ever be
-    copied" (`_affix_type_of`), not "will this member actually be
-    copied on THIS run". It does not consult run-scoped leaf-pick
-    selection membership (`selection.leaf_picks_for`, selection.py
-    ~438-445), which further narrows what stems_enumerate_source /
-    affixes_enumerate_source actually enumerate on a leaf-pick-narrowed
-    run (categories.py ~5817-5838, ~5447). Consequently, on a run where
-    the user has narrowed the leaf-pick selection, a component/primary
-    that is structurally eligible but NOT selected for this run can be
-    misclassified here as reproducible ("will exist on the target"),
-    when in fact it will not exist on the target for this run. The
-    run-scoped fix (threading selection state into this check) is
-    tracked as a post-merge follow-up; see
-    specs/027-complex-forms-variants/research.md Decision 5 addendum.
+    ISSUE #32 (resolves the Decision-5 deferred limitation): with the run's
+    `selection` (and `target`) passed, the check is RUN-SCOPED -- a
+    structurally eligible member that a leaf-pick-narrowed run will NOT copy
+    (and that is not already on the target) now makes the ref NOT
+    reproducible, so a narrowed run cannot over-report fidelity. Members
+    are also judged on their owning entry, so a LexSense component no
+    longer false-positive reports a reproduced ref as dropped.
 
     #28 LAYER-2 CAST (cycle-8 hotfix): each member is a bare `ICmObject` on
     live LCM -- `getattr(m, "LexemeFormOA", None)` is invisible until `m` is
@@ -7828,10 +9550,11 @@ def _entry_ref_is_reproducible(ref) -> bool:
     reported dropped)."""
     members = (list(getattr(ref, "ComponentLexemesRS", None) or [])
                + list(getattr(ref, "PrimaryLexemesRS", None) or []))
-    return all(_affix_type_of(_cast_lcm(m, "ILexEntry"))[0] for m in members)
+    return all(_entry_ref_member_reproducible(m, selection, target)
+               for m in members)
 
 
-def _report_dropped_entry_refs(src_entry, dropped) -> None:
+def _report_dropped_entry_refs(src_entry, dropped, context=None) -> None:
     """Emit one `DroppedItemRecord` per NOT-reproduced `LexEntryRef` owned
     by `src_entry.EntryRefsOS` (027 contract C4 -- see the policy comment
     above this function) -- called identically from the Move path
@@ -7840,14 +9563,21 @@ def _report_dropped_entry_refs(src_entry, dropped) -> None:
     by construction. A ref whose components/primaries are all in-closure
     (`_entry_ref_is_reproducible`) is silently skipped here -- C1-C3
     reproduce it; a ref with an out-of-closure member gets exactly one
-    record, unchanged in shape from the pre-027 report-all behavior."""
+    record, unchanged in shape from the pre-027 report-all behavior.
+
+    `context` (issue #32): when given, its run Selection
+    (`_entryref_run_selection`) and `target_handle` make the check
+    run-scoped -- both call sites pass their context, so Preview and Move
+    still decide identically. None keeps the intrinsic check."""
     refs = list(getattr(src_entry, "EntryRefsOS", None) or [])
     if not refs:
         return
+    selection = _entryref_run_selection(context) if context is not None else None
+    target = getattr(context, "target_handle", None) if context is not None else None
     owner_guid = _guid_str_from(src_entry)
     owner_label = _owner_label_for("LexEntry", src_entry)
     for ref in refs:
-        if _entry_ref_is_reproducible(ref):
+        if _entry_ref_is_reproducible(ref, selection, target):
             continue
         kind = _lex_entry_ref_kind(ref)
         _append_dropped_once(dropped, DroppedItemRecord(
@@ -7859,8 +9589,9 @@ def _report_dropped_entry_refs(src_entry, dropped) -> None:
             item_guid=_guid_str_from(ref),
             reason=(
                 f"LexEntryRef ({kind}) has a component/primary lexeme "
-                "outside this transfer's copy closure (never STEMS/AFFIXES "
-                "-eligible) -- not reproduced (027-complex-forms-variants)"
+                "outside this transfer's copy closure (not STEMS/AFFIXES "
+                "-eligible, or not selected for this run and absent from "
+                "the target) -- not reproduced (027-complex-forms-variants)"
             ),
         ))
 
@@ -8055,7 +9786,42 @@ def _appendix_drop_reason(scan_errors) -> str:
             "(030 link-by-GUID scope; not created)")
 
 
-def _resolve_sense_appendixes(src_sense, new_sense, target, dropped) -> None:
+def _report_sense_list_add_failure(
+    dropped,
+    owner_guid: str,
+    owner_label: str,
+    field_name: str,
+    item_name: str,
+    item_guid: str,
+    exc: Optional[BaseException] = None,
+) -> None:
+    """Issue #132: LINK-by-GUID / thesaurus LINK with a failed `.Add()` used to
+    swallow `AttributeError`/`TypeError` and leave a LINK row with no drop."""
+    if exc is None:
+        reason = (
+            f"{field_name} collection missing on target sense; "
+            "reference resolved in target but link not written"
+        )
+    else:
+        reason = (
+            f"{field_name} item present in target but could not be added "
+            f"({type(exc).__name__}: {exc})"
+        )
+    _append_dropped_once(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexSense",
+            owner_guid=owner_guid,
+            owner_label=owner_label,
+            field_name=field_name,
+            item_name=item_name,
+            item_guid=item_guid,
+            reason=reason,
+        ),
+    )
+
+
+def _resolve_sense_appendixes(src_sense, new_sense, target, dropped) -> tuple:
     """030 Section A (contracts/appendix-link-by-guid.md): link each source
     `AppendixesRC` reference to a target-owned `LexAppendix` by GUID; if the
     target does not own it, emit a `DroppedItemRecord` (never create it, never
@@ -8063,13 +9829,23 @@ def _resolve_sense_appendixes(src_sense, new_sense, target, dropped) -> None:
 
     Called from BOTH sense loops: Move passes the created `new_sense` (links
     are written onto `new_sense.AppendixesRC`); Preview passes `new_sense=None`
-    (drops only, no write). The drop decision depends solely on target
-    ownership, so Preview and Move produce the identical drop set by
-    construction (FR-008, G-A5). Never raises (fail-soft)."""
+    (no write). The decision depends solely on target ownership, so Preview
+    and Move reach the identical decision set by construction (FR-008, G-A5).
+
+    Returns one `ReferenceDecisionRecord` per source appendix -- LINK when the
+    target owns it, REPORT_DROPPED when it does not -- in BOTH modes (issue
+    #116). Preview attaches them to `PlannedAction.reference_decisions`, the
+    same way `_decide_reference_fields` records the 024 fields, so the user
+    sees each LINK before Move writes (Principle III); Move ignores them.
+    Never raises (fail-soft)."""
     owner_guid = _guid_str_from(src_sense)
     owner_label = _owner_label_for("LexSense", src_sense)
+    records = []
     for src_ap in list(getattr(src_sense, "AppendixesRC", None) or []):
         guid = _guid_str_from(src_ap)
+        # `LexAppendix` has no `.Name`; label it by a snippet of its own
+        # contents so neither the report nor Preview is GUID-only (issue #42).
+        label = _appendix_label(src_ap)
         scan_errors: list = []
         tgt_ap = _target_appendix_by_guid(target, guid, errors=scan_errors)
         if tgt_ap is None:
@@ -8078,21 +9854,37 @@ def _resolve_sense_appendixes(src_sense, new_sense, target, dropped) -> None:
                 owner_guid=owner_guid,
                 owner_label=owner_label,
                 field_name="AppendixesRC",
-                # `LexAppendix` has no `.Name`; label it by a snippet of its
-                # own contents so the report is not GUID-only (issue #42).
-                item_name=_appendix_label(src_ap),
+                item_name=label,
                 item_guid=guid,
                 reason=_appendix_drop_reason(scan_errors),
             ))
+            records.append(ReferenceDecisionRecord(
+                owner_kind="LexSense", owner_guid=owner_guid,
+                field_name="AppendixesRC",
+                action=ReferenceAction.REPORT_DROPPED,
+                item_name=label, item_guid=guid))
             continue
+        records.append(ReferenceDecisionRecord(
+            owner_kind="LexSense", owner_guid=owner_guid,
+            field_name="AppendixesRC", action=ReferenceAction.LINK,
+            item_name=label, item_guid=guid))
         if new_sense is None:
-            continue  # Preview: present-by-GUID needs no record and no write
+            continue  # Preview: the LINK is recorded above; no write
+        coll = getattr(new_sense, "AppendixesRC", None)
+        if coll is None:
+            _report_sense_list_add_failure(
+                dropped, owner_guid, owner_label, "AppendixesRC",
+                label, guid)
+            continue
+        if _collection_already_has(coll, tgt_ap):
+            continue
         try:
-            coll = getattr(new_sense, "AppendixesRC", None)
-            if coll is not None and not _collection_already_has(coll, tgt_ap):
-                coll.Add(tgt_ap)
-        except (AttributeError, TypeError):
-            pass
+            coll.Add(tgt_ap)
+        except Exception as exc:  # noqa: BLE001 -- never silent (#132)
+            _report_sense_list_add_failure(
+                dropped, owner_guid, owner_label, "AppendixesRC",
+                label, guid, exc)
+    return tuple(records)
 
 
 # ----------------------------------------------------------------------------
@@ -8100,21 +9892,78 @@ def _resolve_sense_appendixes(src_sense, new_sense, target, dropped) -> None:
 # (contracts/thesaurus-dynamic-owner.md)
 # ----------------------------------------------------------------------------
 
+def _thesaurus_new_ancestors(decision, spec, target, resolver_cache) -> tuple:
+    """Issue #116: the ancestors a thesaurus CREATE will create IN ADDITION to
+    the item itself, as `(item_name, item_guid)` pairs, root -> leaf.
+
+    Mirrors `references.apply_reference`'s CREATE loop: an ancestor is reused
+    (not created) when it is in `resolver_cache` or already in the target
+    list, so it is listed here only when neither holds. Preview and Move both
+    call this BEFORE any write, so they list the same ancestors for the same
+    cache state. Never raises; `()` when it cannot tell."""
+    if __package__:
+        from . import references as _references
+    else:
+        import references as _references  # type: ignore
+    try:
+        chain = tuple(getattr(decision, "ancestors_to_create", ()) or ())[:-1]
+        if not chain or spec is None:
+            return ()
+        try:
+            target_list = spec.target_list_path(target)
+        except Exception:  # noqa: BLE001 -- display only; never break the resolver
+            return ()
+        # Issue #146: in Preview, `decide_reference` has already primed the
+        # cache with placeholders for THIS decision's chain -- those are still
+        # new; a placeholder planned by an earlier leaf is not (Move would
+        # have created it already).
+        leaf_guid = _references._guid_str(getattr(decision, "source_item", None))
+        out = []
+        for anc in chain:
+            anc_guid = _guid_str_from(anc)
+            if not anc_guid:
+                continue
+            cached = resolver_cache.get(anc_guid)
+            if cached is not None and not (
+                    _references.is_planned_create(cached)
+                    and cached.planned_by == leaf_guid):
+                continue
+            if target_list is not None and _references._find_in_possibility_list(
+                    target_list, anc_guid) is not None:
+                continue
+            out.append((_references._item_label(anc), anc_guid))
+        return tuple(out)
+    except Exception as exc:  # noqa: BLE001 -- Move calls this before apply_reference
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "_thesaurus_new_ancestors failed (%s); listing no ancestors", exc)
+        return ()
+
+
 def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
-                                   dropped, tag, ws_map=None, source=None) -> None:
+                                   dropped, tag, ws_map=None, source=None) -> tuple:
     """030 Section B (contracts/thesaurus-dynamic-owner.md): resolve each
     source `ThesaurusItemsRC` `CmPossibility` via the dynamic-owner resolver
     (`references.resolve_thesaurus_item`) and, in Move mode (`new_sense` set),
     write the resolved item onto `new_sense.ThesaurusItemsRC`; in Preview mode
-    (`new_sense=None`) record drops only. An item whose owning list cannot be
+    (`new_sense=None`) write nothing. An item whose owning list cannot be
     discovered on the source or mirrored onto the target emits a
     `DroppedItemRecord` (never silent, FR-005/G-B3). A shared item resolves once
-    via `resolver_cache` (G-B6). Never raises (fail-soft)."""
+    via `resolver_cache` (G-B6).
+
+    Returns one `ReferenceDecisionRecord` per source item -- the
+    CREATE/LINK/UPDATE/REPORT_DROPPED decision the resolver reached, with any
+    ancestors a CREATE will also create in `new_ancestors` -- in BOTH modes
+    (issue #116). Preview attaches them to `PlannedAction.reference_decisions`
+    so the user sees, before Move, which possibility-list items will be
+    created in their project (Principle III); Move ignores them. Never raises
+    (fail-soft)."""
     if __package__:
         from . import references as _references
     else:
         import references as _references  # type: ignore
     owner_guid = _guid_str_from(src_sense)
+    records = []
     for src_item in list(getattr(src_sense, "ThesaurusItemsRC", None) or []):
         decision, spec = _references.resolve_thesaurus_item(
             src_item, target, resolver_cache, source=source)
@@ -8125,22 +9974,47 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
                 dropped,
                 _enrich_dropped("LexSense", owner_guid, src_sense, decision.dropped),
             )
-        if spec is None or new_sense is None:
-            # spec is None  -> unresolvable list (drop already recorded).
-            # new_sense None -> Preview (no write). Either way, nothing added.
+        if spec is None:
+            # Unresolvable owning list: no spec to flatten through, so build
+            # the REPORT_DROPPED row directly (drop already recorded above).
+            records.append(ReferenceDecisionRecord(
+                owner_kind="LexSense", owner_guid=owner_guid,
+                field_name="ThesaurusItemsRC", action=decision.action,
+                item_name=_references._item_label(src_item),
+                item_guid=_guid_str_from(src_item)))
             continue
+        record = _reference_decision_record("LexSense", owner_guid, spec, decision)
+        if decision.action == ReferenceAction.CREATE:
+            ancestors = _thesaurus_new_ancestors(
+                decision, spec, target, resolver_cache)
+            if ancestors:
+                record = dataclasses.replace(record, new_ancestors=ancestors)
+        records.append(record)
+        if new_sense is None:
+            continue  # Preview: decision recorded above; no write
         resolved, ok = _call_apply_reference(
             _references, decision, target, None, spec, resolver_cache,
             tag, ws_map, source, dropped, "LexSense", owner_guid, src_sense,
         )
         if not ok or resolved is None:
             continue
+        item_name = _references._item_label(src_item)
+        item_guid = _guid_str_from(src_item)
+        coll = getattr(new_sense, "ThesaurusItemsRC", None)
+        if coll is None:
+            _report_sense_list_add_failure(
+                dropped, owner_guid, owner_label, "ThesaurusItemsRC",
+                item_name, item_guid)
+            continue
+        if _collection_already_has(coll, resolved):
+            continue
         try:
-            coll = getattr(new_sense, "ThesaurusItemsRC", None)
-            if coll is not None and not _collection_already_has(coll, resolved):
-                coll.Add(resolved)
-        except (AttributeError, TypeError):
-            pass
+            coll.Add(resolved)
+        except Exception as exc:  # noqa: BLE001 -- never silent (#132)
+            _report_sense_list_add_failure(
+                dropped, owner_guid, owner_label, "ThesaurusItemsRC",
+                item_name, item_guid, exc)
+    return tuple(records)
 
 
 def _create_and_wire_sense_msa(src_sense, new_sense, src_entry, new_entry, context,
@@ -8278,6 +10152,47 @@ def _wire_subsense_msas(src_parent_sense, src_entry, new_entry, context, tag,
             msa_by_src_guid, dropped, copy_set)
 
 
+def _copy_supplemental_scalars(owner_class, src, new, context, ws_map, dropped,
+                               owner_guid):
+    """Issue #135: copy the text fields flexicon's GetSyncableProperties omits
+    (see `Lib/scalar_fields.py`). Never raises."""
+    if __package__:
+        from .scalar_fields import copy_supplemental_fields
+    else:  # pragma: no cover
+        from scalar_fields import copy_supplemental_fields  # type: ignore
+    copy_supplemental_fields(
+        owner_class, src, new, source=getattr(context, "source_handle", None),
+        target=getattr(context, "target_handle", None), ws_map=ws_map,
+        dropped=dropped,
+        owner_guid=owner_guid, owner_label=_owner_label_for(owner_class, src))
+
+
+def _copy_supplemental_scalars_ctx(owner_class, src, new, context, ws_mapping,
+                                   owner_guid):
+    """Issue #135 slice 2: `_copy_supplemental_scalars` for execute-actions
+    that have no `dropped` parameter -- failures land on `context._dropped`
+    (attached by `transfer.execute`). Never raises."""
+    dropped = getattr(context, "_dropped", None)
+    if dropped is None:
+        dropped = []
+    _copy_supplemental_scalars(
+        owner_class, src, new, context, _ws_map_dict(ws_mapping), dropped,
+        owner_guid)
+
+
+def _copy_fs_gloss_fields(owner_class, src_obj, new_obj, context, ws_map,
+                          owner_guid):
+    """Issue #135 slice 3: GlossAbbreviation / RightGlossSep / ShowInGloss
+    (+ DisplayToRightOfValues on the feature) for an Fs feature definition or
+    symbolic value created on the target. Failures land on `context._dropped`.
+    Never raises."""
+    dropped = getattr(context, "_dropped", None)
+    if dropped is None:
+        dropped = []
+    _copy_supplemental_scalars(owner_class, src_obj, new_obj, context, ws_map,
+                               dropped, owner_guid)
+
+
 def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     """Atomic owned-child closure write for one LexEntry (E2), shared by
     AFFIXES + STEMS execute_action.
@@ -8325,6 +10240,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     if dropped is None:
         dropped = []
 
+    object.__setattr__(context, "_closure_category", category)
+
     target = context.target_handle
     src_guid = _guid_str_from(src_entry)
     plan = getattr(context, "_run_plan", None)
@@ -8350,6 +10267,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         target.LexEntry.ApplySyncableProperties(new_entry, props, ws_map=ws_map)
     except (AttributeError, TypeError):
         pass
+    _copy_supplemental_scalars(
+        "LexEntry", src_entry, new_entry, context, ws_map, dropped, src_guid)
     apply_residue(new_entry, ws, tag)
     if in_plan_entries is not None:
         try:
@@ -8373,7 +10292,7 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     # `LexEntryRef` NOT reproducible per `_entry_ref_is_reproducible` is
     # still DROP_REPORTED here, never silently dropped. See
     # `_report_dropped_entry_refs`'s own docstring.
-    _report_dropped_entry_refs(src_entry, dropped)
+    _report_dropped_entry_refs(src_entry, dropped, context)
 
     # Feature 024 (T031, US3, FR-008): register the entry into
     # `context._copy_set` (same per-run dict `owned.py`'s allomorph-hung-data
@@ -8426,6 +10345,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
             target.Senses.ApplySyncableProperties(new_sense, sprops, ws_map=ws_map)
         except (AttributeError, TypeError):
             pass
+        _copy_supplemental_scalars(
+            "LexSense", src_sense, new_sense, context, ws_map, dropped, s_guid)
         # Feature 024 (T030, US3): sense-owned children -- ExamplesOS (+ each
         # example's TranslationsOC) and recursive sub-senses (Sense.SensesOS,
         # `OwnedObjectSpec.recurse=True`), both via the SAME
@@ -10353,7 +12274,7 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
             new_msa = _create_via_wrapper_or_reuse(
                 lambda: target.MSA.CreateStem(new_sense, tgt_pos),
                 new_entry, subclass, pos_fields, src_msa, dropped, src_entry, new_sense=new_sense)
-        _wire_stratum(src_msa, new_msa, target)
+        _wire_stratum(src_msa, new_msa, target, context, source_guid=src_g)
     elif subclass == "MoDerivAffMsa":
         from_pos = _resolve_or_none("FromPartOfSpeechRA", "FromPartOfSpeechRA")
         to_pos = _resolve_or_none("ToPartOfSpeechRA", "ToPartOfSpeechRA")
@@ -10545,26 +12466,76 @@ def _create_entry_owned_msas_without_sense(src_entry, new_entry, context, tag,
             msa_by_src_guid[m_guid] = new_msa
 
 
-def _wire_stratum(src_msa, new_msa, target):
-    """Wire MoStemMsa.StratumRA to the Phase 3a-transferred Stratum by GUID
-    lookup (FR-336). No-op / silent when unresolved."""
+def _wire_stratum(src_piece, new_piece, target, context=None, *,
+                    category=None, source_guid=None):
+    """Wire ``StratumRA`` to a Phase 3a-transferred stratum by GUID (FR-336).
+
+    When the source names a stratum that is not in the target, append a
+    ``Skip(DEPENDENCY_UNRESOLVED)`` to ``context._exec_skips`` when wired
+    (issue #132 never-silent batch) instead of leaving the reference dangling
+    with no report line."""
     from SIL.LCModel import ICmObject
     try:
-        src_stratum = getattr(src_msa, "StratumRA", None)
+        src_stratum = getattr(src_piece, "StratumRA", None)
         if src_stratum is None:
             return
         sg = str(ICmObject(src_stratum).Guid).lower()
         for tgt_stratum in target.Strata.GetAll():
             if str(ICmObject(tgt_stratum).Guid).lower() == sg:
-                new_msa.StratumRA = tgt_stratum
+                new_piece.StratumRA = tgt_stratum
                 return
     except (AttributeError, TypeError):
-        pass
+        return
+    cat = category
+    if cat is None and context is not None:
+        cat = getattr(context, "_closure_category", None)
+    guid = source_guid
+    if guid is None:
+        try:
+            guid = _guid_str_from(src_piece)
+        except Exception:  # noqa: BLE001
+            guid = None
+    if context is None or cat is None or not guid:
+        return
+    exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=cat,
+        source_guid=str(guid).lower(),
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"StratumRA references stratum {sg} but that stratum is not in the "
+            "target; reference left unwired (FR-336)"),
+    ))
 
 
 # ----- 17.1 MSA-slot wiring sub-pass (FR-333) ------------------------------
 # contracts/msa-slot-wiring.md. Runs as a tail block on AFFIX_TEMPLATES
 # execute_action; also directly unit-tested host-free over duck-typed fakes.
+
+
+def _extend_171_subpass_skips(skips, *, phase, category, run):
+    """Run one 17.1 tail phase without aborting the rest of the sub-pass (#132).
+
+    `_wire_msa_infl_feats` and `_wire_prod_restrictions` used to run bare at
+    the end of `_run_171_subpass`. A raise from either aborted the whole pass
+    (and on the safety-net path only a post-pass log line remained).
+    """
+    try:
+        skips.extend(run())
+    except Exception as exc:  # noqa: BLE001 -- reported, sub-pass continues
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").exception(
+            "17.1 sub-pass: %s failed", phase)
+        skips.append(Skip(
+            category=category,
+            source_guid=f"171-subpass:{phase}",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(f"17.1 sub-pass phase {phase} raised "
+                    f"{type(exc).__name__}: {exc}"),
+        ))
+
 
 def _run_171_subpass(context, target, tag=None):
     """Wire IMoInflAffMsa.SlotsRC from plan.msa_slot_bindings after affix MSAs
@@ -10590,7 +12561,13 @@ def _run_171_subpass(context, target, tag=None):
     practice` under an AFFIX_TEMPLATES-only selection, 203 reported link
     failures of which 0 were real -- the entire run report. A binding whose
     affix is not in the destination at all is now `NOT_IN_RUN`: recorded, not
-    skipped. See `_affix_is_in_destination`."""
+    skipped. See `_affix_is_in_destination`.
+
+    Issue #33: on a partial selection an affix the run never touched could
+    still be IN the destination (an earlier run), and its missing slot was
+    then reported here. `preview._scope_msa_slot_bindings` now drops such
+    bindings before the plan is built, so this pass only sees links with an
+    end in the run's scope."""
     skips = []
     plan = getattr(context, "_run_plan", None)
     if plan is not None:
@@ -10643,6 +12620,11 @@ def _run_171_subpass(context, target, tag=None):
         # layer 2); fakes pass through unchanged.
         target_msa = _cast_lcm(target_msa, "IMoInflAffMsa")
         unresolved_slots = []
+        # Issue #111: every slot that resolved, as (target slot, its guid) --
+        # the set the read-back below must find in SlotsRC -- and the first
+        # error any write raised.
+        resolved_slots = []
+        write_errors = []
         for src_slot_guid in src_slot_guids:
             target_slot = _resolve_target_by_guid(target, src_slot_guid)
             if target_slot is None:
@@ -10662,27 +12644,82 @@ def _run_171_subpass(context, target, tag=None):
             # slot, not the bare ICmObject.
             target_slot = _cast_lcm(target_slot, "IMoInflAffixSlot")
             slot_g = _guid_str_from(target_slot)
-            already = any(
-                (existing is target_slot) or (_guid_str_from(existing) == slot_g)
-                for existing in target_msa.SlotsRC
-            )
-            if already:
-                continue
-            target_msa.SlotsRC.Add(target_slot)
+            resolved_slots.append((target_slot, slot_g or src_slot_guid))
+            # Issue #111: a raising membership check or Add is caught HERE, per
+            # slot, and lands on this MSA's record. Uncaught, it used to escape
+            # the whole pass: on the template-tail path it became a leaf
+            # failure blamed on an affix TEMPLATE and every later MSA got no
+            # record at all; on the `_ensure_171_subpass` path it was logged
+            # and swallowed. The read-back below decides the verdict either way.
+            try:
+                already = any(
+                    (existing is target_slot)
+                    or (_guid_str_from(existing) == slot_g)
+                    for existing in target_msa.SlotsRC
+                )
+                if not already:
+                    target_msa.SlotsRC.Add(target_slot)
+            except Exception as exc:  # noqa: BLE001 -- reported, not swallowed
+                write_errors.append(f"{type(exc).__name__}: {exc}")
+        # Issue #111: read SlotsRC BACK. An `Add` that returned normally proves
+        # nothing (the #101 UPDATE read-back lesson); only membership on
+        # read-back earns LINKED.
+        unwritten = _slots_absent_on_readback(target_msa, resolved_slots,
+                                              write_errors)
         # One record per MSA, whichever way it went -- SC-003 needs the run to
         # be able to state its own numerator and denominator, not only its
         # failures. A partially-linked MSA counts as SLOT_MISSING: it did not
-        # occupy every column it occupied in the source.
+        # occupy every column it occupied in the source. A resolved slot that
+        # is absent on read-back is WRITE_FAILED, which takes precedence.
+        if unwritten:
+            outcome = AffixSlotLinkOutcome.WRITE_FAILED
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "17.1 sub-pass: msa_guid=%s: slot(s) %s resolved in the "
+                "destination but are not in SlotsRC on read-back%s",
+                src_msa_guid, ", ".join(unwritten),
+                (" (" + "; ".join(write_errors) + ")") if write_errors else "")
+            # Parity with SLOT_MISSING: a Skip per unwritten slot, so the
+            # run's skip counters move too -- not only the FR-019 panel.
+            # DEPENDENCY_UNRESOLVED is the nearest existing reason; the
+            # detail says what actually happened.
+            for slot_g in unwritten:
+                skips.append(Skip(
+                    category=GrammarCategory.AFFIX_TEMPLATES,
+                    source_guid=slot_g,
+                    reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                    detail=(f"slot_guid={slot_g} resolved in target but is "
+                            "not in SlotsRC on read-back after the write, so "
+                            "affix entry_guid="
+                            f"{owners.get(src_msa_guid, '')} "
+                            f"(msa_guid={src_msa_guid}) is not linked to the "
+                            "template column it occupied in the source"
+                            + (f" ({'; '.join(write_errors)})"
+                               if write_errors else "")),
+                ))
+        elif unresolved_slots:
+            outcome = AffixSlotLinkOutcome.SLOT_MISSING
+        else:
+            outcome = AffixSlotLinkOutcome.LINKED
+            if write_errors:
+                import logging as _logging
+                _logging.getLogger("gramtrans.Lib.categories").warning(
+                    "17.1 sub-pass: msa_guid=%s: SlotsRC Add raised but "
+                    "read-back shows every resolved slot present (%s)",
+                    src_msa_guid, "; ".join(write_errors))
         _record_affix_slot_link(context, AffixSlotLinkRecord(
             msa_guid=src_msa_guid,
-            outcome=(AffixSlotLinkOutcome.SLOT_MISSING if unresolved_slots
-                     else AffixSlotLinkOutcome.LINKED),
+            outcome=outcome,
             entry_guid=owners.get(src_msa_guid, ""),
             source_slot_guids=src_slots,
             unresolved_slot_guids=tuple(unresolved_slots),
+            unwritten_slot_guids=tuple(unwritten),
+            detail="; ".join(write_errors),
         ))
 
-    skips.extend(_wire_msa_infl_feats(context, target, plan))
+    _extend_171_subpass_skips(
+        skips, phase="infl-feats", category=GrammarCategory.AFFIXES,
+        run=lambda: _wire_msa_infl_feats(context, target, plan))
     # -----------------------------------------------------------------------
     # T119's `_wire_owner_feat_strucs` USED TO BE CALLED HERE AND MUST NOT BE.
     # Moved to `transfer._ensure_owner_feat_strucs` 2026-08-28.
@@ -10717,8 +12754,36 @@ def _run_171_subpass(context, target, tag=None):
     # This sub-pass is the one place guaranteed to run exactly once per
     # transfer regardless of the user's selection, because
     # `transfer._ensure_171_subpass` is its safety net.
-    skips.extend(_wire_prod_restrictions(context, target))
+    _extend_171_subpass_skips(
+        skips, phase="prod-restrict",
+        category=GrammarCategory.INFLECTION_FEATURES,
+        run=lambda: _wire_prod_restrictions(context, target))
     return skips
+
+
+def _slots_absent_on_readback(target_msa, resolved_slots, errors):
+    """Issue #111: which resolved slots are NOT in `target_msa.SlotsRC` now?
+
+    `resolved_slots` is `[(target_slot, slot_guid), ...]`. Membership is by
+    identity (offline fakes) or GUID, the same test the pre-Add membership
+    guard uses. Returns the absent slots' GUIDs in input order.
+
+    A read-back that itself RAISES verifies nothing, so every resolved slot is
+    returned as absent and the exception is appended to `errors` -- never
+    LINKED on no evidence (the #101 "unverified" rule).
+    """
+    if not resolved_slots:
+        return []
+    try:
+        present = list(target_msa.SlotsRC)
+        present_guids = {_guid_str_from(p) for p in present}
+    except Exception as exc:  # noqa: BLE001 -- reported via `errors`
+        errors.append(f"read-back raised {type(exc).__name__}: {exc}")
+        return [g for _, g in resolved_slots]
+    return [
+        g for slot, g in resolved_slots
+        if not (any(p is slot for p in present) or g in present_guids)
+    ]
 
 
 def _wire_prod_restrictions(context, target):
@@ -11044,6 +13109,15 @@ def _wire_owner_feat_strucs(context, target, plan):
                 detail=f"feature-structure binding {key!r} carries no "
                        "owner_guid/attr; not transferred"))
             continue
+        if attr == "MsEnvFeaturesOA":
+            _copy_set = getattr(context, "_copy_set", None) or {}
+            if owner_guid in _copy_set:
+                # Issue #139: single writer. Feature 028's
+                # `owned.reproduce_moaffix_msenv_data` already reproduced this
+                # field when the allomorph was created this run; T119's
+                # row-wiring pass must not run again on the same owner.
+                continue
+
         category = getattr(GrammarCategory,
                            _FEAT_STRUC_OWNER_CATEGORIES.get(attr, "STEMS"),
                            GrammarCategory.STEMS)
@@ -11253,14 +13327,24 @@ def _get_or_create_feat_struc(target, target_msa, struc_guid, type_guid,
                 struc = factory.Create()
             except Exception:  # noqa: BLE001
                 return None
-    setattr(target_msa, attr, struc)
+    try:
+        setattr(target_msa, attr, struc)
+    except Exception as exc:  # noqa: BLE001 -- issue #132: never orphan Create()
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "assigning %s on owner failed after IFsFeatStruc create: %r",
+            attr, exc)
+        return None
     if type_guid:
         tgt_type = _resolve_target_by_guid(target, type_guid)
         if tgt_type is not None:
             try:
                 struc.TypeRA = _cast_lcm(tgt_type, "IFsFeatStrucType")
-            except Exception:  # noqa: BLE001 -- type is optional
-                pass
+            except Exception as exc:  # noqa: BLE001
+                import logging as _logging
+                _logging.getLogger("gramtrans.Lib.categories").warning(
+                    "IFsFeatStruc TypeRA wiring failed for type %s: %r",
+                    type_guid, exc)
     return struc
 
 
@@ -11494,9 +13578,16 @@ def _create_entryref_container(target, ref_guid):
     same shape as this file's `ILexEntryTypeFactory`/`ILexEntryInflTypeFactory`
     raw-factory call sites).
 
-    Returns `None` (never raises) when the interface/factory is unavailable
-    or `Create` fails, so the caller can degrade to report-only (contract C1
-    "Errors": Principle II graceful degrade, never crash the transfer)."""
+    Returns `None` ONLY when the interface/factory is unavailable (the
+    expected "no pythonnet / no such factory" shape), so the caller can
+    degrade to report-only (contract C1 "Errors": Principle II graceful
+    degrade, never crash the transfer).
+
+    Issue #70: a `Create(Guid)` FAILURE is no longer swallowed into `None`
+    (indistinguishable from "factory unavailable"). It raises the
+    `_create_guid_failure` RuntimeError carrying the true exception type and
+    first-line text; `_run_entryref_create_pass` converts that into a
+    `DroppedItemRecord` so the loss is visible."""
     try:
         from SIL.LCModel import ILexEntryRefFactory
         from System import Guid as DotNetGuid
@@ -11509,8 +13600,333 @@ def _create_entryref_container(target, ref_guid):
     try:
         parsed_guid = DotNetGuid.Parse(str(ref_guid))
         return factory.Create(parsed_guid)
-    except Exception:  # noqa: BLE001 -- Create(Guid) unsupported/failed
-        return None
+    except Exception as e:  # noqa: BLE001 -- classified, never dropped (#70)
+        raise _create_guid_failure("ILexEntryRefFactory", ref_guid, e) from e
+
+
+def _entryref_type_source(rec):
+    """C3 source shape for one per-ref record: `(namespace, skip_fields)`.
+
+    The namespace exposes `VariantEntryTypesRS`/`ComplexEntryTypesRS` (live
+    SOURCE `ILexEntryType` items off the record) so the generic
+    `references.field_specs_for("LexEntryRef")` dispatch reads them with a
+    plain `getattr`. `skip_fields` drops whichever of the two does not apply
+    to this RefType (contract C3: RefType==0 -> variant only, RefType==1 ->
+    complex only). Shared by Move (`_run_entryref_create_pass`) and its
+    Preview twin (`_plan_entryref_type_decisions`) so the two cannot drift."""
+    ref_type = rec.get("ref_type")
+    skip = set()
+    if ref_type != 0:
+        skip.add("VariantEntryTypesRS")
+    if ref_type != 1:
+        skip.add("ComplexEntryTypesRS")
+    ns = types.SimpleNamespace(
+        VariantEntryTypesRS=rec.get("variant_entry_types") or [],
+        ComplexEntryTypesRS=rec.get("complex_entry_types") or [],
+    )
+    return ns, skip
+
+
+def _ws_id_by_handle(project):
+    """`{ws_handle: ws_id}` for every writing system of `project`, or {} when
+    the project exposes none (offline fakes, `object()` handles)."""
+    try:
+        return {ws.Handle: ws.Id for ws in project.WritingSystems.GetAll()}
+    except (AttributeError, TypeError):
+        return {}
+
+
+def _multistring_alts_by_ws_id(multistring, ws_id_by_handle):
+    """`{ws_id: text}` of every NON-EMPTY alternative of `multistring` across
+    the given `{handle: ws_id}` map -- the dict shape `conflict._merge_delta`
+    compares (issue #114). {} for a None multistring."""
+    alts = {}
+    if multistring is None:
+        return alts
+    for handle, ws_id in (ws_id_by_handle or {}).items():
+        try:
+            text = _tss_read_text(multistring.get_String(handle))
+        except Exception:  # noqa: BLE001 -- unreadable alt == absent
+            continue
+        if text:
+            alts[ws_id] = str(text)
+    return alts
+
+
+def _multistring_tss_by_ws_id(multistring, ws_id_by_handle):
+    """`{ws_id: ITsString}` of every NON-EMPTY alternative of `multistring`
+    -- the live, run-bearing twin of `_multistring_alts_by_ws_id` (issue #128:
+    Summary must keep its run properties, which a text-only copy loses).
+    {} for a None multistring."""
+    out = {}
+    if multistring is None:
+        return out
+    for handle, ws_id in (ws_id_by_handle or {}).items():
+        try:
+            tss = multistring.get_String(handle)
+            if tss is not None and _tss_read_text(tss):
+                out[ws_id] = tss
+        except Exception:  # noqa: BLE001 -- unreadable alt == absent
+            continue
+    return out
+
+
+def _tss_remap_ws_runs(src_tss, tgt_handle, src_id_by_handle, tgt_handle_by_id,
+                       ws_map):
+    """Issue #128: a copy of the ITsString `src_tss` that KEEPS every run and
+    its properties (named style, bold/italic, colour, ...) but is valid in the
+    TARGET project: the WS-carrying int props (`ktptWs`, `ktptBaseWs`) of each
+    run are translated source handle -> WS id -> (`ws_map`) -> target handle.
+    A run whose WS has no target counterpart falls back to `tgt_handle` (the
+    alternative's own target handle), never to a raw source handle.
+
+    Raises on any LCM failure; the caller records a DroppedItemRecord."""
+    from SIL.LCModel.Core.KernelInterfaces import FwTextPropType
+    ws_props = (int(FwTextPropType.ktptWs), int(FwTextPropType.ktptBaseWs))
+    bldr = src_tss.GetBldr()
+    for i in range(int(src_tss.RunCount)):
+        lo = int(src_tss.get_MinOfRun(i))
+        lim = int(src_tss.get_LimOfRun(i))
+        props = src_tss.get_Properties(i)
+        for tpt in ws_props:
+            res = props.GetIntPropValues(tpt, 0)
+            val, var = (res if isinstance(res, tuple) else (res, 0))
+            if int(val) == -1:  # property absent on this run
+                continue
+            src_id = (src_id_by_handle or {}).get(int(val))
+            tgt_id = (ws_map.get(src_id, src_id) if (ws_map and src_id) else src_id)
+            new_handle = tgt_handle_by_id.get(tgt_id) if tgt_id else None
+            bldr.SetIntPropValues(
+                lo, lim, tpt, int(var),
+                int(new_handle if new_handle is not None else tgt_handle))
+    return bldr.GetString()
+
+
+def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
+                                 existing=False, plan=None):
+    """Issue #114: write a LexEntryRef's two VALUE fields -- `HideMinorEntry`
+    (Int32) and `Summary` (IMultiString) -- from the per-ref record stashed by
+    `_stash_entry_bindings`.
+
+    ONE path for both callers in `_run_entryref_create_pass`: the CREATE arm
+    (a fresh ref, so this is a merge against empty) and the INV-1 arm (the ref
+    already exists on the target -- a re-run). The write decision is
+    `conflict._merge_delta`, the single issue #22 Part 1 Merge rule: an empty
+    source never blanks the target, a target-only Summary alternative is never
+    touched, a matching value is not re-written, and a differing non-empty
+    source value is updated. Per `conflict._is_empty`, an int 0 is DATA, not
+    empty -- EXCEPT `HideMinorEntry` on the overwrite-EXISTING-ref path
+    (`existing=True`), where domain policy (issue #114 review, Q2) treats a
+    source 0 as UNSET: only a source 1 may overwrite a target 0; a target 1
+    with source 0 stays 1 and records no drop (0 is the LCM default, so it
+    cannot be told apart from "never set"). On the CREATE path a source 0
+    stays data and rides on the create.
+
+    Summary alternatives are written at the TARGET handle of the
+    (`ws_map`-translated) writing system, never the raw source handle (the
+    `_copy_multistrings_ws_mapped` rule). Every write is read back; a source
+    alternative with no target writing system, a raising write, or a write the
+    read-back does not show is a `DroppedItemRecord` on the ref -- never
+    silent. Returns the list of field labels actually written (for tests and
+    the log).
+
+    Issue #127 (Principle III): when `plan` is a list this is the READ-ONLY
+    Preview twin -- the SAME decisions run, but each would-be write is
+    appended to `plan` as `(field_label, old_text, new_text)` instead of
+    written (same labels as the Move return value), so Preview's Update rows
+    equal Move's writes by construction."""
+    if __package__:
+        from .conflict import _merge_delta
+    else:  # pragma: no cover - script-mode import shim
+        from conflict import _merge_delta  # type: ignore
+    ref_guid = rec.get("ref_guid") or ""
+    label = _LEX_ENTRY_REF_KIND_BY_TYPE.get(
+        rec.get("ref_type"), "RefType=%r" % (rec.get("ref_type"),))
+    written = []
+
+    def _drop(field_name, item_name, reason):
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="LexEntryRef", owner_guid=ref_guid, owner_label=label,
+            field_name=field_name, item_name=item_name, item_guid="",
+            reason=reason,
+        ))
+
+    src_hide = rec.get("hide_minor_entry")
+    if src_hide is not None:
+        try:
+            tgt_hide = getattr(target_ref, "HideMinorEntry", None)
+            tgt_hide = int(tgt_hide) if tgt_hide is not None else None
+            unset = existing and src_hide == 0  # policy Q2: 0 == unset
+            do_write = (not unset
+                        and _merge_delta(src_hide, tgt_hide) is not None)
+        except (TypeError, ValueError) as exc:
+            _drop("HideMinorEntry", str(src_hide),
+                  "HideMinorEntry unreadable on the target (%s: %s)"
+                  % (type(exc).__name__, exc))
+            do_write = False
+        if do_write and plan is not None:
+            plan.append(("HideMinorEntry", str(tgt_hide), str(src_hide)))
+        elif do_write:
+            try:
+                target_ref.HideMinorEntry = src_hide
+                back = getattr(target_ref, "HideMinorEntry", None)
+                back = int(back) if back is not None else None
+            except Exception as exc:  # noqa: BLE001 -- recorded, never silent
+                _drop("HideMinorEntry", str(src_hide),
+                      "HideMinorEntry not written (%s: %s)"
+                      % (type(exc).__name__, exc))
+            else:
+                if back is None or back != src_hide:
+                    _drop("HideMinorEntry", str(src_hide),
+                          "HideMinorEntry not present on read-back "
+                          "(wanted %r, got %r)" % (src_hide, back))
+                else:
+                    written.append("HideMinorEntry")
+
+    src_alts = rec.get("summary") or {}
+    if src_alts:
+        tgt_ms = getattr(target_ref, "Summary", None)
+        if tgt_ms is None:
+            _drop("Summary", ", ".join(sorted(src_alts)),
+                  "Summary unavailable on the target LexEntryRef")
+            return written
+        tgt_ws_ids = _ws_id_by_handle(target)
+        tgt_handle_by_id = {ws_id: h for h, ws_id in tgt_ws_ids.items()}
+        tgt_alts = _multistring_alts_by_ws_id(tgt_ms, tgt_ws_ids)
+        delta = _merge_delta(src_alts, tgt_alts, ws_map=ws_map) or {}
+        mk = _tss_make_string if _is_dotnet(tgt_ms) else _plain_make_string
+        src_tss_by_id = rec.get("summary_tss") or {}
+        src_id_by_handle = rec.get("summary_src_ws_ids") or {}
+        for src_ws, text in delta.items():
+            tgt_ws = ws_map.get(src_ws, src_ws) if ws_map else src_ws
+            handle = tgt_handle_by_id.get(tgt_ws)
+            if handle is None:
+                _drop("Summary", tgt_ws,
+                      "no target writing system for Summary alternative %r "
+                      "(mapped from source %r)" % (tgt_ws, src_ws))
+                continue
+            if plan is not None:
+                plan.append(("Summary@%s" % tgt_ws,
+                             str(tgt_alts.get(tgt_ws, "")), str(text)))
+                continue
+            try:
+                new_tss = None
+                src_tss = src_tss_by_id.get(src_ws)
+                if src_tss is not None and _is_dotnet(tgt_ms):
+                    # Issue #128: runs preserved, WS-mapped per run.
+                    new_tss = _tss_remap_ws_runs(
+                        src_tss, handle, src_id_by_handle, tgt_handle_by_id,
+                        ws_map)
+                tgt_ms.set_String(
+                    handle, new_tss if new_tss is not None else mk(text, handle))
+                back = _tss_read_text(tgt_ms.get_String(handle))
+            except Exception as exc:  # noqa: BLE001 -- recorded, never silent
+                _drop("Summary", tgt_ws, "Summary alternative not written "
+                      "(%s: %s)" % (type(exc).__name__, exc))
+                continue
+            if back is None or str(back) != text:
+                _drop("Summary", tgt_ws,
+                      "Summary alternative not present on read-back")
+            else:
+                written.append("Summary@%s" % tgt_ws)
+    return written
+
+
+def _plan_entryref_type_decisions(src_entry, target, resolver_cache, dropped,
+                                  source=None):
+    """Preview twin of `_run_entryref_create_pass`'s C3 entry-type
+    resolution (issue #32, Principle III: Preview must surface what Move
+    will do). For each source `EntryRefsOS` ref that Move would CREATE --
+    i.e. whose GUID is not already on the target (Move's INV-1 guard skips
+    C3 for an existing ref) -- runs the read-only `_decide_reference_fields`
+    over the SAME `_entryref_type_source` namespace Move applies, so the
+    LINK/CREATE/UPDATE/REPORT_DROPPED decisions (and any drop) show up in
+    the plan before Move writes. Returns the `ReferenceDecisionRecord`s."""
+    records = []
+    for ref in getattr(src_entry, "EntryRefsOS", None) or []:
+        ref_guid = _guid_str_from(ref)
+        if not ref_guid or _resolve_target_by_guid(target, ref_guid) is not None:
+            continue
+        rec = {
+            "ref_type": getattr(ref, "RefType", None),
+            "variant_entry_types": list(getattr(ref, "VariantEntryTypesRS", None) or []),
+            "complex_entry_types": list(getattr(ref, "ComplexEntryTypesRS", None) or []),
+        }
+        type_src, type_skip = _entryref_type_source(rec)
+        records.extend(_decide_reference_fields(
+            "LexEntryRef", ref_guid, type_src, target, resolver_cache, dropped,
+            skip_fields=type_skip, source=source))
+    return records
+
+
+def _plan_entryref_update_decisions(src_entry, context, target):
+    """Issue #127 (Principle III): Preview twin of what Move's INV-1 arm does
+    to a source `LexEntryRef` ALREADY present on the target -- the value merge
+    (`_merge_entryref_value_fields`, run in its read-only `plan` mode) and the
+    C2 link additions (`_run_post_pass_a`: Component/Primary/ShowComplexForms
+    lexemes missing from the existing ref). Returns one UPDATE
+    `ReferenceDecisionRecord` per change, `item_name` = "old -> new" for a
+    value, or the lexeme GUID for a link addition. Read-only."""
+    entry_guid = _guid_str_from(src_entry)
+    recs = (_binding_map(context, "entryref_create_bindings") or {}).get(
+        entry_guid) or ()
+    if not recs:
+        return []
+    remap = getattr(context, "identity_remap", None) or {}
+    target_entry = _resolve_target_by_guid(
+        target, remap.get(entry_guid, entry_guid))
+    if target_entry is None:
+        return []
+    entry_refs = getattr(_cast_lcm(target_entry, "ILexEntry"),
+                         "EntryRefsOS", None)
+    if entry_refs is None:
+        return []
+    existing = {}
+    for r in entry_refs:
+        r_typed = _cast_lcm(r, "ILexEntryRef")
+        existing[_guid_str_from(r_typed)] = r_typed
+    dropped = getattr(context, "_dropped", None)
+    if dropped is None:
+        dropped = []
+    ws_map = getattr(context, "_ws_map", None)
+    copy_set = getattr(context, "_copy_set", None) or {}
+    out = []
+    for rec in recs:
+        ref_guid = rec.get("ref_guid")
+        tgt_ref = existing.get(ref_guid) if ref_guid else None
+        if tgt_ref is None:
+            continue  # Move creates it; the create rows cover that
+        changes = []
+        _merge_entryref_value_fields(
+            rec, tgt_ref, target, ws_map, dropped, existing=True, plan=changes)
+        for field, old, new in changes:
+            out.append(ReferenceDecisionRecord(
+                owner_kind="LexEntryRef", owner_guid=ref_guid,
+                field_name=field, action=ReferenceAction.UPDATE,
+                item_name="%s -> %s" % (old, new)))
+        for field, key in (("ComponentLexemesRS", "components"),
+                           ("PrimaryLexemesRS", "primaries"),
+                           ("ShowComplexFormsInRS", "show_complex_forms_in")):
+            seq = getattr(tgt_ref, field, None)
+            if seq is None:
+                continue
+            have = {_guid_str_from(x) for x in seq}
+            for g in rec.get(key) or []:
+                tg = remap.get(g, g)
+                # Move: unresolvable lexemes are Skips, never added; a lexeme
+                # this run creates (in `_copy_set`) is added. LCM's Primary
+                # side effect already puts a primary into ShowComplexFormsIn.
+                if (tg in have
+                        or (field == "ShowComplexFormsInRS"
+                            and g in (rec.get("primaries") or []))
+                        or (_resolve_target_by_guid(target, tg) is None
+                            and g not in copy_set)):
+                    continue
+                out.append(ReferenceDecisionRecord(
+                    owner_kind="LexEntryRef", owner_guid=ref_guid,
+                    field_name=field, action=ReferenceAction.UPDATE,
+                    item_name="add " + g, item_guid=g))
+    return out
 
 
 def _run_entryref_create_pass(context, target, tag=None):
@@ -11536,20 +13952,23 @@ def _run_entryref_create_pass(context, target, tag=None):
     (contract C1 "MUST NOT").
 
     C3 (US2/US3, this cycle): immediately after RefType is set on a newly
-    created ref, resolves its entry-type / publication reference fields --
+    created ref, resolves its entry-type reference fields --
     `VariantEntryTypesRS` (RefType==0 only), `ComplexEntryTypesRS`
-    (RefType==1 only), `ShowComplexFormsInRS` (always) -- through 024's
+    (RefType==1 only) -- through 024's
     generic `_apply_reference_fields` dispatch (three-way disposition:
     absent -> create incl. ancestor chain, GUID-preserved (not reassigned)
     per Principle I; diverged custom -> update; diverged shared/GOLD ->
     link + report, never overwritten; identical -> link). The per-ref source values come
-    straight off `rec["variant_entry_types"]`/`["complex_entry_types"]`/
-    `["show_complex_forms_in"]` (live SOURCE items, gathered by
-    `_stash_entry_bindings`) wrapped in a small synthetic namespace so the
+    straight off `rec["variant_entry_types"]`/`["complex_entry_types"]`
+    (live SOURCE items, gathered by
+    `_stash_entry_bindings`) wrapped in a small synthetic namespace
+    (`_entryref_type_source`, shared with the Preview twin in
+    `_plan_entryref_type_decisions`) so the
     generic `references.field_specs_for("LexEntryRef")` dispatch can read
     them via plain `getattr` -- no separate C3-only code path. An
     unresolved item (target list absent / unmapped item class) surfaces as
-    a `DroppedItemRecord`, never silently.
+    a `DroppedItemRecord`, never silently. `ShowComplexFormsInRS` is NOT a
+    C3 field (issue #32: it holds lexemes, not publications) -- C2 wires it.
 
     Returns a list of Skip(DEPENDENCY_UNRESOLVED) -- one per unresolved
     owning entry (or one whose cast `EntryRefsOS` is still unreachable).
@@ -11600,18 +14019,43 @@ def _run_entryref_create_pass(context, target, tag=None):
                         f"{target_entry_guid}"),
             ))
             continue
-        existing_guids = {
-            _guid_str_from(_cast_lcm(r, "ILexEntryRef")) for r in entry_refs
-        }
+        existing_refs = {}
+        for r in entry_refs:
+            r_typed = _cast_lcm(r, "ILexEntryRef")
+            existing_refs[_guid_str_from(r_typed)] = r_typed
         for rec in ref_records:
             ref_guid = rec.get("ref_guid")
             if not ref_guid:
                 continue
-            if ref_guid in existing_guids:
-                continue  # INV-1 idempotency guard -- already reproduced
-            new_ref = _create_entryref_container(target, ref_guid)
+            if ref_guid in existing_refs:
+                # INV-1 idempotency guard -- already reproduced, so nothing is
+                # created. Its VALUE fields still merge (issue #114, #22 Part 1:
+                # fill empty / update diverged / never blank); a re-run whose
+                # values already match writes nothing.
+                _merge_entryref_value_fields(
+                    rec, existing_refs[ref_guid], target, ws_map, dropped,
+                    existing=True)
+                continue
+            _create_error = None
+            try:
+                new_ref = _create_entryref_container(target, ref_guid)
+            except Exception as _exc:  # noqa: BLE001 -- recorded below (#70)
+                new_ref = None
+                _create_error = _exc
             if new_ref is None:
                 ref_type = rec.get("ref_type")
+                if _create_error is not None:
+                    _reason = (
+                        "LexEntryRef could not be created (degraded, not "
+                        f"crashed -- Principle II): "
+                        f"{type(_create_error).__name__}: {_create_error}"
+                    )
+                else:
+                    _reason = (
+                        "ILexEntryRefFactory/interface unavailable -- "
+                        "LexEntryRef could not be created (degraded, "
+                        "not crashed -- Principle II)"
+                    )
                 _append_dropped_once(dropped, DroppedItemRecord(
                     owner_kind="LexEntry",
                     owner_guid=src_entry_guid,
@@ -11620,11 +14064,7 @@ def _run_entryref_create_pass(context, target, tag=None):
                     item_name=_LEX_ENTRY_REF_KIND_BY_TYPE.get(
                         ref_type, f"RefType={ref_type!r}"),
                     item_guid=ref_guid,
-                    reason=(
-                        "ILexEntryRefFactory/interface unavailable -- "
-                        "LexEntryRef could not be created (degraded, "
-                        "not crashed -- Principle II)"
-                    ),
+                    reason=_reason,
                 ))
                 continue
             _safe_add_to_owner(new_ref, entry_refs, "ILexEntryRefFactory", ref_guid)
@@ -11634,32 +14074,75 @@ def _run_entryref_create_pass(context, target, tag=None):
                 new_ref_typed.RefType = ref_type
             except (AttributeError, TypeError):
                 pass
-            # C3: resolve entry-type / publication references now that the
-            # container is owned and RefType-correct. `type_skip` excludes
-            # whichever of Variant-/ComplexEntryTypesRS doesn't apply to this
-            # RefType (contract C3: RefType==0 -> variant only, RefType==1 ->
-            # complex only); ShowComplexFormsInRS is always attempted.
-            type_skip = set()
-            if ref_type != 0:
-                type_skip.add("VariantEntryTypesRS")
-            if ref_type != 1:
-                type_skip.add("ComplexEntryTypesRS")
-            type_src = types.SimpleNamespace(
-                VariantEntryTypesRS=rec.get("variant_entry_types") or [],
-                ComplexEntryTypesRS=rec.get("complex_entry_types") or [],
-                ShowComplexFormsInRS=rec.get("show_complex_forms_in") or [],
-            )
+            # Issue #114: HideMinorEntry / Summary (a merge against a fresh,
+            # empty ref -- the same function the INV-1 arm above uses).
+            _merge_entryref_value_fields(
+                rec, new_ref_typed, target, ws_map, dropped)
+            # C3: resolve entry-type references now that the container is
+            # owned and RefType-correct (`_entryref_type_source`).
+            type_src, type_skip = _entryref_type_source(rec)
             _apply_reference_fields(
                 "LexEntryRef", type_src, new_ref_typed, target, tag,
                 resolver_cache, dropped, skip_fields=type_skip,
                 ws_map=ws_map, source=source, owner_guid=ref_guid,
             )
-            existing_guids.add(ref_guid)
+            existing_refs[ref_guid] = new_ref_typed
     return skips
 
 
 # ----- post-pass A: LexEntryRef wiring (FR-340) ----------------------------
 # contracts/post-pass-a.md. Runs as a tail block on STEMS execute_action.
+
+
+def _post_pass_a_seq_has_member(seq, target_lex) -> bool:
+    """Membership test shared by the idempotency guard and Add read-back (#132)."""
+    lex_g = _guid_str_from(target_lex)
+    return any(
+        (existing is target_lex) or (_guid_str_from(existing) == lex_g)
+        for existing in seq
+    )
+
+
+def _add_post_pass_a_ref_member(seq, target_lex, *, field_name, src_entry_guid,
+                                skips):
+    """Wire one lexeme onto a ref collection; never abort the whole pass (#132).
+
+    An unguarded ``seq.Add`` used to abort ``_run_post_pass_a`` mid-entry, so
+    later refs on the same entry (and every later entry) never wired. Failures
+    are reported as Skips; when Add raises but read-back shows the member, we
+    log and continue (read-back is the source of truth, issue #111 parity).
+    """
+    if _post_pass_a_seq_has_member(seq, target_lex):
+        return
+    lex_g = _guid_str_from(target_lex)
+    write_error = None
+    try:
+        seq.Add(target_lex)
+    except Exception as exc:  # noqa: BLE001 -- reported per item
+        import logging as _logging
+        write_error = f"{type(exc).__name__}: {exc}"
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "post-pass A: entry_guid=%s %s Add(%s) raised: %s",
+            src_entry_guid, field_name, lex_g, write_error,
+            exc_info=True,
+        )
+    if write_error and _post_pass_a_seq_has_member(seq, target_lex):
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "post-pass A: entry_guid=%s %s Add raised but read-back shows "
+            "lexeme %s present (%s)",
+            src_entry_guid, field_name, lex_g, write_error,
+        )
+        return
+    if write_error:
+        skips.append(Skip(
+            category=GrammarCategory.STEMS,
+            source_guid=src_entry_guid,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(f"{field_name} Add failed for lexeme {lex_g}: "
+                    f"{write_error}"),
+        ))
+
 
 def _run_post_pass_a(context, target, tag=None):
     """Wire ILexEntryRef.ComponentLexemesRS / PrimaryLexemesRS from
@@ -11673,14 +14156,30 @@ def _run_post_pass_a(context, target, tag=None):
 
     Returns Skip(DEPENDENCY_UNRESOLVED) — one per unresolved target entry and
     one per unresolved component lexeme. Idempotent via a membership guard;
-    source order preserved."""
+    source order preserved.
+
+    ISSUE #32 -- PER-REF wiring. `lexentry_ref_bindings` is ONE dict per
+    entry, the UNION of every ref the entry owns, and used to be wired into
+    EVERY target ref on that entry: an entry owning two refs (two complex
+    forms, or a variant + a complex form) got both refs cross-wired, and a
+    pre-existing target-only ref was wired with source lexemes it never
+    had. When the entry has 027 per-ref records (`entryref_create_bindings`,
+    always the case on a real plan) each target ref is now matched to its
+    source record BY REF GUID (C1 preserves it) and wired from that record
+    alone; a target ref with no matching record is left untouched. The
+    union dict remains the fallback only for a plan without per-ref records.
+    The per-ref record also carries `ShowComplexFormsInRS` (lexemes, wired
+    here like the other two -- it was mis-routed through C3 as a publication
+    list and silently lost, live-proven on Korean-GIAL)."""
     skips = []
     plan = getattr(context, "_run_plan", None)
     if plan is not None:
         bindings = getattr(plan, "lexentry_ref_bindings", None) or {}
+        create_bindings = getattr(plan, "entryref_create_bindings", None) or {}
         in_plan = getattr(plan, "in_plan_entries", None)
     else:
         bindings = _binding_map(context, "lexentry_ref_bindings") or {}
+        create_bindings = _binding_map(context, "entryref_create_bindings") or {}
         in_plan = None
     if in_plan is None:
         in_plan = (getattr(context, "in_plan_entries", None)
@@ -11700,13 +14199,33 @@ def _run_post_pass_a(context, target, tag=None):
         # Cast the live-resolved ICmObject so .EntryRefsOS is reachable (issue
         # #28 layer 2); fakes pass through unchanged.
         target_entry = _cast_lcm(target_entry, "ILexEntry")
+        per_ref = {
+            rec.get("ref_guid"): rec
+            for rec in create_bindings.get(src_entry_guid, ()) or ()
+            if rec.get("ref_guid")
+        }
         for target_ref in getattr(target_entry, "EntryRefsOS", None) or []:
             target_ref = _cast_lcm(target_ref, "ILexEntryRef")
-            for field_name in ("ComponentLexemesRS", "PrimaryLexemesRS"):
+            if per_ref:
+                rec = per_ref.get(_guid_str_from(target_ref))
+                if rec is None:
+                    continue  # not a ref this run reproduced -- never touch
+                wanted = {
+                    "ComponentLexemesRS": rec.get("components") or [],
+                    "PrimaryLexemesRS": rec.get("primaries") or [],
+                    "ShowComplexFormsInRS": rec.get("show_complex_forms_in") or [],
+                }
+            else:
+                wanted = ref_dict
+            # Order matters: LCM's own PrimaryLexemesRS side effect adds a
+            # primary to ShowComplexFormsInRS, so ShowComplexFormsInRS is
+            # wired last and the membership guard below skips that member.
+            for field_name in ("ComponentLexemesRS", "PrimaryLexemesRS",
+                               "ShowComplexFormsInRS"):
                 seq = getattr(target_ref, field_name, None)
                 if seq is None:
                     continue
-                for src_lex_guid in ref_dict.get(field_name, []):
+                for src_lex_guid in wanted.get(field_name, []):
                     target_lex = in_plan.get(src_lex_guid) if in_plan else None
                     if target_lex is None:
                         target_lex = _resolve_target_by_guid(target, src_lex_guid)
@@ -11719,14 +14238,10 @@ def _run_post_pass_a(context, target, tag=None):
                                     "unresolved"),
                         ))
                         continue
-                    lex_g = _guid_str_from(target_lex)
-                    already = any(
-                        (existing is target_lex) or (_guid_str_from(existing) == lex_g)
-                        for existing in seq
+                    _add_post_pass_a_ref_member(
+                        seq, target_lex, field_name=field_name,
+                        src_entry_guid=src_entry_guid, skips=skips,
                     )
-                    if already:
-                        continue
-                    seq.Add(target_lex)
     return skips
 
 
@@ -11736,7 +14251,19 @@ def _run_post_pass_a(context, target, tag=None):
 # after every GRAM_CATEGORIES action (transfer.py `_LEAF_DISPATCH_CATEGORIES`),
 # so both endpoints (POS and feature) exist before wiring.
 
-def _resolve_target_by_guid(target, guid):
+def _class_matches(obj, expected_class):
+    """Issue #178 item 1: True when `obj.ClassName` is one of `expected_class`
+    (a str or tuple of str). Objects with no string ClassName (offline fakes)
+    are accepted -- the check only bites on live LCM objects, where a wrong-type
+    GUID hit would otherwise fail later at `.Add` as a generic WRITE_FAILED."""
+    name = getattr(obj, "ClassName", None)
+    if not isinstance(name, str):
+        return True
+    wanted = (expected_class,) if isinstance(expected_class, str)         else tuple(expected_class)
+    return name in wanted
+
+
+def _resolve_target_by_guid(target, guid, expected_class=None):
     """Resolve a target object by GUID across offline fakes AND the live target.
 
     Offline test doubles expose ``get_object_by_guid(guid)``. The live flexicon
@@ -11746,10 +14273,18 @@ def _resolve_target_by_guid(target, guid):
     for IUndoStackManager). API verified read-only via FLExToolsMCP:
     ``repo = project.ObjectRepository(ICmObjectRepository)``; guard with
     ``IsValidObjectId(guid)`` then ``GetObject(guid)``. Returns None when the
-    GUID is absent from the target (caller emits Skip(DEPENDENCY_UNRESOLVED))."""
+    GUID is absent from the target (caller emits Skip(DEPENDENCY_UNRESOLVED)).
+
+    ``expected_class`` (issue #178 item 1, optional): an LCM ``ClassName`` (or
+    tuple). An object of any other class is treated as unresolved (None) with a
+    warning, so a wrong-type GUID hit is reported as an unresolved dependency
+    rather than failing later at ``.Add``. Fakes without ``ClassName`` pass."""
     getter = getattr(target, "get_object_by_guid", None)
     if callable(getter):
-        return getter(guid)
+        found = getter(guid)
+        if found is not None and expected_class is not None                 and not _class_matches(found, expected_class):
+            return None
+        return found
     try:
         from SIL.LCModel import ICmObjectRepository
         from System import Guid as _DotNetGuid
@@ -11757,7 +14292,15 @@ def _resolve_target_by_guid(target, guid):
         parsed = _DotNetGuid.Parse(str(guid))
         if not repo.IsValidObjectId(parsed):
             return None
-        return repo.GetObject(parsed)
+        found = repo.GetObject(parsed)
+        if found is not None and expected_class is not None                 and not _class_matches(found, expected_class):
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "_resolve_target_by_guid: guid %s resolved to class %s, "
+                "expected %s -- treating as unresolved",
+                guid, getattr(found, "ClassName", None), expected_class)
+            return None
+        return found
     except Exception as exc:  # noqa: BLE001 -- absent repo / bad guid -> unresolved
         import logging as _logging
         _logging.getLogger("gramtrans.Lib.categories").warning(
@@ -11831,70 +14374,265 @@ def _run_infl_feature_link_pass(context, target, tag=None):
     Returns a list of Skip(DEPENDENCY_UNRESOLVED) -- one per unresolved POS and
     one per unresolved feature (VR-4: deferred, never a dangling write).
     Idempotent via a membership guard (VR-3); order-independent (runs after both
-    endpoints exist)."""
+    endpoints exist).
+
+    ISSUE #133 -- THIS IS THE SINGLE WRITER of a POS's `InflectableFeatsRC`.
+    Enrichment (`transfer._enrich_one_collection`) and
+    `pos_inflectable_feats_execute_action` record intent and write nothing.
+    Per pair: skip an existing link; `Add`; read the collection BACK; count
+    the pair (`context._infl_feature_link_writes`) only if the read-back
+    confirms it. A no-op or failed write becomes a WRITE_FAILED
+    `DroppedItemRecord` on `context._dropped` plus a Skip, never a count.
+    A feature absent from the target is a reported dependency drop (the old
+    "deferred, link it only if INFLECTION_FEATURES is selected" silently never
+    linked it); one that exists by GUID is linked whatever the selection.
+    `transfer._ensure_infl_feature_links` runs it post-loop, including on a
+    0-action run when POS are in scope."""
     skips = []
+    writes = 0
+    dropped = getattr(context, "_dropped", None)
+
+    def _flush_infl_link_pass_progress():
+        """Persist partial link-pass tallies even when the loop raises (#171).
+
+        Reconciliation already keeps ``_infl_pairs_settled`` across a mid-pass
+        failure because it is attached before the loop. Without this flush the
+        confirmed write count and the Skip list lived only in locals and were
+        lost when an exception escaped before the function returned."""
+        try:
+            object.__setattr__(
+                context, "_infl_feature_link_writes",
+                int(getattr(context, "_infl_feature_link_writes", 0) or 0)
+                + writes,
+            )
+        except (AttributeError, TypeError):
+            pass
+        if skips:
+            try:
+                object.__setattr__(context, "_infl_feature_link_skips_stash", list(skips))
+            except (AttributeError, TypeError):
+                pass
+
+    # Pairs this pass SETTLED (linked, already linked, or dropped with a
+    # record). `_reconcile_deferred_infl_pairs` reports every deferred pair
+    # that is not in here. Shared across invocations on one context and
+    # attached BEFORE the loop so a pass that raises midway keeps its progress.
+    settled = getattr(context, "_infl_pairs_settled", None)
+    if settled is None:
+        settled = set()
+        try:
+            object.__setattr__(context, "_infl_pairs_settled", settled)
+        except (AttributeError, TypeError):
+            pass
     plan = getattr(context, "_run_plan", None)
     if plan is not None:
         bindings = getattr(plan, "feature_category_links", None) or {}
     else:
         bindings = _binding_map(context, "feature_category_links") or {}
 
-    for pos_guid, feature_guids in bindings.items():
-        # IDENTITY FIRST, and through the object repository, because that is
-        # both the cheap answer and the one the offline fakes implement
-        # (`get_object_by_guid`; the contract note above). Only when it finds
-        # nothing does T095's resolver run, which re-tries identity over the
-        # POS scope and then consults the natural key -- so a run where every
-        # GUID was preserved behaves exactly as it did before T095.
-        target_pos = _resolve_target_by_guid(target, pos_guid)
-        if target_pos is None:
-            target_pos = _target_pos_for_source_guid(context, target, pos_guid)
-        if target_pos is None:
-            skips.append(Skip(
-                category=GrammarCategory.GRAM_CATEGORIES,
-                source_guid=pos_guid,
-                reason=SkipReason.DEPENDENCY_UNRESOLVED,
-                detail=(f"pos_guid={pos_guid} not in target after "
-                        "categories+features transfer"),
-            ))
-            continue
-        # CAST DISCIPLINE (research.md T004-C): InflectableFeatsRC requires an
-        # IPartOfSpeech cast on the live LCM runtime; fakes fall through.
-        pos_typed = target_pos
-        try:
-            from SIL.LCModel import IPartOfSpeech
-            pos_typed = IPartOfSpeech(target_pos)
-        except Exception:
+    try:
+        for pos_guid, feature_guids in bindings.items():
+            # IDENTITY FIRST, and through the object repository, because that is
+            # both the cheap answer and the one the offline fakes implement
+            # (`get_object_by_guid`; the contract note above). Only when it finds
+            # nothing does T095's resolver run, which re-tries identity over the
+            # POS scope and then consults the natural key -- so a run where every
+            # GUID was preserved behaves exactly as it did before T095.
+            target_pos = _resolve_target_by_guid(
+                target, pos_guid, expected_class="PartOfSpeech")
+            if target_pos is None:
+                target_pos = _target_pos_for_source_guid(context, target, pos_guid)
+            if target_pos is None:
+                # Issue #170: reported ONCE. With a drop collector the unsettled
+                # deferred pairs become DroppedItemRecords in
+                # `_reconcile_deferred_infl_pairs`; a Skip as well would count the
+                # same loss in two outcome buckets.
+                if dropped is None:
+                    skips.append(Skip(
+                        category=GrammarCategory.GRAM_CATEGORIES,
+                        source_guid=pos_guid,
+                        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                        detail=(f"pos_guid={pos_guid} not in target after "
+                                "categories+features transfer"),
+                    ))
+                continue
+            # CAST DISCIPLINE (research.md T004-C): InflectableFeatsRC requires an
+            # IPartOfSpeech cast on the live LCM runtime; fakes fall through.
             pos_typed = target_pos
-        feats_rc = getattr(pos_typed, "InflectableFeatsRC", None)
-        if feats_rc is None:
-            skips.append(Skip(
-                category=GrammarCategory.GRAM_CATEGORIES,
-                source_guid=pos_guid,
-                reason=SkipReason.DEPENDENCY_UNRESOLVED,
-                detail=f"InflectableFeatsRC unavailable on target POS {pos_guid}",
-            ))
-            continue
-        for feature_guid in feature_guids:
-            target_feat = _resolve_target_by_guid(target, feature_guid)
-            if target_feat is None:
+            try:
+                from SIL.LCModel import IPartOfSpeech
+                pos_typed = IPartOfSpeech(target_pos)
+            except Exception:
+                pos_typed = target_pos
+            feats_rc = getattr(pos_typed, "InflectableFeatsRC", None)
+            if feats_rc is None:
+                if dropped is None:  # issue #170: see the unresolved-POS branch
+                    skips.append(Skip(
+                        category=GrammarCategory.GRAM_CATEGORIES,
+                        source_guid=pos_guid,
+                        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                        detail=f"InflectableFeatsRC unavailable on target POS {pos_guid}",
+                    ))
+                continue
+            for feature_guid in feature_guids:
+                target_feat = _resolve_target_by_guid(
+                    target, feature_guid,
+                    expected_class=("FsClosedFeature", "FsComplexFeature"))
+                if target_feat is None:
+                    # Issue #133: never silently deferred, and reported ONCE. The
+                    # feature is absent from the target (INFLECTION_FEATURES not
+                    # selected, or it did not transfer), so the pair cannot be
+                    # linked. The DroppedItemRecord is the report; a Skip is
+                    # emitted only when there is no drop collector to hold it.
+                    if dropped is not None:
+                        _append_dropped_once(dropped, _infl_link_drop(
+                            pos_guid, feature_guid,
+                            "feature definition is not in the target "
+                            "MsFeatureSystemOA.FeaturesOC, so the part of speech "
+                            "cannot be linked to it (select INFLECTION_FEATURES "
+                            "so it transfers first; a later run links it)"))
+                    else:
+                        skips.append(Skip(
+                            category=GrammarCategory.INFLECTION_FEATURES,
+                            source_guid=feature_guid,
+                            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                            detail=(f"feature_guid={feature_guid} not in target "
+                                    "after features transfer"),
+                        ))
+                    settled.add(_infl_pair_key(pos_guid, feature_guid))
+                    continue
+                feat_g = _guid_str_from(target_feat)
+                error = None
+                try:
+                    already = any(
+                        (existing is target_feat) or (_guid_str_from(existing) == feat_g)
+                        for existing in feats_rc
+                    )
+                    if already:
+                        settled.add(_infl_pair_key(pos_guid, feature_guid))
+                        continue
+                    feats_rc.Add(target_feat)
+                except Exception as exc:  # noqa: BLE001 -- reported, not swallowed
+                    error = f"{type(exc).__name__}: {exc}"
+                # Issue #133: read the collection BACK (the #111/#120 model). An
+                # Add that returned normally proves nothing; only membership on
+                # read-back counts the pair as linked.
+                confirmed, readback_error = _infl_feat_in_collection(
+                    feats_rc, target_feat, feat_g)
+                if confirmed and error is None:
+                    writes += 1
+                    settled.add(_infl_pair_key(pos_guid, feature_guid))
+                    continue
+                if confirmed:
+                    # Issue #178 item 3: Add RAISED but the pair is present on
+                    # read-back -- a partial apply. The collection may be in a
+                    # state the failed Add half-wrote, so it is NOT counted as a
+                    # clean link; it is reported, and the pair is settled (the
+                    # link exists, and a rerun will see "already linked").
+                    error = ("Add raised after partially applying (the pair is "
+                             "present on read-back, not counted as a clean "
+                             "link): " + error)
+                detail = error or readback_error or (
+                    "Add returned normally but the feature is absent from "
+                    "InflectableFeatsRC on read-back")
+                # Not DEPENDENCY_UNRESOLVED: both endpoints resolved, the WRITE
+                # failed. NOT_REPRODUCIBLE is "reached it, cannot faithfully write
+                # it", and the Skip carries the link's own category.
                 skips.append(Skip(
-                    category=GrammarCategory.INFLECTION_FEATURES,
-                    source_guid=feature_guid,
-                    reason=SkipReason.DEPENDENCY_UNRESOLVED,
-                    detail=(f"feature_guid={feature_guid} not in target after "
-                            "features transfer"),
+                    category=GrammarCategory.POS_INFLECTABLE_FEATS,
+                    source_guid=pos_guid,
+                    reason=SkipReason.NOT_REPRODUCIBLE,
+                    detail=(f"WRITE_FAILED: InflectableFeatsRC link "
+                            f"pos={pos_guid} feature={feature_guid}: {detail}"),
                 ))
-                continue
-            feat_g = _guid_str_from(target_feat)
-            already = any(
-                (existing is target_feat) or (_guid_str_from(existing) == feat_g)
-                for existing in feats_rc
-            )
-            if already:
-                continue
-            feats_rc.Add(target_feat)
+                if dropped is not None:
+                    _append_dropped_once(dropped, _infl_link_drop(
+                        pos_guid, feature_guid, "WRITE_FAILED: " + detail))
+                settled.add(_infl_pair_key(pos_guid, feature_guid))
+    finally:
+        _flush_infl_link_pass_progress()
     return skips
+
+
+def _infl_pair_key(pos_guid, feature_guid):
+    """Normalised identity of one POS->feature pair (GUID case differs
+    between the stash, the enrichment and the LCM repository)."""
+    return (str(pos_guid or "").lower(), str(feature_guid or "").lower())
+
+
+def _reconcile_deferred_infl_pairs(context, cause=None):
+    """Issue #133: no deferred POS->feature pair may vanish without a record.
+
+    Enrichment records the intent of every `InflectableFeatsRC` child it
+    deferred in `context._deferred_infl_pairs` and writes nothing; the link
+    pass is the writer. After it (or instead of it, when it did not run or
+    raised -- `cause` says which) every deferred pair that the pass did not
+    settle (`context._infl_pairs_settled`: linked, already linked, or dropped
+    with a record) becomes a `DroppedItemRecord` whose reason names the cause.
+    Idempotent (`_append_dropped_once`). Returns the records it added."""
+    deferred = getattr(context, "_deferred_infl_pairs", None) or ()
+    dropped = getattr(context, "_dropped", None)
+    if not deferred or dropped is None:
+        return []
+    settled = getattr(context, "_infl_pairs_settled", None) or set()
+    plan = getattr(context, "_run_plan", None)
+    bindings = (getattr(plan, "feature_category_links", None) or {}) \
+        if plan is not None else {}
+    in_map = {_infl_pair_key(p, f)
+              for p, fs in bindings.items() for f in (fs or ())}
+    added = []
+    seen = set()
+    for pos_guid, feature_guid in deferred:
+        key = _infl_pair_key(pos_guid, feature_guid)
+        if key in seen or key in settled:
+            continue
+        seen.add(key)
+        if cause is not None:
+            reason = "deferred link not written: " + cause
+        elif key not in in_map:
+            reason = ("deferred link not written: the pair is absent from the "
+                      "run's feature_category_links map (filtered out by the "
+                      "INFLECTION_FEATURES leaf-pick, or the part of speech "
+                      "was created only through dependency closure and never "
+                      "planned), so the link pass never saw it")
+        else:
+            reason = ("deferred link not written: the link pass saw the pair "
+                      "but could not resolve the target part of speech (or its "
+                      "InflectableFeatsRC), so it attempted no write")
+        rec = _infl_link_drop(pos_guid, feature_guid, reason)
+        before = len(dropped)
+        _append_dropped_once(dropped, rec)
+        if len(dropped) > before:
+            added.append(rec)
+    return added
+
+
+def _infl_link_drop(pos_guid, feature_guid, reason):
+    """The `DroppedItemRecord` for one POS->feature pair that was not linked."""
+    return DroppedItemRecord(
+        owner_kind="PartOfSpeech",
+        owner_guid=pos_guid,
+        owner_label=pos_guid,
+        field_name="InflectableFeatsRC",
+        item_name="FsFeatDefn",
+        item_guid=feature_guid,
+        reason=reason,
+    )
+
+
+def _infl_feat_in_collection(feats_rc, target_feat, feat_guid):
+    """Issue #133 read-back: is `target_feat` in `feats_rc` NOW?
+
+    Returns `(confirmed, error)`. A read-back that itself raises verifies
+    nothing, so it is `(False, "<error>")` -- never linked on no evidence.
+    """
+    try:
+        present = list(feats_rc)
+    except Exception as exc:  # noqa: BLE001 -- reported via the caller
+        return False, f"read-back raised {type(exc).__name__}: {exc}"
+    return any(
+        (p is target_feat) or (_guid_str_from(p) == feat_guid) for p in present
+    ), None
 
 
 def _run_tail_once(context, target, tag, flag_attr, category, runner):
@@ -12223,7 +14961,7 @@ def affixes_execute_action(action, context, ws_mapping, tag):
     src_guid = action.source_guid
     src_entry = _find_target_obj_by_guid(_iter_lex_entries(source), src_guid)
     if src_entry is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
     return _walk_lex_entry_closure(
         src_entry, context, tag, GrammarCategory.AFFIXES)
 
@@ -12365,7 +15103,7 @@ def slots_execute_action(action, context, ws_mapping, tag):
         if src_slot is not None:
             break
     if src_slot is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
     target_pos = _resolve_target_pos(
         target, src_owner_pos_guid,
@@ -12376,7 +15114,7 @@ def slots_execute_action(action, context, ws_mapping, tag):
             context, GrammarCategory.SLOTS, src_guid, src_owner_pos_guid,
             "affix slot",
         )
-        return None
+        return ActionOutcome.skipped("owner part of speech not present in the destination (reported via exec_skips)", recorded=getattr(context, "_exec_skips", None) is not None)
 
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
@@ -12547,6 +15285,39 @@ def affix_templates_plan_action(piece, context, ws_mapping):
     )
 
 
+def _try_add_affix_template_slot_member(tgt_seq, tgt_slot, *, template_guid,
+                                       seq_name, src_slot, dropped):
+    """Issue #132: never-silent ``Add`` on affix-template slot ref sequences.
+
+    Create-time wiring used ``except (AttributeError, TypeError): pass``, so a
+    resolved slot whose collection rejected the write left an incomplete
+    template with no ``DroppedItemRecord`` (same swallow pattern #134's repair
+    pass already reports via ``_repair_template_slot_seqs``).
+    """
+    if tgt_seq is None:
+        return
+    sg = _guid_str_from(src_slot) or ""
+    try:
+        tgt_seq.Add(tgt_slot)
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        import logging as _logging
+        reason = (f"template slot reference Add failed on {seq_name}: "
+                  f"{type(exc).__name__}: {exc}")
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "affix template %s: %s", template_guid, reason, exc_info=True)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="MoInflAffixTemplate",
+                owner_guid=template_guid,
+                owner_label="",
+                field_name=seq_name,
+                item_name=_rule_ref_display_name(src_slot)
+                or f"guid={_short_guid(sg)}",
+                item_guid=sg,
+                reason=reason,
+            ))
+
+
 def affix_templates_execute_action(action, context, ws_mapping, tag):
     """Create IMoInflAffixTemplate(Guid) under the owning target POS, wire all
     5 slot ref sequences by GUID lookup, copy Final/Disabled, wire StratumRA,
@@ -12565,6 +15336,10 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
     target = context.target_handle
     src_guid = action.source_guid
 
+    # Issue #49 defect 1: this handler used to fall through to `return None`
+    # (== "added") on every no-write path. `_outcome` now carries an explicit
+    # skipped/failed result for each of them.
+    _outcome = None
     src_tpl = None
     src_owner_pos = None
     src_owner_pos_guid = None
@@ -12594,6 +15369,9 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
                 context, GrammarCategory.AFFIX_TEMPLATES, src_guid,
                 src_owner_pos_guid, "affix template",
             )
+            _outcome = ActionOutcome.skipped(
+                "owner part of speech not present in the destination "
+                "(reported via exec_skips)", recorded=getattr(context, "_exec_skips", None) is not None)
         if target_pos is not None:
             cache = getattr(target, "Cache")
             ws = cache.DefaultAnalWs
@@ -12609,6 +15387,7 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
                 pass
             new_typed = IMoInflAffixTemplate(new_tpl)
             # Wire all 5 slot ref sequences in source order (T010).
+            dropped = getattr(context, "_dropped", None)
             all_target_slots = None
             for seq_name in _TEMPLATE_SLOT_SEQS:
                 src_seq = getattr(src_tpl, seq_name, None)
@@ -12626,10 +15405,10 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
                     sg = _guid_str_from(src_slot)
                     tgt_slot = _find_target_obj_by_guid(all_target_slots, sg)
                     if tgt_slot is not None:
-                        try:
-                            tgt_seq.Add(tgt_slot)
-                        except (AttributeError, TypeError):
-                            pass
+                        _try_add_affix_template_slot_member(
+                            tgt_seq, tgt_slot, template_guid=src_guid,
+                            seq_name=seq_name, src_slot=src_slot,
+                            dropped=dropped)
             # Final / Disabled scalars.
             for bool_prop in ("Final", "Disabled"):
                 try:
@@ -12638,16 +15417,21 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
                 except (AttributeError, TypeError):
                     pass
             # StratumRA (FR-336).
-            _wire_stratum(src_tpl, new_typed, target)
+            _wire_stratum(src_tpl, new_typed, target, context,
+                          category=GrammarCategory.AFFIX_TEMPLATES,
+                          source_guid=src_guid)
             try:
                 apply_carrier_b(new_typed, ws, tag, strict=False)
             except Exception:
                 pass
+    else:
+        _outcome = ActionOutcome.skipped(
+            "source affix template %s not found in the source project" % src_guid)
 
     # Tail block (17.1 sub-pass) — run once after all templates complete.
     _run_tail_once(context, target, tag, "_did_171_subpass",
                    GrammarCategory.AFFIX_TEMPLATES, _run_171_subpass)
-    return None
+    return _outcome
 
 
 # ----- stems (Phase 3c US3, memo step 18) ----------------------------------
@@ -12757,10 +15541,21 @@ def stems_execute_action(action, context, ws_mapping, tag):
     target = context.target_handle
     src_guid = action.source_guid
     src_entry = _find_target_obj_by_guid(_iter_lex_entries(source), src_guid)
+    # Issue #45/#49/#68: a missing source entry (or a closure walk that
+    # declines) must be an explicit skip, not a silent None that the engine
+    # would count as "added". Mirrors affixes_execute_action. The tail passes
+    # below still run (they key off the LAST stem action, which may be a skip).
+    outcome = None
     new_entry = None
-    if src_entry is not None:
+    if src_entry is None:
+        outcome = ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid)
+    else:
         new_entry = _walk_lex_entry_closure(
             src_entry, context, tag, GrammarCategory.STEMS)
+        if new_entry is None:
+            outcome = ActionOutcome.skipped(
+                "entry closure for %s declined (nothing written)" % src_guid)
 
     # Tail block (front: entry-ref container creation, 027 US1/US3 contract
     # C1) -- MUST run before _run_post_pass_a's wiring (C2): a ref's
@@ -12771,7 +15566,7 @@ def stems_execute_action(action, context, ws_mapping, tag):
     # Tail block (post-pass A, C2) — run once after all stems complete.
     _run_tail_once(context, target, tag, "_did_post_pass_a",
                    GrammarCategory.STEMS, _run_post_pass_a)
-    return new_entry
+    return outcome if outcome is not None else new_entry
 
 
 # ============================================================================
@@ -13243,6 +16038,45 @@ def _log_possibility_demoted(factory_label, src_guid, parent_guid):
         factory_label, src_guid, parent_guid)
 
 
+def _create_guid_failure(factory_name, guid_str, exc, detail=""):
+    """Build (do not raise) the RuntimeError for a failed factory.Create(Guid).
+
+    AttributeError / TypeError is the pythonnet shape for "no such method /
+    no matching overload", so it keeps the "does not support Create(Guid)"
+    wording.  Any other exception is a real failure (typically
+    System.InvalidOperationException for a duplicate GUID) and is reported
+    with its true type name and message, never as a missing API.
+
+    Call as ``raise _create_guid_failure(...) from e`` to keep the chain.
+    """
+    suffix = f" {detail}" if detail else ""
+    if isinstance(exc, (AttributeError, TypeError)):
+        return RuntimeError(
+            f"Factory {factory_name} does not support Create(Guid); "
+            f"cannot align GUID {guid_str}{suffix}"
+        )
+    type_name = None
+    get_type = getattr(exc, "GetType", None)
+    if callable(get_type):
+        try:
+            type_name = get_type().FullName
+        except Exception:
+            type_name = None
+    if not type_name:
+        type_name = type(exc).__name__
+    # Issue #71: a .NET exception's str() carries the stack trace after the
+    # first line; surface only the message line (the type is kept above).
+    text = (str(exc).strip().splitlines() or [""])[0].strip()
+    msg = (
+        f"Factory {factory_name} Create(Guid) failed for GUID {guid_str}: "
+        f"{type_name}: {text}"
+    )
+    lowered = text.lower()
+    if "identical guid" in lowered or "duplicate guid" in lowered:
+        msg += " (hint: this GUID already exists in the target)"
+    return RuntimeError(msg + suffix)
+
+
 def _safe_add_to_owner(new_obj, owner_collection, factory_label, src_guid):
     """Add `new_obj` to `owner_collection`; raise RuntimeError on failure
     with an orphan-risk message so partial-allocation events are visible
@@ -13274,6 +16108,12 @@ def _create_with_guid(factory_iface, owner_collection, guid_str, target):
 
     If Create(Guid) raises, re-raises as RuntimeError to fail loud rather
     than silently produce an object whose GUID does not match the source.
+    An AttributeError/TypeError (no such method / no matching overload) means
+    "API missing" and is reported as "does not support Create(Guid)".  Any
+    other failure (e.g. System.InvalidOperationException "Can not create more
+    than one object with identical GUIDs" when the GUID already exists in the
+    target) passes the real exception type and text through.  See
+    _create_guid_failure.
 
     If Create(Guid) succeeds but Add-to-owner-collection raises, re-raises
     as RuntimeError describing the orphan risk.  The created object is NOT
@@ -13293,10 +16133,7 @@ def _create_with_guid(factory_iface, owner_collection, guid_str, target):
     try:
         new_obj = factory.Create(parsed_guid)
     except Exception as e:
-        raise RuntimeError(
-            f"Factory {factory_name} does not support Create(Guid); "
-            f"cannot align GUID {guid_str}"
-        ) from e
+        raise _create_guid_failure(factory_name, guid_str, e) from e
     try:
         owner_collection.Add(new_obj)
     except Exception as e:
@@ -13345,7 +16182,7 @@ def phonological_features_execute_action(action, context, ws_mapping, tag):
             src_feat = f
             break
     if src_feat is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
     cache = getattr(target, "Cache")
     owner = cache.LangProject.PhFeatureSystemOA.FeaturesOC
     new_feat, _preserved = _create_with_guid(
@@ -13356,6 +16193,8 @@ def phonological_features_execute_action(action, context, ws_mapping, tag):
         target.PhonFeatures.ApplySyncableProperties(new_feat, props, ws_map=ws_mapping)
     except (AttributeError, TypeError):
         pass
+    _copy_fs_gloss_fields("FsFeatDefn", src_feat, new_feat, context,
+                          _ws_map_dict(ws_mapping), src_guid)
     try:
         apply_carrier_b(new_feat, cache.DefaultAnalWs, tag, strict=False)
     except Exception:
@@ -13418,12 +16257,12 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
             src_phon = p
             break
     if src_phon is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
     cache = getattr(target, "Cache")
     phoneme_sets = cache.LangProject.PhonologicalDataOA.PhonemeSetsOS
     if len(phoneme_sets) == 0:
         # No phoneme set exists in target -- defer to runtime error.
-        return None
+        return ActionOutcome.skipped("destination has no phoneme set to own the phoneme")
     owner = phoneme_sets[0].PhonemesOC
     new_phon, _preserved = _create_with_guid(
         IPhPhonemeFactory, owner, src_guid, target,
@@ -13431,13 +16270,18 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
     try:
         props = source.Phonemes.GetSyncableProperties(src_phon)
         target.Phonemes.ApplySyncableProperties(new_phon, props, ws_map=ws_mapping)
-    except Exception:
-        # Broadened from (AttributeError, TypeError): flexicon's
-        # GetSyncableProperties raises ITsString.get_String for phonemes until
-        # the fix ships (Ruling Y). The phoneme is already created with its GUID
+    except Exception as exc:  # noqa: BLE001
+        # Broad on purpose: the phoneme is already created with its GUID
         # preserved (above), which is all downstream NC/allomorph wiring needs;
         # degrade to a GUID-only transfer rather than aborting the create.
-        pass
+        # Historically this caught flexicon's ITsString.get_String crash on the
+        # scalar BasicIPASymbol (Ruling Y, issue #16; fixed in pyflexicon
+        # 4.1.2, below the 4.8.0 floor) -- so it is no longer expected, and is
+        # logged rather than swallowed silently.
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "phoneme %s created GUID-only; property copy failed: %s: %s",
+            src_guid, type(exc).__name__, exc)
     try:
         apply_carrier_b(new_phon, cache.DefaultAnalWs, tag, strict=False)
     except Exception:
@@ -13550,6 +16394,9 @@ def _wire_phoneme_codes(context, target, tag):
     # discards the ENTIRE unit of work). `_copy_multistrings_ws_mapped` maps by
     # WS *Id* and skips a source WS with no target counterpart.
     ws_map = _ws_map_dict(getattr(plan, "ws_mapping", None))
+    _vern_scope = _matcher._census.WS_SCOPE_VERNACULAR
+    src_vern = _matcher.ws_handles_for(source).get(_vern_scope)
+    tgt_vern = _matcher.ws_handles_for(target).get(_vern_scope)
 
     created = 0
     for src_phon in src_phonemes:
@@ -13579,10 +16426,25 @@ def _wire_phoneme_codes(context, target, tag):
             continue
         if tgt_codes is None:
             continue
+        # Issue #54: a phoneme matched to a STARTER already owns the starter's
+        # code (`a` carries code `a`). Adding the source's identically-spelled
+        # code under its own GUID doubled every matched phoneme's code list --
+        # measured live, 21 of 21 on `Ejagham W Mini` -> fresh target. Same
+        # key as the phoneme match itself: the text in each project's default
+        # vernacular. Without a handle (host-free fakes) nothing is skipped.
+        starter_reps = set()
+        if src_guid in matched and src_vern is not None \
+                and tgt_vern is not None:
+            starter_reps = {
+                r for r in (_code_rep_text(c, tgt_vern) for c in tgt_codes)
+                if r}
         for src_code in src_codes:
             code_guid = _guid_str_from(src_code)
             if not code_guid or code_guid in existing:
                 continue          # idempotent: same GUID, already there
+            if starter_reps and _code_rep_text(
+                    src_code, src_vern) in starter_reps:
+                continue          # the starter already has this code
             try:
                 new_code, _ = _create_with_guid(
                     IPhCodeFactory_ref(), tgt_codes, code_guid, target)
@@ -13610,6 +16472,19 @@ def _wire_phoneme_codes(context, target, tag):
     if created:
         _log_phoneme_codes(created)
     return skips
+
+
+def _code_rep_text(code, ws_handle):
+    """A `PhCode`'s `Representation` text in ONE writing system, or "".
+
+    Exact text, no normalisation -- the same rule as the phoneme natural key
+    (`matcher._natural_key_fn`). Never raises."""
+    try:
+        value = _cast_lcm(code, "IPhCode").Representation.get_String(ws_handle)
+    except Exception:  # noqa: BLE001 -- unreadable code: treat as no key
+        return ""
+    text = getattr(value, "Text", value)
+    return text if isinstance(text, str) else ""
 
 
 def IPhCodeFactory_ref():  # noqa: N802 -- named for the interface it returns
@@ -13721,8 +16596,9 @@ def _wire_phoneme_features(context, target, tag):
         except Exception as exc:  # noqa: BLE001
             # Mirrors the create path's Ruling Y guard -- flexicon raised
             # ITsString.get_String for phonemes until the shape-tolerant
-            # reader shipped. Degrade per phoneme; never abort the pass. Never
-            # silent: the operator sees one Skip per phoneme that did not land.
+            # reader shipped (pyflexicon 4.1.2, issue #16). Degrade per
+            # phoneme; never abort the pass. Never silent: the operator sees
+            # one Skip per phoneme that did not land.
             skips.append(Skip(
                 category=GrammarCategory.PHONEMES,
                 source_guid=src_guid,
@@ -14060,13 +16936,21 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
             src_nc = nc
             break
     if src_nc is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
     cache = getattr(target, "Cache")
     owner = cache.LangProject.PhonologicalDataOA.NaturalClassesOS
     # Branch on subtype via ClassName.
     try:
         class_name = ICmObject(src_nc).ClassName
-    except (AttributeError, TypeError):
+    except (AttributeError, TypeError) as _cast_exc:
+        # #27: the default picks the PhNCSegments factory; log it so a
+        # wrong-subtype pick is visible in the run log, not silent.
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "natural_classes_execute_action: ICmObject(...).ClassName cast "
+            "failed for guid=%s obj=%r: %r -- defaulting to PhNCSegments",
+            src_guid, src_nc, _cast_exc,
+        )
         class_name = "PhNCSegments"
     factory_iface = IPhNCFeaturesFactory if class_name == "PhNCFeatures" else IPhNCSegmentsFactory
     new_nc, _preserved = _create_with_guid(
@@ -14239,6 +17123,151 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
         )
 
 
+def _try_add_nc_segments_rc_member(tgt_segs, tgt_phon, *, owner_guid, dropped):
+    """Issue #132: never-silent `SegmentsRC.Add` on key-matched PhNCSegments.
+
+    Returns True when the member is present after Add (including idempotent
+    membership), False when Add failed and a drop was recorded (or only logged
+    when ``dropped`` is None).
+    """
+    if tgt_segs is None or tgt_phon is None:
+        return False
+    tgt_guid = _guid_str_from(tgt_phon)
+    if _collection_already_has(tgt_segs, tgt_phon):
+        return True
+    try:
+        tgt_segs.Add(tgt_phon)
+    except (AttributeError, TypeError) as exc:
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "_try_add_nc_segments_rc_member: SegmentsRC.Add failed for "
+            "PhNCSegments %s (phoneme=%s): %s",
+            owner_guid, tgt_guid, exc,
+            exc_info=True,
+        )
+        if dropped is not None:
+            _append_dropped_once(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="PhNCSegments",
+                    owner_guid=owner_guid,
+                    owner_label="guid=%s" % _short_guid(owner_guid),
+                    field_name="SegmentsRC",
+                    item_name="guid=%s" % _short_guid(tgt_guid),
+                    item_guid=tgt_guid,
+                    reason=(
+                        f"SegmentsRC.Add failed: {type(exc).__name__}: {exc}"
+                    ),
+                ),
+            )
+        return False
+    if not _collection_already_has(tgt_segs, tgt_phon):
+        return False
+    return True
+
+
+def _wire_matched_nc_segments(context, target, plan):
+    """Union a key-matched starter `PhNCSegments`' members with its source
+    class's members (issue #54). Add-only; never removes a member.
+
+    WHY. A fresh FLEx project ships two segment-based classes, `Consonants`
+    and `Vowels`. When the source has a class of the same name, 038's
+    natural-key match REUSES the starter class instead of creating a
+    duplicate (correct), and plans a `PlannedOverwrite`. That overwrite runs
+    through `_execute_update_semantic`, whose only membership carrier is the
+    `PhonemeGuids` syncable key -- a list of SOURCE GUIDs that flexicon's base
+    `ApplySyncableProperties` loop does not write. So the starter class kept
+    its own 5 vowels and never gained the source's extras. Measured live on
+    fresh-project targets: `Ejagham W Mini` `Vowels` (7 members) arrived with
+    5, losing `<U+0259>` and `<U+0289>`; `Ngoreme FLEx` `Vowels` the same
+    shape. A rule using [Vowels] then silently fails to match those segments.
+
+    WHY HERE, AFTER EVERY CATEGORY. The overwrite loop runs BEFORE the leaf
+    creates, so a member this run CREATES (`<U+0259>` above) does not exist yet
+    when the UPDATE runs. Wiring there would only converge on a second run.
+    `transfer._ensure_matched_nc_segments` calls this after the leaf loop.
+
+    Each source member is resolved with `_resolve_scoped_referent` -- GUID,
+    then this run's identity remap, then the roster natural key -- the SAME
+    helper the create path (`natural_classes_execute_action`) uses, so a
+    source `a` lands on the starter `a`, never on a would-be duplicate. A
+    member that cannot be resolved is reported as a dropped item, not raised:
+    the class already exists, and the remaining members are still worth
+    wiring.
+
+    Returns a list of Skip (always empty; unresolved members are reported via
+    `context._dropped`).
+    """
+    skips = []
+    if plan is None or target is None:
+        return skips
+    source = getattr(context, "source_handle", None)
+    if source is None:
+        return skips
+    matched = [
+        ov for ov in (getattr(plan, "overwrites", None) or ())
+        if getattr(ov, "category", None) is GrammarCategory.NATURAL_CLASSES
+        and getattr(getattr(ov, "match_basis", None), "basis", None)
+        is _MatchBasis.NATURAL_KEY
+        and getattr(ov.match_basis, "object_class", "") == "PhNCSegments"
+        and getattr(ov, "target_guid", "")
+    ]
+    if not matched:
+        return skips
+
+    src_by_guid = {_guid_str_from(nc): nc for nc in source.NaturalClasses.GetAll()}
+    tgt_phoneme_by_guid = {
+        _guid_str_from(p): p for p in target.Phonemes.GetAll()
+    }
+    dropped = getattr(context, "_dropped", None)
+    added_total = 0
+    for ov in matched:
+        src_nc = src_by_guid.get(ov.source_guid)
+        tgt_nc = _resolve_target_by_guid(target, ov.target_guid)
+        if src_nc is None or tgt_nc is None:
+            continue
+        src_segs = _cast_lcm(src_nc, "IPhNCSegments").SegmentsRC
+        tgt_segs = _cast_lcm(tgt_nc, "IPhNCSegments").SegmentsRC
+        present = {_guid_str_from(p) for p in tgt_segs}
+        for src_phon in list(src_segs):
+            tgt_phon, _basis = _resolve_scoped_referent(
+                context, src_phon, tgt_phoneme_by_guid, "PhPhoneme")
+            if tgt_phon is None:
+                if dropped is not None:
+                    _append_dropped_once(dropped, DroppedItemRecord(
+                        owner_kind="PhNCSegments",
+                        owner_guid=ov.target_guid,
+                        owner_label="guid=%s" % _short_guid(ov.target_guid),
+                        field_name="SegmentsRC",
+                        item_name="guid=%s" % _short_guid(
+                            _guid_str_from(src_phon)),
+                        item_guid=_guid_str_from(src_phon),
+                        reason=(
+                            "source natural class member has no counterpart "
+                            "phoneme on the target (not by GUID, identity "
+                            "remap, or roster name); not added to the "
+                            "key-matched class"
+                        ),
+                    ))
+                continue
+            tgt_guid = _guid_str_from(tgt_phon)
+            if tgt_guid in present:
+                continue
+            if _try_add_nc_segments_rc_member(
+                    tgt_segs, tgt_phon,
+                    owner_guid=ov.target_guid,
+                    dropped=dropped):
+                present.add(tgt_guid)
+                added_total += 1
+    if added_total:
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").info(
+            "_wire_matched_nc_segments: added %d member(s) to %d key-matched "
+            "PhNCSegments", added_total, len(matched),
+        )
+    return skips
+
+
 # ----- ph_environment (memo step 4b -- project-wide, not allomorph-bundled) -
 
 def ph_environment_enumerate_source(context, selection):
@@ -14276,7 +17305,7 @@ def ph_environment_execute_action(action, context, ws_mapping, tag):
             src_env = e
             break
     if src_env is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
     cache = getattr(target, "Cache")
     owner = cache.LangProject.PhonologicalDataOA.EnvironmentsOS
     new_env, _preserved = _create_with_guid(
@@ -14285,12 +17314,16 @@ def ph_environment_execute_action(action, context, ws_mapping, tag):
     try:
         props = source.Environments.GetSyncableProperties(src_env)
         target.Environments.ApplySyncableProperties(new_env, props, ws_map=ws_mapping)
-    except Exception:
-        # Broadened from (AttributeError, TypeError): GetSyncableProperties
-        # raises ITsString.get_String for environments until the flexicon fix
-        # ships (Ruling Y). The environment is already created GUID-preserved;
+    except Exception as exc:  # noqa: BLE001
+        # Broad on purpose: the environment is already created GUID-preserved;
         # degrade to a GUID-only transfer rather than aborting the create.
-        pass
+        # Historically this caught flexicon's ITsString.get_String crash on the
+        # scalar StringRepresentation (Ruling Y, issue #16; fixed in pyflexicon
+        # 4.1.2, below the 4.8.0 floor) -- now logged, not swallowed silently.
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "environment %s created GUID-only; property copy failed: %s: %s",
+            src_guid, type(exc).__name__, exc)
     try:
         apply_carrier_b(new_env, cache.DefaultAnalWs, tag, strict=False)
     except Exception:
@@ -14334,7 +17367,7 @@ def strata_execute_action(action, context, ws_mapping, tag):
             src_stratum = s
             break
     if src_stratum is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
     cache = getattr(target, "Cache")
     owner = cache.LangProject.MorphologicalDataOA.StrataOS
     new_stratum, _preserved = _create_with_guid(
@@ -14366,6 +17399,58 @@ def strata_execute_action(action, context, ws_mapping, tag):
     return new_stratum
 
 
+def _try_wire_phon_rule_stratum_ra(tgt_rr, strat_attr, tgt_strat, *, rule_guid,
+                                   dropped):
+    """Issue #132: never-silent ``InitialStratumRA`` / ``FinalStratumRA`` wire.
+
+    When the target stratum is already resolved but pythonnet/LCM rejects the
+    RA assignment, Move must not finish with a null stratum reference and no
+    run-report line."""
+    if tgt_strat is None:
+        return True
+    strat_guid = _guid_str_from(tgt_strat)
+    try:
+        setattr(tgt_rr, strat_attr, tgt_strat)
+    except (AttributeError, TypeError) as exc:
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "phon rule %s: %s assignment failed (stratum=%s): %s",
+            rule_guid, strat_attr, strat_guid, exc, exc_info=True,
+        )
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="PhRegularRule",
+                owner_guid=rule_guid or "",
+                owner_label="",
+                field_name=strat_attr,
+                item_name=f"stratum={strat_guid[:8]}...",
+                item_guid=strat_guid or "",
+                reason=f"{strat_attr} assignment failed: {exc}",
+            ))
+        return False
+    wired = getattr(tgt_rr, strat_attr, None)
+    if wired is None or _guid_str_from(wired) != strat_guid:
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "phon rule %s: %s read-back did not confirm stratum %s",
+            rule_guid, strat_attr, strat_guid,
+        )
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="PhRegularRule",
+                owner_guid=rule_guid or "",
+                owner_label="",
+                field_name=strat_attr,
+                item_name=f"stratum={strat_guid[:8]}...",
+                item_guid=strat_guid or "",
+                reason=(
+                    f"{strat_attr} assignment did not stick on read-back "
+                    f"(expected stratum {strat_guid})"),
+            ))
+        return False
+    return True
+
+
 def _drain_phon_rule_stratum_wiring(context, target, tag):
     """Tail-block: wire InitialStratumRA / FinalStratumRA on target rules.
 
@@ -14379,6 +17464,7 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
     pending = getattr(context, "_phon_rule_stratum_wiring", None)
     if not pending:
         return []
+    dropped = getattr(context, "_dropped", None)
 
     # Build GUID -> target stratum map
     tgt_strat_by_guid = {}
@@ -14421,13 +17507,10 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
                     f"STRATA step; left unset"
                 )
             else:
-                try:
-                    setattr(tgt_rr, strat_attr, tgt_strat)
-                except (AttributeError, TypeError) as _e:
-                    print(
-                        f"[WARN] stratum wiring drain: rule guid={rule_guid}: "
-                        f"could not set {strat_attr}: {_e!r}"
-                    )
+                _try_wire_phon_rule_stratum_ra(
+                    tgt_rr, strat_attr, tgt_strat, rule_guid=rule_guid,
+                    dropped=dropped,
+                )
     return []
 
 
@@ -14506,7 +17589,7 @@ def phonological_rules_dependencies(piece):
     except ImportError:
         return ()
 
-    raw = getattr(piece, "_obj", getattr(piece, "concrete", piece))
+    raw = _shared_unwrap(piece)
     refs: list[str] = []
 
     def _add(obj):
@@ -14618,9 +17701,353 @@ def phonological_rules_dependencies(piece):
     return tuple(refs)
 
 
-def _phon_rule_fingerprint(raw_rule):
+# ---------------------------------------------------------------------------
+# Issue #52: rule-RHS reference collections (InputPOSesRC / ReqRuleFeatsRC /
+# ExclRuleFeatsRC) -- ONE resolver shared by the write path
+# (`_phon_rule_apply_body`) and the same-vs-different comparison
+# (`phonological_rules_plan_action`), so the two cannot disagree about which
+# references the target can hold.
+# ---------------------------------------------------------------------------
+
+_RULE_RC_ATTRS = ("InputPOSesRC", "ReqRuleFeatsRC", "ExclRuleFeatsRC")
+
+
+def _phon_rule_feats_in(phon_data):
+    """Every `PhPhonRuleFeat` in ``phon_data.PhonRuleFeatsOA``.
+
+    ``PhonRuleFeatsOA`` is an OA -- ONE owned ``CmPossibilityList`` -- not a
+    sequence. The rule features are that list's ``PossibilitiesOS``.
+
+    Issue #52: the previous code iterated the OA itself. Under pythonnet that
+    raises ``TypeError: 'ICmPossibilityList' object is not iterable``
+    (measured live, read-only, on ``Ngoreme FLEx``, whose list holds 6
+    rule features), and the surrounding ``except (AttributeError,
+    TypeError): pass`` swallowed it. The lookup was therefore ALWAYS empty
+    and every Req/ExclRuleFeatsRC reference reported as "absent from target"
+    whether or not the target held it.
+    """
+    lst = getattr(phon_data, "PhonRuleFeatsOA", None)
+    if lst is None:
+        return []
+    poss = getattr(lst, "PossibilitiesOS", None)
+    if poss is None:
+        try:
+            from SIL.LCModel import ICmPossibilityList
+            poss = ICmPossibilityList(lst).PossibilitiesOS
+        except Exception:  # noqa: BLE001 -- no list => no rule features
+            return []
+    return list(poss)
+
+
+def _as_rule_feat(obj):
+    """``obj`` cast to `IPhPhonRuleFeat` when LCM is present.
+
+    ``PossibilitiesOS`` yields its members typed as the BASE `ICmPossibility`
+    (measured live), and ``ReqRuleFeatsRC.Add`` will not take that: the
+    reference collection is typed ``ILcmReferenceCollection[IPhPhonRuleFeat]``
+    and an uncast add fails while the cast one succeeds (issue #52 probe on
+    the throwaway GT052 target).
+    """
+    try:
+        from SIL.LCModel import IPhPhonRuleFeat
+        return IPhPhonRuleFeat(obj)
+    except Exception:  # noqa: BLE001 -- no LCM (fakes) or not a rule feature
+        return obj
+
+
+def _named_view(obj):
+    """``obj`` cast to an interface that exposes ``Name``/``Abbreviation``
+    (a rule feature's item is an `MoInflClass`, `MoStemName` or a
+    `CmPossibility`; flexicon's ``Object()`` hands it back as a bare
+    `ICmObject`, which exposes neither)."""
+    if hasattr(obj, "Name"):
+        return obj
+    try:
+        import SIL.LCModel as _lcm
+        cls = _class_name_of(obj)
+        iface_name = {"MoInflClass": "IMoInflClass",
+                      "MoStemName": "IMoStemName"}.get(cls, "ICmPossibility")
+        return getattr(_lcm, iface_name)(obj)
+    except Exception:  # noqa: BLE001
+        return obj
+
+
+def _phon_rule_feat_item(prf):
+    """The object a `PhPhonRuleFeat` stands for (its ``ItemRA``: an
+    `MoInflClass`, an exception-feature `CmPossibility`, ...), or None."""
+    try:
+        item = getattr(prf, "ItemRA", None)
+    except Exception:  # noqa: BLE001
+        item = None
+    if item is None:
+        try:
+            from SIL.LCModel import IPhPhonRuleFeat
+            item = IPhPhonRuleFeat(prf).ItemRA
+        except Exception:  # noqa: BLE001
+            item = None
+    return item
+
+
+def _build_rule_rc_index(target, phon_data):
+    """Target-side lookups for the three RHS reference collections.
+
+    - ``prf_by_guid``: target `PhPhonRuleFeat` by its own GUID.
+    - ``prf_by_item``: target `PhPhonRuleFeat` by the GUID of its ``ItemRA``.
+      A rule feature is a thin wrapper LCM keeps in ``PhonRuleFeatsOA`` for an
+      inflection class / exception feature; two projects that share the
+      inflection class need not share the wrapper's GUID, so the wrapped
+      item is the identity that actually matters.
+    - ``pos_by_guid``: target parts of speech (``InputPOSesRC`` holds
+      `PartOfSpeech` objects, which are never rule features -- the previous
+      code looked them up in the rule-feature dict, so an InputPOS could
+      never be wired).
+    """
+    prf_by_guid, prf_by_item = {}, {}
+    for prf in (_as_rule_feat(x) for x in _phon_rule_feats_in(phon_data)):
+        g = _guid_str_from(prf)
+        if g:
+            prf_by_guid[g] = prf
+        item = _phon_rule_feat_item(prf)
+        ig = _guid_str_from(item) if item is not None else ""
+        if ig:
+            prf_by_item.setdefault(ig, prf)
+    pos_by_guid = {}
+    pos_ops = getattr(target, "POS", None)
+    if pos_ops is not None:
+        try:
+            for pos in pos_ops.GetAll():
+                pg = _guid_str_from(pos)
+                if pg:
+                    pos_by_guid[pg] = _shared_unwrap(pos)
+        except (AttributeError, TypeError):
+            pass
+    prf_list = getattr(phon_data, "PhonRuleFeatsOA", None) if phon_data is not None else None
+    prf_owner = getattr(prf_list, "PossibilitiesOS", None) if prf_list is not None else None
+    if prf_list is not None and prf_owner is None:
+        try:
+            from SIL.LCModel import ICmPossibilityList
+            prf_owner = ICmPossibilityList(prf_list).PossibilitiesOS
+        except Exception:  # noqa: BLE001
+            prf_owner = None
+    return {
+        "prf_by_guid": prf_by_guid,
+        "prf_by_item": prf_by_item,
+        "pos_by_guid": pos_by_guid,
+        "target": target,
+        "prf_owner": prf_owner,
+    }
+
+
+def _target_object_by_guid(target, guid_str):
+    """The target object with GUID ``guid_str`` (flexicon ``Object()``), or
+    None when the target has no such object."""
+    if not guid_str or target is None:
+        return None
+    lookup = getattr(target, "Object", None)
+    if lookup is None:
+        return None
+    try:
+        return lookup(guid_str)
+    except Exception:  # noqa: BLE001 -- FP_ParameterError: no such object
+        return None
+
+
+def _rule_feat_resolution(src_prf, index):
+    """``(existing_target_prf, target_item)`` for a source `PhPhonRuleFeat`.
+
+    ``existing_target_prf`` is the target rule feature found by the source
+    rule feature's GUID or, failing that, by the GUID of the item it wraps.
+    When there is none, ``target_item`` is the target object with the same
+    GUID as the source's ``ItemRA`` (the inflection class / exception feature
+    itself), or None when the target lacks that too.
+    """
+    hit = index["prf_by_guid"].get(_guid_str_from(src_prf))
+    if hit is not None:
+        return hit, None
+    item = _phon_rule_feat_item(src_prf)
+    ig = _guid_str_from(item) if item is not None else ""
+    if not ig:
+        return None, None
+    hit = index["prf_by_item"].get(ig)
+    if hit is not None:
+        return hit, None
+    return None, _target_object_by_guid(index.get("target"), ig)
+
+
+def _create_rule_feat(src_prf, target_item, index):
+    """Create the target `PhPhonRuleFeat` wrapping ``target_item``,
+    GUID-preserving, in the target's ``PhonRuleFeatsOA.PossibilitiesOS``.
+
+    Measured (issue #52, live): creating an `MoInflClass` through its factory
+    does NOT add a rule feature for it -- the target held Class 9 and Class 10
+    under their source GUIDs and its ``PhonRuleFeatsOA`` was still empty. FLEx
+    adds the wrapper when a user picks the class in the rule editor; a
+    transfer has to do the same or the reference can never be wired.
+
+    The name is copied from ``target_item`` (a TARGET object, so its writing
+    system handles are the target's own -- never copy a multistring across
+    projects). Raises RuntimeError on any create/wire failure.
+    """
+    owner = index.get("prf_owner")
+    if owner is None:
+        raise RuntimeError(
+            "target PhPhonData.PhonRuleFeatsOA is null; cannot add a rule "
+            "feature for the referenced item")
+    from SIL.LCModel import IPhPhonRuleFeatFactory
+    new_prf, _ = _create_with_guid(
+        IPhPhonRuleFeatFactory, owner, _guid_str_from(src_prf),
+        index["target"])
+    new_prf = _as_rule_feat(new_prf)
+    try:
+        new_prf.ItemRA = target_item
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"created rule feature {_guid_str_from(src_prf)} but could not "
+            f"set ItemRA: {exc!r}") from exc
+    named_item = _named_view(target_item)
+    for attr in ("Name", "Abbreviation"):
+        try:
+            getattr(new_prf, attr).CopyAlternatives(getattr(named_item, attr))
+        except Exception:  # noqa: BLE001 -- cosmetic; ItemRA is the identity
+            pass
+    index["prf_by_guid"][_guid_str_from(new_prf) or _guid_str_from(src_prf)] = new_prf
+    ig = _guid_str_from(target_item)
+    if ig:
+        index["prf_by_item"].setdefault(ig, new_prf)
+    return new_prf
+
+
+def _resolve_rule_rc_item(context, rc_attr, src_item, index):
+    """WRITE PATH: the target object a source RHS reference-collection item
+    is wired to, or None when the target cannot hold it.
+
+    ``InputPOSesRC`` -> a target part of speech via `_resolve_scoped_referent`
+    (GUID first; identity remap / roster-admitted name only when ``context``
+    is live, exactly as the context cells resolve). ``Req/ExclRuleFeatsRC``
+    -> the target `PhPhonRuleFeat` (see `_rule_feat_resolution`); when the
+    target holds the wrapped item but no rule feature for it, one is created
+    (`_create_rule_feat`). Raises RuntimeError only if that create fails.
+    """
+    if src_item is None:
+        return None
+    if rc_attr == "InputPOSesRC":
+        found, _basis = _resolve_scoped_referent(
+            context, src_item, index["pos_by_guid"], "PartOfSpeech")
+        return found
+    existing, target_item = _rule_feat_resolution(src_item, index)
+    if existing is not None:
+        return existing
+    if target_item is None:
+        return None
+    return _create_rule_feat(src_item, target_item, index)
+
+
+def _rule_rc_target_key(context, rc_attr, src_item, index):
+    """COMPARISON PATH: the GUID of the target object this source item is
+    wired to when the target ALREADY holds it, or None (the item is then left
+    out of the comparison).
+
+    A rule feature the write path would have to CREATE (target holds the
+    inflection class but no `PhPhonRuleFeat` for it) is deliberately None
+    here, not "different". The only way to act on "different" for a rule
+    already present is the structural rebuild
+    (`_execute_phon_rule_structural_update`), and measured live on the
+    throwaway GT052 target that rebuild does NOT persist reference-collection
+    adds on a re-created right-hand side (and can leave a dangling
+    ``RightContextOA``) -- so keying a would-be-created feature as
+    "different" re-plans the same rebuild on every run without ever wiring
+    it. That is exactly issue #52's churn. Such a reference is wired by the
+    ADD path whenever the wrapped item already exists when the rule is
+    written, and is otherwise reported dropped on that run."""
+    if src_item is None:
+        return None
+    if rc_attr == "InputPOSesRC":
+        found, _basis = _resolve_scoped_referent(
+            context, src_item, index["pos_by_guid"], "PartOfSpeech")
+        return (_guid_str_from(found) or None) if found is not None else None
+    existing, _target_item = _rule_feat_resolution(src_item, index)
+    if existing is not None:
+        return _guid_str_from(existing) or None
+    return None
+
+
+def _phon_rule_source_projection(context, target):
+    """Mappers that project a SOURCE rule's references into TARGET identity,
+    for `_phon_rule_fingerprint` (issue #52).
+
+    Comparing a source rule with its target copy by raw GUIDs is wrong twice
+    over, and both made `phonological_rules_plan_action` re-plan a rebuild of
+    an unchanged rule on every run (measured live, Ngoreme FLEx -> a restored
+    Ngoreme Target, second identical phonology run: 8 of 21 rules
+    "overwritten"):
+
+    1. A context cell's phoneme / natural class may live in the target under
+       a DIFFERENT GUID -- matched by this run's identity remap or by
+       roster-admitted name (the starter-inventory case). The write path
+       wires the target's own object, so the target fingerprint carries the
+       target GUID and the source fingerprint never equals it (5 rules).
+    2. A Req/Excl/InputPOS reference the target genuinely cannot hold is
+       reported as a `DroppedItemRecord` and left out, so the target never
+       carries it either (3 rules).
+
+    The cell mapper resolves through the SAME `_resolve_scoped_referent` the
+    write path uses and falls back to the source GUID when it cannot resolve
+    (an unresolvable cell still compares different, as before -- this
+    function hides nothing the write path would not also fail to write). The
+    RC mapper returns None for an unresolvable item, which drops it from the
+    comparison; ``omitted`` counts those so the Skip can say so.
+    """
+    def _by_guid(accessor_name):
+        out = {}
+        accessor = getattr(target, accessor_name, None)
+        if accessor is None:
+            return out
+        try:
+            for obj in accessor.GetAll():
+                g = _guid_str_from(obj)
+                if g:
+                    out[g] = _shared_unwrap(obj)
+        except (AttributeError, TypeError):
+            pass
+        return out
+
+    phonemes = _by_guid("Phonemes")
+    ncs = _by_guid("NaturalClasses")
+    try:
+        phon_data = target.Cache.LangProject.PhonologicalDataOA
+    except (AttributeError, TypeError):
+        phon_data = None
+    index = _build_rule_rc_index(target, phon_data)
+    omitted = []
+
+    def map_cell_ref(obj, kind):
+        by_guid, expect = ((phonemes, "PhPhoneme") if kind == "Seg"
+                           else (ncs, _class_name_of(obj)))
+        found, _basis = _resolve_scoped_referent(context, obj, by_guid, expect)
+        if found is not None:
+            return _guid_str_from(found) or None
+        return _guid_str_from(obj) or None
+
+    def map_rc_ref(rc_attr, obj):
+        key = _rule_rc_target_key(context, rc_attr, obj, index)
+        if key is None:
+            omitted.append((rc_attr, _guid_str_from(obj)))
+        return key
+
+    return map_cell_ref, map_rc_ref, omitted
+
+
+def _phon_rule_fingerprint(raw_rule, map_cell_ref=None, map_rc_ref=None):
     """Build a GUID-keyed STRUCTURAL fingerprint of a phonological rule for
     same-vs-different comparison (task 7, feature 037).
+
+    ``map_cell_ref(obj, kind)`` / ``map_rc_ref(rc_attr, obj)`` (issue #52):
+    optional. When given, they replace the raw GUID of a context cell's
+    phoneme ("Seg") / natural class ("NC") referent and of an RHS
+    reference-collection item respectively; a ``map_rc_ref`` result of None
+    leaves that item out. `phonological_rules_plan_action` passes the
+    `_phon_rule_source_projection` mappers for the SOURCE rule so it is
+    compared in the target's identity space. Omitted -> raw GUIDs, as before.
 
     Why this exists: flexicon's `PhonologicalRuleOperations.
     GetSyncableProperties`/`CompareTo` only look at Name/Description/
@@ -14673,6 +18100,20 @@ def _phon_rule_fingerprint(raw_rule):
         except (TypeError, AttributeError):
             return _guid_str_from(obj) or None
 
+    def _ref(obj, kind):
+        if obj is None:
+            return None
+        if map_cell_ref is not None:
+            return map_cell_ref(obj, kind)
+        return _g(obj)
+
+    def _rc_key(rc_attr, obj):
+        if obj is None:
+            return None
+        if map_rc_ref is not None:
+            return map_rc_ref(rc_attr, obj)
+        return _g(obj)
+
     def _cell_fp(cell):
         if cell is None:
             return None
@@ -14682,7 +18123,7 @@ def _phon_rule_fingerprint(raw_rule):
             return ("unknown", None)
         if cn == "PhSimpleContextSeg":
             try:
-                return ("Seg", _g(IPhSimpleContextSeg(cell).FeatureStructureRA))
+                return ("Seg", _ref(IPhSimpleContextSeg(cell).FeatureStructureRA, "Seg"))
             except (AttributeError, TypeError):
                 return ("Seg", None)
         if cn == "PhSimpleContextNC":
@@ -14697,7 +18138,7 @@ def _phon_rule_fingerprint(raw_rule):
             except (AttributeError, TypeError):
                 nc = cell
             try:
-                fsra = _g(getattr(nc, "FeatureStructureRA", None))
+                fsra = _ref(getattr(nc, "FeatureStructureRA", None), "NC")
             except (AttributeError, TypeError):
                 fsra = None
             try:
@@ -14765,11 +18206,13 @@ def _phon_rule_fingerprint(raw_rule):
                 left_fp = _cell_fp(getattr(rhs, "LeftContextOA", None))
                 right_fp = _cell_fp(getattr(rhs, "RightContextOA", None))
                 rc_fps = []
-                for rc_attr in ("InputPOSesRC", "ReqRuleFeatsRC", "ExclRuleFeatsRC"):
+                for rc_attr in _RULE_RC_ATTRS:
                     try:
                         rc = getattr(rhs, rc_attr, None)
                         rc_fps.append(
-                            tuple(sorted(g for g in (_g(x) for x in rc) if g))
+                            tuple(sorted(
+                                g for g in (_rc_key(rc_attr, x) for x in rc) if g
+                            ))
                             if rc is not None else ()
                         )
                     except (AttributeError, TypeError):
@@ -14824,11 +18267,29 @@ def phonological_rules_plan_action(piece, context, ws_mapping):
             target_iter = ()
         tgt_wrapped = _find_target_obj_by_guid(target_iter, src_guid)
         if tgt_wrapped is not None:
-            raw_src = getattr(piece, "_obj", piece)
-            raw_tgt = getattr(tgt_wrapped, "_obj", tgt_wrapped)
-            src_fp = _phon_rule_fingerprint(raw_src)
+            raw_src = _shared_unwrap(piece)
+            raw_tgt = _shared_unwrap(tgt_wrapped)
+            # Issue #52: compare the source rule PROJECTED into the target's
+            # identity space (see `_phon_rule_source_projection`), not by raw
+            # source GUIDs -- otherwise a rule whose references were wired to
+            # name-matched target objects, or whose unresolvable Req/Excl/
+            # InputPOS references were reported dropped, compares "different"
+            # forever and is rebuilt on every run.
+            map_cell_ref, map_rc_ref, omitted = _phon_rule_source_projection(
+                context, target)
+            src_fp = _phon_rule_fingerprint(
+                raw_src, map_cell_ref=map_cell_ref, map_rc_ref=map_rc_ref)
             tgt_fp = _phon_rule_fingerprint(raw_tgt)
             if src_fp == tgt_fp:
+                omitted_note = ""
+                if omitted:
+                    fields = ", ".join(sorted({f for f, _g in omitted}))
+                    omitted_note = (
+                        f" {len(omitted)} source reference(s) ({fields}) the "
+                        f"target cannot hold were excluded from the comparison; "
+                        f"they were reported as dropped when the rule was "
+                        f"written and are still missing from the target."
+                    )
                 return Skip(
                     category=GrammarCategory.PHONOLOGICAL_RULES,
                     source_guid=src_guid,
@@ -14837,6 +18298,7 @@ def phonological_rules_plan_action(piece, context, ws_mapping):
                         f"PhonologicalRule GUID {src_guid[:8]}... already present "
                         f"in target with an identical structural fingerprint "
                         f"(Direction/Disabled/strata/StrucDesc/RHS)."
+                        f"{omitted_note}"
                     ),
                 )
             return PlannedOverwrite(
@@ -14864,8 +18326,11 @@ def _create_with_guid_oa(factory_iface, guid_str, target):
     than .Add() -- specifically LeftContextOA, RightContextOA, and
     PhSequenceContext when it acts as the OA value of those fields.
 
-    Returns new_obj.  Raises RuntimeError if the factory does not support
-    Create(Guid) (same contract as _create_with_guid).
+    Returns new_obj.  Raises RuntimeError on any Create(Guid) failure (same
+    contract as _create_with_guid): AttributeError/TypeError mean "API
+    missing" ("does not support Create(Guid)"); any other failure (e.g. the
+    .NET InvalidOperationException for a GUID already in the target) passes
+    the real exception type and text through.  See _create_guid_failure.
     """
     from System import Guid as DotNetGuid
     cache = getattr(target, "Cache")
@@ -14876,11 +18341,346 @@ def _create_with_guid_oa(factory_iface, guid_str, target):
     try:
         new_obj = factory.Create(parsed_guid)
     except Exception as e:
-        raise RuntimeError(
-            f"Factory {factory_name} does not support Create(Guid); "
-            f"cannot align GUID {guid_str}"
-        ) from e
+        raise _create_guid_failure(factory_name, guid_str, e) from e
     return new_obj
+
+
+# ---------------------------------------------------------------------------
+# Issue #47: REUSE-BY-GUID for the phonological-rule context family.
+#
+# THE GENERATOR. `_copy_rhs_oa_context` creates a simple OA context INTO the
+# `PhPhonData.ContextsOS` pool and only then assigns it to the RHS's
+# LeftContextOA/RightContextOA; sequence members and iteration members are
+# created into the pool and only then referenced. When the wiring in between
+# raises (a referent absent from the target, a hollow natural class), the
+# freshly created context is left behind in the pool carrying the SOURCE GUID
+# -- misfiled, or orphaned. Every later rebuild/re-run of that rule then tries
+# to `Create(Guid)` the same GUID under its correct owner and LCM refuses:
+# "Can not create more than one object with identical GUIDs". Measured on a
+# pre-fix Ngoreme Target: 29 of 29 pooled contexts collided.
+#
+# SEMANTICS CHOSEN: REUSE, do not delete-then-recreate. An object that already
+# carries the GUID IS the object (identity is the GUID), and deleting it would
+# break every incoming reference. So the existing object is looked up by GUID,
+# REPARENTED into the requested owner (adding an owned object to another
+# owning property moves it in LCM -- verified live, see the PR), and the
+# caller then repopulates its contents from source. Only pool-owned objects
+# (owner class `PhPhonData`) or objects already in the requested collection
+# are reusable; an object owned anywhere else, or of a different class, is a
+# genuine conflict and FAILS LOUDLY instead of being stolen from its owner.
+#
+# OPT-IN, NOT A CHANGE TO `_create_with_guid`. The pattern audit (PR body)
+# found every other GUID-preserving create either gated by a planner presence
+# scan over the class's owners or caught-and-reported; silently reparenting
+# there would move objects between owners nobody asked to move. The pool
+# generator above is specific to this family, so the reuse is too.
+# ---------------------------------------------------------------------------
+
+#: Owner class whose children are fair game for reuse: the project-wide
+#: phonological context pool (`PhPhonData.ContextsOS`).
+_REUSABLE_POOL_OWNER_CLASS = "PhPhonData"
+
+
+def _expected_class_for_factory(factory_iface) -> str:
+    """`IPhSimpleContextNCFactory` -> `PhSimpleContextNC`."""
+    name = getattr(factory_iface, "__name__", "") or ""
+    if name.startswith("I"):
+        name = name[1:]
+    if name.endswith("Factory"):
+        name = name[: -len("Factory")]
+    return name
+
+
+def _owner_of(obj):
+    """The LCM owner of `obj` (None for unowned), host-free on fakes."""
+    try:
+        from SIL.LCModel import ICmObject
+        return ICmObject(obj).Owner
+    except Exception:  # noqa: BLE001 -- fakes / non-castable wrappers
+        return getattr(obj, "Owner", None)
+
+
+def _find_existing_by_guid(target, guid_str):
+    """The target object carrying `guid_str`, or None.
+
+    Branches on the TARGET OBJECT, not on whether an import succeeds (issue
+    #55's liveness bug class): a live `FLExProject` exposes
+    `Cache.ServiceLocator.ObjectRepository` (an `ICmObjectRepository`); a
+    fake may expose `get_object_by_guid`. A target with neither cannot hold a
+    pre-existing object as far as this helper can tell, and the subsequent
+    `Create(Guid)` stays the loud backstop.
+    """
+    getter = getattr(target, "get_object_by_guid", None)
+    if callable(getter):
+        found = getter(guid_str)
+    else:
+        cache = getattr(target, "Cache", None)
+        locator = getattr(cache, "ServiceLocator", None)
+        repo = getattr(locator, "ObjectRepository", None)
+        if repo is None:
+            return None
+        try:
+            from System import Guid as DotNetGuid
+            key = DotNetGuid.Parse(guid_str)
+        except ImportError:
+            key = guid_str  # a duck-typed repository keyed by string
+        if not repo.IsValidObjectId(key):
+            return None
+        found = repo.GetObject(key)
+    # Accept only an object that really carries the GUID: an auto-attribute
+    # double (MagicMock) answers every lookup and must not read as a hit.
+    if found is None or _guid_str_from(found) != str(guid_str).lower():
+        return None
+    return found
+
+
+def _guid_collision_problem(existing, expected_class, guid_str,
+                            owner_collection=None, rule_guid=None):
+    """Why `existing` (same GUID as the source object) may NOT be reused, or
+    None when reuse is safe.
+
+    Reusable when it is of the expected class AND it is (a) already in
+    `owner_collection`, (b) owned by the context pool, or (c) inside the rule
+    `rule_guid` being rebuilt (whose owned tree the rebuild clears first).
+    """
+    actual = _class_name_of(existing)
+    if expected_class and actual and actual != expected_class:
+        return (f"GUID {guid_str} already exists in the target as a {actual}, "
+                f"but the source object is a {expected_class}; LCM cannot "
+                f"re-class an object, so it cannot be reused")
+    if owner_collection is not None:
+        for item in owner_collection:
+            if _guid_str_from(item) == guid_str:
+                return None
+    owner = _owner_of(existing)
+    owner_class = _class_name_of(owner) if owner is not None else None
+    if owner_class == _REUSABLE_POOL_OWNER_CLASS:
+        return None
+    if rule_guid:
+        node = owner
+        for _depth in range(16):
+            if node is None:
+                break
+            if _guid_str_from(node) == rule_guid:
+                return None
+            node = _owner_of(node)
+    return (f"GUID {guid_str} already exists in the target as a {actual} "
+            f"owned by {owner_class or 'nothing'} "
+            f"{_guid_str_from(owner) if owner is not None else ''}".rstrip()
+            + "; reusing it would strip it from that owner")
+
+
+def _cast_reused(existing, factory_iface):
+    """Cast a repository hit (statically `ICmObject` on the live target) to
+    the interface the factory would have produced, e.g. `IPhSegRuleRHS`.
+    pythonnet exposes only the static type's members, so an uncast reused
+    RHS has no visible `StrucChangeOS` -- and the callers' `except
+    (AttributeError, TypeError): pass` guards would swallow that silently
+    (measured live on the first cut of this fix). Fakes pass through."""
+    return _cast_lcm(existing, "I" + _expected_class_for_factory(factory_iface))
+
+
+def _reuse_or_create_with_guid(factory_iface, owner_collection, guid_str, target):
+    """`_create_with_guid`, except a pre-existing same-GUID object that is
+    safely reusable (see `_guid_collision_problem`) is REPARENTED into
+    `owner_collection` instead of colliding. Returns `(obj, reused)`.
+    Raises RuntimeError on an unreusable collision -- never a raw .NET one."""
+    existing = _find_existing_by_guid(target, guid_str)
+    if existing is None:
+        obj, _ = _create_with_guid(factory_iface, owner_collection, guid_str, target)
+        return obj, False
+    problem = _guid_collision_problem(
+        existing, _expected_class_for_factory(factory_iface), guid_str,
+        owner_collection=owner_collection)
+    if problem:
+        raise RuntimeError(f"GUID collision (issue #47): {problem}")
+    existing = _cast_reused(existing, factory_iface)
+    if not any(_guid_str_from(i) == guid_str for i in owner_collection):
+        try:
+            owner_collection.Add(existing)  # LCM: Add to an owning prop MOVES it
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(
+                f"GUID collision (issue #47): reparenting existing object "
+                f"{guid_str} into its source owner failed: {e!r}") from e
+    return existing, True
+
+
+def _reuse_or_create_with_guid_oa(factory_iface, guid_str, target):
+    """`_create_with_guid_oa` with the same reuse rule; the caller's OA
+    assignment performs the reparent. Returns `(obj, reused)`."""
+    existing = _find_existing_by_guid(target, guid_str)
+    if existing is None:
+        return _create_with_guid_oa(factory_iface, guid_str, target), False
+    problem = _guid_collision_problem(
+        existing, _expected_class_for_factory(factory_iface), guid_str)
+    if problem:
+        raise RuntimeError(f"GUID collision (issue #47): {problem}")
+    return _cast_reused(existing, factory_iface), True
+
+
+def _clear_reference_seq(obj, attr):
+    """Empty a reference sequence/collection on a REUSED object before it is
+    repopulated from source, so a re-run does not append duplicate refs."""
+    coll = getattr(obj, attr, None)
+    clear = getattr(coll, "Clear", None)
+    if callable(clear):
+        clear()
+
+
+def _rebuild_sequence_members(seq_new, src_members, copy_member, reused):
+    """Populate `seq_new.MembersRS` from `src_members` via `copy_member`.
+
+    A REUSED sequence is rebuilt in place by appending the new members first
+    and only then removing the old leading entries -- never by `Clear()`:
+    LCM deletes a `PhSequenceContext` whose MembersRS becomes empty (measured
+    live, issue #47), which would delete the very object being reused. If a
+    member cannot be copied, the appended ones are removed again and the old
+    members stay, so a failed rebuild leaves the sequence as it was."""
+    members = seq_new.MembersRS
+    if not reused:
+        for member in src_members:
+            cell = copy_member(member)
+            if cell is not None:
+                members.Add(cell)
+        return
+    old_count = members.Count
+    added = 0
+    try:
+        for member in src_members:
+            cell = copy_member(member)
+            if cell is not None:
+                members.Add(cell)
+                added += 1
+    except Exception:
+        # Roll back to the OLD members rather than trimming to a partial (or
+        # empty, hence self-deleting) list: the caller reports the failure,
+        # and the target keeps the content it already had.
+        for _ in range(added):
+            members.RemoveAt(members.Count - 1)
+        raise
+    for _ in range(old_count):
+        members.RemoveAt(0)
+
+
+#: Source context classes -> the class a same-GUID target object must have.
+_PHON_CONTEXT_CLASSES = frozenset({
+    "PhSimpleContextSeg", "PhSimpleContextNC", "PhSimpleContextBdry",
+    "PhSequenceContext", "PhIterationContext",
+})
+
+
+def _walk_phon_rule_tree(src_rule):
+    """Yield `(guid, class_name, pooled)` for every RHS and context object a
+    PhRegularRule rebuild will create, nested sequence/iteration members
+    included. `pooled` is True for objects that live in the
+    `PhPhonData.ContextsOS` pool (sequence members, iteration members)."""
+    try:
+        from SIL.LCModel import IPhRegularRule
+        rr = IPhRegularRule(src_rule)
+    except Exception:  # noqa: BLE001 -- fakes
+        rr = src_rule
+
+    seen = set()
+
+    def _cell(cell, pooled=False):
+        if cell is None:
+            return
+        g = _guid_str_from(cell)
+        if not g or g in seen:
+            return
+        seen.add(g)
+        cn = _class_name_of(cell)
+        yield g, cn, pooled
+        if cn == "PhSequenceContext":
+            try:
+                from SIL.LCModel import IPhSequenceContext
+                members = IPhSequenceContext(cell).MembersRS
+            except Exception:  # noqa: BLE001
+                members = getattr(cell, "MembersRS", ())
+            for m in members or ():
+                yield from _cell(m, True)
+        elif cn == "PhIterationContext":
+            try:
+                from SIL.LCModel import IPhIterationContext
+                member = IPhIterationContext(cell).MemberRA
+            except Exception:  # noqa: BLE001
+                member = getattr(cell, "MemberRA", None)
+            yield from _cell(member, True)
+
+    for cell in getattr(rr, "StrucDescOS", None) or ():
+        yield from _cell(cell)
+    for rhs in getattr(rr, "RightHandSidesOS", None) or ():
+        g = _guid_str_from(rhs)
+        if g:
+            yield g, "PhSegRuleRHS", False
+        for cell in getattr(rhs, "StrucChangeOS", None) or ():
+            yield from _cell(cell)
+        for attr in ("LeftContextOA", "RightContextOA"):
+            yield from _cell(getattr(rhs, attr, None))
+
+
+def _iter_phon_rule_owned_guids(src_rule):
+    """`(guid, class_name)` for every object `_walk_phon_rule_tree` yields."""
+    for g, cn, _pooled in _walk_phon_rule_tree(src_rule):
+        yield g, cn
+
+
+def _phon_rule_guid_preflight(src_rule, target, rule_guid):
+    """Issue #47: every GUID collision a (re)build of `src_rule` would hit
+    that REUSE cannot resolve, found BEFORE anything is written.
+
+    Returns a list of human-readable problems (empty = safe to proceed). Run
+    by both the ADD and the rebuild path before their first mutation, because
+    the write session is not transactional (`undoable=False`): a rule that
+    fails half-way is written out half-applied by CloseProject(). Detecting
+    the conflict up front leaves the rule exactly as it was instead.
+    """
+    problems = []
+    for guid, cn in _iter_phon_rule_owned_guids(src_rule):
+        try:
+            existing = _find_existing_by_guid(target, guid)
+        except Exception as exc:  # noqa: BLE001 -- surface, do not guess
+            problems.append(f"GUID {guid} could not be looked up: {exc!r}")
+            continue
+        if existing is None:
+            continue
+        if cn == "PhSegRuleRHS":
+            # An RHS is rule-owned and never pooled: reusable only when it is
+            # this rule's own RHS (which the rebuild clears first).
+            problem = _guid_collision_problem(existing, cn, guid,
+                                              rule_guid=rule_guid)
+            if problem is None and _class_name_of(_owner_of(existing)) == \
+                    _REUSABLE_POOL_OWNER_CLASS:
+                problem = (f"GUID {guid} (PhSegRuleRHS) exists in the "
+                           f"context pool, where no RHS belongs")
+        else:
+            problem = _guid_collision_problem(
+                existing, cn if cn in _PHON_CONTEXT_CLASSES else None, guid,
+                rule_guid=rule_guid)
+        if problem:
+            problems.append(problem)
+    return problems
+
+
+def _report_guid_collision_blocked(dropped, rule_guid, problems):
+    """DroppedItemRecord for a rule left untouched because the issue #47
+    preflight found an unreusable GUID collision."""
+    if dropped is None:
+        return
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="PhRegularRule",
+        owner_guid=rule_guid or "",
+        owner_label=f"rule={_short_guid(rule_guid)}",
+        field_name="StrucDescOS/RightHandSidesOS",
+        item_name=f"rule={_short_guid(rule_guid)}",
+        item_guid=rule_guid or "",
+        reason=(
+            "rule left unchanged: its rebuild would collide with an existing "
+            "target object that cannot be reused (issue #47): "
+            + "; ".join(problems[:5])
+            + (f" (+{len(problems) - 5} more)" if len(problems) > 5 else "")
+        ),
+    ))
 
 
 def phonological_rules_execute_action(action, context, ws_mapping, tag):
@@ -14898,13 +18698,20 @@ def phonological_rules_execute_action(action, context, ws_mapping, tag):
     for r in source.PhonRules.GetAll():
         if _guid_str_from(r) == src_guid:
             # PhonRules.GetAll() yields flexicon wrappers; unwrap to raw LCM.
-            src_rule = getattr(r, "_obj", r)
+            src_rule = _shared_unwrap(r)
             break
     if src_rule is None:
-        return None
+        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
     try:
         class_name = ICmObject(src_rule).ClassName
-    except (AttributeError, TypeError):
+    except (AttributeError, TypeError) as _cast_exc:
+        # #27 sibling: log the cast failure before defaulting the factory.
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "phonological_rules_execute_action: ICmObject(...).ClassName cast "
+            "failed for guid=%s obj=%r: %r -- defaulting to PhRegularRule",
+            src_guid, src_rule, _cast_exc,
+        )
         class_name = "PhRegularRule"
     factory_iface = {
         "PhRegularRule": IPhRegularRuleFactory,
@@ -14913,6 +18720,15 @@ def phonological_rules_execute_action(action, context, ws_mapping, tag):
     }.get(class_name, IPhRegularRuleFactory)
     cache = getattr(target, "Cache")
     owner = cache.LangProject.PhonologicalDataOA.PhonRulesOS
+    # Issue #47: detect an unreusable GUID collision BEFORE the rule shell is
+    # created, so a refusal leaves nothing half-built behind.
+    if class_name == "PhRegularRule":
+        problems = _phon_rule_guid_preflight(src_rule, target, src_guid)
+        if problems:
+            raise RuntimeError(
+                f"phonological rule {src_guid} not created: its owned tree "
+                f"would collide with existing target objects that cannot be "
+                f"reused (issue #47): " + "; ".join(problems[:5]))
     new_rule, _preserved = _create_with_guid(
         factory_iface, owner, src_guid, target,
     )
@@ -14976,6 +18792,30 @@ def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc):
     ))
 
 
+def _report_dropped_nc_constraint_rs(
+    dropped, rule_guid, cell_guid, rs_attr, constr_guid, exc,
+):
+    """Issue #132: ``PhSimpleContextNC.PlusConstrRS`` / ``MinusConstrRS`` Add
+    failures must not vanish behind ``except (AttributeError, TypeError): pass``."""
+    if dropped is None:
+        return
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="PhSimpleContextNC",
+        owner_guid=cell_guid or "",
+        owner_label=(
+            f"rule={_short_guid(rule_guid)} "
+            f"cell={_short_guid(cell_guid)}"
+        ),
+        field_name=rs_attr,
+        item_name=f"constraint={_short_guid(constr_guid)}",
+        item_guid=constr_guid or "",
+        reason=(
+            f"{rs_attr} constraint could not be wired "
+            f"({type(exc).__name__}: {exc})"
+        ),
+    ))
+
+
 def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc):
     """DroppedItemRecord for ONE `StrucDescOS` context cell of a
     `PhRegularRule` that could not be built (feature 038, T120 second entry).
@@ -15027,7 +18867,31 @@ def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc):
     ))
 
 
-def _report_dropped_rule_ref(dropped, rule_guid, rhs_guid, field_name, item_guid, src_item):
+def _rule_ref_display_name(src_item):
+    """Readable name of a rule-RHS reference item, or "".
+
+    ``Name`` on a `PhPhonRuleFeat` / `PartOfSpeech` is an IMultiUnicode;
+    ``str()`` of it is the accessor's .NET type name
+    ("SIL.LCModel.DomainImpl.MultiUnicodeAccessor" -- what every one of these
+    records carried, measured live for issue #52). Read the best analysis
+    alternative instead; a plain-string ``Name`` (fakes) passes through.
+    """
+    name = getattr(src_item, "Name", None)
+    if name is None:
+        return ""
+    if isinstance(name, str):
+        return name
+    try:
+        text = name.BestAnalysisAlternative.Text
+    except Exception:  # noqa: BLE001
+        text = None
+    if text and text != "***":
+        return str(text)
+    return ""
+
+
+def _report_dropped_rule_ref(dropped, rule_guid, rhs_guid, field_name, item_guid, src_item,
+                             reason=None):
     """DroppedItemRecord for an RHS reference-collection item
     (InputPOSesRC/ReqRuleFeatsRC/ExclRuleFeatsRC) absent from the target
     (coordinator live-run defect B, feature 037). Replaces the previous bare
@@ -15036,11 +18900,7 @@ def _report_dropped_rule_ref(dropped, rule_guid, rhs_guid, field_name, item_guid
     conditioning feature/POS restriction with no trace in the run report."""
     if dropped is None:
         return
-    item_name = ""
-    try:
-        item_name = str(getattr(src_item, "Name", "")) or ""
-    except Exception:
-        pass
+    item_name = _rule_ref_display_name(src_item)
     label = item_name or f"guid={_short_guid(item_guid)}"
     _append_dropped_once(dropped, DroppedItemRecord(
         owner_kind="PhSegRuleRHS",
@@ -15049,7 +18909,7 @@ def _report_dropped_rule_ref(dropped, rule_guid, rhs_guid, field_name, item_guid
         field_name=field_name,
         item_name=label,
         item_guid=item_guid or "",
-        reason=(
+        reason=reason or (
             f"{field_name} item absent from target -- rule silently lost "
             f"this conditioning feature/POS restriction"
         ),
@@ -15073,7 +18933,9 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
       dispatches before STRATA in leaf order).
     - `_execute_phon_rule_structural_update` (task 7 UPDATE/rebuild path,
       feature 037): `new_rule` is an EXISTING target rule whose owned
-      StrucDescOS/RightHandSidesOS have just been cleared by the caller.
+      contexts the caller has just DETACHED into the context pool (issue
+      #47); every context/RHS below is found by GUID and reused (moved back)
+      via `_reuse_or_create_with_guid`, and only missing ones are created.
       This runs from transfer.py's OVERWRITE loop, which executes BEFORE
       exec_ctx is constructed (see execute()'s ordering comments) -- so
       `context` is None here. Stratum references are resolved immediately
@@ -15174,8 +19036,11 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             f"rule guid={src_guid}: {e!r}"
         )
 
-    # Only PhRegularRule has the full StrucDesc/RHS tree.
-    if class_name != "PhRegularRule":
+    # PhRegularRule: StrucDescOS + RightHandSidesOS. PhMetathesisRule: StrucDescOS
+    # + switch-index scalars only (no RHS tree). Other rule kinds: syncable scalars
+    # + Disabled above are all we copy today.
+    _metathesis_only = class_name == "PhMetathesisRule"
+    if class_name not in ("PhRegularRule", "PhMetathesisRule"):
         try:
             apply_carrier_b(new_rule, cache.DefaultAnalWs, tag, strict=False)
         except Exception:
@@ -15184,8 +19049,21 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
 
     # --- Cast to typed interfaces ---
     try:
-        src_rr = IPhRegularRule(src_rule)
-        new_rr = IPhRegularRule(new_rule)
+        if _metathesis_only:
+            from SIL.LCModel import IPhMetathesisRule
+            src_rr = IPhMetathesisRule(src_rule)
+            new_rr = IPhMetathesisRule(new_rule)
+            for _sw in (
+                "LeftSwitchIndex", "LeftSwitchLimit",
+                "RightSwitchIndex", "RightSwitchLimit",
+            ):
+                try:
+                    setattr(new_rr, _sw, getattr(src_rr, _sw))
+                except (AttributeError, TypeError):
+                    pass
+        else:
+            src_rr = IPhRegularRule(src_rule)
+            new_rr = IPhRegularRule(new_rule)
     except (TypeError, AttributeError):
         # Can't cast; rule shell is all we can produce.
         try:
@@ -15232,13 +19110,13 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
         # Only suppress genuine absence of PhonemeSetsOS (null phon data),
         # not an OC/OS attribute typo (already logged above).
         pass
-    # PhonRuleFeats (for Req/ExclRuleFeatsRC)
-    tgt_phon_rule_feat_by_guid = {}
-    try:
-        for prf in tgt_phon_data.PhonRuleFeatsOA:
-            tgt_phon_rule_feat_by_guid[_guid_str_from(prf)] = prf
-    except (AttributeError, TypeError):
-        pass
+    # InputPOSesRC / ReqRuleFeatsRC / ExclRuleFeatsRC lookups. Issue #52:
+    # this used to iterate `PhonRuleFeatsOA` -- an OA (one owned
+    # CmPossibilityList), which raises TypeError under pythonnet and was
+    # swallowed, so the dict was always empty -- and resolved InputPOSesRC
+    # (parts of speech) in that same rule-feature dict. See
+    # `_build_rule_rc_index` / `_resolve_rule_rc_item`.
+    rule_rc_index = _build_rule_rc_index(target, tgt_phon_data)
 
     # -----------------------------------------------------------------------
     # CONSTRAINT PRE-PASS
@@ -15303,20 +19181,45 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
         """
         return _resolve_scoped_referent(context, src_ref, by_guid, expect_class)
 
-    def _collect_nc_constraints(context_seq):
-        """Yield (constraint_obj, constraint_guid) from NC contexts in seq."""
+    def _walk_context_cells(context_seq):
+        """Yield every context cell in ``context_seq``, descending nested
+        ``PhSequenceContext.MembersRS`` and ``PhIterationContext.MemberRA``."""
         for cell in context_seq:
+            if cell is None:
+                continue
+            yield cell
             try:
                 cn = ICmObject(cell).ClassName
             except (AttributeError, TypeError):
                 cn = ""
-            if cn == "PhSimpleContextNC":
+            if cn == "PhSequenceContext":
                 try:
-                    nc_ctx = IPhSimpleContextNC(cell)
-                    for constr in list(nc_ctx.PlusConstrRS) + list(nc_ctx.MinusConstrRS):
-                        yield constr, _guid_str_from(constr)
+                    yield from _walk_context_cells(IPhSequenceContext(cell).MembersRS)
                 except (AttributeError, TypeError):
                     pass
+            elif cn == "PhIterationContext":
+                try:
+                    member = getattr(IPhIterationContext(cell), "MemberRA", None)
+                except (AttributeError, TypeError):
+                    member = None
+                if member is not None:
+                    yield from _walk_context_cells((member,))
+
+    def _collect_nc_constraints(context_seq):
+        """Yield (constraint_obj, constraint_guid) from NC contexts in seq."""
+        for cell in _walk_context_cells(context_seq):
+            try:
+                cn = ICmObject(cell).ClassName
+            except (AttributeError, TypeError):
+                cn = ""
+            if cn != "PhSimpleContextNC":
+                continue
+            try:
+                nc_ctx = IPhSimpleContextNC(cell)
+                for constr in list(nc_ctx.PlusConstrRS) + list(nc_ctx.MinusConstrRS):
+                    yield constr, _guid_str_from(constr)
+            except (AttributeError, TypeError):
+                pass
 
     def _pre_pass_constraints_from_seq(seq):
         for constr, cg in _collect_nc_constraints(seq):
@@ -15366,32 +19269,22 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     # Guarding the acquisition and letting each right-hand side fail on its own
     # is the whole fix; the pool itself is already created GUID-preserved by
     # `_pre_pass_constraints_from_seq`.
-    try:
-        pre_pass_rhs = list(src_rr.RightHandSidesOS)
-    except (AttributeError, TypeError):
-        pre_pass_rhs = []
-    for src_rhs in pre_pass_rhs:
-        for attr in ("StrucChangeOS", "LeftContextOA", "RightContextOA"):
-            try:
-                val = getattr(src_rhs, attr, None)
-                if val is None:
-                    continue
-                # OA returns a single object; OS is iterable
-                if attr.endswith("OA"):
-                    # May itself be a sequence
-                    try:
-                        cn = ICmObject(val).ClassName
-                        if cn == "PhSequenceContext":
-                            seq_ctx = IPhSequenceContext(val)
-                            _pre_pass_constraints_from_seq(seq_ctx.MembersRS)
-                        else:
-                            _pre_pass_constraints_from_seq([val])
-                    except (AttributeError, TypeError):
-                        pass
-                else:
-                    _pre_pass_constraints_from_seq(val)
-            except (AttributeError, TypeError):
-                pass
+    if not _metathesis_only:
+        try:
+            pre_pass_rhs = list(src_rr.RightHandSidesOS)
+        except (AttributeError, TypeError):
+            pre_pass_rhs = []
+        for src_rhs in pre_pass_rhs:
+            for attr in ("StrucChangeOS", "LeftContextOA", "RightContextOA"):
+                try:
+                    val = getattr(src_rhs, attr, None)
+                    if val is None:
+                        continue
+                    # OA returns a single object; OS is iterable.
+                    _pre_pass_constraints_from_seq(
+                        [val] if attr.endswith("OA") else val)
+                except (AttributeError, TypeError):
+                    pass
 
     # -----------------------------------------------------------------------
     # Helper: wire the scalar bounds + nested-context reference on a
@@ -15428,11 +19321,18 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
         cell_guid = _guid_str_from(src_cell)
         try:
             cn = ICmObject(src_cell).ClassName
-        except (AttributeError, TypeError):
+        except (AttributeError, TypeError) as _cast_exc:
+            # #27 sibling: log the cast failure before defaulting the factory.
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "_copy_context_cell: ICmObject(...).ClassName cast failed for "
+                "guid=%s obj=%r: %r -- defaulting to PhSimpleContextSeg",
+                cell_guid, src_cell, _cast_exc,
+            )
             cn = "PhSimpleContextSeg"
 
         if cn == "PhSimpleContextSeg":
-            new_cell, _ = _create_with_guid(
+            new_cell, reused = _reuse_or_create_with_guid(
                 IPhSimpleContextSegFactory, owner_collection, cell_guid, target
             )
             # Wire FeatureStructureRA -> target phoneme
@@ -15456,11 +19356,16 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                 pass
 
         elif cn == "PhSimpleContextNC":
-            new_cell, _ = _create_with_guid(
+            new_cell, reused = _reuse_or_create_with_guid(
                 IPhSimpleContextNCFactory, owner_collection, cell_guid, target
             )
             nc_src = IPhSimpleContextNC(src_cell)
             nc_new = IPhSimpleContextNC(new_cell)
+            if reused:
+                # Issue #47: a reused cell keeps its old constraint refs; the
+                # wiring below re-adds from source, so start from empty.
+                _clear_reference_seq(nc_new, "PlusConstrRS")
+                _clear_reference_seq(nc_new, "MinusConstrRS")
             # Wire FeatureStructureRA -> target NC
             try:
                 src_nc_ref = nc_src.FeatureStructureRA
@@ -15496,14 +19401,20 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                                 f"PhSimpleContextNC guid={cell_guid} references "
                                 f"constraint guid={cg} absent from target after pre-pass"
                             )
-                        new_rs.Add(tgt_c)
+                        try:
+                            new_rs.Add(tgt_c)
+                        except (AttributeError, TypeError) as add_exc:
+                            _report_dropped_nc_constraint_rs(
+                                _dropped_list, src_guid, cell_guid,
+                                rs_attr, cg, add_exc,
+                            )
                 except RuntimeError:
                     raise
                 except (AttributeError, TypeError):
                     pass
 
         elif cn == "PhSimpleContextBdry":
-            new_cell, _ = _create_with_guid(
+            new_cell, reused = _reuse_or_create_with_guid(
                 IPhSimpleContextBdryFactory, owner_collection, cell_guid, target
             )
             try:
@@ -15529,24 +19440,23 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             # owner_collection here is the parent OS (StrucDescOS / StrucChangeOS);
             # we create the sequence as an OA of the parent OS item, so we
             # create it and add it to owner_collection.
-            new_cell = _create_with_guid_oa(
-                IPhSequenceContextFactory, cell_guid, target
+            new_cell, reused = _reuse_or_create_with_guid(
+                IPhSequenceContextFactory, owner_collection, cell_guid, target
             )
-            owner_collection.Add(new_cell)
             seq_src = IPhSequenceContext(src_cell)
             seq_new = IPhSequenceContext(new_cell)
             # Members are owned in PhPhonData.ContextsOS
             contexts_os = tgt_phon_data.ContextsOS
-            for member in seq_src.MembersRS:
-                member_cell = _copy_context_cell(member, contexts_os)
-                seq_new.MembersRS.Add(member_cell)
+            _rebuild_sequence_members(
+                seq_new, seq_src.MembersRS,
+                lambda m: _copy_context_cell(m, contexts_os), reused)
 
         elif cn == "PhIterationContext":
             # OS-owned here (this branch's owner_collection is StrucDescOS/
             # StrucChangeOS/a ContextsOS pool -- an .Add()-based collection,
             # unlike _copy_rhs_oa_context's OA slot, which has its own
             # mirror branch below).
-            new_cell, _ = _create_with_guid(
+            new_cell, reused = _reuse_or_create_with_guid(
                 IPhIterationContextFactory, owner_collection, cell_guid, target
             )
             _wire_iteration_context(
@@ -15604,20 +19514,27 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
         ctx_guid = _guid_str_from(src_ctx_oa)
         try:
             cn = ICmObject(src_ctx_oa).ClassName
-        except (AttributeError, TypeError):
+        except (AttributeError, TypeError) as _cast_exc:
+            # #27 sibling: log the cast failure before defaulting the branch.
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "_copy_rhs_oa_context: ICmObject(...).ClassName cast failed "
+                "for guid=%s obj=%r: %r -- defaulting to PhSimpleContextSeg",
+                ctx_guid, src_ctx_oa, _cast_exc,
+            )
             cn = "PhSimpleContextSeg"
 
         if cn == "PhSequenceContext":
             # Sequence is OA; create it and assign; members go into ContextsOS.
-            new_seq = _create_with_guid_oa(IPhSequenceContextFactory, ctx_guid, target)
-            setattr(new_rhs, attr_name, new_seq)
+            new_seq, reused = _reuse_or_create_with_guid_oa(
+                IPhSequenceContextFactory, ctx_guid, target)
+            setattr(new_rhs, attr_name, new_seq)  # reparents a reused object
             seq_src = IPhSequenceContext(src_ctx_oa)
             seq_new = IPhSequenceContext(new_seq)
             contexts_os = tgt_phon_data.ContextsOS
-            for member in seq_src.MembersRS:
-                member_cell = _copy_context_cell(member, contexts_os)
-                if member_cell is not None:
-                    seq_new.MembersRS.Add(member_cell)
+            _rebuild_sequence_members(
+                seq_new, seq_src.MembersRS,
+                lambda m: _copy_context_cell(m, contexts_os), reused)
         elif cn == "PhIterationContext":
             # OA slot (LeftContextOA/RightContextOA) -- the iteration
             # context itself is created via _create_with_guid_oa (mirrors
@@ -15625,8 +19542,9 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             # MemberRA nested-context reference are wired via the same
             # _wire_iteration_context helper _copy_context_cell's OS-owned
             # branch uses (feature 037, coordinator live-run defect A).
-            new_it = _create_with_guid_oa(IPhIterationContextFactory, ctx_guid, target)
-            setattr(new_rhs, attr_name, new_it)
+            new_it, _reused = _reuse_or_create_with_guid_oa(
+                IPhIterationContextFactory, ctx_guid, target)
+            setattr(new_rhs, attr_name, new_it)  # reparents a reused object
             _wire_iteration_context(
                 IPhIterationContext(src_ctx_oa), IPhIterationContext(new_it),
             )
@@ -15656,16 +19574,24 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     # It was also a never-silent violation (SC-010): `pass` left no trace in
     # the run report, so the rule reported success having transferred some of
     # its right-hand sides.
-    try:
-        rhs_list = list(src_rr.RightHandSidesOS)
-    except (AttributeError, TypeError):
-        rhs_list = []
+    if _metathesis_only:
+        rhs_list = ()
+    else:
+        try:
+            rhs_list = list(src_rr.RightHandSidesOS)
+        except (AttributeError, TypeError):
+            rhs_list = []
     for src_rhs in rhs_list:
         try:
             rhs_guid = _guid_str_from(src_rhs)
-            new_rhs, _ = _create_with_guid(
+            new_rhs, rhs_reused = _reuse_or_create_with_guid(
                 IPhSegRuleRHSFactory, new_rr.RightHandSidesOS, rhs_guid, target
             )
+            if rhs_reused:
+                # Issue #47: an RHS kept by the rebuild still holds its old
+                # reference collections; they are re-added from source below.
+                for rc_attr in ("InputPOSesRC", "ReqRuleFeatsRC", "ExclRuleFeatsRC"):
+                    _clear_reference_seq(new_rhs, rc_attr)
             # StrucChangeOS (RHS-owned; may be empty for deletion rules)
             try:
                 for src_cell in src_rhs.StrucChangeOS:
@@ -15685,7 +19611,7 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             # reference now reports a DroppedItemRecord instead of a bare
             # [WARN] print, so it lands in the run report rather than
             # vanishing on a discarded/export-mode report sink.
-            for rc_attr in ("InputPOSesRC", "ReqRuleFeatsRC", "ExclRuleFeatsRC"):
+            for rc_attr in _RULE_RC_ATTRS:
                 try:
                     src_rc = getattr(src_rhs, rc_attr, None)
                     new_rc = getattr(new_rhs, rc_attr, None)
@@ -15693,13 +19619,47 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                         continue
                     for src_item in src_rc:
                         ig = _guid_str_from(src_item)
-                        tgt_item = tgt_phon_rule_feat_by_guid.get(ig)
-                        if tgt_item is not None:
-                            new_rc.Add(tgt_item)
-                        else:
+                        try:
+                            tgt_item = _resolve_rule_rc_item(
+                                context, rc_attr, src_item, rule_rc_index)
+                        except RuntimeError as rf_exc:
+                            # The target holds the wrapped item but adding
+                            # its rule feature failed: report THAT, not
+                            # "absent from target".
                             _report_dropped_rule_ref(
                                 _dropped_list, src_guid, rhs_guid, rc_attr,
                                 ig, src_item,
+                                reason=(
+                                    f"{rc_attr} item could not be wired: "
+                                    f"creating its target rule feature "
+                                    f"failed ({rf_exc}) -- rule lost this "
+                                    f"conditioning feature/POS restriction"
+                                ),
+                            )
+                            continue
+                        if tgt_item is None:
+                            _report_dropped_rule_ref(
+                                _dropped_list, src_guid, rhs_guid, rc_attr,
+                                ig, src_item,
+                            )
+                            continue
+                        try:
+                            new_rc.Add(tgt_item)
+                        except Exception as add_exc:  # noqa: BLE001
+                            # Issue #52: this used to fall into the
+                            # loop-wide `except (AttributeError, TypeError):
+                            # pass` below and vanish -- the reference was
+                            # resolved and still never wired, with no trace.
+                            _report_dropped_rule_ref(
+                                _dropped_list, src_guid, rhs_guid, rc_attr,
+                                ig, src_item,
+                                reason=(
+                                    f"{rc_attr} item resolved in target but "
+                                    f"could not be added "
+                                    f"({type(add_exc).__name__}: {add_exc}) "
+                                    f"-- rule lost this conditioning "
+                                    f"feature/POS restriction"
+                                ),
                             )
                 except (AttributeError, TypeError):
                     pass
@@ -15749,7 +19709,7 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
         tgt_strat_by_guid = {}
         try:
             for ts in target.Strata.GetAll():
-                tgt_strat_by_guid[_guid_str_from(ts)] = getattr(ts, "_obj", ts)
+                tgt_strat_by_guid[_guid_str_from(ts)] = _shared_unwrap(ts)
         except (AttributeError, TypeError):
             pass
         resolved_initial = (
@@ -15764,15 +19724,15 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             # Target stratum/strata already present -- wire immediately, no
             # need to defer through the tail-block machinery at all.
             if resolved_initial is not None:
-                try:
-                    new_rr.InitialStratumRA = resolved_initial
-                except (AttributeError, TypeError):
-                    pass
+                _try_wire_phon_rule_stratum_ra(
+                    new_rr, "InitialStratumRA", resolved_initial,
+                    rule_guid=src_guid, dropped=_dropped_list,
+                )
             if resolved_final is not None:
-                try:
-                    new_rr.FinalStratumRA = resolved_final
-                except (AttributeError, TypeError):
-                    pass
+                _try_wire_phon_rule_stratum_ra(
+                    new_rr, "FinalStratumRA", resolved_final,
+                    rule_guid=src_guid, dropped=_dropped_list,
+                )
         elif context is not None:
             pending = getattr(context, "_phon_rule_stratum_wiring", None)
             if pending is None:
@@ -15801,104 +19761,153 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     return new_rule
 
 
-def _collect_sequence_members_for_cleanup(cell, out):
-    """Recursively collect every object owned in PhPhonData.ContextsOS that a
-    PhSequenceContext (reachable from `cell`) references via MembersRS, so
-    `_clear_phon_rule_owned_tree` can remove them before removing the
-    sequence's owning slot.
+# LCM PITFALL (issues #47, #163, #189): DELETE THEN SAME-GUID RE-CREATE IN ONE
+# UNIT OF WORK LOSES THE OBJECT.
+#
+# Deleting an LCM object and then creating another object with the SAME GUID
+# inside one unit of work is not safe. Measured live twice:
+#   * #47: a re-created PhSequenceContext / PhSegRuleRHS was persisted with its
+#     PRE-DELETE XML (dangling `objsur` members), see
+#     `_detach_phon_rule_owned_tree`.
+#   * #163: an inline `LexReferences.DeleteType` followed by a lazy re-create of
+#     the type under the source GUID left the target with neither the type nor
+#     its surviving relation. Unit tests and static review both passed that
+#     design; only the live gate caught it.
+# RULES: (1) identity is the GUID, so REUSE or reparent an existing object
+# rather than delete-and-mint; (2) if a discard is unavoidable, it must run
+# where no same-GUID create can follow in the run (e.g. the end-of-run
+# `_sweep_empty_lazy_lex_ref_types`, not inline mid-walk); (3) deleting an
+# object whose GUID will never be created again (a source-absent context, a
+# one-shot rule shell) is fine. Audit of current mid-walk discards: #189.
 
-    Removing the OWNING slot (StrucDescOS/StrucChangeOS/LeftContextOA/
-    RightContextOA) only deletes the sequence CONTAINER itself -- its
-    members are owned separately in PhPhonData.ContextsOS and merely
-    REFERENCED via MembersRS (the same distinction flexicon's WireRule
-    `__CleanupSequenceContextMembers` documents for its own 'replace' mode
-    cleanup). Mirrors `_copy_context_cell`'s ClassName branching."""
-    if cell is None:
-        return
-    try:
-        from SIL.LCModel import ICmObject, IPhSequenceContext
-    except ImportError:
-        return
-    try:
-        cn = ICmObject(cell).ClassName
-    except (AttributeError, TypeError):
-        return
-    if cn == "PhSequenceContext":
+
+def _delete_pooled_context(pool, ctx):
+    """Delete a context that now sits in the `ContextsOS` pool.
+
+    A `PhSequenceContext` is emptied FIRST: LCM's sequence deletion cascades
+    into its members (measured live, issue #47), and those members are pool
+    objects other sequences -- including the rebuilt one -- may reference.
+    Emptying it makes LCM delete the sequence itself without the cascade."""
+    if _class_name_of(ctx) == "PhSequenceContext":
         try:
-            for member in IPhSequenceContext(cell).MembersRS:
-                out.append(member)
-                _collect_sequence_members_for_cleanup(member, out)
-        except (AttributeError, TypeError):
-            pass
+            from SIL.LCModel import IPhSequenceContext
+            members = IPhSequenceContext(ctx).MembersRS
+        except Exception:  # noqa: BLE001 -- fakes
+            members = getattr(ctx, "MembersRS", None)
+        clear = getattr(members, "Clear", None)
+        if callable(clear):
+            clear()
+        try:
+            from SIL.LCModel import ICmObject
+            valid = ICmObject(ctx).IsValidObject
+        except Exception:  # noqa: BLE001 -- fakes
+            valid = getattr(ctx, "IsValidObject", True)
+        if valid is False:
+            return  # LCM already deleted the emptied sequence
+    pool.Remove(ctx)
 
 
-def _clear_phon_rule_owned_tree(rule, target):
-    """Empty a target PhRegularRule's owned StrucDescOS/RightHandSidesOS tree
-    so `_phon_rule_apply_body` can rebuild it fresh from source (task 7's
-    structural-update path, feature 037).
+def _detach_phon_rule_owned_tree(rule, target, keep_guids):
+    """Prepare an EXISTING target PhRegularRule for `_phon_rule_apply_body` by
+    DETACHING its owned tree instead of deleting it (issue #47).
 
-    1. Walk every context cell reachable from StrucDescOS and each RHS's
-       StrucChangeOS/LeftContextOA/RightContextOA; any PhSequenceContext's
-       MembersRS members are owned in PhPhonData.ContextsOS (not by the
-       sequence's owning slot -- see `_collect_sequence_members_for_cleanup`),
-       so collect and remove them explicitly first.
-    2. RemoveAt every element of RightHandSidesOS and StrucDescOS -- LCM
-       cascade-deletes each OWNED object (and, transitively, its OA-owned
-       LeftContextOA/RightContextOA container, if a simple context rather
-       than a sequence) when it is removed from an OwningSequence.
+    WHY NOT DELETE-THEN-RECREATE (the pre-#47 `_clear_phon_rule_owned_tree`).
+    Measured live on a throwaway Ngoreme target: in a write session opened
+    `undoable=False`, an object deleted and then re-created under the SAME
+    GUID is persisted by CloseProject() with its PRE-DELETE XML. The
+    re-created `PhSequenceContext` held zero members in memory and was written
+    out with its four old member references -- three of them to contexts that
+    no longer existed (dangling `objsur`), after which the next re-run died
+    in `RemoveAt` with `KeyNotFoundException ... not found in identity map`.
+    Re-created `PhSegRuleRHS` objects were likewise written with their old
+    `RightContext` (empty), leaving the new context owned by an RHS that does
+    not list it. Identity is the GUID; a rebuild must REUSE, not re-mint.
 
-    FeatConstraintsOS entries are intentionally left untouched here --
-    they are project-level/shared, not rule-owned, and
-    `_phon_rule_apply_body`'s constraint pre-pass already tolerates (reuses)
-    a pre-existing constraint with a matching GUID.
+    What this does, all by reparenting or deleting objects whose GUIDs are
+    NOT about to be re-created:
+    1. Every context the rule owns (StrucDescOS cells; each RHS's
+       StrucChangeOS cells and LeftContextOA/RightContextOA) is moved into the
+       `PhPhonData.ContextsOS` pool (Add to an owning sequence MOVES; an OA
+       slot it leaves becomes null). `_phon_rule_apply_body` then finds each
+       one by GUID and moves it back into its source position.
+    2. A detached context whose GUID is NOT in `keep_guids` (the source rule
+       no longer has it) is deleted from the pool.
+    3. An RHS whose GUID is not in `keep_guids` is deleted; the rest stay in
+       place, now empty, and are reused.
+    Sequence MEMBERS are pool objects already and are left alone: they may be
+    shared, and the rebuilt sequences reuse them by GUID.
+
+    Returns the placements of the KEPT detached contexts,
+    `[(ctx, rhs_or_None, field, index)]`, for
+    `_restore_detached_leftovers`.
     """
     try:
         from SIL.LCModel import IPhRegularRule
-    except ImportError:
-        return
-    try:
         rr = IPhRegularRule(rule)
-    except (TypeError, AttributeError):
-        return
-    cache = getattr(target, "Cache")
-    phon_data = cache.LangProject.PhonologicalDataOA
-    contexts_os = phon_data.ContextsOS
+    except Exception:  # noqa: BLE001 -- fakes
+        rr = rule
+    pool = getattr(target, "Cache").LangProject.PhonologicalDataOA.ContextsOS
+    obsolete = []
+    placements = []
 
-    seq_members: list = []
-    try:
-        for cell in rr.StrucDescOS:
-            _collect_sequence_members_for_cleanup(cell, seq_members)
-    except (AttributeError, TypeError):
-        pass
-    try:
-        for rhs in rr.RightHandSidesOS:
-            try:
-                for cell in rhs.StrucChangeOS:
-                    _collect_sequence_members_for_cleanup(cell, seq_members)
-            except (AttributeError, TypeError):
-                pass
-            for oa_attr in ("LeftContextOA", "RightContextOA"):
-                _collect_sequence_members_for_cleanup(
-                    getattr(rhs, oa_attr, None), seq_members,
-                )
-    except (AttributeError, TypeError):
-        pass
-    for member in seq_members:
-        try:
-            contexts_os.Remove(member)
-        except Exception:
-            pass
+    def _detach(ctx, rhs, field, index):
+        if ctx is None:
+            return
+        pool.Add(ctx)  # reparent into the pool
+        if _guid_str_from(ctx) not in keep_guids:
+            obsolete.append(ctx)
+        else:
+            placements.append((ctx, rhs, field, index))
 
+    for i, cell in enumerate(list(rr.StrucDescOS)):
+        _detach(cell, None, "StrucDescOS", i)
+    rhs_list = list(rr.RightHandSidesOS)
+    for rhs in rhs_list:
+        for i, cell in enumerate(list(rhs.StrucChangeOS)):
+            _detach(cell, rhs, "StrucChangeOS", i)
+        for attr in ("LeftContextOA", "RightContextOA"):
+            _detach(getattr(rhs, attr, None), rhs, attr, 0)
+    for ctx in obsolete:
+        _delete_pooled_context(pool, ctx)
+    for rhs in rhs_list:
+        if _guid_str_from(rhs) not in keep_guids:
+            rr.RightHandSidesOS.Remove(rhs)
+    return placements
+
+
+def _restore_detached_leftovers(rule, placements, pooled_guids, keep_guids):
+    """Put back every detached context the rebuild did NOT re-place.
+
+    `_phon_rule_apply_body` reports-and-continues per cell/RHS, so when a
+    referent cannot be resolved (e.g. a phoneme matched by natural key, which
+    the UPDATE path cannot see) the contexts after the failure point are never
+    reached and would be left sitting in the pool -- moved out of a rule that
+    held them correctly. Restoring them to their previous slot keeps the
+    target at least as complete as it was before the rebuild. A context the
+    SOURCE keeps in the pool (`pooled_guids`) is left there."""
     try:
-        while rr.RightHandSidesOS.Count > 0:
-            rr.RightHandSidesOS.RemoveAt(rr.RightHandSidesOS.Count - 1)
-    except (AttributeError, TypeError):
-        pass
-    try:
-        while rr.StrucDescOS.Count > 0:
-            rr.StrucDescOS.RemoveAt(rr.StrucDescOS.Count - 1)
-    except (AttributeError, TypeError):
-        pass
+        from SIL.LCModel import IPhRegularRule
+        rr = IPhRegularRule(rule)
+    except Exception:  # noqa: BLE001 -- fakes
+        rr = rule
+    restored = 0
+    for ctx, rhs, field, index in placements:
+        g = _guid_str_from(ctx)
+        if g in pooled_guids:
+            continue
+        if _class_name_of(_owner_of(ctx)) != _REUSABLE_POOL_OWNER_CLASS:
+            continue  # the rebuild placed it
+        if rhs is not None and _guid_str_from(rhs) not in keep_guids:
+            continue
+        if field in ("LeftContextOA", "RightContextOA"):
+            if getattr(rhs, field, None) is None:
+                setattr(rhs, field, ctx)
+                restored += 1
+            continue
+        coll = rr.StrucDescOS if rhs is None else rhs.StrucChangeOS
+        coll.Insert(min(index, coll.Count), ctx)
+        restored += 1
+    return restored
 
 
 def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
@@ -15924,10 +19933,14 @@ def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
        PhMetathesisRule) between source and target, refuse -- LCM cannot
        re-class an existing object in place, and blowing it away + recreating
        under the same GUID from inside an UPDATE step is out of scope here.
-    3. Clear tgt_rule's owned StrucDescOS/RightHandSidesOS
-       (`_clear_phon_rule_owned_tree`), freeing their GUIDs so
-       `_phon_rule_apply_body` can recreate the same child GUIDs cleanly.
-    4. Re-run `_phon_rule_apply_body` against the now-empty tgt_rule with
+    3. Preflight (issue #47): refuse, untouched, if the rebuild would collide
+       with a same-GUID object that cannot be reused.
+    3b. DETACH tgt_rule's owned tree into the context pool
+       (`_detach_phon_rule_owned_tree`) -- never delete-then-recreate a GUID
+       in one session; see that function for the measured corruption.
+    4. Re-run `_phon_rule_apply_body` against the detached tgt_rule, which
+       REUSES every existing GUID (moving it back) and creates only the
+       missing ones, with
        `context=None` (see that function's docstring for the one behavior
        difference on this path: stratum wiring is immediate-only).
 
@@ -15956,7 +19969,7 @@ def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
     src_rule = None
     for r in source.PhonRules.GetAll():
         if _guid_str_from(r) == src_guid:
-            src_rule = getattr(r, "_obj", r)
+            src_rule = _shared_unwrap(r)
             break
     if src_rule is None:
         report_sink.Warning(
@@ -16000,12 +20013,40 @@ def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
         return []
 
     if src_class == "PhRegularRule":
-        _clear_phon_rule_owned_tree(tgt_rule, target)
+        # Issue #47: refuse BEFORE the clear if the rebuild would hit a GUID
+        # collision that reuse cannot resolve. The session is not
+        # transactional, so failing after the clear would write out a rule
+        # with its tree destroyed and only partly rebuilt.
+        problems = _phon_rule_guid_preflight(src_rule, target, tgt_guid)
+        if problems:
+            report_sink.Warning(
+                f"  [{overwrite.category.value}] structural_rebuild: rule "
+                f"guid={src_guid[:8]} left unchanged -- GUID collision with "
+                f"existing target objects that cannot be reused (issue #47): "
+                + "; ".join(problems[:5])
+            )
+            _report_guid_collision_blocked(dropped, src_guid, problems)
+            return []
+        walked = list(_walk_phon_rule_tree(src_rule))
+        keep = {g for g, _cn, _pooled in walked}
+        pooled = {g for g, _cn, p in walked if p}
+        placements = _detach_phon_rule_owned_tree(tgt_rule, target, keep)
+    else:
+        placements, keep, pooled = [], set(), set()
 
     _phon_rule_apply_body(
         src_rule, tgt_rule, src_class, source, target, ws_map, tag,
         src_guid, context=None, dropped=dropped,
     )
+    if placements:
+        restored = _restore_detached_leftovers(tgt_rule, placements, pooled, keep)
+        if restored:
+            report_sink.Warning(
+                f"  [{overwrite.category.value}] structural_rebuild: rule "
+                f"guid={src_guid[:8]} -- {restored} context(s) the rebuild "
+                f"could not re-place were restored to their previous position "
+                f"(see this rule's dropped-item records for why)"
+            )
     report_sink.Info(
         f"  [{overwrite.category.value}] structural_rebuild applied "
         f"guid={src_guid[:8]} (StrucDescOS + RightHandSidesOS rebuilt from source)"
@@ -16400,6 +20441,61 @@ def for_category(category: GrammarCategory) -> dict:
 # GUID resolves to a piece that far category's own `enumerate_source` yields
 # (`unresolved == 0`, `resolved_as_owned_value == 0`), on BOTH corpora.
 
+# ---------------------------------------------------------------------------
+# Issue #67 -- the owner-POS rows for STEM_NAMES, INFLECTION_CLASSES,
+# EXCEPTION_FEATURES and POS_INFLECTABLE_FEATS
+# ---------------------------------------------------------------------------
+#
+# `closure_dependencies_for` reads ONLY `CLOSURE_EDGES_VERIFIED`, so the
+# `(GRAM_CATEGORIES, owner_pos_guid)` edges these four producers have emitted
+# since #36 were latent: a STEM_NAMES-only selection planned the stem name with
+# `closure_pulled_in == 0` and no owner POS, and the execute step then declined
+# for want of an owner. Each row below follows the `SLOT_TO_POS` precedent: a
+# `DependencyKind` member of its own, a narrow wrapper that can emit ONLY
+# `(GRAM_CATEGORIES, guid)`, an EXPLICIT `dependency_category`, and a
+# `verified_by` naming the audit that earned it.
+#
+# CYCLE CHECK. The registered graph stays acyclic because no registered source
+# category is GRAM_CATEGORIES: `gram_categories_dependencies` (which points at
+# FEATURE_STRUCT_TYPES / INFLECTION_FEATURES) is never consulted by the walker,
+# so POS has no outgoing walk edges and every new row is a sink-bound arrow.
+# `tests/unit/test_038_closure.py` asserts this over the registry itself.
+
+
+def stem_names_pos_dependencies(piece):
+    """NARROW producer for `DependencyKind.STEM_NAME_TO_POS`: only
+    `(GRAM_CATEGORIES, owning_pos_guid)` (`IPartOfSpeech.StemNamesOC`)."""
+    return _narrow_deps(stem_names_dependencies(piece),
+                        GrammarCategory.GRAM_CATEGORIES)
+
+
+def inflection_classes_pos_dependencies(piece):
+    """NARROW producer for `DependencyKind.INFLECTION_CLASS_TO_POS`: only
+    `(GRAM_CATEGORIES, owning_pos_guid)` (`IPartOfSpeech.InflectionClassesOC`)."""
+    return _narrow_deps(inflection_classes_dependencies(piece),
+                        GrammarCategory.GRAM_CATEGORIES)
+
+
+def exception_features_pos_dependencies(piece):
+    """NARROW producer for the (UNREGISTERED) EXCEPTION_FEATURES -> POS edge:
+    only `(GRAM_CATEGORIES, owning_pos_guid)` for a `(pos_guid, val)` piece.
+
+    NOT in `CLOSURE_EDGES_VERIFIED`: the #67 audit read NO_DATA on every
+    corpus (`Mbugwe Lizzie`, `Mbugwe LizzieHC practice`, `Ejagham Mini`,
+    Esperanto, `Ejagham Full` hold no `ExceptionFeaturesOC` value), so FR-018
+    forbids registering it. The audit driver keeps measuring it so a corpus
+    that does hold one will flip it to CONFIRMED."""
+    return _narrow_deps(exception_features_dependencies(piece),
+                        GrammarCategory.GRAM_CATEGORIES)
+
+
+def pos_inflectable_feats_pos_dependencies(piece):
+    """NARROW producer for `DependencyKind.POS_INFLECTABLE_FEAT_TO_POS`: only
+    `(GRAM_CATEGORIES, owning_pos_guid)` for a `(pos_guid, feat)` piece."""
+    return _narrow_deps(pos_inflectable_feats_dependencies(piece),
+                        GrammarCategory.GRAM_CATEGORIES)
+
+
 CLOSURE_EDGES_VERIFIED: dict = {
     DependencyKind.AFFIX_TO_POS: {
         "category": GrammarCategory.AFFIXES,
@@ -16624,7 +20720,149 @@ CLOSURE_EDGES_VERIFIED: dict = {
             "::test_an_affixes_only_plan_carries_the_infl_feature_edges"
         ),
     },
+    # -----------------------------------------------------------------------
+    # Issue #67 (2026-10-15) -- owner-POS rows. Evidence is SINGLE-CORPUS for
+    # STEM_NAME_TO_POS and INFLECTION_CLASS_TO_POS (the other corpora hold none
+    # of the objects, so read NO_DATA), stated rather than rounded up.
+    # EXCEPTION_FEATURES is NOT registered: NO_DATA on every corpus.
+    # -----------------------------------------------------------------------
+    # Issue #109 -- complex feature -> its struct type. EXPLICIT
+    # dependency_category (no `(INFLECTION_FEATURES, None)` wildcard).
+    # SELECTION edge only: the walker never reorders dispatch, so
+    # INFLECTION_FEATURES still dispatches before FEATURE_STRUCT_TYPES.
+    DependencyKind.INFLECTION_FEATURE_TO_STRUCT_TYPE: {
+        "category": GrammarCategory.INFLECTION_FEATURES,
+        "producer": inflection_features_type_dependencies,
+        "dependency_category": GrammarCategory.FEATURE_STRUCT_TYPES,
+        "verified_by": (
+            "debug/audit038_closure_edges.py (read-only, 2026-11-01) over "
+            "'Mbugwe Lizzie', 'Mbugwe LizzieHC practice' and 'Ejagham Mini': "
+            "relationships.INFLECTION_FEATURE_TO_STRUCT_TYPE = CONFIRMED on "
+            "ALL THREE (4 edges over 4 distinct struct types / 2 over 2 / "
+            "1 over 1, foreign_edges 0, unresolved 0, "
+            "resolved_as_owned_value 0, unkeyed_pieces 0 -- every far GUID "
+            "resolves against feature_struct_types_enumerate_source) in "
+            "tests/integration/_snapshots/closure-edge-audit-038-*.json, "
+            "asserted by tests/integration/test_038_closure_edge_audit.py::"
+            "test_only_the_confirmed_relationships_are_registered; live "
+            "single-run proof in "
+            "tests/integration/test_issue109_infl_type_closure_live.py"
+        ),
+    },
+    # Issue #138 (FR-018) -- struct type -> the feature defns its `FeaturesRS`
+    # names (the reverse of #109). EXPLICIT dependency_category. The producers
+    # are already narrow (`_feat_struc_type_member_deps` emits ONE far
+    # category). Selection edge only; INFLECTION_FEATURES <-> FEATURE_STRUCT_TYPES
+    # is now a 2-cycle in the pull-in graph, which `closure.walk` tolerates.
+    DependencyKind.STRUCT_TYPE_TO_INFL_FEATURE: {
+        "category": GrammarCategory.FEATURE_STRUCT_TYPES,
+        "producer": feature_struct_types_infl_feature_dependencies,
+        "dependency_category": GrammarCategory.INFLECTION_FEATURES,
+        "verified_by": (
+            "debug/audit038_closure_edges.py (read-only, 2026-11-02) over "
+            "'Mbugwe Lizzie', 'Mbugwe LizzieHC practice' and 'Ejagham Mini': "
+            "relationships.STRUCT_TYPE_TO_INFL_FEATURE = CONFIRMED on ALL "
+            "THREE (12 edges over 5 distinct feature defns / 9 over 8 / "
+            "6 over 4, foreign_edges 0, unresolved 0, "
+            "resolved_as_owned_value 0, unkeyed_pieces 0 -- every far GUID "
+            "resolves against inflection_features_enumerate_source) in "
+            "tests/integration/_snapshots/closure-edge-audit-038-*.json, "
+            "asserted by tests/integration/test_038_closure_edge_audit.py::"
+            "test_only_the_confirmed_relationships_are_registered; live "
+            "single-run proof in "
+            "tests/integration/test_issue138_struct_type_closure_live.py"
+        ),
+    },
+    DependencyKind.PHON_STRUCT_TYPE_TO_PHON_FEATURE: {
+        "category": GrammarCategory.PHON_FEAT_TYPES,
+        "producer": phon_feat_types_phon_feature_dependencies,
+        "dependency_category": GrammarCategory.PHONOLOGICAL_FEATURES,
+        "verified_by": (
+            "debug/audit038_closure_edges.py (read-only, 2026-11-02): "
+            "relationships.PHON_STRUCT_TYPE_TO_PHON_FEATURE = CONFIRMED on "
+            "'Mbugwe Lizzie' (2 edges over 2 distinct feature defns) and "
+            "'Mbugwe LizzieHC practice' (15 over 15), foreign_edges 0, "
+            "unresolved 0, resolved_as_owned_value 0, unkeyed_pieces 0, and "
+            "NO_DATA on 'Ejagham Mini', which holds no phonological feature "
+            "types -- TWO-corpus evidence, stated rather than rounded up. "
+            "Snapshots tests/integration/_snapshots/"
+            "closure-edge-audit-038-*.json, asserted by "
+            "tests/integration/test_038_closure_edge_audit.py::"
+            "test_only_the_confirmed_relationships_are_registered"
+        ),
+    },
+    DependencyKind.STEM_NAME_TO_POS: {
+        "category": GrammarCategory.STEM_NAMES,
+        "producer": stem_names_pos_dependencies,
+        "dependency_category": GrammarCategory.GRAM_CATEGORIES,
+        "verified_by": (
+            "debug/audit038_closure_edges.py (read-only, 2026-10-15): "
+            "relationships.STEM_NAME_TO_POS = CONFIRMED on 'Mbugwe Lizzie' "
+            "(1 edge over 1 distinct POS, foreign_edges 0, unresolved 0, "
+            "resolved_as_owned_value 0, unkeyed_pieces 0) and NO_DATA on "
+            "'Mbugwe LizzieHC practice' and 'Ejagham Mini', which hold no "
+            "stem names -- SINGLE-CORPUS evidence, stated rather than "
+            "rounded up. Snapshots tests/integration/_snapshots/"
+            "closure-edge-audit-038-*.json, asserted by "
+            "tests/integration/test_038_closure_edge_audit.py::"
+            "test_only_the_confirmed_relationships_are_registered; live "
+            "walk proof in tests/integration/test_issue67_owner_pos_live.py"
+        ),
+    },
+    DependencyKind.INFLECTION_CLASS_TO_POS: {
+        "category": GrammarCategory.INFLECTION_CLASSES,
+        "producer": inflection_classes_pos_dependencies,
+        "dependency_category": GrammarCategory.GRAM_CATEGORIES,
+        "verified_by": (
+            "debug/audit038_closure_edges.py (read-only, 2026-10-15): "
+            "relationships.INFLECTION_CLASS_TO_POS = CONFIRMED on 'Mbugwe "
+            "LizzieHC practice' (5 edges over 2 distinct POSes, foreign_edges "
+            "0, unresolved 0, resolved_as_owned_value 0, unkeyed_pieces 0) "
+            "and NO_DATA on 'Mbugwe Lizzie' and 'Ejagham Mini', which hold "
+            "no inflection classes -- SINGLE-CORPUS evidence, stated rather "
+            "than rounded up. Snapshots tests/integration/_snapshots/"
+            "closure-edge-audit-038-*.json, asserted by "
+            "tests/integration/test_038_closure_edge_audit.py::"
+            "test_only_the_confirmed_relationships_are_registered"
+        ),
+    },
+    DependencyKind.POS_INFLECTABLE_FEAT_TO_POS: {
+        "category": GrammarCategory.POS_INFLECTABLE_FEATS,
+        "producer": pos_inflectable_feats_pos_dependencies,
+        "dependency_category": GrammarCategory.GRAM_CATEGORIES,
+        "verified_by": (
+            "debug/audit038_closure_edges.py (read-only, 2026-10-15): "
+            "relationships.POS_INFLECTABLE_FEAT_TO_POS = CONFIRMED on ALL "
+            "THREE corpora ('Mbugwe LizzieHC practice' 14 edges over 7 POSes, "
+            "'Ejagham Mini' 13 over 6, 'Mbugwe Lizzie' 6 over 3; "
+            "foreign_edges 0, unresolved 0, resolved_as_owned_value 0, "
+            "unkeyed_pieces 0). Pieces are (pos_guid, feat) tuples keyed by "
+            "the compound plan guid via categories._closure_piece_key. "
+            "Snapshots tests/integration/_snapshots/"
+            "closure-edge-audit-038-*.json, asserted by "
+            "tests/integration/test_038_closure_edge_audit.py::"
+            "test_only_the_confirmed_relationships_are_registered"
+        ),
+    },
 }
+
+
+def _closure_piece_key(piece) -> str:
+    """The `source_guid` a plan uses for `piece`, lower-cased.
+
+    Most pieces are single LCM objects keyed by their GUID. The POS-scoped
+    ref-wiring categories (POS_INFLECTABLE_FEATS, EXCEPTION_FEATURES) yield
+    `(pos_guid, obj)` tuples whose plan `source_guid` is the compound
+    `"pos_guid::obj_guid"`; `_guid_str_from(tuple)` is "" so without this the
+    walker could never find such a piece (issue #67).
+    """
+    if isinstance(piece, tuple) and len(piece) == 2:
+        pos_guid, obj = piece
+        og = _guid_str_from(obj)
+        if pos_guid and og:
+            return ("%s::%s" % (pos_guid, og)).lower()
+        return ""
+    return _guid_str_from(piece)
 
 
 def _closure_registry_by_category(registry: dict) -> dict:
@@ -16707,7 +20945,7 @@ def closure_dependencies_for(context, selection=None, registry=None):
         try:
             bundle = LEAF_CATEGORIES[category]
             for piece in bundle["enumerate_source"](context, selection) or ():
-                g = _guid_str_from(piece)
+                g = _closure_piece_key(piece)
                 if g and g not in index:
                     index[g] = piece
         except Exception as exc:  # enumeration is best-effort, never fatal
@@ -16756,3 +20994,802 @@ def closure_dependencies_for(context, selection=None, registry=None):
         return tuple(refs)
 
     return _dependencies
+
+
+# ---------------------------------------------------------------------------
+# Issue #134: end-of-run repair of create-time-only reference wiring
+# ---------------------------------------------------------------------------
+#
+# The #37/#108 pattern: a reference wired only when its owner is CREATED is
+# never revisited once the owner is ALREADY_PRESENT, and is wired against a
+# target that does not exist yet when the owner's category dispatches BEFORE
+# the target's. Two HIGH sites of #134, repaired here after every category:
+#
+# * `IPhSegRuleRHS.InputPOSesRC` -- PHONOLOGICAL_RULES dispatches before
+#   GRAM_CATEGORIES, so the POS is absent at create time; the miss was
+#   recorded as a drop and only repaired one run late.
+# * `IMoAlloAdhocProhib` `FirstAllomorphRA`/`RestOfAllosRS` and
+#   `IMoMorphAdhocProhib` `FirstMorphemeRA`/`RestOfMorphsRS` -- ADHOC
+#   dispatches before STEMS (allomorphs/MSAs), and the miss was SILENT.
+#
+# INSERT-ONLY: nothing already in the target is moved or removed. A target
+# chain that is not a prefix of the source chain is reported, not rewritten.
+# Idempotent: a second run finds every chain complete and writes nothing.
+
+def _late_ref_guid_chain(items):
+    return [g for g in (_guid_str_from(x) for x in items) if g]
+
+
+def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
+                               skips):
+    """Complete one adhoc prohibition's `First*RA` + `RestOf*RS` members.
+
+    Measured live (Mbugwe -> Target): the create path wires the members that
+    already exist (here the `RestOf` ones) and silently skips the rest (the
+    `First` MSA, created later by STEMS), so First and Rest are repaired
+    separately. First is set only when null. Rest is insert-only: the target's
+    members must be an in-order subsequence of the source's (else NEEDS_MANUAL,
+    untouched) and each missing one is inserted at its source position.
+    Unresolvable members are `DroppedItemRecord`s. Returns writes made."""
+    if class_name == "MoAlloAdhocProhib":
+        first_attr, rest_attr, pool = (
+            "FirstAllomorphRA", "RestOfAllosRS", _iter_all_allomorphs)
+    else:
+        first_attr, rest_attr, pool = (
+            "FirstMorphemeRA", "RestOfMorphsRS", _iter_all_msas)
+    rule_guid = _guid_str_from(src_rule)
+    label = _owner_label_for(class_name, src_rule)
+    src_first = getattr(src_rule, first_attr, None)
+    src_rest = list(getattr(src_rule, rest_attr, None) or [])
+    tgt_first = getattr(tgt_rule, first_attr, None)
+    tgt_rest = getattr(tgt_rule, rest_attr)
+    src_rest_g = _late_ref_guid_chain(src_rest)
+    tgt_rest_g = _late_ref_guid_chain(tgt_rest)
+    it = iter(src_rest_g)
+    if not all(g in it for g in tgt_rest_g):  # not an in-order subsequence
+        skips.append(Skip(
+            category=GrammarCategory.ADHOC_COMPOUND_RULES,
+            source_guid=rule_guid, reason=SkipReason.NEEDS_MANUAL,
+            detail=(f"target {class_name} {rule_guid} {rest_attr} "
+                    f"{tgt_rest_g} is not an in-order subset of the source "
+                    f"{src_rest_g}; left as-is (review manually)")))
+        return 0
+    by_guid = {}
+    for obj in pool(target):
+        g = _guid_str_from(obj)
+        if g and g not in by_guid:
+            by_guid[g] = obj
+
+    def _drop(field, src_obj, g):
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=class_name, owner_guid=rule_guid,
+                owner_label=label, field_name=field,
+                item_name=_rule_ref_display_name(src_obj)
+                or f"guid={_short_guid(g)}",
+                item_guid=g or "",
+                reason="member absent from target -- prohibition left "
+                       "incomplete"))
+
+    writes = 0
+    if src_first is not None and tgt_first is None:
+        g = _guid_str_from(src_first)
+        found = by_guid.get(g)
+        if found is None:
+            _drop(first_attr, src_first, g)
+        else:
+            setattr(tgt_rule, first_attr, found)
+            writes += 1
+    idx = 0
+    present = set(tgt_rest_g)
+    for src_obj in src_rest:
+        g = _guid_str_from(src_obj)
+        if g in present:
+            idx += 1
+            continue
+        found = by_guid.get(g)
+        if found is None:
+            _drop(rest_attr, src_obj, g)
+            continue
+        tgt_rest.Insert(idx, found)
+        idx += 1
+        writes += 1
+    return writes
+
+
+def _repair_adhoc_prohib_refs(context, target, picks, dropped, skips):
+    source = context.source_handle
+    tgt_by_guid = {}
+    for obj in _rules_enumerate_all(target):
+        g = _guid_str_from(obj)
+        if g:
+            tgt_by_guid[g] = obj
+    writes = 0
+    for src_rule in _rules_enumerate_all(source):
+        g = _guid_str_from(src_rule)
+        class_name = getattr(src_rule, "ClassName", None)
+        if class_name not in ("MoAlloAdhocProhib", "MoMorphAdhocProhib"):
+            continue
+        if picks is not None and g not in picks:
+            continue
+        tgt_rule = tgt_by_guid.get(g)
+        if tgt_rule is None:
+            continue
+        try:
+            writes += _repair_adhoc_prohib_chain(
+                src_rule, _cast_rule_concrete(tgt_rule), class_name, target,
+                dropped, skips)
+        except Exception as exc:  # noqa: BLE001 -- one rule must not abort
+            skips.append(Skip(
+                category=GrammarCategory.ADHOC_COMPOUND_RULES,
+                source_guid=g, reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(f"adhoc member repair failed "
+                        f"({type(exc).__name__}: {exc})")))
+    return writes
+
+
+def _repair_rule_input_poses(context, target, picks, dropped, skips):
+    """Add the `InputPOSesRC` members a PHONOLOGICAL_RULES-time wiring missed
+    (POS created later in the run), and retire the stale drop record."""
+    source = context.source_handle
+    try:
+        phon_data = target.Cache.LangProject.PhonologicalDataOA
+    except (AttributeError, TypeError):
+        return 0
+    from SIL.LCModel import IPhRegularRule
+    index = _build_rule_rc_index(target, phon_data)
+    tgt_rules = {}
+    for r in target.PhonRules.GetAll():
+        g = _guid_str_from(r)
+        if g:
+            tgt_rules[g] = getattr(r, "_obj", r)  # unwrap flexicon wrapper
+    writes = 0
+    for src_rule in (getattr(x, "_obj", x) for x in source.PhonRules.GetAll()):
+        rule_guid = _guid_str_from(src_rule)
+        if picks is not None and rule_guid not in picks:
+            continue
+        tgt_rule = tgt_rules.get(rule_guid)
+        if tgt_rule is None or getattr(src_rule, "ClassName", None) != "PhRegularRule":
+            continue
+        try:
+            tgt_rhs = {_guid_str_from(x): x for x in
+                       IPhRegularRule(tgt_rule).RightHandSidesOS}
+            for src_rhs in IPhRegularRule(src_rule).RightHandSidesOS:
+                rhs_guid = _guid_str_from(src_rhs)
+                new_rhs = tgt_rhs.get(rhs_guid)
+                if new_rhs is None:
+                    continue
+                have = set(_late_ref_guid_chain(new_rhs.InputPOSesRC))
+                for src_item in list(src_rhs.InputPOSesRC):
+                    ig = _guid_str_from(src_item)
+                    found = _resolve_rule_rc_item(
+                        context, "InputPOSesRC", src_item, index)
+                    if found is None:
+                        continue  # still absent: the create-time drop stands
+                    if _guid_str_from(found) not in have:
+                        new_rhs.InputPOSesRC.Add(found)
+                        have.add(_guid_str_from(found))
+                        writes += 1
+                    if dropped is not None:
+                        stale = []
+                        _report_dropped_rule_ref(
+                            stale, rule_guid, rhs_guid, "InputPOSesRC", ig,
+                            src_item)
+                        key = _dropped_key(stale[0])
+                        dropped[:] = [d for d in dropped
+                                      if _dropped_key(d) != key]
+        except Exception as exc:  # noqa: BLE001 -- one rule must not abort
+            skips.append(Skip(
+                category=GrammarCategory.PHONOLOGICAL_RULES,
+                source_guid=rule_guid, reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(f"InputPOSesRC repair failed "
+                        f"({type(exc).__name__}: {exc})")))
+    return writes
+
+
+def _insert_missing_in_order(tgt_seq, src_items, by_guid, on_absent,
+                             on_insert_failed=None):
+    """Insert-only sequence repair shared by the #134 late passes.
+
+    The target's members must be an in-order subsequence of the source's,
+    else nothing is touched and None is returned (caller reports). Each
+    missing member found in `by_guid` is inserted at its source position;
+    `on_absent(src_obj, guid)` is called for the unresolvable ones. When
+    `on_insert_failed` is provided, a raising ``Insert`` or a failed read-back
+    invokes ``on_insert_failed(src_obj, guid, detail)`` instead of aborting the
+    pass (issue #132 never-silent). Returns writes made."""
+    src_g = _late_ref_guid_chain(src_items)
+    tgt_g = _late_ref_guid_chain(tgt_seq)
+    it = iter(src_g)
+    if not all(g in it for g in tgt_g):
+        return None
+    present = set(tgt_g)
+    idx = writes = 0
+    for src_obj in src_items:
+        g = _guid_str_from(src_obj)
+        if g in present:
+            idx += 1
+            continue
+        found = by_guid.get(g)
+        if found is None:
+            on_absent(src_obj, g)
+            continue
+        write_error = None
+        try:
+            tgt_seq.Insert(idx, found)
+        except Exception as exc:  # noqa: BLE001 -- reported when wired
+            write_error = f"{type(exc).__name__}: {exc}"
+            if on_insert_failed is None:
+                raise
+        chain = _late_ref_guid_chain(tgt_seq)
+        confirmed = idx < len(chain) and chain[idx] == g
+        if write_error and confirmed:
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "insert_missing_in_order: Insert(%s) raised but read-back "
+                "shows member at index %s (%s)",
+                g, idx, write_error,
+            )
+            idx += 1
+            continue
+        if write_error or not confirmed:
+            detail = write_error or (
+                "Insert returned but member absent on read-back")
+            if on_insert_failed is not None:
+                on_insert_failed(src_obj, g, detail)
+            continue
+        idx += 1
+        writes += 1
+    return writes
+
+
+def _set_ref_if_null(src_o, tgt_o, attr, pool):
+    src_v = getattr(src_o, attr, None)
+    if src_v is None or getattr(tgt_o, attr, None) is not None:
+        return 0
+    found = pool.get(_guid_str_from(src_v))
+    if found is None:
+        return 0
+    setattr(tgt_o, attr, found)
+    return 1
+
+
+def _repair_template_slot_seqs(src_tpl, tgt_tpl, all_slots, dropped, skips):
+    from SIL.LCModel import IMoInflAffixTemplate
+    tg = _guid_str_from(src_tpl)
+    src_t = IMoInflAffixTemplate(src_tpl)
+    tgt_t = IMoInflAffixTemplate(tgt_tpl)
+    writes = 0
+    for seq_name in _TEMPLATE_SLOT_SEQS:
+        src_seq = list(getattr(src_t, seq_name, None) or [])
+        tgt_seq = getattr(tgt_t, seq_name, None)
+        if not src_seq or tgt_seq is None:
+            continue
+
+        def _absent(o, g, _f=seq_name):
+            if dropped is not None:
+                _append_dropped_once(dropped, DroppedItemRecord(
+                    owner_kind="MoInflAffixTemplate", owner_guid=tg,
+                    owner_label="", field_name=_f,
+                    item_name=_rule_ref_display_name(o)
+                    or f"guid={_short_guid(g)}",
+                    item_guid=g or "",
+                    reason="slot absent from target -- template left "
+                           "incomplete"))
+        def _insert_fail(o, og, detail, _f=seq_name):
+            if dropped is not None:
+                _append_dropped_once(dropped, DroppedItemRecord(
+                    owner_kind="MoInflAffixTemplate", owner_guid=tg,
+                    owner_label="", field_name=_f,
+                    item_name=_rule_ref_display_name(o)
+                    or f"guid={_short_guid(og)}",
+                    item_guid=og or "",
+                    reason=("slot resolved in target but Insert failed during "
+                            f"late repair ({detail})")))
+
+        n = _insert_missing_in_order(
+            tgt_seq, src_seq, all_slots, _absent, _insert_fail)
+        if n is None:
+            skips.append(Skip(
+                category=GrammarCategory.AFFIX_TEMPLATES, source_guid=tg,
+                reason=SkipReason.NEEDS_MANUAL,
+                detail=(f"target template {tg} {seq_name} is not an "
+                        f"in-order subset of the source; left as-is "
+                        f"(review manually)")))
+        else:
+            writes += n
+    return writes
+
+
+def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
+                                   skips):
+    """#134 MED: affix-template slot sequences + `StratumRA`, compound-rule
+    `StratumRA` and owned-MSA `PartOfSpeechRA`. Create-time-only wiring misses
+    a target that did not exist when the owner was created, and never revisits
+    an owner that is ALREADY_PRESENT. Add-only: `StratumRA`/`PartOfSpeechRA`
+    are set only when null; slot sequences are insert-only (a diverged target
+    is NEEDS_MANUAL, untouched). Returns writes made."""
+    source = context.source_handle
+    writes = 0
+    strata = {}
+    try:
+        for st in target.Strata.GetAll():
+            g = _guid_str_from(st)
+            if g:
+                strata[g] = getattr(st, "_obj", st)
+    except (AttributeError, TypeError):
+        pass
+    pos_by_guid = {}
+    for pos in _iter_all_pos(target):
+        g = _guid_str_from(pos)
+        if g:
+            pos_by_guid[g] = pos
+
+    # --- affix templates
+    tgt_tpls = {}
+    all_slots = {}
+    for pos in _iter_pos(target):
+        pobj = _as_pos(pos)
+        for tpl in getattr(pobj, "AffixTemplatesOS", None) or []:
+            g = _guid_str_from(tpl)
+            if g:
+                tgt_tpls[g] = tpl
+        for slot in getattr(pobj, "AffixSlotsOC", None) or []:
+            g = _guid_str_from(slot)
+            if g:
+                all_slots[g] = slot
+    from SIL.LCModel import IMoInflAffixTemplate
+    for pos in _iter_pos(source):
+        for src_tpl in getattr(_as_pos(pos), "AffixTemplatesOS", None) or []:
+            tg = _guid_str_from(src_tpl)
+            tgt_tpl = tgt_tpls.get(tg)
+            if tgt_tpl is None:
+                continue
+            try:
+                writes += _set_ref_if_null(
+                    IMoInflAffixTemplate(src_tpl),
+                    IMoInflAffixTemplate(tgt_tpl), "StratumRA", strata)
+                writes += _repair_template_slot_seqs(
+                    src_tpl, tgt_tpl, all_slots, dropped, skips)
+            except Exception as exc:  # noqa: BLE001 -- one template only
+                skips.append(Skip(
+                    category=GrammarCategory.AFFIX_TEMPLATES, source_guid=tg,
+                    reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                    detail=(f"template ref repair failed "
+                            f"({type(exc).__name__}: {exc})")))
+
+    # --- compound rules
+    tgt_rules = {}
+    for obj in _rules_enumerate_all(target):
+        g = _guid_str_from(obj)
+        if g:
+            tgt_rules[g] = obj
+    for src_rule in _rules_enumerate_all(source):
+        cn = getattr(src_rule, "ClassName", None)
+        if cn not in ("MoEndoCompound", "MoExoCompound"):
+            continue
+        g = _guid_str_from(src_rule)
+        tgt_rule = tgt_rules.get(g)
+        if tgt_rule is None:
+            continue
+        try:
+            tgt_c = _cast_rule_concrete(tgt_rule)
+            src_c = _cast_rule_concrete(src_rule)
+            writes += _set_ref_if_null(src_c, tgt_c, "StratumRA", strata)
+            slots = ["LeftMsaOA", "RightMsaOA"] + (
+                ["OverridingMsaOA"] if cn == "MoEndoCompound" else ["ToMsaOA"])
+            for slot in slots:
+                s_msa = getattr(src_c, slot, None)
+                t_msa = getattr(tgt_c, slot, None)
+                if s_msa is None or t_msa is None:
+                    continue
+                writes += _set_ref_if_null(
+                    _cast_to_concrete(s_msa), _cast_to_concrete(t_msa),
+                    "PartOfSpeechRA", pos_by_guid)
+        except Exception as exc:  # noqa: BLE001 -- one rule only
+            skips.append(Skip(
+                category=GrammarCategory.ADHOC_COMPOUND_RULES, source_guid=g,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(f"compound rule ref repair failed "
+                        f"({type(exc).__name__}: {exc})")))
+    return writes
+
+
+def _repair_allomorph_refs(context, target, picks, dropped, skips):
+    """#134 MED: `PhoneEnvRC`, `PositionRS`, `StemNameRA` on allomorphs that
+    are ALREADY in the target (create-time wiring never revisits them, so an
+    environment / stem name transferred later never lands). Add-only:
+    `PhoneEnvRC` adds missing members, `PositionRS` is insert-only in source
+    order, `StemNameRA` is set only when null. Unresolvable members are
+    `DroppedItemRecord`s. `picks` is the union of the AFFIXES/STEMS leaf
+    picks (None = all)."""
+    source = context.source_handle
+    envs = {}
+    try:
+        for e in target.Cache.LangProject.PhonologicalDataOA.EnvironmentsOS:
+            g = _guid_str_from(e)
+            if g:
+                envs[g] = e
+    except (AttributeError, TypeError):
+        pass
+    tgt_allos = {}
+    for a in _iter_all_allomorphs(target):
+        g = _guid_str_from(a)
+        if g and g not in tgt_allos:
+            tgt_allos[g] = a
+    writes = 0
+    try:
+        entries = list(source.Cache.LangProject.LexDbOA.Entries)
+    except (AttributeError, TypeError):
+        return 0
+    for entry in entries:
+        if picks is not None and _guid_str_from(entry) not in picks:
+            continue
+        src_forms = list(getattr(entry, "AlternateFormsOS", None) or [])
+        lf = getattr(entry, "LexemeFormOA", None)
+        if lf is not None:
+            src_forms.append(lf)
+        for src_form in src_forms:
+            g = _guid_str_from(src_form)
+            tgt_form = tgt_allos.get(g)
+            if tgt_form is None:
+                continue
+            try:
+                writes += _repair_one_allomorph(
+                    src_form, tgt_form, g, envs, target, dropped, skips)
+            except Exception as exc:  # noqa: BLE001 -- one allomorph only
+                skips.append(Skip(
+                    category=GrammarCategory.STEMS, source_guid=g,
+                    reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                    detail=(f"allomorph ref repair failed "
+                            f"({type(exc).__name__}: {exc})")))
+    return writes
+
+
+def _try_wire_allomorph_stem_name_ra(tgt_allo, target_sn, sn_guid, *,
+                                     owner_guid, src_allo, dropped):
+    """Issue #132: never-silent ``StemNameRA`` assignment on allomorph wiring.
+
+    Used by create-time hung-data reproduce and #134 late allomorph repair."""
+    import logging as _logging
+    log = _logging.getLogger("gramtrans.Lib.categories")
+    write_error = None
+    try:
+        tgt_allo.StemNameRA = target_sn
+    except Exception as exc:  # noqa: BLE001 -- reported, not swallowed
+        write_error = f"{type(exc).__name__}: {exc}"
+        log.warning(
+            "allomorph %s StemNameRA assignment failed for stem %s: %s",
+            owner_guid, sn_guid, write_error, exc_info=True,
+        )
+    wired = getattr(tgt_allo, "StemNameRA", None)
+    if wired is not None and _guid_str_from(wired) == sn_guid:
+        if write_error:
+            log.warning(
+                "allomorph %s StemNameRA assignment raised but read-back "
+                "shows stem %s present (%s)",
+                owner_guid, sn_guid, write_error,
+            )
+        return True
+    detail = write_error or (
+        "StemNameRA absent on read-back after assignment")
+    if dropped is not None:
+        src_sn = getattr(src_allo, "StemNameRA", None)
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="MoForm",
+            owner_guid=owner_guid,
+            owner_label=_owner_label_for("MoForm", src_allo),
+            field_name="StemNameRA",
+            item_name=_rule_ref_display_name(src_sn)
+            or f"guid={_short_guid(sn_guid)}",
+            item_guid=sn_guid or "",
+            reason=f"WRITE_FAILED: {detail}",
+        ))
+    return False
+
+
+def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips):
+    src_c = _cast_to_concrete(src_form)
+    tgt_c = _cast_to_concrete(tgt_form)
+    writes = 0
+
+    def _drop(field, o, og, reason):
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="MoForm", owner_guid=g,
+                owner_label=_owner_label_for("MoForm", src_form),
+                field_name=field,
+                item_name=_rule_ref_display_name(o)
+                or f"guid={_short_guid(og)}",
+                item_guid=og or "", reason=reason))
+
+    src_envs = list(getattr(src_c, "PhoneEnvRC", None) or [])
+    tgt_envs = getattr(tgt_c, "PhoneEnvRC", None)
+    if src_envs and tgt_envs is not None:
+        have = set(_late_ref_guid_chain(tgt_envs))
+        for e in src_envs:
+            eg = _guid_str_from(e)
+            if eg in have:
+                continue
+            found = envs.get(eg)
+            if found is None:
+                _drop("PhoneEnvRC", e, eg,
+                      f"environment {eg} not present in target")
+                continue
+            add_error = None
+            try:
+                tgt_envs.Add(found)
+            except Exception as exc:  # noqa: BLE001 -- never silent (#132)
+                add_error = f"{type(exc).__name__}: {exc}"
+            confirmed, readback_error = _infl_feat_in_collection(
+                tgt_envs, found, eg)
+            if confirmed and add_error is None:
+                have.add(eg)
+                writes += 1
+                continue
+            if confirmed and add_error:
+                import logging as _logging
+                _logging.getLogger("gramtrans.Lib.categories").warning(
+                    "late allomorph repair: allomorph %s PhoneEnvRC Add(%s) "
+                    "raised but read-back shows member present (%s)",
+                    g, eg, add_error)
+                have.add(eg)
+                continue
+            reason = add_error or readback_error or (
+                "Add returned normally but environment is absent from "
+                "PhoneEnvRC on read-back")
+            _drop("PhoneEnvRC", e, eg, f"WRITE_FAILED: {reason}")
+
+    src_pos = list(getattr(src_c, "PositionRS", None) or [])
+    tgt_pos = getattr(tgt_c, "PositionRS", None)
+    if src_pos and tgt_pos is not None:
+        n = _insert_missing_in_order(
+            tgt_pos, src_pos, envs,
+            lambda o, og: _drop("PositionRS", o, og,
+                                f"environment {og} not present in target"),
+            lambda o, og, detail: _drop(
+                "PositionRS", o, og,
+                f"PositionRS Insert failed during late repair ({detail})"),
+        )
+        if n is None:
+            skips.append(Skip(
+                category=GrammarCategory.STEMS, source_guid=g,
+                reason=SkipReason.NEEDS_MANUAL,
+                detail=(f"target allomorph {g} PositionRS is not an in-order "
+                        f"subset of the source; left as-is")))
+        else:
+            writes += n
+
+    src_sn = getattr(src_c, "StemNameRA", None)
+    if src_sn is not None and getattr(tgt_c, "StemNameRA", None) is None:
+        sg = _guid_str_from(src_sn)
+        found = None
+        try:
+            from SIL.LCModel import ICmObject
+            owner_g = _guid_str_from(ICmObject(src_sn).Owner)
+            for pos in _iter_all_pos(target):
+                if _guid_str_from(pos) == owner_g:
+                    for sn in getattr(_as_pos(pos), "StemNamesOC", None) or []:
+                        if _guid_str_from(sn) == sg:
+                            found = sn
+                    break
+        except (AttributeError, TypeError, ImportError):
+            pass
+        if found is not None:
+            if _try_wire_allomorph_stem_name_ra(
+                    tgt_c, found, sg, owner_guid=g, src_allo=src_form,
+                    dropped=dropped):
+                writes += 1
+        else:
+            _drop("StemNameRA", src_sn, sg,
+                  "stem name not found in target POS's StemNamesOC")
+    return writes
+
+
+def _repair_phoneme_features_late(context, target, picks, dropped, skips):
+    """#134 MED: `_wire_phoneme_features` is anchored to the LAST PHONEMES
+    action, so a run that plans no PHONEMES action never fires it. Idempotent
+    (flexicon matches specs by GUID), so safe after the tail already ran."""
+    if getattr(context, "_did_phoneme_features", False):
+        return 0
+    try:
+        object.__setattr__(context, "_did_phoneme_features", True)
+    except (AttributeError, TypeError):
+        pass
+    skips.extend(_wire_phoneme_features(context, target, None) or [])
+    return 0
+
+
+def _run_late_rule_ref_repair_pass(context, target, tag=None):
+    """Issue #134: repair phon-rule `InputPOSesRC` and adhoc-prohibition
+    member chains after every category exists. Returns Skips; write counts
+    are left on the context (`_late_rule_ref_writes`) as live-gate evidence."""
+    plan = getattr(context, "_run_plan", None)
+    selection = getattr(plan, "selection", None)
+
+    def _picks(cat):
+        try:
+            return selection.leaf_picks_for(cat) if selection else None
+        except (AttributeError, TypeError):
+            return None
+
+    dropped = getattr(context, "_dropped", None)
+    skips: list = []
+    counts = {"input_poses": 0, "adhoc": 0, "template_rule_refs": 0,
+              "allomorph_refs": 0, "phoneme_features": 0}
+    _p_aff = _picks(GrammarCategory.AFFIXES)
+    _p_stem = _picks(GrammarCategory.STEMS)
+    _allo_picks = (None if _p_aff is None or _p_stem is None
+                   else set(_p_aff) | set(_p_stem))
+    for key, fn, cat, pk in (
+            ("input_poses", _repair_rule_input_poses,
+             GrammarCategory.PHONOLOGICAL_RULES,
+             _picks(GrammarCategory.PHONOLOGICAL_RULES)),
+            ("adhoc", _repair_adhoc_prohib_refs,
+             GrammarCategory.ADHOC_COMPOUND_RULES,
+             _picks(GrammarCategory.ADHOC_COMPOUND_RULES)),
+            ("template_rule_refs", _repair_template_and_rule_refs,
+             GrammarCategory.AFFIX_TEMPLATES, None),
+            ("allomorph_refs", _repair_allomorph_refs,
+             GrammarCategory.STEMS, _allo_picks),
+            ("phoneme_features", _repair_phoneme_features_late,
+             GrammarCategory.PHONEMES, None)):
+        try:
+            counts[key] = fn(context, target, pk, dropped, skips)
+        except Exception as exc:  # noqa: BLE001 -- keep the run's writes
+            skips.append(Skip(
+                category=cat, source_guid="",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=f"late reference repair failed "
+                       f"({type(exc).__name__}: {exc})"))
+    try:
+        object.__setattr__(context, "_late_rule_ref_writes", counts)
+    except (AttributeError, TypeError):
+        pass
+    return skips
+
+
+# ---------------------------------------------------------------------------
+# Issue #15 / spec 041: opt-in LINK stale-reference re-point
+# ---------------------------------------------------------------------------
+#
+# LINK writes nothing to an object already present by GUID. A create-time-only
+# reference on such an object is therefore never revisited. #134 repairs a
+# fixed list of fields on every run; this pass is the OPT-IN, ref-only,
+# allow-listed counterpart (`Selection.repoint_stale_refs`, default OFF).
+#
+# P1 slice: ONE single-valued RA -- `IMoAffixAllomorph.MsEnvPartOfSpeechRA`
+# (allomorph -> category). Chosen because no #134 pass touches it.
+#
+# "Provably stale" (spec 041 s3c) = the target ref is NULL, or resolves to an
+# object whose class differs from the source referent's class. (LCM referential
+# integrity nulls a ref when its referent is deleted, so "dangling" collapses to
+# null in practice; typed RAs make "different class" effectively unreachable
+# live -- the predicate is still total over it.) A non-null ref to a valid
+# same-class object that merely differs is NEVER touched (that is UPDATE's job).
+# The source referent must have exactly one GUID-matched counterpart in the
+# target (GUID lookup is unique by construction) of the SAME class.
+#
+# One function, `compute_ref_repoints`, is consumed by Preview
+# (`preview.render_ref_repoints`) and Move (`_run_ref_repoint_pass`), so the
+# two agree by construction. Only runs under conflict mode LINK for AFFIXES
+# (never ADD_NEW; UPDATE/OVERWRITE already have their own write paths).
+
+REPOINT = "repoint"
+REPOINT_NOOP = "noop"
+REPOINT_SKIP_NOT_STALE = "skip_not_stale"
+REPOINT_SKIP_UNRESOLVED = "skip_unresolved"
+
+REPOINT_REASONS = {
+    REPOINT_SKIP_NOT_STALE: "reference differs, not provably stale",
+    REPOINT_SKIP_UNRESOLVED: "intended referent not resolvable in target",
+}
+
+_REPOINT_FIELD = "MsEnvPartOfSpeechRA"
+
+
+def classify_ref_repoint(src_ref, tgt_ref, tgt_by_guid):
+    """Pure predicate for spec 041. Returns `(outcome, referent)`.
+
+    `src_ref` / `tgt_ref` are the source / target referent objects (or None);
+    `tgt_by_guid` maps lower-cased GUID -> target object. `referent` is the
+    object to point at (REPOINT only)."""
+    if src_ref is None:
+        return REPOINT_NOOP, None
+    src_g = _guid_str_from(src_ref)
+    src_cls = getattr(src_ref, "ClassName", None)
+    if tgt_ref is not None:
+        if _guid_str_from(tgt_ref) == src_g:
+            return REPOINT_NOOP, None
+        if getattr(tgt_ref, "ClassName", None) == src_cls:
+            return REPOINT_SKIP_NOT_STALE, None
+    referent = tgt_by_guid.get(src_g)
+    if referent is None or getattr(referent, "ClassName", None) != src_cls:
+        return REPOINT_SKIP_UNRESOLVED, None
+    return REPOINT, referent
+
+
+def compute_ref_repoints(source, target, selection):
+    """Read-only: `[(owner_guid, owner_label, outcome, referent, tgt_allo)]`
+    for every in-scope present-by-GUID affix allomorph with a source
+    `MsEnvPartOfSpeechRA`. NOOP rows are omitted. Empty unless the flag is on,
+    AFFIXES is selected, and its conflict mode is LINK."""
+    if selection is None or not getattr(selection, "repoint_stale_refs", False):
+        return []
+    if __package__:
+        from .models import ConflictMode as _CM
+    else:
+        from models import ConflictMode as _CM  # type: ignore
+    try:
+        if not selection.is_on(GrammarCategory.AFFIXES):
+            return []
+        if selection.conflict_mode_for(GrammarCategory.AFFIXES) != _CM.LINK:
+            return []
+        picks = selection.leaf_picks_for(GrammarCategory.AFFIXES)
+    except (AttributeError, TypeError):
+        return []
+    tgt_pos = {}
+    for pos in _iter_all_pos(target):
+        g = _guid_str_from(pos)
+        if g:
+            tgt_pos[g] = pos
+    tgt_allos = {}
+    for a in _iter_all_allomorphs(target):
+        g = _guid_str_from(a)
+        if g and g not in tgt_allos:
+            tgt_allos[g] = a
+    if __package__:
+        from .owned import _cast_moaffix_allomorph
+    else:
+        from owned import _cast_moaffix_allomorph  # type: ignore
+    rows = []
+    for entry in list(source.Cache.LangProject.LexDbOA.Entries):
+        if picks is not None and _guid_str_from(entry) not in picks:
+            continue
+        forms = list(getattr(entry, "AlternateFormsOS", None) or [])
+        lf = getattr(entry, "LexemeFormOA", None)
+        if lf is not None:
+            forms.append(lf)
+        for src_form in forms:
+            g = _guid_str_from(src_form)
+            tgt_form = tgt_allos.get(g)
+            if tgt_form is None or getattr(src_form, "ClassName", None) != "MoAffixAllomorph":
+                continue
+            src_ref = getattr(_cast_moaffix_allomorph(src_form), _REPOINT_FIELD, None)
+            tgt_ref = getattr(_cast_moaffix_allomorph(tgt_form), _REPOINT_FIELD, None)
+            outcome, referent = classify_ref_repoint(src_ref, tgt_ref, tgt_pos)
+            if outcome == REPOINT_NOOP:
+                continue
+            rows.append((g, _owner_label_for("MoForm", src_form), outcome,
+                         referent, tgt_form))
+    return rows
+
+
+def _run_ref_repoint_pass(context, target):
+    """Move: apply `compute_ref_repoints`. Returns Skips (one per non-REPOINT
+    row); write count is left on `context._ref_repoint_writes`. Idempotent: a
+    repointed ref classifies NOOP on the next run."""
+    plan = getattr(context, "_run_plan", None)
+    selection = getattr(plan, "selection", None)
+    skips = []
+    writes = 0
+    if __package__:
+        from .owned import _cast_moaffix_allomorph
+    else:
+        from owned import _cast_moaffix_allomorph  # type: ignore
+    for g, label, outcome, referent, tgt_form in compute_ref_repoints(
+            context.source_handle, target, selection):
+        if outcome != REPOINT:
+            skips.append(Skip(
+                category=GrammarCategory.AFFIXES, source_guid=g,
+                reason=SkipReason.NEEDS_MANUAL,
+                detail=(f"{_REPOINT_FIELD} on allomorph {label or g}: "
+                        f"{REPOINT_REASONS[outcome]}")))
+            continue
+        setattr(_cast_moaffix_allomorph(tgt_form), _REPOINT_FIELD, referent)
+        writes += 1
+    try:
+        object.__setattr__(context, "_ref_repoint_writes", writes)
+    except (AttributeError, TypeError):
+        pass
+    return skips

@@ -56,9 +56,12 @@ terminal buckets by the lead and are now real `CLASSIFICATION` entries:
   027-complex-forms-variants for eventual reproduction.
 - `LexEntryRef.{ComponentLexemesRS, PrimaryLexemesRS, VariantEntryTypesRS,
   ComplexEntryTypesRS, ShowComplexFormsInRS}` -> DROP_REPORTED, SUBSUMED by
-  the parent `EntryRefsOS` record above -- no `LexEntryRef` is ever created,
-  so these 5 fields cannot exist independently of that drop. Each points at
-  the SAME emission site as `EntryRefsOS`; no double-counting.
+  the parent `EntryRefsOS` record above. Feature 027 DOES create a
+  `LexEntryRef` for each reproducible ref (`_run_entryref_create_pass`), so
+  these fields are COPIED for those; a not-reproducible ref gets no
+  separate record per field, only the one on its owning `EntryRefsOS` row.
+  Each points at the SAME emission site as `EntryRefsOS`; no
+  double-counting.
 - `LexEntry.MainEntriesOrSensesRS` -> OUT_OF_SCOPE_EXCLUDED
   (rationale-class "read-only-derived-aggregate"; see above).
 - `MoAffixAllomorph.{InflectionClassesRC, MsEnvFeaturesOA,
@@ -142,6 +145,10 @@ import pytest
 # EXPECTED_MODEL_FIELDS -- the captured live inventory (truth-source)
 # ============================================================================
 
+# Value-field kinds (no LCM type suffix): see FieldSpec.
+_VALUE_KINDS = frozenset({"MU", "INT", "STR"})
+
+
 @dataclass(frozen=True)
 class FieldSpec:
     """One REAL owning/reference field on a class, per the injected inventory.
@@ -164,6 +171,9 @@ class FieldSpec:
     the ONLY change `FieldSpec`/`_all_real_fields` needed to carry a value
     field through the SAME never-silent machinery every owning/reference
     field already uses (no other module semantics touched).
+    Issue #114 ADDITION: `kind == "INT"` denotes an Int32 VALUE field (e.g.
+    `LexEntryRef.HideMinorEntry`). Like "MU" it has no LCM type suffix, so
+    `prop` returns `name` unsuffixed for both value kinds.
     """
 
     name: str
@@ -171,7 +181,7 @@ class FieldSpec:
 
     @property
     def prop(self) -> str:
-        if self.kind == "MU":
+        if self.kind in _VALUE_KINDS:
             return self.name
         return f"{self.name}{self.kind}"
 
@@ -189,6 +199,9 @@ EXPECTED_MODEL_FIELDS: dict[str, tuple[FieldSpec, ...]] = {
         FieldSpec("MorphoSyntaxAnalyses", "OC"),
         FieldSpec("Pronunciations", "OS"),
         FieldSpec("Senses", "OS"),
+        # Issue #135: text fields flexicon's GetSyncableProperties omits.
+        FieldSpec("SummaryDefinition", "MU"),
+        FieldSpec("Restrictions", "MU"),
     ),
     "LexSense": (
         FieldSpec("AnthroCodes", "RC"),
@@ -206,6 +219,19 @@ EXPECTED_MODEL_FIELDS: dict[str, tuple[FieldSpec, ...]] = {
         FieldSpec("Status", "RA"),
         FieldSpec("ThesaurusItems", "RC"),
         FieldSpec("UsageTypes", "RC"),
+        # Issue #135: text fields flexicon's GetSyncableProperties omits.
+        FieldSpec("AnthroNote", "MU"),
+        FieldSpec("UsageNote", "MU"),
+    ),
+    # Issue #135: VALUE fields only (STR = single ITsString). The owning/
+    # reference fields of these two classes are copied by the owned.py rows.
+    "LexEtymology": (
+        FieldSpec("Note", "MU"),
+        FieldSpec("PrecComment", "MU"),
+    ),
+    "LexPronunciation": (
+        FieldSpec("CVPattern", "STR"),
+        FieldSpec("Tone", "STR"),
     ),
     "LexExtendedNote": (
         FieldSpec("Examples", "OS"),
@@ -230,9 +256,43 @@ EXPECTED_MODEL_FIELDS: dict[str, tuple[FieldSpec, ...]] = {
         FieldSpec("PrimaryLexemes", "RS"),
         FieldSpec("ShowComplexFormsIn", "RS"),
         FieldSpec("VariantEntryTypes", "RS"),
+        # Issue #114: the ref's two VALUE fields, tracked like
+        # ReversalIndexEntry.ReversalForm (kind "MU") because they were found
+        # silently lost -- an untracked value field on an object GramTrans
+        # creates is exactly the gap SC-003/FR-010 forbids.
+        FieldSpec("HideMinorEntry", "INT"),
+        FieldSpec("Summary", "MU"),
     ),
     "LexReference": (
         FieldSpec("Targets", "RS"),
+        # Issue #135 slice 2: value fields flexicon omits.
+        FieldSpec("Name", "MU"),
+        FieldSpec("Comment", "MU"),
+    ),
+    "LexEntryInflType": (
+        FieldSpec("GlossPrepend", "MU"),
+        FieldSpec("GlossAppend", "MU"),
+    ),
+    # "INT" = value kind (Adjacency is Int32, Disabled is Boolean).
+    "MoAlloAdhocProhib": (
+        FieldSpec("Adjacency", "INT"),
+        FieldSpec("Disabled", "INT"),
+    ),
+    "MoMorphAdhocProhib": (
+        FieldSpec("Adjacency", "INT"),
+        FieldSpec("Disabled", "INT"),
+    ),
+    # Issue #135 slice 3: Fs feature definition / symbolic value gloss fields.
+    "FsFeatDefn": (
+        FieldSpec("GlossAbbreviation", "MU"),
+        FieldSpec("RightGlossSep", "MU"),
+        FieldSpec("ShowInGloss", "INT"),
+        FieldSpec("DisplayToRightOfValues", "INT"),
+    ),
+    "FsSymFeatVal": (
+        FieldSpec("GlossAbbreviation", "MU"),
+        FieldSpec("RightGlossSep", "MU"),
+        FieldSpec("ShowInGloss", "INT"),
     ),
     "MoStemMsa": (
         FieldSpec("Components", "RS"),
@@ -361,10 +421,10 @@ CLASSIFICATION: dict[tuple[str, str], Classification] = {
         Bucket.DROP_REPORTED,
         "027-complex-forms-variants now CREATES in-closure LexEntryRef "
         "containers via categories._create_entryref_container / "
-        "_run_entryref_create_pass (categories.py:5014/5041, using the raw "
+        "_run_entryref_create_pass (categories.py:12662/12385, using the raw "
         "ILexEntryRefFactory, categories.py:5026-5031) -- COPIED for those. "
         "Any remaining not-reproducible ref is reported via "
-        "categories._report_dropped_entry_refs (categories.py:4435), called "
+        "categories._report_dropped_entry_refs (categories.py:8559), called "
         "from _walk_lex_entry_closure (Move, categories.py:4535+) and "
         "_plan_entry_reference_decisions (Preview) -- one DroppedItemRecord "
         "per un-reproduced LexEntryRef owned by the entry",
@@ -674,72 +734,250 @@ CLASSIFICATION: dict[tuple[str, str], Classification] = {
     ("LexEntryRef", "ComponentLexemesRS"): Classification(
         Bucket.DROP_REPORTED,
         "SAME emission site as LexEntry.EntryRefsOS: "
-        "categories._report_dropped_entry_refs (categories.py:4435); "
+        "categories._report_dropped_entry_refs (categories.py:8559); "
         "reproducible refs are instead COPIED via "
-        "categories._run_entryref_create_pass (categories.py:5041)",
+        "categories._run_entryref_create_pass (categories.py:12662)",
         note="subsumed by the parent EntryRefsOS row -- "
              "027-complex-forms-variants added the LexEntryRef create site "
-             "(_create_entryref_container, categories.py:5014, using "
+             "(_create_entryref_container, categories.py:12385, using "
              "ILexEntryRefFactory), so this field IS created when its "
              "owning ref is reproducible; a not-reproducible ref's fields "
              "get no separate DroppedItemRecord (subsumed by the one "
-             "emitted for the owning EntryRefsOS row).",
+             "emitted for the owning EntryRefsOS row). Sibling fields "
+             "HideMinorEntry and Summary are COPIED too (issues #114/#128, "
+             "see their rows below). Line numbers refreshed for #128; the "
+             "function names are the stable reference.",
     ),
     ("LexEntryRef", "PrimaryLexemesRS"): Classification(
         Bucket.DROP_REPORTED,
         "SAME emission site as LexEntry.EntryRefsOS: "
-        "categories._report_dropped_entry_refs (categories.py:4435); "
+        "categories._report_dropped_entry_refs (categories.py:8559); "
         "reproducible refs are instead COPIED via "
-        "categories._run_entryref_create_pass (categories.py:5041)",
+        "categories._run_entryref_create_pass (categories.py:12662)",
         note="subsumed by the parent EntryRefsOS row -- "
              "027-complex-forms-variants added the LexEntryRef create site "
-             "(_create_entryref_container, categories.py:5014, using "
+             "(_create_entryref_container, categories.py:12385, using "
              "ILexEntryRefFactory), so this field IS created when its "
              "owning ref is reproducible; a not-reproducible ref's fields "
              "get no separate DroppedItemRecord (subsumed by the one "
-             "emitted for the owning EntryRefsOS row).",
+             "emitted for the owning EntryRefsOS row). Sibling fields "
+             "HideMinorEntry and Summary are COPIED too (issues #114/#128, "
+             "see their rows below). Line numbers refreshed for #128; the "
+             "function names are the stable reference.",
     ),
     ("LexEntryRef", "VariantEntryTypesRS"): Classification(
         Bucket.DROP_REPORTED,
         "SAME emission site as LexEntry.EntryRefsOS: "
-        "categories._report_dropped_entry_refs (categories.py:4435); "
+        "categories._report_dropped_entry_refs (categories.py:8559); "
         "reproducible refs are instead COPIED via "
-        "categories._run_entryref_create_pass (categories.py:5041)",
+        "categories._run_entryref_create_pass (categories.py:12662)",
         note="subsumed by the parent EntryRefsOS row -- "
              "027-complex-forms-variants added the LexEntryRef create site "
-             "(_create_entryref_container, categories.py:5014, using "
+             "(_create_entryref_container, categories.py:12385, using "
              "ILexEntryRefFactory), so this field IS created when its "
              "owning ref is reproducible; a not-reproducible ref's fields "
              "get no separate DroppedItemRecord (subsumed by the one "
-             "emitted for the owning EntryRefsOS row).",
+             "emitted for the owning EntryRefsOS row). Sibling fields "
+             "HideMinorEntry and Summary are COPIED too (issues #114/#128, "
+             "see their rows below). Line numbers refreshed for #128; the "
+             "function names are the stable reference.",
     ),
     ("LexEntryRef", "ComplexEntryTypesRS"): Classification(
         Bucket.DROP_REPORTED,
         "SAME emission site as LexEntry.EntryRefsOS: "
-        "categories._report_dropped_entry_refs (categories.py:4435); "
+        "categories._report_dropped_entry_refs (categories.py:8559); "
         "reproducible refs are instead COPIED via "
-        "categories._run_entryref_create_pass (categories.py:5041)",
+        "categories._run_entryref_create_pass (categories.py:12662)",
         note="subsumed by the parent EntryRefsOS row -- "
              "027-complex-forms-variants added the LexEntryRef create site "
-             "(_create_entryref_container, categories.py:5014, using "
+             "(_create_entryref_container, categories.py:12385, using "
              "ILexEntryRefFactory), so this field IS created when its "
              "owning ref is reproducible; a not-reproducible ref's fields "
              "get no separate DroppedItemRecord (subsumed by the one "
-             "emitted for the owning EntryRefsOS row).",
+             "emitted for the owning EntryRefsOS row). Sibling fields "
+             "HideMinorEntry and Summary are COPIED too (issues #114/#128, "
+             "see their rows below). Line numbers refreshed for #128; the "
+             "function names are the stable reference.",
     ),
     ("LexEntryRef", "ShowComplexFormsInRS"): Classification(
         Bucket.DROP_REPORTED,
         "SAME emission site as LexEntry.EntryRefsOS: "
-        "categories._report_dropped_entry_refs (categories.py:4435); "
-        "reproducible refs are instead COPIED via "
-        "categories._run_entryref_create_pass (categories.py:5041)",
+        "categories._report_dropped_entry_refs (categories.py:8559); "
+        "reproducible refs are instead COPIED: the ref is created by "
+        "categories._run_entryref_create_pass (categories.py:12662) and "
+        "this field is wired with the components in "
+        "categories._run_post_pass_a (C2)",
         note="subsumed by the parent EntryRefsOS row -- "
              "027-complex-forms-variants added the LexEntryRef create site "
-             "(_create_entryref_container, categories.py:5014, using "
+             "(_create_entryref_container, categories.py:12385, using "
              "ILexEntryRefFactory), so this field IS created when its "
              "owning ref is reproducible; a not-reproducible ref's fields "
              "get no separate DroppedItemRecord (subsumed by the one "
-             "emitted for the owning EntryRefsOS row).",
+             "emitted for the owning EntryRefsOS row). Sibling fields "
+             "HideMinorEntry and Summary are COPIED too (issues #114/#128, "
+             "see their rows below). Line numbers refreshed for #128; the "
+             "function names are the stable reference.",
+    ),
+
+    # ---- LexEntryRef VALUE fields (issue #114) -----------------------------
+    ("LexEntryRef", "HideMinorEntry"): Classification(
+        Bucket.COPIED,
+        "categories._merge_entryref_value_fields, called from BOTH arms of "
+        "categories._run_entryref_create_pass (the CREATE arm on a fresh ref "
+        "and the INV-1 arm on a ref already on the target); stashed as an int "
+        "by categories._stash_entry_bindings",
+        note="issue #114: was never stashed or written (a hidden minor entry "
+             "arrived visible). Merge rule is conflict._merge_delta (#22 "
+             "Part 1): equal -> no write, differing -> update; int 0 is data "
+             "per conflict._is_empty. A write the read-back does not show is a "
+             "DroppedItemRecord on the ref. A not-reproducible ref is subsumed "
+             "by the LexEntry.EntryRefsOS drop, like the five RS fields.",
+    ),
+    ("LexEntryRef", "Summary"): Classification(
+        Bucket.COPIED,
+        "categories._merge_entryref_value_fields (both arms of "
+        "categories._run_entryref_create_pass; also reached on a 0-action "
+        "re-run via transfer._ensure_entryref_passes, #128); stashed as "
+        "{source_ws_id: text} plus live ITsStrings by categories._stash_entry_bindings and written per "
+        "ws_map-translated TARGET handle",
+        note="issue #114: was never stashed or written (summary text lost). "
+             "Issue #128: copied as a full ITsString -- runs and run "
+             "properties kept, each run's WS translated to the target "
+             "handle (categories._tss_remap_ws_runs). "
+             "Per-alternative merge via conflict._merge_delta (#22 Part 1): "
+             "empty source never blanks, a target-only alternative is never "
+             "touched, a differing alternative is updated. An alternative "
+             "with no target writing system, or one absent on read-back, is a "
+             "DroppedItemRecord on the ref (never silent).",
+    ),
+
+    # ---- Issue #135 scalar/text fields -------------------------------------
+    ("LexEntry", "SummaryDefinition"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields, called from categories._walk_lex_entry_closure (entry)",
+        note="issue #135: flexicon GetSyncableProperties omits this field, so "
+             "it was never copied on create. Written per ws_map-translated TARGET handle, runs kept; unmapped WS / failed read-back is a DroppedItemRecord.",
+    ),
+    ("LexEntry", "Restrictions"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields, called from categories._walk_lex_entry_closure (entry)",
+        note="issue #135: flexicon GetSyncableProperties omits this field, so "
+             "it was never copied on create. Same as SummaryDefinition.",
+    ),
+    ("LexSense", "AnthroNote"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields, called from categories._walk_lex_entry_closure (top-level sense) and owned._copy_one_owned_child (sub-sense)",
+        note="issue #135: flexicon GetSyncableProperties omits this field, so "
+             "it was never copied on create. WS-mapped, read-back verified, never silent.",
+    ),
+    ("LexSense", "UsageNote"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields, called from categories._walk_lex_entry_closure (top-level sense) and owned._copy_one_owned_child (sub-sense)",
+        note="issue #135: flexicon GetSyncableProperties omits this field, so "
+             "it was never copied on create. Same as AnthroNote.",
+    ),
+    ("LexEtymology", "Note"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via owned._copy_one_owned_child",
+        note="issue #135: flexicon GetSyncableProperties omits this field, so "
+             "it was never copied on create. WS-mapped, read-back verified.",
+    ),
+    ("LexEtymology", "PrecComment"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via owned._copy_one_owned_child",
+        note="issue #135: flexicon GetSyncableProperties omits this field, so "
+             "it was never copied on create. Same as Note.",
+    ),
+    ("LexPronunciation", "CVPattern"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via owned._copy_one_owned_child",
+        note="issue #135: flexicon GetSyncableProperties omits this field, so "
+             "it was never copied on create. Single ITsString; run WS translated to target; read-back verified.",
+    ),
+    ("LexPronunciation", "Tone"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via owned._copy_one_owned_child",
+        note="issue #135: flexicon GetSyncableProperties omits this field, so "
+             "it was never copied on create. Same as CVPattern.",
+    ),
+
+    # ---- Issue #135 slice 2 ------------------------------------------------
+    ("LexReference", "Name"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields, called from categories.reproduce_lexical_relation",
+        note="issue #135: flexicon omits it; WS-mapped, read-back verified, never silent.",
+    ),
+    ("LexReference", "Comment"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields, called from categories.reproduce_lexical_relation",
+        note="issue #135: same as Name.",
+    ),
+    ("LexEntryInflType", "GlossPrepend"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via categories._copy_infl_type_glosses (variant/complex form type execute_action)",
+        note="issue #135: flexicon omits it; WS-mapped, read-back verified.",
+    ),
+    ("LexEntryInflType", "GlossAppend"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via categories._copy_infl_type_glosses",
+        note="issue #135: same as GlossPrepend.",
+    ),
+    ("MoAlloAdhocProhib", "Adjacency"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields, called from categories.adhoc_compound_rules_execute_action",
+        note="issue #135: Int32, written when it differs from the created default; read-back verified.",
+    ),
+    ("MoAlloAdhocProhib", "Disabled"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields, called from categories.adhoc_compound_rules_execute_action",
+        note="issue #135: Boolean; same as Adjacency.",
+    ),
+    ("MoMorphAdhocProhib", "Adjacency"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields, called from categories.adhoc_compound_rules_execute_action",
+        note="issue #135: same as MoAlloAdhocProhib.Adjacency.",
+    ),
+    ("MoMorphAdhocProhib", "Disabled"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields, called from categories.adhoc_compound_rules_execute_action",
+        note="issue #135: same as MoAlloAdhocProhib.Disabled.",
+    ),
+
+    # ---- Issue #135 slice 3 ------------------------------------------------
+    ("FsFeatDefn", "GlossAbbreviation"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via categories._copy_fs_gloss_fields (inflection_features_execute_action closed/complex/open branches, phonological_features_execute_action)",
+        note="issue #135 slice 3: flexicon GetSyncableProperties omits it (flexicon#826); WS-mapped / written when it differs from the created default; read-back verified.",
+    ),
+    ("FsFeatDefn", "RightGlossSep"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via categories._copy_fs_gloss_fields (inflection_features_execute_action closed/complex/open branches, phonological_features_execute_action)",
+        note="issue #135 slice 3: flexicon GetSyncableProperties omits it (flexicon#826); WS-mapped / written when it differs from the created default; read-back verified.",
+    ),
+    ("FsFeatDefn", "ShowInGloss"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via categories._copy_fs_gloss_fields (inflection_features_execute_action closed/complex/open branches, phonological_features_execute_action)",
+        note="issue #135 slice 3: flexicon GetSyncableProperties omits it (flexicon#826); WS-mapped / written when it differs from the created default; read-back verified.",
+    ),
+    ("FsFeatDefn", "DisplayToRightOfValues"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via categories._copy_fs_gloss_fields (inflection_features_execute_action closed/complex/open branches, phonological_features_execute_action)",
+        note="issue #135 slice 3: flexicon GetSyncableProperties omits it (flexicon#826); WS-mapped / written when it differs from the created default; read-back verified.",
+    ),
+    ("FsSymFeatVal", "GlossAbbreviation"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via categories._copy_fs_gloss_fields (inflection_features_execute_action value co-create loop)",
+        note="issue #135 slice 3: flexicon GetSyncableProperties omits it (flexicon#826); WS-mapped / written when it differs from the created default; read-back verified.",
+    ),
+    ("FsSymFeatVal", "RightGlossSep"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via categories._copy_fs_gloss_fields (inflection_features_execute_action value co-create loop)",
+        note="issue #135 slice 3: flexicon GetSyncableProperties omits it (flexicon#826); WS-mapped / written when it differs from the created default; read-back verified.",
+    ),
+    ("FsSymFeatVal", "ShowInGloss"): Classification(
+        Bucket.COPIED,
+        "scalar_fields.copy_supplemental_fields via categories._copy_fs_gloss_fields (inflection_features_execute_action value co-create loop)",
+        note="issue #135 slice 3: flexicon GetSyncableProperties omits it (flexicon#826); WS-mapped / written when it differs from the created default; read-back verified.",
     ),
 
     # ---- LexReference ------------------------------------------------------
@@ -996,8 +1234,8 @@ def test_guard_fires_for_unclassified_property() -> None:
 
 
 def test_expected_model_fields_field_count() -> None:
-    """Sanity check on the captured inventory itself: 79 REAL fields total
-    across the 12 classes (11+15+2+3+6+5+1+9+7+13+3+4), matching the injected
+    """Sanity check on the captured inventory itself: 81 REAL fields total
+    across the 12 classes (11+15+2+3+6+7+1+9+7+13+3+4), matching the injected
     flextoolsMCP-verified/reflection-confirmed snapshot exactly -- guards
     against an accidental edit silently dropping or duplicating a row in
     `EXPECTED_MODEL_FIELDS`. Cycle-17: added `LexExtendedNote` (2 REAL
@@ -1008,23 +1246,32 @@ def test_expected_model_fields_field_count() -> None:
     multistring/IMultiUnicode field like `Discussion`, but is deliberately
     COVERED here (kind="MU", a real COPIED classification) rather than
     excluded, per the (a)/(b) decision documented on its own CLASSIFICATION
-    entry above -- `Discussion` itself remains excluded, unchanged)."""
+    entry above -- `Discussion` itself remains excluded, unchanged). Issue
+    #114: `LexEntryRef` 5 -> 7 (`HideMinorEntry` kind "INT", `Summary` kind
+    "MU" -- the ref's two value fields, found silently lost)."""
     counts = {name: len(fields) for name, fields in EXPECTED_MODEL_FIELDS.items()}
     assert counts == {
-        "LexEntry": 11,
-        "LexSense": 15,
+        "LexEntry": 13,
+        "LexSense": 17,
+        "LexEtymology": 2,
+        "LexPronunciation": 2,
         "LexExtendedNote": 2,
         "MoStemAllomorph": 3,
         "MoAffixAllomorph": 6,
-        "LexEntryRef": 5,
-        "LexReference": 1,
+        "LexEntryRef": 7,
+        "LexReference": 3,
+        "LexEntryInflType": 2,
+        "MoAlloAdhocProhib": 2,
+        "MoMorphAdhocProhib": 2,
+        "FsFeatDefn": 4,
+        "FsSymFeatVal": 3,
         "MoStemMsa": 9,
         "MoInflAffMsa": 7,
         "MoDerivAffMsa": 13,
         "MoUnclassifiedAffixMsa": 3,
         "ReversalIndexEntry": 4,
     }
-    assert sum(counts.values()) == 79
+    assert sum(counts.values()) == 104
 
 
 # ============================================================================
@@ -1060,6 +1307,7 @@ TEXTS_WORDFORMS_MODEL_FIELDS: dict[str, tuple[FieldSpec, ...]] = {
         FieldSpec("Contents", "OA"),
         FieldSpec("Genres", "RC"),
         FieldSpec("MediaFiles", "OA"),
+        FieldSpec("Source", "MU"),  # issue #135
     ),
     "StTxtPara": (
         FieldSpec("AnalyzedTextObjects", "OS"),
@@ -1138,6 +1386,16 @@ TEXTS_WORDFORMS_CLASSIFICATION: dict[tuple[str, str], Classification] = {
         note="rationale-class: spec-excluded-media -- media/audio files are "
              "out of scope per spec Scale/Scope (media/audio alignment "
              "excluded). Routed to a future media feature.",
+    ),
+
+    ("Text", "Source"): Classification(
+        Bucket.COPIED,
+        "texts._copy_text_source (called from texts.apply_texts for a text "
+        "this run CREATED) -> scalar_fields.copy_supplemental_fields",
+        note="issue #135: flexicon TextOperations has no Get/SetSource, so "
+             "plan.source_text was always empty and IText.Source was never "
+             "copied. WS-mapped, read-back verified, never overwrites an "
+             "existing target text.",
     ),
 
     # ---- StTxtPara -------------------------------------------------------
@@ -1265,7 +1523,7 @@ TEXTS_WORDFORMS_CLASSIFICATION: dict[tuple[str, str], Classification] = {
     # ---- WfiMorphBundle --------------------------------------------------
     ("WfiMorphBundle", "MorphRA"): Classification(
         Bucket.COPIED,
-        "wordforms.apply_morph_bundles _wire_ref('SetMorphType') -- GUID "
+        "wordforms.apply_morph_bundles _wire_ref('SetMorph') -- GUID "
         "identity lookup against the per-run target index (R4)",
     ),
     ("WfiMorphBundle", "MsaRA"): Classification(
@@ -1383,7 +1641,7 @@ def test_026_expected_model_fields_field_count() -> None:
     counts = {name: len(fields)
               for name, fields in TEXTS_WORDFORMS_MODEL_FIELDS.items()}
     assert counts == {
-        "Text": 3,
+        "Text": 4,
         "StTxtPara": 4,
         "Segment": 4,
         "WfiWordform": 1,
@@ -1391,4 +1649,4 @@ def test_026_expected_model_fields_field_count() -> None:
         "WfiMorphBundle": 4,
         "WfiGloss": 0,
     }
-    assert sum(counts.values()) == 25
+    assert sum(counts.values()) == 26

@@ -93,6 +93,22 @@ class FakeCache:
 # Texts / paragraphs / segments
 # --------------------------------------------------------------------------
 
+class FakeRefCollection(list):
+    """Duck-typed `ILcmReferenceCollection`: iterable, `.Count`, `.Add`,
+    `.Clear`. Deliberately has NO LINQ extensions (`FirstOrDefault`), which
+    pythonnet does not expose on the real collection either (issue #161)."""
+
+    @property
+    def Count(self):
+        return len(self)
+
+    def Add(self, item):
+        self.append(item)
+
+    def Clear(self):
+        self.clear()
+
+
 class FakeText:
     def __init__(self, guid, name, abbreviation="", is_translated=None,
                  genres=(), paragraphs=(), source_text="", tags=()):
@@ -101,9 +117,16 @@ class FakeText:
         self.name = name
         self.abbreviation = abbreviation
         self.is_translated = is_translated
-        self.genres = list(genres)
+        # `GenresRC` is the real reference collection; `genres` is an alias
+        # to the SAME object kept for older fixtures/assertions.
+        self.GenresRC = FakeRefCollection(genres)
+        self.genres = self.GenresRC
         self.paragraphs = list(paragraphs)
         self.source_text = source_text
+        # Per-WS names {handle: str}. Empty -> `name` is the default-WS name.
+        # A text named ONLY here (name == "") models "named only in a
+        # non-default analysis WS" (issue #45).
+        self.alt_names = {}
         # Feature 026 US5: per-text ITextTag objects (text-markup tags).
         self.tags = list(tags)
 
@@ -245,21 +268,37 @@ class FakeTextOps:
     def GetSource(self, t):
         return t.source_text
 
+    # Real shapes (flexicon TextOperations): GetGenre -> first ICmPossibility
+    # or None (and raises live -- see issue #161); GetGenres -> list.
     def GetGenre(self, t):
-        return list(t.genres)
+        return t.GenresRC[0] if len(t.GenresRC) else None
+
+    def GetGenres(self, t):
+        return list(t.GenresRC)
 
     def GetParagraphs(self, t):
         return list(t.paragraphs)
 
+    # Mirrors flexicon: Find reads ONLY the DefaultAnalWs name (`t.name`);
+    # Exists reads BestAnalysisAlternative, which falls back to any
+    # non-default analysis WS name (`t.alt_names`). So they can diverge.
     def Find(self, title, wsHandle=None):
         for t in self._texts:
             if t.name == title:
                 return t
         return None
 
+    def _best_analysis_name(self, t):
+        if t.name:
+            return t.name
+        for v in t.alt_names.values():
+            if v:
+                return v
+        return ""
+
     def Exists(self, name):
         target = (name or "").strip()
-        return any(t.name == target for t in self._texts)
+        return any(self._best_analysis_name(t) == target for t in self._texts)
 
     def Create(self, name, genre=None, guid=None, contents_guid=None):
         # Mirrors the real TextOperations.Create: raises when a text with
@@ -269,7 +308,8 @@ class FakeTextOps:
         # (feature 033); the requested GUID wins so tests can assert identity.
         if self.Exists(name):
             raise ValueError(f"A text with the name '{name}' already exists.")
-        t = FakeText(guid=guid or ("tgt-" + name), name=name)
+        t = FakeText(guid=guid or ("tgt-" + name), name=name,
+                     genres=(genre,) if genre is not None else ())
         t.contents_guid = contents_guid
         self._texts.append(t)
         self.created.append(("text", name))
@@ -282,7 +322,10 @@ class FakeTextOps:
         t.is_translated = value
 
     def SetGenre(self, t, genre):
-        t.genres.append(genre)
+        # Mirrors flexicon: clears every existing genre, then sets this one.
+        t.GenresRC.Clear()
+        if genre is not None:
+            t.GenresRC.Add(genre)
 
 
 class FakeParagraphOps:
@@ -461,7 +504,7 @@ class FakeMorphBundleOps:
     def SetMSA(self, b, msa):
         b.wired["msa"] = msa
 
-    def SetMorphType(self, b, morph):
+    def SetMorph(self, b, morph):
         b.wired["morph"] = morph
 
     def SetInflType(self, b, it):

@@ -22,13 +22,15 @@ import enum
 import logging
 import os
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as _dc_fields, is_dataclass, replace as _dc_replace
 from typing import List, Optional, Tuple
 
 if __package__:
     from .models import (
         CreateDefinitionAction,
+        DroppedItemRecord,
         GrammarCategory,
+        LeafSinkMessage,
         RunContext,
         RunMode,
         RunPlan,
@@ -36,14 +38,22 @@ if __package__:
         Selection,
         WSKind,
         WSMapping,
+        dropped_identity,
+        merge_dropped_records,
     )
     from .preview import build_run_plan
-    from .ws_mapping import WSMappingIncomplete, is_complete, required_ws_set
+    from .ws_mapping import (
+        WS_ACTIVATE, WS_ACTIVE, WS_CREATE, WSMappingIncomplete, active_ws_ids,
+        is_complete, require_ws_store_support, required_ws_set, ws_create_failure,
+        ws_create_state,        ws_entries_to_create, ws_is_active,
+    )
     from .debuglog import enable_from_env as _enable_debug_logging
 else:
     from models import (  # type: ignore
         CreateDefinitionAction,
+        DroppedItemRecord,
         GrammarCategory,
+        LeafSinkMessage,
         RunContext,
         RunMode,
         RunPlan,
@@ -51,9 +61,16 @@ else:
         Selection,
         WSKind,
         WSMapping,
+        dropped_identity,
+        merge_dropped_records,
     )
     from preview import build_run_plan  # type: ignore
-    from ws_mapping import WSMappingIncomplete, is_complete, required_ws_set  # type: ignore
+    from ws_mapping import (  # type: ignore
+        WS_ACTIVATE, WS_ACTIVE, WS_CREATE, WSMappingIncomplete, active_ws_ids,
+        is_complete, require_ws_store_support, required_ws_set, ws_create_failure,
+        ws_create_state,
+        ws_entries_to_create, ws_is_active,
+    )
     from debuglog import enable_from_env as _enable_debug_logging  # type: ignore
 
 _log = logging.getLogger(__name__)
@@ -799,7 +816,57 @@ def _ensure_custom_fields(proj, create_actions: list) -> list:
     return created
 
 
-def _ensure_writing_systems(proj, source, plan) -> list:
+# Programming errors are never converted into report drops: a drop would hide
+# a defect in GramTrans behind a "could not be created" line.
+_PROGRAMMING_ERRORS = (AttributeError, TypeError, NameError)
+
+
+def _is_dotnet_overload_error(exc: BaseException) -> bool:
+    """True for pythonnet's .NET overload-resolution failure, which is raised
+    as a plain TypeError ("No method matches given arguments ...").
+
+    pythonnet (3.0.5, pinned in build/requirements.lock) gives this failure no
+    type of its own -- its MRO is TypeError -> Exception -- so the message is
+    the only discriminator. `test_pythonnet_overload_wording_is_still_matched`
+    calls a real .NET method with bad arguments and fails if a pythonnet
+    upgrade changes the wording. If it ever does change unnoticed, the error
+    re-raises as a programming error and aborts the Move loudly; it never
+    turns into a silent drop."""
+    return isinstance(exc, TypeError) and "no method matches" in str(exc).lower()
+
+
+def _ws_create_failure(tag: str, cause: str) -> "DroppedItemRecord":
+    """Issue #44: the never-silent record for a target writing system that
+    `_ensure_writing_systems` was asked to create and could not. The run
+    continues (one bad tag must not abort the Move), but every alt in that
+    WS is then dropped by `ApplySyncableProperties`, so the failure must
+    reach the report the user reads, not only the log.
+
+    Built by `ws_mapping.ws_create_failure`, which Preview's read-only
+    pre-Move check (`ws_mapping.preflight_ws_creates`, issue #78) shares, so
+    the failure Preview predicts and the one Move hits are the same record."""
+    return ws_create_failure(tag, cause)
+
+
+def _attach_dropped_items(report, records):
+    """Return `report` with `records` appended to its `dropped_items`
+    (RunReport is frozen, so via dataclasses.replace). Duck-typed results
+    without that field (test stubs) pass through, like
+    `_attach_leaf_warnings`.
+
+    Issue #76: deduped on `models.dropped_identity` -- a record already in
+    the report, or repeated within `records`, is not appended again. On a
+    collision an "info" record is upgraded to "warning" when the later one is
+    a warning (`models.merge_dropped_records`)."""
+    if not records or not is_dataclass(report):
+        return report
+    if "dropped_items" not in {f.name for f in _dc_fields(report)}:
+        return report
+    merged = merge_dropped_records(report.dropped_items, records)
+    return _dc_replace(report, dropped_items=tuple(merged))
+
+
+def _ensure_writing_systems(proj, source, plan, failures=None) -> list:
     """Create target writing systems flagged ``create_in_target=True`` in the
     plan's WSMapping, BEFORE any value write.
 
@@ -818,13 +885,15 @@ def _ensure_writing_systems(proj, source, plan) -> list:
     AddCustomField needs. Idempotent (skips a tag that already ``Exists``) and
     fail-soft per WS (one bad tag never aborts the others or the Move). Returns
     the list of created language tags.
+
+    Fail-soft is not fail-silent (issue #44): every tag that could not be
+    created appends a `DroppedItemRecord` to `failures` (when given), which
+    the caller folds into `RunReport.dropped_items`. A Move entry point that
+    passes no `failures` list only gets the log line.
     """
-    ws_mapping = getattr(plan, "ws_mapping", None)
-    entries = getattr(ws_mapping, "entries", None) or ()
-    to_create = [
-        e for e in entries
-        if getattr(e, "create_in_target", False) and getattr(e, "target_ws_id", "")
-    ]
+    if failures is None:
+        failures = []
+    to_create = ws_entries_to_create(getattr(plan, "ws_mapping", None))
     if not to_create:
         return []
     if __package__:
@@ -833,18 +902,24 @@ def _ensure_writing_systems(proj, source, plan) -> list:
         from models import WSKind  # type: ignore
     try:
         from flexicon import WritingSystemOperations
+    except _PROGRAMMING_ERRORS:
+        raise  # a bug in our code/import surface, not a creatable failure
     except Exception as exc:  # noqa: BLE001
         _log.warning(
             "_ensure_writing_systems: WritingSystemOperations unavailable (%s); "
             "cannot create %d target WS(s) -- their content will be dropped",
-            exc, len(to_create),
+            exc, len(to_create), exc_info=True,
         )
+        cause = f"WritingSystemOperations unavailable: {type(exc).__name__}: {exc}"
+        failures.extend(_ws_create_failure(str(e.target_ws_id), cause) for e in to_create)
         return []
 
     tgt_ops = WritingSystemOperations(proj)
     try:
         src_ops = WritingSystemOperations(source) if source is not None else None
     except Exception:  # noqa: BLE001
+        _log.debug("_ensure_writing_systems: source WS ops unavailable; "
+                   "using tag as display name", exc_info=True)
         src_ops = None
 
     def _src_display_name(source_ws_id: str, fallback: str) -> str:
@@ -856,38 +931,76 @@ def _ensure_writing_systems(proj, source, plan) -> list:
                     dn = src_ops.GetDisplayName(w)
                     return dn or fallback
         except Exception:  # noqa: BLE001
-            pass
+            _log.debug("_ensure_writing_systems: display-name lookup failed for %r",
+                       source_ws_id, exc_info=True)
         return fallback
+
+    # Shared with Preview's `ws_mapping.preflight_ws_creates` (issue #78):
+    # "present" means ACTIVE (flexicon >= 4.8.0, issue #250: `Exists` is
+    # active-only). A tag stored but not active is WS_ACTIVATE: `Create`
+    # reuses the stored LDML and only activates it.
+    require_ws_store_support(tgt_ops)
+    active = active_ws_ids(tgt_ops)
 
     created: list = []
     for e in to_create:
         tag = str(e.target_ws_id)
-        try:
-            if tgt_ops.Exists(tag):
-                _log.debug("_ensure_writing_systems: WS %r already present; skip", tag)
-                continue
-        except Exception:  # noqa: BLE001
-            pass  # Exists() failure -> attempt Create and let it guard
-        is_vern = getattr(e, "source_ws_kind", WSKind.VERNACULAR) == WSKind.VERNACULAR
+        state, why = ws_create_state(tgt_ops, tag, active)
+        if state == WS_ACTIVE:
+            _log.debug("_ensure_writing_systems: WS %r already active; skip", tag)
+            continue
+        if state == WS_ACTIVATE:
+            _log.info("_ensure_writing_systems: WS %r is stored but inactive; "
+                      "Create will activate it", tag)
+        elif state != WS_CREATE:  # WS_UNDETERMINED: still attempt, Create guards itself
+            _log.warning("_ensure_writing_systems: cannot determine state of WS %r: "
+                         "%s; attempting Create", tag, why)
+        # By value (issue #75): the entry may carry the other import path's WSKind.
+        kind = getattr(e, "source_ws_kind", WSKind.VERNACULAR)
+        is_vern = getattr(kind, "value", kind) == WSKind.VERNACULAR.value
         name = _src_display_name(getattr(e, "source_ws_id", ""), tag)
         try:
             tgt_ops.Create(tag, name, is_vernacular=is_vern)
+            # Re-check: Create returning is not proof the tag is now active.
+            if not ws_is_active(tgt_ops, tag):
+                _log.warning("_ensure_writing_systems: WS %r is not active after "
+                             "Create (state=%s)", tag, state)
+                failures.append(_ws_create_failure(
+                    tag, "not active after Create (writing system could not be "
+                         "created or activated)"))
+                continue
             created.append(tag)
+            if active is not None:
+                active.add(tag.lower())
             _log.info(
                 "_ensure_writing_systems: created target WS %r (name=%r, vernacular=%s)",
                 tag, name, is_vern,
             )
+        except _PROGRAMMING_ERRORS as exc:
+            # pythonnet surfaces a .NET overload-resolution failure ("No method
+            # matches given arguments for Create") as TypeError. That is a
+            # per-WS LCM refusal (e.g. an unparseable tag), not a bug in our
+            # code: record it and keep going instead of aborting the Move.
+            if not _is_dotnet_overload_error(exc):
+                raise  # a bug in our code, not a genuine LCM failure: fail loudly
+            _log.warning(
+                "_ensure_writing_systems: could not create WS %r: %s: %s",
+                tag, type(exc).__name__, exc, exc_info=True,
+            )
+            failures.append(_ws_create_failure(tag, f"{type(exc).__name__}: {exc}"))
         except Exception as exc:  # noqa: BLE001 -- one bad tag must not abort the Move
             _log.warning(
                 "_ensure_writing_systems: could not create WS %r: %s: %s",
-                tag, type(exc).__name__, exc,
+                tag, type(exc).__name__, exc, exc_info=True,
             )
+            failures.append(_ws_create_failure(tag, f"{type(exc).__name__}: {exc}"))
     if created:
         _persist_without_close(proj, "writing-system store write")
     return created
 
 
-def execute_move(context: RunContext, plan: RunPlan) -> RunReport:
+def execute_move(context: RunContext, plan: RunPlan,
+                 report_sink=None) -> RunReport:
     """Execute the plan against the target. PRECONDITION: caller has verified
     the plan was produced from the current Selection/WSMapping (UI
     state-machine gate, contracts/module-ui.md).
@@ -911,6 +1024,11 @@ def execute_move(context: RunContext, plan: RunPlan) -> RunReport:
          disk even if the caller's final CloseProject later wedges on a
          co-held target.
     transfer.execute internals are unchanged (Principle: zero edits to transfer).
+
+    `report_sink` (optional, issue #50): a FlexTools-style report object. Every
+    per-item .Warning/.Error a leaf handler emits is collected onto the
+    returned `RunReport.leaf_warnings` and logged regardless; when a sink is
+    supplied, every call is also forwarded to it.
     """
     # Honor GRAMTRANS_DEBUG on the export path (idempotent, no-op when off).
     _enable_debug_logging()
@@ -960,24 +1078,24 @@ def execute_move(context: RunContext, plan: RunPlan) -> RunReport:
     # flagged create_in_target=True BEFORE transfer.execute runs, so source
     # WS-tagged content (audio / IPA / related-language variants) routes into a
     # real target WS instead of being silently dropped by ApplySyncableProperties.
+    ws_failures: list = []
     created_ws = _ensure_writing_systems(
-        context.target_handle, context.source_handle, plan
+        context.target_handle, context.source_handle, plan, ws_failures
     )
     if created_ws:
         _log.info("execute_move: created %d target writing system(s): %s",
                   len(created_ws), ", ".join(created_ws))
 
-    # We need a `report_sink` with .Info / .Warning / .Error / .Blank — the
-    # UI passes the FlexTools report object through. For programmatic API
-    # calls (e.g. from a test), a tiny null sink is the safe default.
-    sink = _NullReportSink()
-    _log.debug(
-        "execute_move: calling execute() with a _NullReportSink — per-item "
-        ".Warning() reports are DISCARDED (target_handle id=%s)",
-        id(getattr(context, "target_handle", None)),
-    )
+    # Issue #50: per-item `report_sink.Warning(...)` explanations from leaf
+    # handlers must NOT be discarded. A collecting sink records every Warning
+    # / Error onto the returned RunReport (`leaf_warnings`) and logs it at
+    # WARNING/ERROR so it reaches the debug log; when the caller supplies a
+    # real FlexTools report object, every call is teed through to it too.
+    sink = _CollectingReportSink(report_sink)
     try:
-        return execute(plan, context.source_handle, context.target_handle, sink, tag)
+        report = execute(plan, context.source_handle, context.target_handle, sink, tag)
+        report = _attach_dropped_items(report, ws_failures)
+        return _attach_leaf_warnings(report, sink.messages)
     finally:
         if create_actions:
             # Persist the value writes NOW, decoupled from the caller's final
@@ -994,18 +1112,61 @@ def execute_move(context: RunContext, plan: RunPlan) -> RunReport:
                 )
 
 
-class _NullReportSink:
-    """Drop-in for the FlexTools report object when the UI hasn't supplied
-    one (programmatic / test contexts). Accepts the same four methods and
-    discards everything."""
-    def Info(self, msg: str) -> None:  # noqa: N802
-        pass
+class _CollectingReportSink:
+    """The `report_sink` handed to `transfer.execute` by `execute_move`
+    (issue #50). Exposes the FlexTools report-object methods the handlers
+    call (.Info / .Warning / .Error / .Blank).
 
-    def Warning(self, msg: str) -> None:  # noqa: N802
-        pass
+    - Warning / Error: recorded as `LeafSinkMessage`s (surfaced on
+      `RunReport.leaf_warnings`) AND logged at WARNING / ERROR.
+    - Info: progress chatter, logged at INFO only (not recorded).
+    - Every call is forwarded to `inner` when the caller supplied a real
+      report object; a failing inner sink never aborts the Move.
 
-    def Error(self, msg: str) -> None:  # noqa: N802
-        pass
+    Extra positional/keyword args (FlexTools' optional `ref` URL) are
+    accepted and passed through.
+    """
 
-    def Blank(self) -> None:  # noqa: N802
-        pass
+    def __init__(self, inner=None) -> None:
+        self._inner = inner
+        self.messages: List[LeafSinkMessage] = []
+
+    def _forward(self, method: str, *args, **kwargs) -> None:
+        if self._inner is None:
+            return
+        try:
+            getattr(self._inner, method)(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 -- a report UI must not abort a write pass
+            _log.warning("execute_move: caller report sink .%s failed: %s: %s",
+                         method, type(exc).__name__, exc)
+
+    def Info(self, msg, *args, **kwargs) -> None:  # noqa: N802
+        _log.info("execute_move [report] %s", msg)
+        self._forward("Info", msg, *args, **kwargs)
+
+    def Warning(self, msg, *args, **kwargs) -> None:  # noqa: N802
+        self.messages.append(LeafSinkMessage(level="WARNING", message=str(msg)))
+        _log.warning("execute_move [report] %s", msg)
+        self._forward("Warning", msg, *args, **kwargs)
+
+    def Error(self, msg, *args, **kwargs) -> None:  # noqa: N802
+        self.messages.append(LeafSinkMessage(level="ERROR", message=str(msg)))
+        _log.error("execute_move [report] %s", msg)
+        self._forward("Error", msg, *args, **kwargs)
+
+    def Blank(self, *args, **kwargs) -> None:  # noqa: N802
+        self._forward("Blank", *args, **kwargs)
+
+
+def _attach_leaf_warnings(report, messages):
+    """Return `report` with the collected sink messages appended to its
+    `leaf_warnings` (RunReport is frozen, so via dataclasses.replace).
+    Duck-typed results without that field (test stubs) pass through."""
+    if not messages or not is_dataclass(report):
+        return report
+    if "leaf_warnings" not in {f.name for f in _dc_fields(report)}:
+        return report
+    return _dc_replace(
+        report,
+        leaf_warnings=tuple(report.leaf_warnings) + tuple(messages),
+    )

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import pytest
 
+from _fakes_ws import FakeWSOps, make_project
 from gramtrans.Lib import api as api_mod
 from gramtrans.Lib import transfer as transfer_mod
 from gramtrans.Lib.models import (
@@ -31,35 +32,7 @@ from gramtrans.Lib.models import (
 )
 
 
-class _FakeWS:
-    def __init__(self, ws_id: str) -> None:
-        self.Id = ws_id
-
-
-class _FakeWSOps:
-    """Stand-in for flexicon.WritingSystemOperations over a dict "project".
-
-    The project dict carries ``existing`` (list of WS Ids), ``created`` (list of
-    (tag, name, is_vernacular) tuples the pre-pass appends), and ``names``
-    (Id -> display name) for the source display-name lookup.
-    """
-
-    def __init__(self, proj: dict) -> None:
-        self.proj = proj
-
-    def GetAll(self):  # noqa: N802
-        return [_FakeWS(i) for i in self.proj["existing"]]
-
-    def Exists(self, tag):  # noqa: N802
-        return tag in self.proj["existing"]
-
-    def GetDisplayName(self, ws):  # noqa: N802
-        return self.proj.get("names", {}).get(ws.Id, "")
-
-    def Create(self, tag, name, is_vernacular=True):  # noqa: N802
-        self.proj["created"].append((tag, name, is_vernacular))
-        self.proj["existing"].append(tag)
-        return _FakeWS(tag)
+_FakeWSOps = FakeWSOps
 
 
 @pytest.fixture()
@@ -76,9 +49,9 @@ def stub_ws_ops(monkeypatch):
 
 def _plan(entries):
     ctx = RunContext(
-        source_handle={"existing": [], "created": [], "names": {}},
+        source_handle=make_project(names={}),
         source_project_name="S", source_project_path="",
-        target_handle={"existing": ["etu"], "created": [], "names": {}},
+        target_handle=make_project(["etu"], names={}),
         target_project_name="T", target_project_path="",
         run_id="GT-20260706-120000", started_at="2026-07-06T12:00:00",
     )
@@ -93,7 +66,7 @@ def test_creates_missing_audio_ws(stub_ws_ops):
         WSMappingEntry(source_ws_id="fr-Zxxx-x-audio", source_ws_kind=WSKind.VERNACULAR,
                        target_ws_id="fr-Zxxx-x-audio", create_in_target=True),
     ])
-    ctx.source_handle["existing"] = ["fr", "fr-Zxxx-x-audio"]
+    ctx.source_handle.update(make_project(["fr", "fr-Zxxx-x-audio"]))
     ctx.source_handle["names"] = {"fr-Zxxx-x-audio": "French (Audio)"}
 
     created = api_mod._ensure_writing_systems(ctx.target_handle, ctx.source_handle, plan)
@@ -108,7 +81,7 @@ def test_idempotent_skips_existing(stub_ws_ops):
         WSMappingEntry(source_ws_id="fr-Zxxx-x-audio", source_ws_kind=WSKind.VERNACULAR,
                        target_ws_id="fr-Zxxx-x-audio", create_in_target=True),
     ])
-    ctx.target_handle["existing"] = ["etu", "fr-Zxxx-x-audio"]  # already present
+    ctx.target_handle.update(make_project(["etu", "fr-Zxxx-x-audio"]))  # already active
 
     created = api_mod._ensure_writing_systems(ctx.target_handle, ctx.source_handle, plan)
 
@@ -142,7 +115,7 @@ def test_execute_move_runs_ws_prepass_before_execute(monkeypatch):
     monkeypatch.setattr(api_mod, "_ensure_custom_fields",
                         lambda proj, actions: calls.append("custom_fields"))
     monkeypatch.setattr(api_mod, "_ensure_writing_systems",
-                        lambda proj, source, plan: (calls.append("ws"), ["fr-Zxxx-x-audio"])[1])
+                        lambda proj, source, plan, failures=None: (calls.append("ws"), ["fr-Zxxx-x-audio"])[1])
     monkeypatch.setattr(api_mod, "_persist_without_close", lambda proj, what: None)
 
     def _fake_execute(plan, source, target, sink, tag):
@@ -160,3 +133,52 @@ def test_execute_move_runs_ws_prepass_before_execute(monkeypatch):
     assert isinstance(report, RunReport)
     assert "ws" in calls and "execute" in calls
     assert calls.index("ws") < calls.index("execute"), "WS pre-pass must run before execute"
+
+
+def _raising_ops(exc):
+    class _Ops(_FakeWSOps):
+        def Create(self, tag, name, is_vernacular=True):  # noqa: N802
+            raise exc
+    return _Ops
+
+
+def test_dotnet_overload_typeerror_recorded_as_failure(monkeypatch, stub_ws_ops):
+    monkeypatch.setattr(
+        "flexicon.WritingSystemOperations",
+        _raising_ops(TypeError("No method matches given arguments for Create")),
+        raising=False)
+    ctx, plan = _plan([
+        WSMappingEntry(source_ws_id="bad", source_ws_kind=WSKind.VERNACULAR,
+                       target_ws_id="bad", create_in_target=True),
+    ])
+    failures = []
+    created = api_mod._ensure_writing_systems(
+        ctx.target_handle, ctx.source_handle, plan, failures)
+    assert created == []  # Move not aborted
+    assert len(failures) == 1 and "No method matches" in failures[0].reason
+
+
+def test_genuine_typeerror_still_raises(monkeypatch, stub_ws_ops):
+    monkeypatch.setattr(
+        "flexicon.WritingSystemOperations",
+        _raising_ops(TypeError("unsupported operand type(s)")), raising=False)
+    ctx, plan = _plan([
+        WSMappingEntry(source_ws_id="bad", source_ws_kind=WSKind.VERNACULAR,
+                       target_ws_id="bad", create_in_target=True),
+    ])
+    with pytest.raises(TypeError):
+        api_mod._ensure_writing_systems(ctx.target_handle, ctx.source_handle, plan)
+
+
+def test_pythonnet_overload_wording_is_still_matched():
+    """Pins `_is_dotnet_overload_error` to the wording the installed
+    pythonnet actually uses: a real .NET method called with arguments no
+    overload accepts. If a pythonnet upgrade rewords the message, this fails
+    here instead of the Move aborting on a per-WS create failure."""
+    pytest.importorskip("clr")
+    import System  # noqa: PLC0415 -- host-only, after importorskip
+
+    with pytest.raises(TypeError) as info:
+        System.Math.Abs("not a number")
+    assert api_mod._is_dotnet_overload_error(info.value)
+    assert not api_mod._is_dotnet_overload_error(TypeError("unsupported operand type(s)"))

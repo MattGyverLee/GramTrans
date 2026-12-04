@@ -33,6 +33,7 @@ if __package__:
         ReferenceFieldSpec,
     )
     from . import protection
+    from .residue import strip_residue_text
 else:
     from models import (  # type: ignore
         DroppedItemRecord,
@@ -42,6 +43,7 @@ else:
         ReferenceFieldSpec,
     )
     import protection  # type: ignore
+    from residue import strip_residue_text  # type: ignore
 
 
 # ============================================================================
@@ -59,6 +61,11 @@ else:
 # NOTE: some lists hang off `lp.LexDbOA.*`, others off `lp.*` directly --
 # data-model.md's single worked example (`lp.LexDbOA.SenseTypesOA`) is NOT a
 # blanket rule. Each row below uses the exact accessor confirmed live.
+
+#: `ItemClsid` of the morph-types list (`LexDb.MorphTypesOA`) -- see the issue
+#: #119 note in `decide_reference`.
+_MORPH_TYPE_CLSID = 5042
+
 
 def _lp(target):
     """Return the target's ILangProject (`target.Cache.LangProject`)."""
@@ -180,12 +187,19 @@ REFERENCE_FIELD_MAP: tuple = (
     # note): `LexDbOA.VariantEntryTypesOA` / `.ComplexEntryTypesOA` are both
     # `ICmPossibilityList`, `ItemClsid=5118` (`LexEntryType`), `Depth=127`
     # (hierarchical, same "flagged hierarchical even when flat in a given
-    # project" pattern as SenseTypes above). `.PublicationTypesOA` is
-    # `ItemClsid=7` (generic `CmPossibility`), `Depth=1` -- same list
-    # `PublishIn`/`DoNotPublishInRC`/`DoNotShowMainEntryInRC` already use
-    # above, confirming `ShowComplexFormsInRS` shares that home list despite
-    # its own field being a `RS` (sequence), not `RC` (collection) --
-    # cardinality is a per-FIELD LCM declaration, not a per-list property.
+    # project" pattern as SenseTypes above). Re-confirmed via FLExToolsMCP
+    # on Korean-GIAL (issue #32): both 5118/127; `.PublicationTypesOA` is
+    # 7/1.
+    #
+    # `ShowComplexFormsInRS` is deliberately NOT registered here (issue #32).
+    # Cycle 3 mapped it to `PublicationTypesOA`, but its LCM target type is
+    # `ICmObject` and live it holds LEXEMES -- the LexEntry/LexSense
+    # components the complex form is shown under (Korean-GIAL: every
+    # multi-component complex form). Routed through this possibility
+    # resolver, each member decided CREATE, the publication factory refused
+    # the lexeme's GUID, and the fail-soft apply swallowed it: the field was
+    # silently lost. It is a GUID-resolved lexeme reference like
+    # ComponentLexemesRS, wired by `categories._run_post_pass_a` (C2).
     ReferenceFieldSpec(
         owner_class="LexEntryRef",
         field_name="VariantEntryTypesRS",
@@ -199,13 +213,6 @@ REFERENCE_FIELD_MAP: tuple = (
         cardinality=ReferenceCardinality.SEQUENCE,
         target_list_path=lambda target: _lp(target).LexDbOA.ComplexEntryTypesOA,
         hierarchical=True,
-    ),
-    ReferenceFieldSpec(
-        owner_class="LexEntryRef",
-        field_name="ShowComplexFormsInRS",
-        cardinality=ReferenceCardinality.SEQUENCE,
-        target_list_path=lambda target: _lp(target).LexDbOA.PublicationTypesOA,
-        hierarchical=False,
     ),
 
     # ---- Allomorph reference fields ---------------------------------------
@@ -516,6 +523,27 @@ def _best_effort_id_keyed(src_snapshot: dict, tgt_snapshot: dict, target_ws_by_i
     return id_props
 
 
+def _fingerprint_snapshot(field_name: str, ms, handle_to_id: dict | None = None) -> dict:
+    """`_multistring_dict` with GramTrans import residue removed from
+    `Description` (issue #129).
+
+    `apply_residue` (Carrier B) appends a `[GT-Tag]:` line to the Description
+    of every item a run creates. That line is run metadata, not content: left
+    in, an item Move 1 created from a source with an empty Description
+    fingerprints differently from that source, so the next run decides UPDATE
+    instead of LINK. An alternative that held only residue is dropped, as in
+    `residue.strip_residue_props`."""
+    snapshot = _multistring_dict(ms, handle_to_id)
+    if field_name != "Description":
+        return snapshot
+    out = {}
+    for key, text in snapshot.items():
+        cleaned = strip_residue_text(text) if isinstance(text, str) else text
+        if cleaned or not isinstance(text, str):
+            out[key] = cleaned
+    return out
+
+
 def divergence_fingerprint(item, handle_to_id: dict | None = None) -> tuple:
     """T012 -- the per-item divergence fingerprint (research R7).
 
@@ -553,10 +581,10 @@ def divergence_fingerprint(item, handle_to_id: dict | None = None) -> tuple:
         if ms is None:
             continue
         if handle_to_id:
-            snapshot = _multistring_dict(ms, handle_to_id)  # {id: text}
+            snapshot = _fingerprint_snapshot(field_name, ms, handle_to_id)  # {id: text}
             parts.append((field_name, tuple(sorted(snapshot.items()))))
         else:
-            snapshot = _multistring_dict(ms)  # {handle: text}, raw
+            snapshot = _fingerprint_snapshot(field_name, ms)  # {handle: text}, raw
             ordered_texts = tuple(text for _, text in sorted(snapshot.items()))
             parts.append((field_name, ordered_texts))
     return tuple(parts)
@@ -660,6 +688,91 @@ def _ancestor_chain(source_item) -> tuple:
 
 
 # ============================================================================
+# Issue #146 -- Preview-only "planned CREATE" cache priming
+# ============================================================================
+#
+# Move's `apply_reference` CREATE arm caches every item it creates
+# (`cache[anc_guid] = new_obj`), so a SECOND reference to the same source item
+# in the same run hits the cache and becomes LINK. Preview never runs
+# `apply_reference`, so its cache stayed unprimed and the second reference was
+# shown as CREATE again (Principle III: Preview over-reported vs Move).
+#
+# A Preview run marks its resolver cache as a planning cache
+# (`mark_planning_cache`); `decide_reference` then records a `PlannedCreate`
+# placeholder for every item a CREATE decision WOULD create -- exactly the set
+# Move's CREATE arm caches. The placeholder is never a real LCM object and is
+# never handed back as a `target_item`. Move's cache is never marked, so Move's
+# decisions (including the decide-only reversal pass Move runs before applying)
+# are byte-for-byte unchanged.
+
+PLANNING_CACHE_KEY = "__references_planning_cache__"
+
+
+class PlannedCreate:
+    """Preview-only resolver-cache placeholder for an item a CREATE decision
+    will create in Move. `planned_by` is the GUID of the leaf whose CREATE
+    planned it (an ancestor is planned by the leaf that pulls it in), so the
+    thesaurus `new_ancestors` display can tell "created by THIS decision" from
+    "created by an earlier one"."""
+
+    __slots__ = ("planned_by",)
+
+    def __init__(self, planned_by: str) -> None:
+        self.planned_by = planned_by
+
+    def __repr__(self) -> str:
+        return f"PlannedCreate(planned_by={self.planned_by!r})"
+
+
+def mark_planning_cache(cache: dict) -> dict:
+    """Mark `cache` as a Preview planning cache (issue #146). Returns it."""
+    cache[PLANNING_CACHE_KEY] = True
+    return cache
+
+
+def is_planning_cache(cache) -> bool:
+    try:
+        return bool(cache.get(PLANNING_CACHE_KEY))
+    except AttributeError:
+        return False
+
+
+def is_planned_create(value) -> bool:
+    return isinstance(value, PlannedCreate)
+
+
+def _record_planned_create(ancestors, target_list, cache: dict) -> None:
+    """Prime a planning cache with what Move's CREATE arm would cache: every
+    chain member that is neither cached nor already in the target list (Move
+    reuses those without caching them). An existing entry is never
+    overwritten, so the first planner keeps `planned_by`."""
+    leaf_guid = _guid_str(ancestors[-1]) if ancestors else ""
+    for anc in ancestors:
+        anc_guid = _guid_str(anc)
+        if not anc_guid or cache.get(anc_guid) is not None:
+            continue
+        if _find_in_possibility_list(target_list, anc_guid) is not None:
+            continue
+        cache[anc_guid] = PlannedCreate(leaf_guid)
+
+
+def rebind_planned_link(decision, target, spec, cache, source=None):
+    """Move-side companion for decisions CARRIED OVER from a Preview plan
+    (issue #146; e.g. `texts.py` genre/tag decisions, which Move applies from
+    `plan.text_plans` instead of re-deciding). A planned LINK has no
+    `target_item` -- the item it links to only exists once Move's earlier
+    CREATE has run -- so it is re-decided against Move's own (unmarked) cache
+    right before it is applied. Every other decision is returned unchanged."""
+    if (decision is not None
+            and decision.action == ReferenceAction.LINK
+            and decision.target_item is None
+            and decision.source_item is not None):
+        return decide_reference(decision.source_item, target, spec, cache,
+                                source=source)
+    return decision
+
+
+# ============================================================================
 # T013 -- decide_reference (contracts/reference-resolver.md)
 # ============================================================================
 
@@ -690,8 +803,13 @@ def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dic
 
     cached = cache.get(guid) if guid else None
     if cached is not None:
+        # Issue #146: a Preview-planned CREATE is a LINK for every later
+        # reference (as in Move), but the placeholder is never a target item.
         return ReferenceDecision(
-            action=ReferenceAction.LINK, target_item=cached, source_item=source_item,
+            action=ReferenceAction.LINK,
+            target_item=None if is_planned_create(cached) else cached,
+            source_item=source_item,
+            planned=is_planned_create(cached),
         )
 
     target_list = spec.target_list_path(target)
@@ -711,6 +829,33 @@ def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dic
 
     target_item = _find_in_possibility_list(target_list, guid)
 
+    if target_item is None and getattr(target_list, "ItemClsid", None) == _MORPH_TYPE_CLSID:
+        # Issue #119 decision: a morph type absent from the target is REPORTED,
+        # never created. The morph-types list is FLEx's fixed canonical set (all
+        # 19 GUIDs are byte-identical across every project measured; the FLEx
+        # UI offers no way to add one), and CREATE here copies only
+        # Name/Abbreviation/Description -- it would lose the Prefix/Postfix
+        # markers and SecondaryOrder that DEFINE a morph type, minting a
+        # degraded type the parser and the affix/stem split cannot interpret.
+        # Same stance as `matcher.NATURAL_KEY_BINDINGS["MoMorphType"]`
+        # (create_on_miss=False).
+        dropped = DroppedItemRecord(
+            owner_kind=spec.owner_class,
+            owner_guid="",
+            owner_label="",
+            field_name=spec.field_name,
+            item_name=_item_label(source_item),
+            item_guid=guid,
+            reason=(
+                "morph type not in target's morph-types list; not created "
+                "(the list is FLEx's fixed set and a created copy would lose "
+                "its Prefix/Postfix markers)"
+            ),
+        )
+        return ReferenceDecision(
+            action=ReferenceAction.REPORT_DROPPED, source_item=source_item, dropped=dropped,
+        )
+
     if target_item is None:
         # CREATE. `ancestors_to_create` is always populated so `apply_reference`
         # has a uniform "create each of these, top-down" loop: the full
@@ -729,6 +874,8 @@ def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dic
         # always correct, never just when `spec.hierarchical` happens to
         # agree with the live shape.
         ancestors = _ancestor_chain(source_item)
+        if is_planning_cache(cache):
+            _record_planned_create(ancestors, target_list, cache)
         return ReferenceDecision(
             action=ReferenceAction.CREATE,
             ancestors_to_create=ancestors,
@@ -811,10 +958,129 @@ def _best_text(ms) -> str:
     `PossibilityListOperations.GetSyncableProperties`'s flat Name/Abbreviation/
     Description shape, but WS-handle-agnostic since `apply_reference` has no
     project handle for the source side to resolve a WS id against)."""
-    for text in _multistring_dict(ms).values():
+    return _best_alt(ms)[1]
+
+
+def _best_alt(ms, handle_to_id: dict | None = None) -> tuple:
+    """``(src_ws_id, text)`` of the alternative `_best_text` picks -- the
+    first non-empty slot of the handle-keyed snapshot. ``src_ws_id`` is the
+    resolved Id, or ``None`` when no resolver is given or the handle is not
+    in it (an UNKNOWN writing system, never a guessed one -- issue #176).
+    ``(None, "")`` when every slot is empty."""
+    for handle, text in _multistring_dict(ms).items():
         if text:
-            return text
-    return ""
+            return (handle_to_id or {}).get(handle), text
+    return None, ""
+
+
+def _default_analysis_ws_id(ops, target_ws_by_id: dict):
+    """Target's DEFAULT ANALYSIS WS Id, resolved explicitly, or ``None``.
+
+    Reads ``ops.project.GetDefaultAnalysisWSHandle()`` and maps the handle
+    back through `target_ws_by_id`. Never guesses: an unresolvable default
+    (no accessor, raises, handle not in the table) yields ``None`` -- callers
+    must then skip the fallback rather than pick an arbitrary (dict-order)
+    writing system (issue #129 follow-up, ruling 3)."""
+    if not target_ws_by_id:
+        return None
+    try:
+        handle = ops.project.GetDefaultAnalysisWSHandle()
+    except Exception:
+        return None
+    for ws_id, ws_handle in target_ws_by_id.items():
+        if ws_handle == handle:
+            return ws_id
+    return None
+
+
+# Issue #175: script of a writing-system tag. Only the script is compared
+# (never language family). An explicit ISO 15924 subtag wins; otherwise the
+# language subtag's customary default script. Anything unlisted is UNKNOWN.
+_LANG_DEFAULT_SCRIPT = {
+    **dict.fromkeys((
+        "en", "fr", "es", "pt", "de", "it", "nl", "sv", "da", "no", "nb", "nn",
+        "fi", "pl", "cs", "sk", "ro", "hu", "tr", "id", "ms", "sw", "tl", "vi",
+        "ca", "eo", "la", "af", "zu", "xh", "ha", "yo", "ig", "lg", "rw", "mg",
+        "hr", "sl", "lt", "lv", "et", "sq", "is", "cy", "ga", "eu", "gl"), "Latn"),
+    **dict.fromkeys(("ru", "uk", "bg", "sr", "mk", "be", "kk", "ky", "mn"), "Cyrl"),
+    **dict.fromkeys(("ar", "fa", "ur", "ps", "ku"), "Arab"),
+    "he": "Hebr", "el": "Grek", "hi": "Deva", "ne": "Deva", "mr": "Deva",
+    "bn": "Beng", "ta": "Taml", "te": "Telu", "th": "Thai", "ko": "Hang",
+    "ja": "Jpan", "zh": "Hans", "am": "Ethi", "ka": "Geor", "hy": "Armn",
+    "km": "Khmr", "lo": "Laoo", "my": "Mymr", "si": "Sinh",
+}
+
+
+def _ws_script(ws_id):
+    """ISO 15924 script of writing-system tag `ws_id`, or ``None`` (unknown)."""
+    if not isinstance(ws_id, str) or not ws_id:
+        return None
+    parts = ws_id.replace("_", "-").split("-")
+    for sub in parts[1:]:
+        if sub.lower() == "x":
+            break
+        if len(sub) == 4 and sub.isalpha():
+            return sub.title()
+    return _LANG_DEFAULT_SCRIPT.get(parts[0].lower())
+
+
+def _source_vernacular_ids(source):
+    """``set`` of the SOURCE project's vernacular WS Ids, or ``None`` when
+    it cannot be determined (never raises)."""
+    ws_ops = getattr(source, "WritingSystems", None)
+    getter = getattr(ws_ops, "GetVernacular", None)
+    if getter is None:
+        return None
+    try:
+        return {ws.Id for ws in (getter() or [])}
+    except Exception:
+        return None
+
+
+def _owner_ids(owner_obj) -> tuple:
+    """Best-effort ``(owner_guid, owner_label)`` for a DroppedItemRecord."""
+    if owner_obj is None:
+        return "", ""
+    label = ""
+    for attr in ("Name", "Gloss", "HeadWord", "ShortName"):
+        # Issue #176: `getattr(..., default)` only swallows AttributeError; a
+        # property raising anything else must not abort the whole reference.
+        try:
+            val = getattr(owner_obj, attr, None)
+            if val is None:
+                continue
+            if isinstance(val, str):
+                label = val
+            else:
+                label = next((t for t in _multistring_dict(val).values() if t), "")
+        except Exception as exc:
+            _log.warning("_owner_ids: reading %s failed: %r", attr, exc)
+            continue
+        if label:
+            break
+    try:
+        guid = _guid_str(owner_obj)
+    except Exception as exc:
+        _log.warning("_owner_ids: guid read failed: %r", exc)
+        guid = ""
+    return guid, label
+
+
+def _wrap_plain_text(text, ops, target_ws_by_id: dict) -> dict:
+    """Wrap a plain-string multistring value as a `{target_ws_id: text}` dict.
+
+    `ApplySyncableProperties` treats a `str` value as a plain attribute and
+    `setattr`s it, which raises `TypeError: property is read-only` for a
+    multistring (Name/Abbreviation/Description). Only the dict shape is
+    accepted. Empty text yields `{}` (nothing to write). The WS is the target's
+    default analysis WS, resolved explicitly; when it cannot be resolved the
+    result is `{}` (no dict-order guess)."""
+    if not text or not target_ws_by_id:
+        return {}
+    chosen = _default_analysis_ws_id(ops, target_ws_by_id)
+    if chosen is None:
+        return {}
+    return {chosen: text}
 
 
 def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cache: dict, tag,
@@ -889,6 +1155,16 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
 
     if decision.action == ReferenceAction.LINK:
         target_item = decision.target_item
+        if target_item is None:
+            # Issue #146: a planned LINK (Preview placeholder) reached the
+            # apply path without being rebound -- nothing was written.
+            _log.warning(
+                "apply_reference: LINK with no target_item for %s.%s "
+                "(planned=%s, source=%s) -- nothing written; a Preview-planned "
+                "LINK was not rebound against Move's cache.",
+                spec.owner_class, spec.field_name,
+                getattr(decision, "planned", False), _item_label(decision.source_item),
+            )
         if owner_obj is not None and target_item is not None:
             setattr(owner_obj, spec.field_name, target_item)
         return target_item
@@ -1077,7 +1353,26 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                 reason=f"unmapped item class {item_clsid} for CREATE",
             )
             raise UnmappedItemClassError(unmapped_dropped)
-        factory = factory_iface(target.GetFactory(factory_iface))
+        # Issue #42 (live-proven on a constructed fixture): the 1-arg
+        # `Create(Guid)` is NOT declared on ICmPossibilityFactory /
+        # ICmSemanticDomainFactory / ICmAnthroItemFactory / IMoMorphTypeFactory
+        # -- it is inherited from `ILcmFactory<T>`, and because those four
+        # interfaces declare their OWN (owner-taking) `Create` overloads,
+        # pythonnet's binder on the interface-cast wrapper sees only those and
+        # raises `TypeError: No method matches given arguments ...
+        # .Create: (<class 'System.Guid'>)`. Every CREATE on clsid 7/66/26/5042
+        # therefore failed (and the caller's fail-soft swallow hid it). The
+        # UNCAST factory object `GetFactory` returns is the concrete
+        # `CmPossibilityFactory` etc., whose public `Create(Guid)` binds
+        # (probed live: raw and ServiceLocator factories bind it for the four
+        # interfaces above; the cast wrapper fails for all four and binds
+        # for ILexEntryTypeFactory / IMoInflAffixSlotFactory). Interfaces that
+        # declare no `Create` of their own (ILexEntryTypeFactory) bind either
+        # way. The interface-cast wrapper is kept for the 5049 branch, whose
+        # owner-taking overloads are explicit interface members that the
+        # concrete type does NOT expose publicly.
+        raw_factory = target.GetFactory(factory_iface)
+        factory = factory_iface(raw_factory)
 
         parent_target_item = None  # None => Add to the list root
         created_item = None
@@ -1104,7 +1399,8 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                     )
                     new_obj = factory.Create(parsed_guid, owner)
                 else:
-                    new_obj = factory.Create(parsed_guid)
+                    # UNCAST factory -- see the issue #42 note above.
+                    new_obj = raw_factory.Create(parsed_guid)
                     if parent_target_item is None:
                         _add_to_owner(
                             new_obj, ICmPossibilityList(target_list).PossibilitiesOS,
@@ -1145,6 +1441,17 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                     _project_handle_to_id(source) if source is not None else {}
                 )
                 create_props = {}
+                # Issue #169: records for THIS item are buffered and emitted
+                # only once the outcome of `ApplySyncableProperties` is known
+                # -- a `relocated:` record claims text WAS written, so it may
+                # only be reported if the write succeeded.
+                item_losses = []          # real losses (plain drops)
+                item_relocations = []     # relocated=True records
+                relocation_fallback = []  # the per-WS drops each relocation replaced
+                owner_guid, owner_label = _owner_ids(owner_obj)
+                source_vern_ids = (
+                    _source_vernacular_ids(source) if source_handle_to_id else None
+                )
                 for field_name in _FINGERPRINT_FIELDS:
                     field_ms = getattr(anc, field_name, None)
                     if field_ms is None:
@@ -1152,43 +1459,127 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                     if source_handle_to_id:
                         src_id_keyed = _multistring_dict(field_ms, source_handle_to_id)
                         field_props = {}
+                        pending_drops = []
                         for src_id, text in src_id_keyed.items():
                             if not text:
                                 continue
                             tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
                             if tgt_id not in target_ws_by_id:
-                                if dropped is not None:
-                                    dropped.append(DroppedItemRecord(
-                                        owner_kind=spec.owner_class,
-                                        owner_guid="",
-                                        owner_label="",
-                                        field_name=spec.field_name,
-                                        item_name=_item_label(anc),
-                                        item_guid=_guid_str(anc),
-                                        reason=(
-                                            f"source writing system {src_id!r} "
-                                            "absent in target"
-                                        ),
-                                    ))
+                                pending_drops.append(DroppedItemRecord(
+                                    owner_kind=spec.owner_class,
+                                    owner_guid=owner_guid,
+                                    owner_label=owner_label,
+                                    field_name=spec.field_name,
+                                    item_name=_item_label(anc),
+                                    item_guid=_guid_str(anc),
+                                    reason=(
+                                        f"source writing system {src_id!r} "
+                                        "absent in target"
+                                    ),
+                                ))
                                 continue
                             field_props[tgt_id] = text
-                        create_props[field_name] = (
-                            field_props if field_props else _best_text(field_ms)
-                        )
+                        if not field_props and pending_drops:
+                            # Every source WS dropped. Relocate the best-alt
+                            # text into the target's DEFAULT ANALYSIS WS only
+                            # when (a) that WS resolves explicitly and (b) the
+                            # best alt's source WS is known NOT to be
+                            # vernacular (vernacular text under an analysis WS
+                            # is misleading). Otherwise keep the plain drops
+                            # and leave the field empty (issue #129 follow-up).
+                            # Issue #176: same alternative `_best_text` picks;
+                            # `best_src_id` is None for an unresolved handle
+                            # (unknown WS) -> never relocated.
+                            best_src_id, best_text = _best_alt(
+                                field_ms, source_handle_to_id)
+                            dest_id = _default_analysis_ws_id(ops, target_ws_by_id)
+                            if (best_text and dest_id is not None
+                                    and best_src_id is not None
+                                    and source_vern_ids is not None
+                                    and best_src_id not in source_vern_ids
+                                    # Issue #175: only relocate within one
+                                    # script; unknown script -> skip.
+                                    and _ws_script(best_src_id) is not None
+                                    and _ws_script(best_src_id)
+                                    == _ws_script(dest_id)):
+                                field_props = {dest_id: best_text}
+                                item_relocations.append(DroppedItemRecord(
+                                    owner_kind=spec.owner_class,
+                                    owner_guid=owner_guid,
+                                    owner_label=owner_label,
+                                    field_name=spec.field_name,
+                                    item_name=_item_label(anc),
+                                    item_guid=_guid_str(anc),
+                                    reason=(
+                                        f"relocated: {field_name} text from source "
+                                        f"writing system {best_src_id!r} written into "
+                                        f"target default analysis writing system "
+                                        f"{dest_id!r} (no source writing system "
+                                        "present in target)"
+                                    ),
+                                    relocated=True,
+                                ))
+                                relocation_fallback.extend(pending_drops)
+                                pending_drops = []
+                        item_losses.extend(pending_drops)
+                        if field_props:
+                            create_props[field_name] = field_props
                     else:
+                        # Legacy `source is None` branch: the source WS Ids are
+                        # unknown, so no per-WS "absent in target" drops are
+                        # recorded here (nothing to replace with a relocation
+                        # record) and the best alt's source WS cannot be
+                        # classified vernacular/analysis (ruling 2 cannot
+                        # apply). Ruling 3 still does: `_wrap_plain_text` now
+                        # uses only the explicitly resolved default analysis
+                        # WS and yields nothing otherwise.
                         src_snapshot = _multistring_dict(field_ms)
                         if not src_snapshot:
                             continue
                         id_keyed = _best_effort_id_keyed(src_snapshot, {}, target_ws_by_id)
-                        create_props[field_name] = id_keyed if id_keyed else _best_text(field_ms)
+                        id_keyed = id_keyed or _wrap_plain_text(
+                            _best_text(field_ms), ops, target_ws_by_id)
+                        if id_keyed:
+                            create_props[field_name] = id_keyed
+                apply_failure = None
                 try:
                     # `ws_map` was already applied above (source-resolver
                     # branch) to build target-id-keyed `create_props`
                     # directly, so it is NOT forwarded again here (would
                     # double-translate) -- same invariant as the UPDATE arm.
                     ops.ApplySyncableProperties(new_obj, create_props, ws_map=None)
-                except (AttributeError, TypeError):
-                    pass
+                except Exception as exc:
+                    # Issue #129: was `except (AttributeError, TypeError):
+                    # pass`. The item already exists and is owned, so it is
+                    # still residue-tagged, cached and linked; the failed
+                    # content copy is recorded, never swallowed.
+                    _log.warning(
+                        "apply_reference CREATE: ApplySyncableProperties failed "
+                        "for %s: %r", _guid_str(anc), exc)
+                    apply_failure = DroppedItemRecord(
+                        owner_kind=spec.owner_class,
+                        owner_guid=owner_guid,
+                        owner_label=owner_label,
+                        field_name=spec.field_name,
+                        item_name=_item_label(anc),
+                        item_guid=_guid_str(anc),
+                        reason=(
+                            "created item's Name/Abbreviation/Description "
+                            f"could not be copied: {exc!r}"
+                        ),
+                    )
+                if dropped is not None:
+                    if apply_failure is not None:
+                        # Nothing was written: no relocation happened. The
+                        # failure goes FIRST so it is the loss the
+                        # collector's first-in dedup keeps; the per-WS drops
+                        # the relocations had replaced are losses again.
+                        dropped.append(apply_failure)
+                        dropped.extend(item_losses)
+                        dropped.extend(relocation_fallback)
+                    else:
+                        dropped.extend(item_losses)
+                        dropped.extend(item_relocations)
                 apply_residue(new_obj, ws, tag, class_name=getattr(anc, "ClassName", None))
                 cache[anc_guid] = new_obj
                 created_item = new_obj

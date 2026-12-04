@@ -29,9 +29,6 @@ Covers:
 """
 from __future__ import annotations
 
-import sys
-import types
-
 import pytest
 
 from gramtrans.Lib import categories
@@ -44,6 +41,7 @@ from gramtrans.Lib.models import (
     SkipReason,
     WSMapping,
 )
+from _sil_guard import force_sil_loaded
 
 
 # ============================================================================
@@ -104,28 +102,15 @@ _BUNDLE = categories.for_category(GrammarCategory.POS_INFLECTABLE_FEATS)
 
 
 @pytest.fixture(autouse=True)
-def _patch_lcm_cast(monkeypatch):
-    """Fake SIL.LCModel.IPartOfSpeech as an identity cast (no live LCM host
-    required), mirroring test_categories_inflection_classes.py."""
-    monkeypatch.setattr(
-        categories, "_guid_str_from",
-        lambda obj: str(getattr(obj, "guid", "")).lower(),
-    )
-
-    class _FakeIPartOfSpeech:
-        def __new__(cls, obj):
-            return obj
-
-    fake_lcm = types.ModuleType("SIL.LCModel")
-    fake_lcm.IPartOfSpeech = _FakeIPartOfSpeech
-    sys.modules.setdefault("SIL", types.ModuleType("SIL"))
-    original = sys.modules.get("SIL.LCModel")
-    sys.modules["SIL.LCModel"] = fake_lcm
+def _real_sil_loaded():
+    """Issue #58: no `sys.modules` stub. FORCE-LOAD the real SIL assemblies
+    (when this machine has them) so every test below drives the duck-typed
+    fakes through production code with a live `SIL.LCModel` in-process --
+    the condition under which a cast-inside-try with no duck fallback used to
+    silently drop the fake. Host-free, the same assertions must hold.
+    (Guard shape: tests/unit/test_reversal_walk.py, 201d9cd.)"""
+    force_sil_loaded()
     yield
-    if original is None:
-        sys.modules.pop("SIL.LCModel", None)
-    else:
-        sys.modules["SIL.LCModel"] = original
 
 
 # ============================================================================
@@ -158,9 +143,20 @@ def test_enumerate_source_empty_when_no_pos() -> None:
     assert list(_BUNDLE["enumerate_source"](context=ctx, selection=sel)) == []
 
 
-def test_dependencies_returns_empty_tuple() -> None:
+def test_dependencies_returns_owner_pos_edge() -> None:
     piece = ("pos-a", _FakeFeatDefn("feat-1"))
+    assert tuple(_BUNDLE["dependencies"](piece=piece)) == (
+        (GrammarCategory.GRAM_CATEGORIES, "pos-a"),
+    )
+
+
+def test_dependencies_none_owner_returns_empty_tuple() -> None:
+    piece = (None, _FakeFeatDefn("feat-1"))
     assert tuple(_BUNDLE["dependencies"](piece=piece)) == ()
+
+
+def test_dependencies_non_tuple_piece_returns_empty_tuple() -> None:
+    assert tuple(_BUNDLE["dependencies"](piece="not-a-tuple")) == ()
 
 
 def test_required_writing_systems_returns_empty_tuple() -> None:
@@ -259,39 +255,40 @@ def _action(pos_guid: str, feat_guid: str) -> PlannedAction:
     )
 
 
-def test_execute_action_resolved_feat_wires_into_target_pos() -> None:
-    """(a) feat defn GUID present in target FeaturesOC -> Add() called on
-    the matching target POS; returns the target feat."""
+def test_execute_action_records_intent_and_never_writes() -> None:
+    """Issue #133 (single writer): the executor records the (pos, feature)
+    pair as intent in `feature_category_links` and does NOT Add -- the one
+    writer is `_run_infl_feature_link_pass`. It reports not-added so the leaf
+    count never claims a write it did not make."""
     tgt_feat = _FakeFeatDefn("feat-300")
     tgt_pos = _FakePOS("pos-A")
     tgt_pos.InflectableFeatsRC = _FakeAddTrackingList()
     tgt = _FakeTgtProject(poses=(tgt_pos,), features_oc=(tgt_feat,))
     ctx = _ctx(_FakeProject(), tgt)
+    links: dict = {}
+    object.__setattr__(ctx, "_feature_category_links", links)
 
     result = _BUNDLE["execute_action"](
         _action("pos-a", "feat-300"), ctx, WSMapping(), tag=None,
     )
 
-    assert result is tgt_feat
-    assert list(tgt_pos.InflectableFeatsRC) == [tgt_feat]
+    assert result.status == "skipped" and result.recorded is True
+    assert list(tgt_pos.InflectableFeatsRC) == []   # no Add from here
+    assert links == {"pos-a": ["feat-300"]}
 
 
-def test_execute_action_unresolved_feat_returns_none_no_crash(caplog) -> None:
-    """(b) feat defn GUID absent in target FeaturesOC -> None, warning
-    logged, no Add, no crash."""
+def test_execute_action_without_binding_channel_is_skipped_not_written() -> None:
     tgt_pos = _FakePOS("pos-A")
     tgt_pos.InflectableFeatsRC = _FakeAddTrackingList()
-    tgt = _FakeTgtProject(poses=(tgt_pos,), features_oc=())
+    tgt = _FakeTgtProject(poses=(tgt_pos,), features_oc=(_FakeFeatDefn("f"),))
     ctx = _ctx(_FakeProject(), tgt)
 
-    with caplog.at_level("WARNING"):
-        result = _BUNDLE["execute_action"](
-            _action("pos-a", "feat-missing"), ctx, WSMapping(), tag=None,
-        )
+    result = _BUNDLE["execute_action"](
+        _action("pos-a", "f"), ctx, WSMapping(), tag=None,
+    )
 
-    assert result is None
+    assert result.status == "skipped"
     assert list(tgt_pos.InflectableFeatsRC) == []
-    assert any("feat" in rec.message.lower() for rec in caplog.records)
 
 
 def test_execute_action_target_pos_absent_returns_none() -> None:
@@ -304,7 +301,8 @@ def test_execute_action_target_pos_absent_returns_none() -> None:
         _action("pos-missing", "feat-300"), ctx, WSMapping(), tag=None,
     )
 
-    assert result is None
+    # Issue #68: a decline is an explicit skipped outcome, not None.
+    assert result is not None and result.status == "skipped"
 
 
 def test_execute_action_malformed_compound_guid_returns_none() -> None:
@@ -318,7 +316,8 @@ def test_execute_action_malformed_compound_guid_returns_none() -> None:
     )
 
     result = _BUNDLE["execute_action"](action, ctx, WSMapping(), tag=None)
-    assert result is None
+    # Issue #68: a decline is an explicit skipped outcome, not None.
+    assert result is not None and result.status == "skipped"
 
 
 # ============================================================================

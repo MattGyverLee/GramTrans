@@ -4,7 +4,7 @@ be registered at all.
 Asserted against COMMITTED MEASUREMENTS
 (`_snapshots/closure-edge-audit-038-*.json`, produced by
 `debug/audit038_closure_edges.py` over two live projects, read-only). Same
-discipline as `test_038_process_rules.py`: measure once against a real
+discipline as `test_038_process_rules_live.py`: measure once against a real
 database, commit the numbers, assert against the record -- a suite invocation
 may not open FLEx projects by surprise.
 
@@ -272,7 +272,16 @@ def test_a_cast_is_still_mandatory_at_the_msa_sites(snap) -> None:
 _REGISTERED = ("AFFIX_TO_POS", "MSA_TO_FEAT_STRUC_TYPE", "SLOT_TO_POS",
                "TEMPLATE_TO_POS", "TEMPLATE_TO_SLOT",
                "PROCESS_RULE_TO_PHONEME", "PROCESS_RULE_TO_NATURAL_CLASS",
-               "MSA_TO_INFL_FEATURE")
+               "MSA_TO_INFL_FEATURE",
+               # Issue #67. EXCEPTION_FEATURE_TO_POS is measured but NOT here:
+               # NO_DATA on every corpus, so FR-018 forbids registering it.
+               "STEM_NAME_TO_POS", "INFLECTION_CLASS_TO_POS",
+               "POS_INFLECTABLE_FEAT_TO_POS",
+               # Issue #109.
+               "INFLECTION_FEATURE_TO_STRUCT_TYPE",
+               # Issue #138.
+               "STRUCT_TYPE_TO_INFL_FEATURE",
+               "PHON_STRUCT_TYPE_TO_PHON_FEATURE")
 #: Relationships the audit REFUSES. Empty since T089, and deliberately kept
 #: as a name rather than deleted: it is the list a future refusal goes on, and
 #: the tests below still enforce that everything on it stays out of the
@@ -339,7 +348,32 @@ _MIN_CONFIRMING_CORPORA = {
     # would be a weaker claim than the evidence supports and would let a
     # future regression on one corpus pass unnoticed.
     "MSA_TO_INFL_FEATURE": 2,
+    # Issue #67. SINGLE-CORPUS, like the two process-rule rows: only
+    # `Mbugwe Lizzie` holds stem names and only `Mbugwe LizzieHC practice`
+    # holds inflection classes; the others read NO_DATA.
+    "STEM_NAME_TO_POS": 1,
+    "INFLECTION_CLASS_TO_POS": 1,
+    # All three corpora hold InflectableFeatsRC entries.
+    "POS_INFLECTABLE_FEAT_TO_POS": 3,
+    # Issue #109. All three corpora hold complex features with a TypeRA.
+    "INFLECTION_FEATURE_TO_STRUCT_TYPE": 3,
+    # Issue #138. Struct types exist on all three corpora; phonological
+    # feature types only on the two Mbugwe ones (Ejagham Mini reads NO_DATA).
+    "STRUCT_TYPE_TO_INFL_FEATURE": 3,
+    "PHON_STRUCT_TYPE_TO_PHON_FEATURE": 2,
 }
+
+#: Measured and deliberately NOT registered (issue #67): NO_DATA on every
+#: corpus. FR-018 forbids a row without CONFIRMED evidence.
+_AUDITED_NO_DATA_EVERYWHERE = ("EXCEPTION_FEATURE_TO_POS",)
+
+#: The issue-#67 owner-POS candidates (registered or not).
+_OWNER_POS_NAMES = ("STEM_NAME_TO_POS", "INFLECTION_CLASS_TO_POS",
+                    "EXCEPTION_FEATURE_TO_POS", "POS_INFLECTABLE_FEAT_TO_POS",
+                    # Issue #138: population is the corpus's business too
+                    # (0 phonological feature types on Ejagham Mini).
+                    "STRUCT_TYPE_TO_INFL_FEATURE",
+                    "PHON_STRUCT_TYPE_TO_PHON_FEATURE")
 
 
 def test_only_the_confirmed_relationships_are_registered() -> None:
@@ -591,6 +625,16 @@ def test_each_relationship_was_measured_over_its_own_source_category(snap) -> No
         # producer had been handed the wrong pieces.
         "PROCESS_RULE_TO_PHONEME": ("affixes", None),
         "PROCESS_RULE_TO_NATURAL_CLASS": ("affixes", None),
+        # Issue #67. Population is the corpus's business (0 where it holds
+        # none of the objects -> NO_DATA), but the source category is pinned.
+        "STEM_NAME_TO_POS": ("stem_names", None),
+        "INFLECTION_CLASS_TO_POS": ("inflection_classes", None),
+        "EXCEPTION_FEATURE_TO_POS": ("exception_features", None),
+        "POS_INFLECTABLE_FEAT_TO_POS": ("pos_inflectable_feats", None),
+        "INFLECTION_FEATURE_TO_STRUCT_TYPE": ("inflection_features", None),
+        # Issue #138.
+        "STRUCT_TYPE_TO_INFL_FEATURE": ("feature_struct_types", None),
+        "PHON_STRUCT_TYPE_TO_PHON_FEATURE": ("phon_feat_types", None),
     }
     assert set(expected) == set(snap["relationships"]), (
         "a relationship was added to or removed from the audit without this "
@@ -599,8 +643,13 @@ def test_each_relationship_was_measured_over_its_own_source_category(snap) -> No
     )
     for name, (src_cat, want) in expected.items():
         row = snap["relationships"][name]
-        assert row["population"] > 0, name
         assert row["source_category"] == src_cat, (name, row["source_category"])
+        if name in _OWNER_POS_NAMES:
+            # Not bounded by the lexicon, and legitimately 0 on a corpus
+            # that holds none (the verdict is then NO_DATA).
+            assert (row["population"] > 0) == (row["verdict"] != "NO_DATA"), name
+            continue
+        assert row["population"] > 0, name
         if want is None:
             assert row["population"] <= pop["lex_entries"], name
         else:
@@ -645,6 +694,22 @@ def test_the_affix_producer_returns_all_three_far_categories(snap) -> None:
         )
 
 
+def test_an_unregistered_no_data_relationship_stays_unregistered() -> None:
+    """Issue #67 / FR-018: EXCEPTION_FEATURE_TO_POS reads NO_DATA on every
+    audited corpus, so it must not be registered until one reads CONFIRMED."""
+    from gramtrans.Lib import categories
+    from gramtrans.Lib.models import DependencyKind
+
+    snaps = _snapshots()
+    for name in _AUDITED_NO_DATA_EVERYWHERE:
+        assert all(s["relationships"][name]["verdict"] == "NO_DATA"
+                   for s in snaps), (
+            name + " now has data on some corpus -- revisit registering it "
+            "deliberately, with its own DependencyKind member")
+        assert not hasattr(DependencyKind, name)
+        assert name not in {k.name for k in categories.CLOSURE_EDGES_VERIFIED}
+
+
 def test_the_producer_counts_are_recorded_per_corpus() -> None:
     """The measured figures, pinned so a change is visible rather than
     inferred. These are the numbers that were 0 before T088."""
@@ -659,6 +724,8 @@ def test_the_producer_counts_are_recorded_per_corpus() -> None:
         # the suspicious outcome.
         "Mbugwe LizzieHC practice": 756,
         "Ejagham Mini": 345,
+        # Issue #67's third corpus (the only one holding stem names).
+        "Mbugwe Lizzie": 5834,
     }
     got = {
         snap["source_project"]:
@@ -1865,9 +1932,13 @@ def test_t089_was_measured_with_the_row_still_unregistered() -> None:
     # row appearing in `_REGISTERED` for some other relationship would make
     # this fail again, correctly, because T089's artifact would then no longer
     # describe the registry it was measured against.
+    # Issue #67 (2026-10-15) added three owner-POS rows after T089's run, so
+    # they are subtracted for the same reason T104's row is.
     assert set(prod["registered"]) == set(_REGISTERED) - {
-        "MSA_TO_INFL_FEATURE"}
-    assert len(prod["registered"]) == len(_REGISTERED) - 1
+        "MSA_TO_INFL_FEATURE", "STEM_NAME_TO_POS", "INFLECTION_CLASS_TO_POS",
+        "POS_INFLECTABLE_FEAT_TO_POS", "INFLECTION_FEATURE_TO_STRUCT_TYPE",
+        "STRUCT_TYPE_TO_INFL_FEATURE", "PHON_STRUCT_TYPE_TO_PHON_FEATURE"}
+    assert len(prod["registered"]) == len(_REGISTERED) - 7  # T104 + #67 + #109 + #138 rows
     assert prod["axis"].startswith("categories._value_defn_ref")
 
 
@@ -2357,12 +2428,29 @@ def test_ejagham_is_byte_stable() -> None:
 # FIELDS`, above) and add a test that fails when a committed artifact stops
 # being reproducible -- which is the pin below.
 
+#
+# ISSUE #86, RE-MEASURED 2026-10-30: ALL FOUR SOURCES NOW READ `drifted`, and
+# it is one event, not four. Every link was taken from `Mbugwe LizzieHC
+# practice` at `fb6aadab...226c3161`; that project changed on disk OUTSIDE
+# GramTrans on 2026-09-06 (T128; ruled in `contracts/
+# t078-comparand-retirement.md`, T129) and now hashes `3fb29a29...7cd5436d`.
+# Until this edit only the first link failed, and because the assertion loop
+# stops at the first mismatch it MASKED the other three. The source half is
+# pinned below as that exact transition (`_MBUGWE_SOURCE_MOVE`), so a second
+# move -- or a restore -- is still loud. The destination column is unchanged.
+
 _CENSUS_CHAIN = {
-    "census-038-mbugwe-phase6.json": ("match", "drifted"),
-    "census-038-t067-registered.json": ("match", "match"),
-    "census-038-t068-registered.json": ("match", "drifted"),
-    "census-038-t069-registered.json": ("match", "drifted"),
+    "census-038-mbugwe-phase6.json": ("drifted", "drifted"),
+    "census-038-t067-registered.json": ("drifted", "match"),
+    "census-038-t068-registered.json": ("drifted", "drifted"),
+    "census-038-t069-registered.json": ("drifted", "drifted"),
 }
+
+#: `(pinned by every chain link, on disk now)` for the chain's one source.
+_MBUGWE_SOURCE_MOVE = (
+    "fb6aadabb28a3606192852a99d64bc58d835d591538520126f1b7982226c3161",
+    "3fb29a294434f85301e2f2f75d704489cdf4495325252cfb0f8797137cd5436d",
+)
 
 
 def test_the_chain_compares_object_counts_and_nothing_else() -> None:
@@ -2401,6 +2489,13 @@ def test_every_link_in_the_chain_declares_whether_it_is_reproducible() -> None:
             pytest.skip("missing census artifact " + str(path))
         doc = json.loads(path.read_text(encoding="utf-8"))
         assert _reproducibility(doc) == expected, name
+        # The `drifted` source is the declared move and nothing else.
+        source = doc["projects"]["source"]
+        assert source["name"] == "Mbugwe LizzieHC practice", name
+        assert source["fwdata_sha256_after"] == _MBUGWE_SOURCE_MOVE[0], name
+        on_disk = pathlib.Path(source["path"]) / (source["name"] + ".fwdata")
+        assert hashlib.sha256(on_disk.read_bytes()).hexdigest() \
+            == _MBUGWE_SOURCE_MOVE[1], name
 
 
 def test_the_two_links_that_share_a_destination_are_named_as_such() -> None:

@@ -509,6 +509,15 @@ class TestClosureRegistryShipsEmpty:
             # T104. Two corpora, both CONFIRMED -- NOT one of the
             # single-corpus rows above.
             DependencyKind.MSA_TO_INFL_FEATURE,
+            # Issue #67 (EXCEPTION_FEATURES deliberately absent: NO_DATA).
+            DependencyKind.STEM_NAME_TO_POS,
+            DependencyKind.INFLECTION_CLASS_TO_POS,
+            DependencyKind.POS_INFLECTABLE_FEAT_TO_POS,
+            # Issue #109.
+            DependencyKind.INFLECTION_FEATURE_TO_STRUCT_TYPE,
+            # Issue #138.
+            DependencyKind.STRUCT_TYPE_TO_INFL_FEATURE,
+            DependencyKind.PHON_STRUCT_TYPE_TO_PHON_FEATURE,
         }
         categories_mod._closure_registry_by_category(registry)
         for kind, entry in registry.items():
@@ -534,7 +543,16 @@ class TestClosureRegistryShipsEmpty:
         registered = {entry["category"] for entry
                       in categories_mod.CLOSURE_EDGES_VERIFIED.values()}
         assert registered == {GrammarCategory.AFFIXES, GrammarCategory.SLOTS,
-                              GrammarCategory.AFFIX_TEMPLATES}
+                              GrammarCategory.AFFIX_TEMPLATES,
+                              # Issue #67 owner-POS rows.
+                              GrammarCategory.STEM_NAMES,
+                              GrammarCategory.INFLECTION_CLASSES,
+                              GrammarCategory.POS_INFLECTABLE_FEATS,
+                              # Issue #109.
+                              GrammarCategory.INFLECTION_FEATURES,
+                              # Issue #138.
+                              GrammarCategory.FEATURE_STRUCT_TYPES,
+                              GrammarCategory.PHON_FEAT_TYPES}
         dep_fn = categories_mod.closure_dependencies_for(_ctx())
         for cat in GrammarCategory:
             if cat in registered:

@@ -57,7 +57,8 @@ from flexicon import (  # noqa: F401 — flexicon provides the grammar wrappers
 )
 
 # Helpers under Lib/ (resolved via site.addsitedir above).
-from preview import build_run_plan
+from preview import (build_run_plan, render_preview_extra_lines,
+                     safe_preview_extra_lines)
 from transfer import execute
 from residue import ImportResidueTag
 from report import render_text_summary, to_snapshot_json
@@ -242,7 +243,7 @@ def _run_gui(project, report, modifyAllowed, QtWidgets, *,
     gate = resolve_gate(confirmation_gate)
     _log.debug("_run_gui: confirmation gate = %s", type(gate).__name__)
 
-    # Phase 3c: use the SelectionWizard (replaces main_window.MainWindow).
+    # Phase 3c: use the SelectionWizard (the old main_window.MainWindow was removed, #193).
     # Flat import (Lib/ui on sys.path) so the dual-mode guard takes its flat
     # branch; fall back to the package path for non-addsitedir hosts.
     try:
@@ -393,6 +394,18 @@ def _headless_phase0(project, report, modifyAllowed):
                 report.Info(f"  + {a.category.value:10s} {a.source_guid}  {a.summary}")
             for s in plan.skips:
                 report.Info(f"  - {s.category.value:10s} {s.source_guid}  {s.reason.value}: {s.detail}")
+            # Issue #145: the Preview-only extra lines (reversal Add/Link plan,
+            # config views, feature/category links, complex-form and struct
+            # types, sense appendix/thesaurus/picture references, ...) --
+            # the same `render_preview_extra_lines` seam the GUI Preview
+            # renders. Without this the module Preview omitted them entirely,
+            # breaking Principle III (show it before Move writes it).
+            _extra, _extra_warn = safe_preview_extra_lines(
+                plan, render_preview_extra_lines)
+            for line in _extra:
+                report.Info(line)
+            if _extra_warn:  # Issue #164: a renderer bug must not abort Move
+                report.Warning(_extra_warn)
             report.Blank()
 
             if not modifyAllowed:
@@ -454,7 +467,9 @@ def phase2_interactive_move(
             importable; otherwise the function falls back to Phase 1
             source-wins (FR-109).
         categories: dict[GrammarCategory, bool] for Selection.  When
-            None, all eight Phase-0 categories are enabled.
+            None, all eight Phase-0 categories are enabled; build_run_plan
+            plans their ENTRY/SENSE/MSA/ALLOMORPH as AFFIXES + STEMS
+            (issue #84).
 
     Returns:
         RunReport on success.  Returns None on UserCancelled (no writes
@@ -543,6 +558,25 @@ def phase2_interactive_move(
             f"[Phase 2] Plan: actions={len(plan.actions)} "
             f"overwrites={len(plan.overwrites)} skips={len(plan.skips)}"
         )
+        # Issue #84: the default set's ENTRY/SENSE/MSA/ALLOMORPH are planned
+        # as AFFIXES + STEMS; say so before the conflict dialog and the Move.
+        for _note in getattr(plan, "category_notes", ()):
+            report.Info(f"[Phase 2] [INFO] {_note}")
+        # Issue #78: plan-time warnings (a target WS the Move cannot create, a
+        # whole reversal index skipped) are shown BEFORE the conflict dialog
+        # and the Move, not only in the post-run report.
+        for d in getattr(plan, "dropped_items", ()):
+            if getattr(d, "severity", "info") == "warning":
+                report.Warning(f"[Phase 2] [Preview] {d.owner_kind} "
+                               f"'{d.owner_label}': {d.reason}")
+        # Issue #145: the Preview-only extra lines, shown BEFORE the conflict
+        # dialog and the Move -- see the matching block in `_headless_phase0`.
+        _extra, _extra_warn = safe_preview_extra_lines(
+            plan, render_preview_extra_lines)
+        for line in _extra:
+            report.Info(f"[Phase 2] [Preview] {line}")
+        if _extra_warn:  # Issue #164: a renderer bug must not abort Move
+            report.Warning(f"[Phase 2] [Preview] {_extra_warn}")
 
         # 3. Conflict detection + resolver
         prompts = collect_overwrite_conflicts(plan, source, project)
@@ -578,7 +612,26 @@ def phase2_interactive_move(
             timestamp=started_at,
         )
         t0 = time.time()
+        # Issue #69: this path calls transfer.execute directly (it needs the
+        # interactive session), so it must run the writing-system pre-pass
+        # api.execute_move runs -- transfer.py creates no writing systems, and
+        # without it every WS-wizard CREATE choice above was recorded but
+        # never carried out.
+        try:
+            from api import _attach_dropped_items, _ensure_writing_systems  # flat (Lib/ on sys.path)
+        except ImportError as _flat_exc:  # package-import fallback (issue #77), like the others
+            logging.getLogger(__name__).debug(
+                "flat `from api import` failed (%s); using gramtrans.Lib.api", _flat_exc)
+            from gramtrans.Lib.api import _attach_dropped_items, _ensure_writing_systems
+        ws_failures = []
+        created_ws = _ensure_writing_systems(project, source, plan, ws_failures)
+        if created_ws:
+            report.Info(f"[Phase 2] Created {len(created_ws)} target writing "
+                        f"system(s): {', '.join(created_ws)}")
+        for rec in ws_failures:
+            report.Warning(f"[Phase 2] {rec.reason}")
         run_report = execute(plan, source, project, report, tag, interactive_session=session)
+        run_report = _attach_dropped_items(run_report, ws_failures)
         elapsed = time.time() - t0
         report.Blank()
         report.Info(f"[Phase 2] Move done in {elapsed:.3f}s")

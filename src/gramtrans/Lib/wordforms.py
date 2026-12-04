@@ -18,9 +18,9 @@ reported + needs-review, never fabricated).
 flexicon accessors (grounded live via FLExTools MCP static surface, 2026-07-12):
 `WfiAnalyses` (`GetAll`, `GetHumanEvaluation`, `GetCategory`, `GetMorphBundles`,
 `GetGlosses`, `Create`, `ApproveAnalysis`, `RejectAnalysis`, `SetCategory`),
-`WfiMorphBundles` (`GetAll`, `GetForm`, `GetSense`, `GetMSA`, `GetMorphType`,
+`WfiMorphBundles` (`GetAll`, `GetForm`, `GetSense`, `GetMSA`, `GetMorph`,
 `GetInflType`, `GetInflectionClass`, `Create`, `SetForm`, `SetSense`, `SetMSA`,
-`SetMorphType`, `SetInflType`, `SetInflectionClass`), `Wordforms`
+`SetMorph`, `SetInflType`, `SetInflectionClass`), `Wordforms`
 (`Find`, `Create`, `GetSpellingStatus`, `SetSpellingStatus`, `ApproveSpelling`),
 `Segments.GetAnalyses`, `Agents` (`GetHumanAgents`, `FindByType`, `Create`,
 `SetHuman`, `IsHuman`). Imported lazily so this module stays import-safe
@@ -49,6 +49,7 @@ if __package__:
     )
     from . import references as _references
     from . import texts as _texts
+    from .lcm_unwrap import unwrap as _unwrap
 else:  # pragma: no cover
     from models import (  # type: ignore
         AlignmentToken,
@@ -67,6 +68,7 @@ else:  # pragma: no cover
     )
     import references as _references  # type: ignore
     import texts as _texts  # type: ignore
+    from lcm_unwrap import unwrap as _unwrap  # type: ignore
 
 _log = logging.getLogger("gramtrans.Lib.wordforms")
 
@@ -466,7 +468,8 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
             verdict = _verdict_from_eval(evaluation)
             wf_label = _first_text(wf_form)
             category_decision = resolve_or_report_category(
-                analysis, target, resolver_cache, dropped)
+                analysis, target, resolver_cache, dropped,
+                planned_pos_guids=getattr(ctx, "_planned_pos_guids", None))
             morph_bundles = tuple(plan_morph_bundles(
                 analysis, target, ctx, dropped, context_label=wf_label))
             glosses = tuple(plan_glosses(analysis, source, target, ctx, dropped))
@@ -504,12 +507,17 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
     return plans
 
 
-def resolve_or_report_category(analysis, target, resolver_cache, dropped):
+def resolve_or_report_category(analysis, target, resolver_cache, dropped,
+                               planned_pos_guids=None):
     """CategoryRA resolve-or-report variant → `models.ReferenceDecision` (FR-011).
 
     Calls `references.decide_reference` against `LangProject.PartsOfSpeechOA`,
     then downgrades any CREATE to REPORT_DROPPED: an absent POS is left unset and
     a DroppedItemRecord is emitted. A POS is NEVER fabricated for an analysis.
+    Issue #166: when the absent POS is one THIS run creates
+    (`planned_pos_guids`, source GUIDs of the planned POS adds), the decision is
+    instead a planned LINK (`target_item=None`, `planned=True`) that Move rebinds
+    against the POS the grammar leg has by then created. Nothing is reported.
     Returns None when the analysis has no category (nothing to write)."""
     category = getattr(analysis, "CategoryRA", None)
     if category is None:
@@ -517,13 +525,40 @@ def resolve_or_report_category(analysis, target, resolver_cache, dropped):
     if category is None:
         return None
     spec = _pos_spec()
+    # Issue #146: on Preview's planning cache a CREATE verdict primes
+    # PlannedCreate placeholders. This function never creates, so it must not
+    # leave behind any it added itself (that would turn later lookups of the
+    # same POS, here or in another consumer, into phantom LINKs). Remember
+    # which chain GUIDs were absent beforehand; touches only the chain.
+    absent_before = []
+    try:
+        for anc in _references._ancestor_chain(category):
+            g = _guid_str(anc)
+            if g and resolver_cache.get(g) is None:
+                absent_before.append(g)
+    except Exception:
+        absent_before = []
     try:
         decision = _references.decide_reference(category, target, spec, resolver_cache)
     except Exception:
         decision = None
+    finally:
+        for g in absent_before:
+            if _references.is_planned_create(resolver_cache.get(g)):
+                del resolver_cache[g]
     if decision is None:
         return None
-    if decision.action == ReferenceAction.CREATE:
+    if (planned_pos_guids
+            and (decision.action == ReferenceAction.CREATE
+                 or getattr(decision, "planned", False))
+            and (_guid_str(category) or "").lower() in planned_pos_guids):
+        return ReferenceDecision(action=ReferenceAction.LINK,
+                                 target_item=None, source_item=category,
+                                 planned=True)
+    if (decision.action == ReferenceAction.CREATE
+            or getattr(decision, "planned", False)
+            or (decision.action == ReferenceAction.LINK
+                and decision.target_item is None)):
         drop = DroppedItemRecord(
             owner_kind="WfiAnalysis",
             owner_guid=_guid_str(analysis) or "?",
@@ -1017,7 +1052,8 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
 
         # Category (resolve-or-report). Only wire on a resolved (LINK/CREATE/
         # UPDATE→has target_item) decision; REPORT_DROPPED leaves it unset.
-        _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_map, dropped)
+        _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_map, dropped,
+                        source=source)
 
         # Morph bundles (identity wiring).
         apply_morph_bundles(analysis_obj, plan.morph_bundles, target, ctx, dropped)
@@ -1051,7 +1087,8 @@ def _write_verdict(plan, wa_ops, analysis_obj, agent):
                    plan.source_guid)
 
 
-def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_map, dropped):
+def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_map, dropped,
+                    source=None):
     decision = plan.category_decision
     if decision is None or decision.action == ReferenceAction.REPORT_DROPPED:
         return  # already reported; leave category unset (FR-011)
@@ -1059,8 +1096,114 @@ def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_
     if target_item is None and decision.action == ReferenceAction.CREATE:
         # Should not happen (resolve_or_report suppresses CREATE); defensive.
         return
-    if target_item is not None:
-        _texts._safe(lambda: wa_ops.SetCategory(analysis_obj, target_item))
+    if (target_item is None and decision.action == ReferenceAction.LINK
+            and getattr(decision, "planned", False)):
+        # Issue #166: the POS this run creates now exists; re-decide against
+        # Move's own cache (as texts does for genres/tags). A failed rebind
+        # falls through to the loud drop below.
+        try:
+            rebound = _references.rebind_planned_link(
+                decision, target, _pos_spec(), resolver_cache, source)
+            if rebound is not None and getattr(rebound, "target_item", None) is not None:
+                decision = rebound
+        except Exception as exc:  # noqa: BLE001 -- reported below
+            _log.warning("apply_analyses: category rebind failed: %s: %s",
+                         type(exc).__name__, exc)
+        target_item = getattr(decision, "target_item", None)
+    if target_item is None and decision.action == ReferenceAction.LINK:
+        # Issue #146: a planned/placeholder LINK has nothing to set. Loud, never
+        # silent: warn and report the category as dropped.
+        src = getattr(decision, "source_item", None)
+        _log.warning(
+            "apply_analyses: category LINK has no target_item for analysis %s "
+            "(planned=%s) -- category left unset",
+            plan.source_guid, getattr(decision, "planned", False))
+        dropped.append(DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=plan.source_guid or "?",
+            owner_label="",
+            field_name="CategoryRA",
+            item_name=_references._item_label(src) if src is not None else "",
+            item_guid=_guid_str(src) if src is not None else "",
+            reason="category LINK had no target item (unresolved planned link)",
+        ))
+        return
+    if target_item is None:
+        return
+    # Issue #168: the resolver hands back a `PartsOfSpeechOA.PossibilitiesOS`
+    # element, statically typed `ICmPossibility`. flexicon's SetCategory guards
+    # with `isinstance(category, IPartOfSpeech)` -- False for that proxy -- so
+    # the uncast call raised FP_ParameterError, `_texts._safe` swallowed it and
+    # every legitimate LINK left CategoryRA None, unreported. Cast first; if
+    # the set still fails, report it at Move time instead of swallowing it.
+    if decision.action == ReferenceAction.UPDATE:
+        # Issue #191: Preview plans an UPDATE (the target POS diverges from the
+        # source's Name/Abbreviation/Description), so Move must apply it, not
+        # just link. `apply_reference`'s UPDATE arm is the same non-destructive
+        # merge every other reference site uses; `owner_obj=None` because the
+        # link itself is made below through the typed `SetCategory`. A failed
+        # merge is reported, and the link is still made (the POS exists).
+        try:
+            _references.apply_reference(
+                decision, target, None, _pos_spec(), resolver_cache, tag,
+                ws_map=ws_map or None, source=source, dropped=dropped)
+        except Exception as exc:  # noqa: BLE001 -- reported, never swallowed
+            src = getattr(decision, "source_item", None)
+            _log.warning(
+                "apply_analyses: category UPDATE failed for analysis %s "
+                "(%s: %s) -- linking without the update",
+                plan.source_guid, type(exc).__name__, exc)
+            dropped.append(DroppedItemRecord(
+                owner_kind="WfiAnalysis",
+                owner_guid=plan.source_guid or "?",
+                owner_label="",
+                field_name="CategoryRA",
+                item_name=_references._item_label(src) if src is not None else "",
+                item_guid=(_guid_str(src) if src is not None else "")
+                or _guid_str(target_item) or "",
+                reason=CATEGORY_UPDATE_FAILED_REASON,
+            ))
+    category = _as_part_of_speech(target_item)
+    try:
+        wa_ops.SetCategory(analysis_obj, category)
+    except Exception as exc:  # noqa: BLE001 -- reported, never swallowed
+        src = getattr(decision, "source_item", None)
+        _log.warning(
+            "apply_analyses: SetCategory failed for analysis %s (%s: %s) -- "
+            "category left unset", plan.source_guid, type(exc).__name__, exc)
+        dropped.append(DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=plan.source_guid or "?",
+            owner_label="",
+            field_name="CategoryRA",
+            item_name=_references._item_label(src) if src is not None else "",
+            item_guid=(_guid_str(src) if src is not None else "")
+            or _guid_str(target_item) or "",
+            reason=CATEGORY_SET_FAILED_REASON,
+        ))
+
+
+# Issue #168: fixed reason for a Move-time CategoryRA set failure (the
+# exception text goes to the log, so the record's identity stays stable).
+CATEGORY_SET_FAILED_REASON = "category set failed in target"
+# Issue #191: a CategoryRA UPDATE decision whose field merge raised.
+CATEGORY_UPDATE_FAILED_REASON = "category update failed in target"
+
+
+def _as_part_of_speech(item):
+    """Unwrap a flexicon wrapper and cast to `IPartOfSpeech` (issue #168).
+
+    Live, a POS pulled from `PossibilitiesOS` is an `ICmPossibility` proxy that
+    flexicon's `SetCategory` type guard rejects; `IPartOfSpeech(raw)` gives the
+    view it accepts (confirmed via FLExTools MCP). Host-free -- or when the
+    cast does not apply (an offline fake) -- the unwrapped object passes
+    through unchanged, so the caller's own failure handling still sees it."""
+    raw = _unwrap(item)
+    try:
+        from SIL.LCModel import IPartOfSpeech  # lazy -- absent offline
+        return IPartOfSpeech(raw)
+    except Exception:  # noqa: BLE001 -- no host, or not castable
+        return raw
 
 
 def _apply_spelling(plan, wf_ops, wordform):
@@ -1222,19 +1365,45 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
             if text and (h is not None or not tgt_id2h):
                 _texts._safe(lambda t=text, hh=h: mb_ops.SetForm(bundle, t, hh))
         # Wire each RESOLVED reference; unresolved stay unset (reported at plan).
-        _wire_ref(mb_ops, "SetSense", bundle, plan.sense_ref)
-        _wire_ref(mb_ops, "SetMSA", bundle, plan.msa_ref)
-        _wire_ref(mb_ops, "SetMorphType", bundle, plan.morph_ref)
-        _wire_ref(mb_ops, "SetInflType", bundle, plan.infl_type_ref)
+        # Issue #168 sweep: MorphRA is the bundle's ALLOMORPH (IMoForm) and is
+        # wired by `SetMorph`. It used to go through `SetMorphType`, which
+        # flexicon retired (it always raises), so no bundle ever got its
+        # allomorph link and `_safe` hid that.
+        _wire_ref(mb_ops, "SetSense", bundle, plan.sense_ref, plan, dropped)
+        _wire_ref(mb_ops, "SetMSA", bundle, plan.msa_ref, plan, dropped)
+        _wire_ref(mb_ops, "SetMorph", bundle, plan.morph_ref, plan, dropped)
+        _wire_ref(mb_ops, "SetInflType", bundle, plan.infl_type_ref, plan, dropped)
     return None
 
 
-def _wire_ref(mb_ops, setter_name, bundle, ref):
+# Issue #168: fixed reason for a Move-time morph-bundle reference set failure.
+BUNDLE_REF_SET_FAILED_REASON = "reference set failed in target"
+
+
+def _wire_ref(mb_ops, setter_name, bundle, ref, plan=None, dropped=None):
+    """Wire one RESOLVED bundle reference. A setter that raises is reported
+    as a Move-time drop (issue #168), never swallowed."""
     if ref is None or not ref.resolved or ref.target_obj is None:
         return
     fn = getattr(mb_ops, setter_name, None)
-    if fn is not None:
-        _texts._safe(lambda: fn(bundle, ref.target_obj))
+    if fn is None:
+        return
+    try:
+        fn(bundle, _unwrap(ref.target_obj))
+    except Exception as exc:  # noqa: BLE001 -- reported, never swallowed
+        owner_guid = getattr(plan, "source_guid", "") or "?"
+        _log.warning(
+            "apply_morph_bundles: %s failed for bundle %s (%s: %s) -- %s left "
+            "unset", setter_name, owner_guid, type(exc).__name__, exc,
+            ref.field_name)
+        if dropped is not None:
+            dropped.append(DroppedItemRecord(
+                owner_kind="WfiMorphBundle", owner_guid=owner_guid,
+                owner_label="", field_name=ref.field_name,
+                item_name=_first_text(getattr(plan, "form", None) or {}),
+                item_guid=ref.source_guid or "",
+                reason=BUNDLE_REF_SET_FAILED_REASON,
+            ))
 
 
 # ===========================================================================

@@ -18,6 +18,7 @@ report is allowed to say about how much its sameness claims are worth.
 from __future__ import annotations
 
 import json
+import re
 from typing import Iterable
 
 if __package__:
@@ -32,6 +33,7 @@ if __package__:
         FIDELITY_CENSUS_ARTIFACT_FIELDS,
         STARTER_BASELINE_ARTIFACT_FIELDS,
         CategoryReport,
+        CreatedPosChildren,
         DroppedItemRecord,
         ExcludedLossy,
         FidelityStatus,
@@ -43,6 +45,10 @@ if __package__:
         RunReport,
         Skip,
         SkipReason,
+        dropped_identity,
+        is_blocked_skip,
+        is_relocated_record,
+        merge_dropped_records,
     )
 else:
     from models import (
@@ -56,6 +62,7 @@ else:
         FIDELITY_CENSUS_ARTIFACT_FIELDS,
         STARTER_BASELINE_ARTIFACT_FIELDS,
         CategoryReport,
+        CreatedPosChildren,
         DroppedItemRecord,
         ExcludedLossy,
         FidelityStatus,
@@ -67,6 +74,10 @@ else:
         RunReport,
         Skip,
         SkipReason,
+        dropped_identity,
+        is_blocked_skip,
+        is_relocated_record,
+        merge_dropped_records,
     )
 
 
@@ -88,6 +99,10 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
                      extra_enrichments=(),
                      extra_process_rules=(),
                      extra_affix_slot_links=(),
+                     extra_created_pos_children=None,
+                     not_added=None,
+                     text_added: int = 0,
+                     text_updated: int = 0,
                      census=None) -> RunReport:
     """Build a finalized RunReport from a RunPlan.
 
@@ -120,6 +135,18 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
     numerator and denominator are both on the report. Empty in Preview mode by
     construction -- the sub-pass runs after the writes.
 
+    `not_added` (issue #68): ``(category, source_guid)`` pairs for plan
+    actions whose execution raised or declined to write. Each is still
+    bucketed under its category but NOT counted as ``added`` -- the report
+    counts dispatch outcomes, not the plan. (Declined items surface as
+    skips via `extra_skips`; raised ones via `extra_leaf_execution_failures`.)
+
+    `text_added` / `text_updated` (issue #45): texts the TEXTS apply hook
+    really created / resolved to an existing target text. Texts are not in
+    `plan.actions` (they travel on `plan.text_plans`), so without these the
+    report had no TEXTS entry at all. Added to `per_category[TEXTS]`
+    `added` / `overwritten`; text skips arrive through `extra_skips`.
+
     `extra_closure_edges` / `extra_incompleteness` / `extra_enrichments` /
     `extra_process_rules` / `census` (feature 038): the four fidelity buckets
     plus the census. Each is UNIONed with the same-named tuple on the plan,
@@ -140,6 +167,8 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
                 # Feature 038 (see the counting notes further down).
                 "identity_substitution": 0, "enriched": 0,
                 "not_reproducible": 0,
+                # Issue #85: subset of skipped, see `is_blocked_skip`.
+                "blocked": 0,
             }
         return per_category[cat]
 
@@ -236,8 +265,18 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
         if always_matched and getattr(obj, "match_via", "") == "natural_key":
             bucket["identity_substitution"] += 1
 
+    _not_added_left: dict = {}
+    for _key in (not_added or ()):
+        _not_added_left[_key] = _not_added_left.get(_key, 0) + 1
     for action in plan.actions:
         b = _bucket(action.category)
+        _na_key = (action.category, action.source_guid)
+        if _not_added_left.get(_na_key, 0) > 0:
+            # Issue #68: raised or declined -- no write happened, so it is
+            # neither added nor matched; keep the bucket so the category is
+            # not mistaken for "no items in source".
+            _not_added_left[_na_key] -= 1
+            continue
         b["added"] += 1
         _count_substitution(b, action)
         # T024d-a: an ADD is normally a create and contributes nothing to the
@@ -251,6 +290,11 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
         if getattr(action, "pulled_in_by", ()):
             b["closure_pulled_in"] += 1
 
+    if text_added or text_updated:
+        _tb = _bucket(GrammarCategory.TEXTS)
+        _tb["added"] += int(text_added)
+        _tb["overwritten"] += int(text_updated)
+
     skips_list: list = []
     for skip in plan.skips:
         b = _bucket(skip.category)
@@ -261,6 +305,8 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
         # the counter against -- so the two can never disagree.
         if skip.reason == SkipReason.NOT_REPRODUCIBLE:
             b["not_reproducible"] += 1
+        if is_blocked_skip(skip):
+            b["blocked"] += 1
 
     # Phase 1 (FR-110): count overwrites per category. Tolerate plans
     # produced before Phase 1 (no `overwrites` attribute) by falling back
@@ -289,6 +335,8 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
             b["interactive_skipped"] += 1
         if skip.reason == SkipReason.NOT_REPRODUCIBLE:
             b["not_reproducible"] += 1
+        if is_blocked_skip(skip):
+            b["blocked"] += 1
 
     # Phase 3c Selection UI: tally EXCLUDED-LOSSY warnings from the plan
     # and any extras passed in by the executor.
@@ -334,14 +382,18 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
     # on the published `(owner_guid, field_name, item_guid)` identity so a
     # record the executor already appended to `extra_dropped_items` is not
     # reported twice.
-    dropped_items_all = list(extra_dropped_items)
-    _dropped_seen = {_dropped_dedup_key(d) for d in dropped_items_all}
-    for _rec in _enrichment_dropped_records(enrichments_all):
-        _key = _dropped_dedup_key(_rec)
-        if _key in _dropped_seen:
-            continue
-        _dropped_seen.add(_key)
-        dropped_items_all.append(_rec)
+    #
+    # Issue #169 (cycle-4 domain ruling c): `relocated:` records (#158) are
+    # not losses -- the text was written, into the target default analysis
+    # WS. Partition them out BEFORE the merge so they land in their own
+    # `relocated_items` section and never share (or skew) the dropped bucket.
+    # Done here, the one build point every Preview/Move/UI caller goes
+    # through, so no executor build site has to change.
+    relocated_items_all = tuple(
+        d for d in extra_dropped_items if is_relocated_record(d))
+    dropped_items_all = merge_dropped_records(
+        tuple(d for d in extra_dropped_items if not is_relocated_record(d)),
+        _enrichment_dropped_records(enrichments_all))
 
     per_category_final = {
         cat: CategoryReport(
@@ -358,6 +410,7 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
             identity_substitution=counts["identity_substitution"],
             enriched=counts["enriched"],
             not_reproducible=counts["not_reproducible"],
+            blocked=counts["blocked"],
         )
         for cat, counts in per_category.items()
     }
@@ -383,8 +436,21 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
         empty_categories=empty_cats,
         excluded_lossy=tuple(excluded_lossy_all),
         dropped_items=tuple(dropped_items_all),
+        relocated_items=relocated_items_all,
         fidelity_by_guid=dict(fidelity_by_guid) if fidelity_by_guid else {},
         leaf_execution_failures=tuple(extra_leaf_execution_failures),
+        outcome_counted=not_added is not None,
+        # Issue #84: how the selection was dispatched (lexicon expansion).
+        category_notes=tuple(getattr(plan, "category_notes", ())),
+        # Issue #143: the 024/029/030 reference decisions the plan carries on
+        # its actions and overwrites, flattened for the JSON artifact.
+        reference_decisions=tuple(
+            d for item in (tuple(getattr(plan, "actions", ()) or ())
+                           + tuple(getattr(plan, "overwrites", ()) or ()))
+            for d in (getattr(item, "reference_decisions", ()) or ()))
+        # Issue #165 item 2: the lexical-relation decisions live on the plan
+        # itself (not on an action), so fold them into the same list.
+        + tuple(getattr(plan, "lexical_relation_decisions", ()) or ()),
         # Feature 038: the four plan-side buckets flow straight through, so
         # the report surfaces below have something to render. All four are
         # empty on a plan built before 038's producers exist, which is why
@@ -403,6 +469,22 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
         affix_slot_links=tuple(getattr(plan, "affix_slot_links", ()))
         + tuple(extra_affix_slot_links),
         census=census,
+        # Issue #126: owned children of each created POS. Move passes the
+        # MEASURED rows; every other caller (Preview) gets the plan's
+        # projection, so both legs read one shape from one source.
+        created_pos_children=(
+            tuple(extra_created_pos_children)
+            if extra_created_pos_children is not None
+            else tuple(
+                CreatedPosChildren(
+                    owner_guid=a.source_guid,
+                    owner_label=a.summary,
+                    collections=tuple(a.owned_children),
+                )
+                for a in plan.actions
+                if isinstance(a, PlannedAction) and a.owned_children
+            )
+        ),
         # T024d-a: the per-class matched tallies the census consumes as
         # `starter_matched_to_source`. Sorted so the snapshot diffs
         # deterministically; empty on any plan whose matcher has not run, which
@@ -643,6 +725,12 @@ def disposition_totals(report) -> dict:
       ``add_write_failed``    one per `LeafExecutionFailure`
                                                          -> `leaf_execution_failures`
 
+    (Issue #68 update: when `report.outcome_counted` is True -- every Move
+    report -- `per_category[*].added` already excludes raised/declined
+    actions, so it is the WRITTEN count and ``add_created`` is rebuilt as
+    written + failed. The paragraph below describes the legacy plan-counted
+    shape, still used by Preview and by reports built without `not_added`.)
+
     ``add_created`` IS COUNTED FROM THE PLAN, AND T048c IS WHY THAT MATTERS.
     `per_category[*].added` is one per `PlannedAction`, so it says what the run
     INTENDED to write, not what it wrote. The leaf-dispatch loop swallows a
@@ -689,6 +777,7 @@ def disposition_totals(report) -> dict:
         if getattr(s, "reason", None) in _NO_DELTA_SKIP_REASONS
     )
     dropped = len(getattr(report, "dropped_items", ()))
+    relocated = len(getattr(report, "relocated_items", ()))
     # T080: the fifth-outcome check, derived ONCE here so the console panel
     # and the JSON artifact cannot disagree about it -- the same rule the
     # docstring states for every other bucket. Read from the property, never
@@ -700,6 +789,15 @@ def disposition_totals(report) -> dict:
     # property over this same tuple for exactly that reason.
     write_failed = len(getattr(report, "leaf_execution_failures", ()))
     create_reconciles = write_failed <= created
+    if getattr(report, "outcome_counted", False):
+        # Issue #68: `added` already EXCLUDES raised/declined actions, so it
+        # IS the written count. `add_created` keeps its T048c meaning (the
+        # creates the run attempted and did not decline) = written + failed;
+        # nothing is subtracted twice.
+        created, written = created + write_failed, created
+        create_reconciles = True
+    else:
+        written = created - write_failed if create_reconciles else None
     # FidelityStatus is REUSED here, never re-derived: `EnrichmentRecord.
     # fidelity` already applies the same FULL/PARTIAL rule
     # `categories.compute_fidelity_by_guid` applies to a created object.
@@ -715,9 +813,7 @@ def disposition_totals(report) -> dict:
         # T048c: planned versus written. `add_created` is the plan's number;
         # these two are the outcome's.
         "add_write_failed": write_failed,
-        "add_created_written": (
-            created - write_failed if create_reconciles else None
-        ),
+        "add_created_written": written,
         "create_split_reconciles": create_reconciles,
         "update_enriched": enriched,
         "update_overwritten": overwritten,
@@ -728,7 +824,16 @@ def disposition_totals(report) -> dict:
         "skip": skipped,
         "skip_no_delta_after_comparison": no_delta,
         "skip_other_reason": skipped - no_delta,
+        # Issue #85: the part of `skip_other_reason` that is BLOCKED -- a
+        # refinement of the SKIP bucket, never a fifth outcome.
+        "skip_blocked": sum(
+            1 for s in getattr(report, "skips", ()) if is_blocked_skip(s)
+        ),
         "dropped_with_reason": dropped,
+        # Issue #169: kept-but-relocated text (a different writing system).
+        # Additive and omit-when-zero, like the "Relocated" panel row, so a
+        # run with no relocation serialises byte-identically to before.
+        **({"relocated": relocated} if relocated else {}),
         # T080: SC-010's claim, as a value rather than as prose. `True` means
         # every item this run KNOWS it did not reproduce also reached one of
         # the four buckets above. `False` names the ones that did not, and is
@@ -760,6 +865,7 @@ _DISPOSITION_OUTCOME_KEYS = (
     "update_overwritten",
     "skip",
     "dropped_with_reason",
+    "relocated",
 )
 
 
@@ -793,6 +899,11 @@ def _has_038_data(report) -> bool:
     # ZERO failures is unaffected and stays byte-identical.
     if getattr(report, "leaf_execution_failures", ()):
         return True
+    # Issue #169: a relocation-only run needs the disposition block so the
+    # relocated count is machine-readable. Such a report already emits the
+    # additive `relocated_items` key, so it was never byte-identical anyway.
+    if getattr(report, "relocated_items", ()):
+        return True
     per_cat = getattr(report, "per_category", {}) or {}
     return any(
         getattr(r, attr, 0)
@@ -816,19 +927,6 @@ def _enrichment_dropped_records(enrichments) -> tuple:
         for r in enrichments
         for c in getattr(r, "collections", ())
         for rec in getattr(c, "dropped_records", ())
-    )
-
-
-def _dropped_dedup_key(record):
-    """`(owner_guid, field_name, item_guid)` -- the dedup identity
-    `DroppedItemRecord`'s own docstring publishes and
-    `categories._dropped_key` enforces. Reused verbatim so folding the
-    enrichment drops into `dropped_items` cannot double-report a drop the
-    executor already appended."""
-    return (
-        getattr(record, "owner_guid", ""),
-        getattr(record, "field_name", ""),
-        getattr(record, "item_guid", ""),
     )
 
 
@@ -885,9 +983,14 @@ def _affix_slot_link_block(links) -> dict:
             "msa_guid": r.msa_guid,
             "source_slot_guids": list(r.source_slot_guids),
             "unresolved_slot_guids": list(r.unresolved_slot_guids),
+            # Issue #111: resolved slot(s) absent on read-back, and why.
+            "unwritten_slot_guids": list(
+                getattr(r, "unwritten_slot_guids", ()) or ()),
+            "detail": getattr(r, "detail", "") or "",
         }
         for r in links
-        if _enum_name(r.outcome) in ("SLOT_MISSING", "MSA_MISSING")
+        if _enum_name(r.outcome) in (
+            "SLOT_MISSING", "MSA_MISSING", "WRITE_FAILED")
     ]
     return {
         "source_msas_with_a_column": len(links),
@@ -897,6 +1000,12 @@ def _affix_slot_link_block(links) -> dict:
         "not_in_run": by_outcome.get("NOT_IN_RUN", 0),
         "failures": failures,
     }
+
+
+def _origin_suffix(d) -> str:
+    """Issue #167: console/text marker for a drop decided at Preview (the
+    JSON carries `origin`; the rendered report must not hide it)."""
+    return " [planned in Preview]" if getattr(d, "origin", "") else ""
 
 
 def _dropped_item_json(d) -> dict:
@@ -912,6 +1021,12 @@ def _dropped_item_json(d) -> dict:
         "item_name": d.item_name,
         "item_guid": d.item_guid,
         "reason": d.reason,
+        # Issue #78: additive and omit-when-default, so an ordinary drop
+        # serialises exactly as it did before severity existed.
+        **({"severity": d.severity}
+           if getattr(d, "severity", "info") != "info" else {}),
+        # Issue #167: same omit-when-default rule for the provenance stamp.
+        **({"origin": d.origin} if getattr(d, "origin", "") else {}),
     }
 
 
@@ -957,14 +1072,23 @@ def _reference_decision_json(d) -> dict:
     """Tolerant serializer for a `ReferenceDecisionRecord` carried on a
     process-rule record's `reference_decisions`."""
     action = getattr(d, "action", None)
-    return {
+    out = {
         "owner_kind": getattr(d, "owner_kind", ""),
         "owner_guid": getattr(d, "owner_guid", ""),
         "field_name": getattr(d, "field_name", ""),
         "action": _enum_name(action) if action is not None else "",
         "item_name": getattr(d, "item_name", ""),
         "item_guid": getattr(d, "item_guid", ""),
+        "planned": bool(getattr(d, "planned", False)),
+        "new_ancestors": [
+            list(x) for x in (getattr(d, "new_ancestors", ()) or ())],
     }
+    # Issue #165: LexReference records carry the relation type's GUID; additive
+    # and omit-when-empty so every other record serialises as before.
+    type_guid = getattr(d, "type_guid", "")
+    if type_guid:
+        out["type_guid"] = type_guid
+    return out
 
 
 
@@ -1641,6 +1765,23 @@ def _to_snapshot_json(self) -> str:
             for guid, status in sorted(self.fidelity_by_guid.items())
         },
     }
+    # Issue #169: relocations on their own key, apart from `dropped_items`.
+    # Additive and omit-when-empty, so a run with no relocation serialises
+    # byte-identically to before.
+    relocated_items = tuple(getattr(self, "relocated_items", ()))
+    if relocated_items:
+        payload["relocated_items"] = [
+            _dropped_item_json(d) for d in relocated_items
+        ]
+
+    # Issue #143: every reference decision (owned children, pictures, entry-ref
+    # types, allomorph refs, sense appendix/thesaurus), uncapped. Additive and
+    # omit-when-empty like `relocated_items`, so a run with none is unchanged.
+    reference_decisions = tuple(getattr(self, "reference_decisions", ()))
+    if reference_decisions:
+        payload["reference_decisions"] = [
+            _reference_decision_json(d) for d in reference_decisions
+        ]
 
     # ---- Feature 038 (transfer fidelity gaps) --------------------------
     # ADDITIVE and OMIT-WHEN-EMPTY (see the module comment above
@@ -1753,6 +1894,21 @@ def _to_snapshot_json(self) -> str:
     if enriched is not None:
         payload["enriched_counts"] = enriched
 
+    # Issue #126: owned children of created POS.
+    if self.created_pos_children:
+        payload["created_pos_children"] = [
+            {
+                "owner_guid": r.owner_guid,
+                "owner_label": r.owner_label,
+                "collections": [
+                    {"field_name": c.field_name, "added": c.added,
+                     "dropped": c.dropped}
+                    for c in r.collections
+                ],
+            }
+            for r in self.created_pos_children
+        ]
+
     # FR-023..FR-025: MoAffixProcess outcomes, reproduced or not.
     if self.process_rules:
         payload["process_rules"] = [
@@ -1808,6 +1964,15 @@ def _to_snapshot_json(self) -> str:
             "reflect them -- disposition.add_created_written does"
         )
 
+    # Issue #50: per-item report_sink.Warning/.Error explanations from leaf
+    # handlers, collected by api.execute_move. Emitted when non-empty only,
+    # preserving the byte-identical snapshot for a clean run.
+    leaf_warnings = getattr(self, "leaf_warnings", ())
+    if leaf_warnings:
+        payload["leaf_warnings"] = [
+            {"level": w.level, "message": w.message} for w in leaf_warnings
+        ]
+
     # ---- FR-022 / SC-010: the four-outcome disposition block -----------
     # The machine-readable half of the console panel, rendered from the SAME
     # `disposition_totals` call so the two can never disagree. Gated on the
@@ -1837,6 +2002,7 @@ def _to_snapshot_json(self) -> str:
                     "update_enriched",
                 "skip": "Skip (skips)",
                 "dropped_with_reason": "DroppedItemRecord (dropped_items)",
+                "relocated": "DroppedItemRecord (relocated_items); omitted when 0",
                 "no_fifth_outcome":
                     "RunReport.unreported_not_reproduced -- every "
                     "ProcessRuleTransferRecord with reproduced=False, minus "
@@ -1921,6 +2087,70 @@ def to_snapshot_json(r: RunReport) -> str:
 # Console rendering (for the FlexTools report.Info pane)
 # ============================================================================
 
+#: Issue #85: lexicon categories a FLEx user selects expecting entries to
+#: transfer, and which the default path does not dispatch (preview.py
+#: build_run_plan reports each as a "not dispatched" skip). Since issue #84
+#: build_run_plan dispatches them as AFFIXES/STEMS instead, so this warning
+#: only fires for a hand-built report that still carries such a skip.
+_LEXICON_CATEGORIES = frozenset({
+    GrammarCategory.ENTRY, GrammarCategory.SENSE,
+    GrammarCategory.MSA, GrammarCategory.ALLOMORPH,
+})
+
+
+def not_dispatched_categories(report) -> list:
+    """Issue #85: the selected categories `build_run_plan` reported as "not
+    dispatched" (no planner ran, nothing could be written), in skip order."""
+    cats: list = []
+    for s in getattr(report, "skips", ()):
+        if (getattr(s, "reason", None) is SkipReason.UNSUPPORTED_LCM_TYPE
+                and str(getattr(s, "detail", "")).startswith("not dispatched")
+                and s.category not in cats):
+            cats.append(s.category)
+    return cats
+
+
+_COMPONENT_SKIP_RE = re.compile(
+    r"^(ComponentLexemesRS|PrimaryLexemesRS|ShowComplexFormsInRS) component "
+    r"(\S+) unresolved$")
+
+
+def _component_key(skip):
+    """Issue #174: (category, component guid) for a per-field LexEntryRef
+    unresolved-component skip, else None."""
+    if getattr(skip, "reason", None) is not SkipReason.DEPENDENCY_UNRESOLVED:
+        return None
+    m = _COMPONENT_SKIP_RE.match(str(getattr(skip, "detail", "")))
+    return (skip.category, m.group(2)) if m else None
+
+
+def _collapse_component_skips(skips):
+    """Issue #174: {key: one rendered line per missing component}. The
+    underlying skips (counts, JSON) are untouched; only the listing collapses."""
+    groups = {}
+    for s in skips:
+        k = _component_key(s)
+        if k is not None:
+            groups.setdefault(k, []).append(s)
+    out = {}
+    for (cat, guid), items in groups.items():
+        fields = sorted({_COMPONENT_SKIP_RE.match(str(i.detail)).group(1)
+                         for i in items})
+        owners = {str(i.source_guid) for i in items}
+        out[(cat, guid)] = (
+            f"    - [BLOCKED] [{cat.value}] component {guid} missing in the "
+            f"destination: {len(items)} reference(s) from {len(owners)} "
+            f"entr{'y' if len(owners) == 1 else 'ies'} not wired "
+            f"({', '.join(fields)})")
+    return out
+
+
+def _is_source_missing(skip) -> bool:
+    """Issue #85: a blocked skip whose SOURCE object was not found -- a source
+    data error, worded so by every `ActionOutcome.skipped` site that hits it."""
+    return "not found in the source project" in str(getattr(skip, "detail", ""))
+
+
 def render_text_summary(report: RunReport) -> Iterable[str]:
     """Yield human-readable summary lines for the FlexTools report pane.
 
@@ -1930,14 +2160,35 @@ def render_text_summary(report: RunReport) -> Iterable[str]:
     yield f"[GramTrans] Run report  mode={report.mode.value}  run_id={report.context.run_id}"
     yield f"  Source: {report.context.source_project_name!r}"
     yield f"  Target: {report.context.target_project_name!r}"
+    # Issue #84: say how the selection was dispatched (e.g. ENTRY expanded to
+    # AFFIXES + STEMS) before any count, so the counts read in that light.
+    for _note in getattr(report, "category_notes", ()):
+        yield f"  [INFO] {_note}"
+    # Issue #85: up front, so a run whose table reads all zeros or all green is
+    # not taken to mean "entries transferred" when no planner ever ran.
+    _undispatched = not_dispatched_categories(report)
+    if _undispatched:
+        yield (
+            "  [WARN] NOT DISPATCHED -- selected, but nothing was planned or "
+            "written for: " + ", ".join(c.value for c in _undispatched)
+        )
+        if any(c in _LEXICON_CATEGORIES for c in _undispatched):
+            yield (
+                "  [WARN] No lexicon entries were transferred through these "
+                "categories; entries, senses, MSAs and allomorphs transfer "
+                "only with AFFIXES and/or STEMS selected"
+            )
     total_added = 0
     total_skipped = 0
+    total_blocked = 0
     total_overwritten = 0
     total_enriched = 0
     for cat in sorted(report.per_category.keys(), key=lambda c: c.value):
         r = report.per_category[cat]
         total_added += r.added
         total_skipped += r.skipped
+        blk = getattr(r, "blocked", 0)
+        total_blocked += blk
         ow = getattr(r, "overwritten", 0)
         total_overwritten += ow
         # FR-022: `enriched` rides beside `overwritten` because an enrichment
@@ -1947,6 +2198,7 @@ def render_text_summary(report: RunReport) -> Iterable[str]:
         total_enriched += enr
         suffix = (
             f"  added={r.added}  skipped={r.skipped}"
+            + (f"  blocked={blk}" if blk else "")
             + (f"  overwritten={ow}" if ow else "")
             + (f"  enriched={enr}" if enr else "")
             + (f"  pulled_in={r.closure_pulled_in}" if r.closure_pulled_in else "")
@@ -1954,6 +2206,7 @@ def render_text_summary(report: RunReport) -> Iterable[str]:
         yield f"  {cat.value:18s}{suffix}"
     yield (
         f"  {'TOTAL':18s}  added={total_added}  skipped={total_skipped}"
+        + (f"  blocked={total_blocked}" if total_blocked else "")
         + (f"  overwritten={total_overwritten}" if total_overwritten else "")
         + (f"  enriched={total_enriched}" if total_enriched else "")
     )
@@ -1965,14 +2218,38 @@ def render_text_summary(report: RunReport) -> Iterable[str]:
             "updates to objects the target ALREADY HAD; an enriched object is "
             "never counted in added)"
         )
+    # Issue #85: a blocked item was selected and did not arrive. Say so in a
+    # failure-style line rather than leaving it inside the skipped count.
+    _blocked = [s for s in report.skips if is_blocked_skip(s)]
+    if _blocked:
+        _src_missing = sum(1 for s in _blocked if _is_source_missing(s))
+        yield (
+            f"  [BLOCKED] {len(_blocked)} item(s) did NOT arrive (counted "
+            f"within skipped): {len(_blocked) - _src_missing} missing a "
+            f"dependency in the destination, {_src_missing} source object "
+            "not found (source data error) -- each is marked [BLOCKED] under "
+            "Skips"
+        )
     # Phase 3a FR-308: surface selected-but-empty categories explicitly so
     # the linguist sees the scan happened even when nothing transferred.
     for cat in getattr(report, "empty_categories", ()):
         yield f"  [skip] no items in source for {cat.value}"
     if report.skips:
         yield "  Skips:"
+        # Issue #174: collapse per-field unresolved-component skips to one
+        # line per missing component (first occurrence position).
+        _comp = _collapse_component_skips(report.skips)
+        _comp_done = set()
         for s in report.skips:
-            yield f"    - [{s.category.value}] {s.source_guid}  {s.reason.value}: {s.detail}"
+            _ck = _component_key(s)
+            if _ck is not None:
+                if _ck in _comp_done:
+                    continue
+                _comp_done.add(_ck)
+                yield _comp[_ck]
+                continue
+            _tag = "[BLOCKED] " if is_blocked_skip(s) else ""
+            yield f"    - {_tag}[{s.category.value}] {s.source_guid}  {s.reason.value}: {s.detail}"
     if getattr(report, "excluded_lossy", ()):
         yield f"  Warnings (entries with missing references) -- {len(report.excluded_lossy)} total:"
         for el in report.excluded_lossy:
@@ -1980,7 +2257,7 @@ def render_text_summary(report: RunReport) -> Iterable[str]:
     # Feature 024 (FR-010/FR-013, contracts/dropped-item-report.md): the
     # never-silent report channel. Renders identically whether `report` came
     # from Preview (`extra_dropped_items=payload.dropped_items`,
-    # `Lib/ui/selection_wizard.py` / `Lib/ui/main_window.py`) or Move
+    # `Lib/ui/selection_wizard.py`) or Move
     # (`extra_dropped_items=_dropped`, `Lib/transfer.py.execute`) -- both
     # thread through `RunReport.build_from_plan` into the same
     # `report.dropped_items` field this section reads, so the section
@@ -1989,11 +2266,36 @@ def render_text_summary(report: RunReport) -> Iterable[str]:
     # format (`->`/`-`, never unicode arrows/dashes) per Windows console
     # rules. An empty `dropped_items` renders no section at all.
     if report.dropped_items:
-        yield f"  Dropped references / owned items -- {len(report.dropped_items)} total:"
-        for d in report.dropped_items:
+        # Issue #78: warning-severity drops (a whole writing system or reversal
+        # index lost) are counted in the header and listed first, flagged
+        # [WARN], so they are not buried among per-field drops.
+        _warns = [d for d in report.dropped_items
+                  if getattr(d, "severity", "info") == "warning"]
+        _header = f"  Dropped references / owned items -- {len(report.dropped_items)} total"
+        if _warns:
+            _header += f", {len(_warns)} warning(s)"
+        yield _header + ":"
+        _rest = [d for d in report.dropped_items
+                 if getattr(d, "severity", "info") != "warning"]
+        for d in _warns + _rest:
+            _flag = "[WARN] " if getattr(d, "severity", "info") == "warning" else ""
+            yield (
+                f"    - {_flag}{d.owner_label} [{d.owner_kind} {d.owner_guid[:8]}] . "
+                f"{d.field_name} -> \"{d.item_name}\" ({d.item_guid[:8]}) - {d.reason}"
+                f"{_origin_suffix(d)}"
+            )
+    # Issue #169 (cycle-4 domain ruling c): relocations get their own section,
+    # so a reader triaging losses above does not wade through text that was
+    # kept. Each line still names the field and source/target WS (ruling a).
+    _relocated = tuple(getattr(report, "relocated_items", ()))
+    if _relocated:
+        yield (f"  Written in a different writing system - review "
+               f"-- {len(_relocated)} total:")
+        for d in _relocated:
             yield (
                 f"    - {d.owner_label} [{d.owner_kind} {d.owner_guid[:8]}] . "
                 f"{d.field_name} -> \"{d.item_name}\" ({d.item_guid[:8]}) - {d.reason}"
+                f"{_origin_suffix(d)}"
             )
     if report.identity_remap:
         yield "  Identity remap (LCM denied GUID-on-create):"
@@ -2016,6 +2318,12 @@ def render_text_summary(report: RunReport) -> Iterable[str]:
                 f"    - [{f.category.value}] {f.source_guid} - "
                 f"{f.exception_type}: {f.message}"
             )
+    # Issue #50: leaf-handler sink warnings (no section when empty).
+    leaf_warnings = getattr(report, "leaf_warnings", ())
+    if leaf_warnings:
+        yield f"  Leaf warnings -- {len(leaf_warnings)} total:"
+        for w in leaf_warnings:
+            yield f"    - [{w.level}] {w.message}"
     # Feature 038 (transfer fidelity gaps): the new buckets. Every section is
     # conditional on its bucket being non-empty, so a pre-038 run renders
     # byte-identically to before this feature landed.
@@ -2114,9 +2422,18 @@ def _render_disposition_lines(report) -> Iterable[str]:
     yield _row(
         "SKIP", "other reason (each named in Skips)", d["skip_other_reason"],
     )
+    if d["skip_blocked"]:
+        yield _row(
+            "SKIP", "of those, BLOCKED (did not arrive)", d["skip_blocked"],
+        )
     yield _row(
         "DROPPED", "reported with a reason", d["dropped_with_reason"],
     )
+    if d.get("relocated"):
+        yield _row(
+            "RELOC", "written in a different writing system - review",
+            d["relocated"],
+        )
     if d["update_enriched"]:
         yield (
             f"    Enriched children: {d['enriched_children_added']} added, "
@@ -2368,6 +2685,31 @@ def _render_038_lines(report: RunReport) -> Iterable[str]:
         for line in _rows(enrichments, _enrichment_row):
             yield line
 
+    # ---- Issue #126: owned children of created POS -----------------------
+    created_children = getattr(report, "created_pos_children", ())
+    if created_children:
+        total = sum(c.added for r in created_children for c in r.collections)
+        yield (
+            f"  Owned children CREATED under new part-of-speech items "
+            f"(slots, templates, reference forms, ...) -- {len(created_children)}"
+            f" POS, {total} child object(s):"
+        )
+
+        def _created_children_row(r) -> str:
+            parts = []
+            for c in r.collections:
+                bits = f"{c.field_name} +{c.added}"
+                if c.dropped:
+                    bits += f" ({c.dropped} dropped with a reason)"
+                parts.append(bits)
+            return (
+                f"    - POS \"{r.owner_label}\" {_guid8(r.owner_guid)}: "
+                + "; ".join(parts)
+            )
+
+        for line in _rows(created_children, _created_children_row):
+            yield line
+
     # ---- FR-023..FR-025 / SC-006: process rules --------------------------
     process_rules = getattr(report, "process_rules", ())
     if process_rules:
@@ -2415,6 +2757,17 @@ def _render_038_lines(report: RunReport) -> Iterable[str]:
                     "destination but its inflectional MSA "
                     f"{_guid8(f['msa_guid'])} is not, so there is nothing "
                     "to place in a column"
+                )
+            if f["outcome"] == "WRITE_FAILED":
+                # Issue #111: the column resolved, the write did not land.
+                unwritten = ",".join(
+                    _guid8(g) for g in f["unwritten_slot_guids"])
+                why = f" ({f['detail']})" if f.get("detail") else ""
+                return (
+                    f"    - [NOT LINKED] affix {who}: template column(s) "
+                    f"{unwritten} are in the destination but not in its "
+                    f"inflectional MSA {_guid8(f['msa_guid'])}'s slots after "
+                    f"the write{why}"
                 )
             missing = ",".join(_guid8(g) for g in f["unresolved_slot_guids"])
             return (
