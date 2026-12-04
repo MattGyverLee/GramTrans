@@ -177,3 +177,17 @@ When working and referencing flexicon or liblcm, ALWAYS use FLExToolsMCP instead
 > spacing — "LizzieHC practice", not "Lizzie HCPractice"). A directory named
 > `Mbugwe Lizzie HCPractice` also exists on disk but is an EMPTY SHELL with no
 > `.fwdata`, so opening it fails. Do not "correct" the name back.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live as GitHub issues on MattGyverLee/GramTrans. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical roles, label strings equal to their names: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
