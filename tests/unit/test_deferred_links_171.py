@@ -113,11 +113,11 @@ def _ctx(plan=None):
 # ---------------------------------------------------------------------------
 
 def test_schedule_live_kinds_are_slots_then_infl_feats():
-    """#291 kinds stay first; #292 appends after them."""
-    assert dl.SCHEDULE[:2] == (
-        dl.DeferredLinkKind.MSA_SLOTS,
-        dl.DeferredLinkKind.MSA_INFL_FEATS,
-    )
+    """#291 kinds stay ordered; #294 prepends INFL_FEATURE_LINKS."""
+    assert dl.SCHEDULE.index(dl.DeferredLinkKind.INFL_FEATURE_LINKS) < (
+        dl.SCHEDULE.index(dl.DeferredLinkKind.MSA_SLOTS))
+    assert dl.SCHEDULE.index(dl.DeferredLinkKind.MSA_SLOTS) + 1 == (
+        dl.SCHEDULE.index(dl.DeferredLinkKind.MSA_INFL_FEATS))
     assert dl.DeferredLinkKind.OWNER_FEAT_STRUCS in dl.SCHEDULE
     assert dl.DeferredLinkKind.MATCHED_NC_SEGMENTS in dl.SCHEDULE
 

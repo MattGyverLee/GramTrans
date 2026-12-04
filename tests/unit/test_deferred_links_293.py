@@ -56,18 +56,16 @@ def _entryref_links(create_bindings, wire_bindings=None):
 # ---------------------------------------------------------------------------
 
 def test_schedule_appends_entryref_create_then_wire_after_292():
-    assert dl.SCHEDULE == (
-        dl.DeferredLinkKind.MSA_SLOTS,
-        dl.DeferredLinkKind.MSA_INFL_FEATS,
-        dl.DeferredLinkKind.OWNER_FEAT_STRUCS,
-        dl.DeferredLinkKind.MATCHED_NC_SEGMENTS,
-        dl.DeferredLinkKind.ENTRYREF_CREATE,
-        dl.DeferredLinkKind.ENTRYREF_WIRE,
-    )
+    # #294 prepends INFL_FEATURE_LINKS and appends the remaining ladder;
+    # entryref create/wire stay ordered after matched NC.
+    assert dl.DeferredLinkKind.ENTRYREF_CREATE in dl.SCHEDULE
+    assert dl.DeferredLinkKind.ENTRYREF_WIRE in dl.SCHEDULE
     assert dl.SCHEDULE.index(dl.DeferredLinkKind.MATCHED_NC_SEGMENTS) < (
         dl.SCHEDULE.index(dl.DeferredLinkKind.ENTRYREF_CREATE))
     assert dl.SCHEDULE.index(dl.DeferredLinkKind.ENTRYREF_CREATE) < (
         dl.SCHEDULE.index(dl.DeferredLinkKind.ENTRYREF_WIRE))
+    assert dl.SCHEDULE.index(dl.DeferredLinkKind.ENTRYREF_WIRE) < (
+        dl.SCHEDULE.index(dl.DeferredLinkKind.COMPLEX_FEATURE_TYPE_RA))
 
 
 def test_links_from_bindings_emits_entryref_create_and_wire():

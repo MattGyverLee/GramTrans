@@ -10,6 +10,18 @@ import test_133_deferred_reconciliation as recon
 import test_038_enrichment_executor as fake_base
 
 
+def _apply_infl_feature_links_via_deferred(ctx, target, tag=None, exec_skips=None):
+    """#294: former ``_ensure_infl_feature_links`` path via deferred_links.apply."""
+    from gramtrans.Lib import deferred_links as _dl
+    plan = getattr(ctx, "_run_plan", None)
+    fmap = getattr(plan, "feature_category_links", None) if plan is not None else {}
+    if fmap is None:
+        fmap = {}
+    links = _dl.links_from_bindings(feature_category_links=fmap)
+    if plan is None and not links:
+        links = _dl.links_from_bindings(feature_category_links={})
+    return _dl.apply(links, target, context=ctx)
+
 def test_midpass_raise_keeps_write_count_and_skips_before_raise():
     ctx, target, created = recon._created_pos_chain()
     target._objects.pop("pos-num", None)
@@ -31,7 +43,7 @@ def test_midpass_raise_keeps_write_count_and_skips_before_raise():
     # #170: with a drop collector an unresolved POS is a drop, not a Skip; the
     # Skip stash is what a collector-less run must not lose.
     object.__setattr__(ctx, "_dropped", None)
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     monkeypatch.undo()
     assert ctx._infl_feature_link_writes == 1
     pos_skips = [

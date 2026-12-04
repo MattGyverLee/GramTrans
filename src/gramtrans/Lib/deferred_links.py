@@ -2,7 +2,9 @@
 
 Issue #282 / #290 scaffold; #291 migrates MSA slots (17.1) + InflFeats;
 #292 migrates owner feat-strucs + matched NC segments; #293 migrates
-LexEntryRef create (C1) + wire (C2 / post-pass A).
+LexEntryRef create (C1) + wire (C2 / post-pass A); #294 migrates the
+remaining ladder (infl-feat category links, complex TypeRA, struct
+FeaturesRS, late rule refs, ref repoint) and retires residual latches.
 
 Hybrid public surface (design-it-twice on #282):
 
@@ -27,11 +29,11 @@ Power helpers (tests / migration only — not the Preview/Move default path)
 
 Schedule
 --------
-``SCHEDULE`` is the fixed, live ordered tuple of ``DeferredLinkKind``. #291
-adds ``MSA_SLOTS`` and ``MSA_INFL_FEATS``; #292 appends ``OWNER_FEAT_STRUCS``
-and ``MATCHED_NC_SEGMENTS``; #293 appends ``ENTRYREF_CREATE`` and
-``ENTRYREF_WIRE``. Later ticket (#294) grows it further; dual fire remains
-only for not-yet-migrated passes.
+``SCHEDULE`` is the fixed, live ordered tuple of ``DeferredLinkKind``. After
+#294 it covers the full post-leaf Deferred Link ladder; Move post-leaf is
+essentially ``apply(plan.deferred_links, target)``. Residual non-link
+post-passes (prod-restrict via ``_ensure_171_subpass``, ReferenceForms
+completion) stay outside this module.
 
 Apply rules
 -----------
@@ -81,17 +83,27 @@ class DeferredLinkKind(enum.Enum):
     REF_REPOINT = "ref_repoint"
 
 
-#: Live ordered schedule. #291: slots + InflFeats; #292: owner feat-strucs +
-#: matched NC segments; #293: LexEntryRef create then wire. ``plan`` /
-#: ``apply`` walk this tuple only — enum members not listed here stay inert.
+#: Live ordered schedule — full Deferred Link ladder after #294.
+#: ``plan`` / ``apply`` walk this tuple only.
 SCHEDULE: Tuple[DeferredLinkKind, ...] = (
+    DeferredLinkKind.INFL_FEATURE_LINKS,
     DeferredLinkKind.MSA_SLOTS,
     DeferredLinkKind.MSA_INFL_FEATS,
     DeferredLinkKind.OWNER_FEAT_STRUCS,
     DeferredLinkKind.MATCHED_NC_SEGMENTS,
     DeferredLinkKind.ENTRYREF_CREATE,
     DeferredLinkKind.ENTRYREF_WIRE,
+    DeferredLinkKind.COMPLEX_FEATURE_TYPE_RA,
+    DeferredLinkKind.STRUCT_TYPE_FEATURES_RS,
+    DeferredLinkKind.LATE_RULE_REFS,
+    DeferredLinkKind.REF_REPOINT,
 )
+
+#: Synthetic owner for schedule-level Deferred Links that are not per-object
+#: decisions (empty infl-feat map still needs reconcile; late rule repair).
+_SCHEDULE_INFL_FEATURE_LINKS = "schedule:infl_feature_links"
+_SCHEDULE_LATE_RULE_REFS = "schedule:late_rule_refs"
+_SCHEDULE_REF_REPOINT = "schedule:ref_repoint"
 
 
 @dataclass(frozen=True)
@@ -235,7 +247,13 @@ def links_from_bindings(msa_slot_bindings=None, msa_infl_feat_bindings=None,
                         msa_feat_struc_bindings=None,
                         matched_nc_overwrites=None,
                         entryref_create_bindings=None,
-                        lexentry_ref_bindings=None) -> tuple:
+                        lexentry_ref_bindings=None,
+                        feature_category_links=None,
+                        complex_feature_type_refs=None,
+                        struct_type_feature_refs=None,
+                        include_late_rule_refs=False,
+                        ref_repoint_rows=None,
+                        include_ref_repoint=False) -> tuple:
     """Build the ordered Deferred Link tuple from plan-time binding dicts.
 
     Preview calls this AFTER ``_scope_msa_slot_bindings`` so the links match
@@ -250,11 +268,43 @@ def links_from_bindings(msa_slot_bindings=None, msa_infl_feat_bindings=None,
 
     ``entryref_create_bindings`` / ``lexentry_ref_bindings`` (#293) are the
     LexEntryRef C1/C2 stashes gathered by ``_stash_entry_bindings``.
+
+    #294 kwargs: ``feature_category_links``, ``complex_feature_type_refs``,
+    ``struct_type_feature_refs``, ``include_late_rule_refs`` (schedule
+    sentinel), ``ref_repoint_rows`` / ``include_ref_repoint`` (opt-in #15).
     """
     owners = owner_entry or {}
     links: list = []
     for kind in SCHEDULE:
-        if kind is DeferredLinkKind.MSA_SLOTS:
+        if kind is DeferredLinkKind.INFL_FEATURE_LINKS:
+            # ``None`` = kind not gathered this call; empty dict = still run
+            # the pass + reconcile (parity with former ``_ensure_infl_*``).
+            if feature_category_links is None:
+                continue
+            if not feature_category_links:
+                links.append(DeferredLink(
+                    kind=kind,
+                    owner_guid=_SCHEDULE_INFL_FEATURE_LINKS,
+                    endpoint_guids=(),
+                    label="InflectableFeatsRC",
+                    attr="InflectableFeatsRC",
+                    payload={"bindings": {}},
+                ))
+                continue
+            for pos_guid, feats in feature_category_links.items():
+                if not pos_guid:
+                    continue
+                ends = tuple(
+                    str(f) for f in (feats or ()) if f)
+                links.append(DeferredLink(
+                    kind=kind,
+                    owner_guid=str(pos_guid),
+                    endpoint_guids=ends,
+                    label="InflectableFeatsRC",
+                    attr="InflectableFeatsRC",
+                    payload={"features": list(ends)},
+                ))
+        elif kind is DeferredLinkKind.MSA_SLOTS:
             for msa_guid, slots in (msa_slot_bindings or {}).items():
                 if not msa_guid or not slots:
                     continue
@@ -374,6 +424,88 @@ def links_from_bindings(msa_slot_bindings=None, msa_infl_feat_bindings=None,
                         "wire": _entryref_wire_payload(wire),
                         "records": _entryref_records_payload(records),
                     },
+                ))
+        elif kind is DeferredLinkKind.COMPLEX_FEATURE_TYPE_RA:
+            for feat_guid, type_guid in (complex_feature_type_refs or {}).items():
+                if not feat_guid or not type_guid:
+                    continue
+                links.append(DeferredLink(
+                    kind=kind,
+                    owner_guid=str(feat_guid),
+                    endpoint_guids=(str(type_guid),),
+                    label="TypeRA",
+                    attr="TypeRA",
+                    payload={"type_guid": str(type_guid)},
+                ))
+        elif kind is DeferredLinkKind.STRUCT_TYPE_FEATURES_RS:
+            for type_guid, ref in (struct_type_feature_refs or {}).items():
+                if not type_guid or not isinstance(ref, dict):
+                    continue
+                members = ref.get("members") or ()
+                ends = tuple(
+                    str(m[0]) if isinstance(m, (tuple, list)) and m
+                    else str(m)
+                    for m in members if m
+                )
+                links.append(DeferredLink(
+                    kind=kind,
+                    owner_guid=str(type_guid),
+                    endpoint_guids=ends,
+                    label=ref.get("label") or "FeaturesRS",
+                    attr="FeaturesRS",
+                    payload={
+                        "system": ref.get("system") or "",
+                        "label": ref.get("label") or "",
+                        "members": [
+                            [str(m[0]), str(m[1]) if len(m) > 1 else ""]
+                            if isinstance(m, (tuple, list)) else [str(m), ""]
+                            for m in members
+                        ],
+                    },
+                ))
+        elif kind is DeferredLinkKind.LATE_RULE_REFS:
+            if not include_late_rule_refs:
+                continue
+            links.append(DeferredLink(
+                kind=kind,
+                owner_guid=_SCHEDULE_LATE_RULE_REFS,
+                endpoint_guids=(),
+                label="late rule refs",
+                attr="",
+                payload={},
+            ))
+        elif kind is DeferredLinkKind.REF_REPOINT:
+            if not include_ref_repoint:
+                continue
+            rows = list(ref_repoint_rows or ())
+            if not rows:
+                links.append(DeferredLink(
+                    kind=kind,
+                    owner_guid=_SCHEDULE_REF_REPOINT,
+                    endpoint_guids=(),
+                    label="MsEnvPartOfSpeechRA",
+                    attr="MsEnvPartOfSpeechRA",
+                    payload={"rows": []},
+                ))
+                continue
+            for row in rows:
+                # ``compute_ref_repoints`` → (guid, label, outcome, referent, tgt)
+                try:
+                    guid, label, outcome, referent, _tgt = row
+                except (TypeError, ValueError):
+                    continue
+                if not guid:
+                    continue
+                end = ""
+                if referent is not None:
+                    end = _guid_ish(referent)
+                links.append(DeferredLink(
+                    kind=kind,
+                    owner_guid=str(guid),
+                    endpoint_guids=(end,) if end else (),
+                    label=str(label or "") or "MsEnvPartOfSpeechRA",
+                    attr="MsEnvPartOfSpeechRA",
+                    payload={"outcome": str(outcome or "")},
                 ))
     return tuple(links)
 
@@ -611,6 +743,21 @@ def apply(links: Sequence[DeferredLink], target: Any,
                     kind_links, target, context, remap, owners, _cats)
             elif kind is DeferredLinkKind.ENTRYREF_WIRE:
                 n, fails, skips = _apply_entryref_wire(
+                    kind_links, target, context, remap, owners, _cats)
+            elif kind is DeferredLinkKind.INFL_FEATURE_LINKS:
+                n, fails, skips = _apply_infl_feature_links(
+                    kind_links, target, context, remap, owners, _cats)
+            elif kind is DeferredLinkKind.COMPLEX_FEATURE_TYPE_RA:
+                n, fails, skips = _apply_complex_feature_type_ra(
+                    kind_links, target, context, remap, owners, _cats)
+            elif kind is DeferredLinkKind.STRUCT_TYPE_FEATURES_RS:
+                n, fails, skips = _apply_struct_type_features_rs(
+                    kind_links, target, context, remap, owners, _cats)
+            elif kind is DeferredLinkKind.LATE_RULE_REFS:
+                n, fails, skips = _apply_late_rule_refs(
+                    kind_links, target, context, remap, owners, _cats)
+            elif kind is DeferredLinkKind.REF_REPOINT:
+                n, fails, skips = _apply_ref_repoint(
                     kind_links, target, context, remap, owners, _cats)
             else:
                 continue
@@ -877,6 +1024,202 @@ def _apply_entryref_wire(links, target, context, remap, owners, cats):
         skips = cats._run_post_pass_a(context, target, None)
     fails = _failures_from_skips(
         DeferredLinkKind.ENTRYREF_WIRE, skips, links)
+    failed_owners = {f.owner_guid for f in fails}
+    applied = sum(1 for link in links if link.owner_guid not in failed_owners)
+    return applied, fails, list(skips or ())
+
+
+def _patch_plan_attr(context, attr, value):
+    """Temporarily set ``context._run_plan.<attr>`` (and restore after)."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _cm():
+        plan = getattr(context, "_run_plan", None) if context is not None else None
+        if plan is None:
+            yield None
+            return
+        prev = getattr(plan, attr, None)
+        try:
+            try:
+                object.__setattr__(plan, attr, value)
+            except (AttributeError, TypeError):
+                setattr(plan, attr, value)
+            yield plan
+        finally:
+            try:
+                object.__setattr__(plan, attr, prev)
+            except (AttributeError, TypeError):
+                try:
+                    setattr(plan, attr, prev)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    return _cm()
+
+
+def _apply_infl_feature_links(links, target, context, remap, owners, cats):
+    """Wire POS InflectableFeatsRC + reconcile deferred pairs (#133 / #294)."""
+    del remap, owners
+    plan = getattr(context, "_run_plan", None) if context is not None else None
+    if plan is None:
+        cause = ("the InflectableFeatsRC link pass did not run: the run has "
+                 "no RunPlan, so there is no link map to write from")
+        try:
+            cats._reconcile_deferred_infl_pairs(context, cause)
+        except Exception:  # noqa: BLE001
+            pass
+        fails = [DeferredLinkFailure(
+            kind=DeferredLinkKind.INFL_FEATURE_LINKS,
+            owner_guid=link.owner_guid,
+            message=cause,
+            endpoint_guids=link.endpoint_guids,
+        ) for link in links]
+        if not fails:
+            fails = [DeferredLinkFailure(
+                kind=DeferredLinkKind.INFL_FEATURE_LINKS,
+                owner_guid=_SCHEDULE_INFL_FEATURE_LINKS,
+                message=cause,
+            )]
+        return 0, fails, []
+    bindings = {}
+    for link in links:
+        if link.owner_guid == _SCHEDULE_INFL_FEATURE_LINKS:
+            continue
+        feats = list((link.payload or {}).get("features") or link.endpoint_guids)
+        bindings[link.owner_guid] = feats
+    tag = getattr(context, "_import_residue_tag", None) if context else None
+    skips = []
+    cause = None
+    try:
+        with _patch_plan_attr(context, "feature_category_links", bindings):
+            skips = cats._run_infl_feature_link_pass(context, target, tag) or []
+    except Exception as exc:  # noqa: BLE001 -- reconcile still must run
+        cause = (f"the InflectableFeatsRC link pass raised "
+                 f"{type(exc).__name__}: {exc}")
+        skips = list(
+            getattr(context, "_infl_feature_link_skips_stash", None) or [])
+        try:
+            object.__setattr__(context, "_infl_feature_link_skips_stash", None)
+        except (AttributeError, TypeError):
+            pass
+        fails = [DeferredLinkFailure(
+            kind=DeferredLinkKind.INFL_FEATURE_LINKS,
+            owner_guid=link.owner_guid,
+            message=cause,
+            exception_type=type(exc).__name__,
+            endpoint_guids=link.endpoint_guids,
+        ) for link in links]
+        try:
+            cats._reconcile_deferred_infl_pairs(context, cause)
+        except Exception:  # noqa: BLE001
+            pass
+        return 0, fails, list(skips)
+    try:
+        cats._reconcile_deferred_infl_pairs(context, cause)
+    except Exception as exc:  # noqa: BLE001
+        fails = _failures_from_skips(
+            DeferredLinkKind.INFL_FEATURE_LINKS, skips, links)
+        fails.append(DeferredLinkFailure(
+            kind=DeferredLinkKind.INFL_FEATURE_LINKS,
+            owner_guid=_SCHEDULE_INFL_FEATURE_LINKS,
+            message=f"reconcile raised {type(exc).__name__}: {exc}",
+            exception_type=type(exc).__name__,
+        ))
+        return 0, fails, list(skips)
+    fails = _failures_from_skips(
+        DeferredLinkKind.INFL_FEATURE_LINKS, skips, links)
+    failed_owners = {f.owner_guid for f in fails}
+    applied = sum(1 for link in links if link.owner_guid not in failed_owners)
+    return applied, fails, list(skips)
+
+
+def _apply_complex_feature_type_ra(links, target, context, remap, owners, cats):
+    """Wire IFsComplexFeature.TypeRA from plan records (#37 / #294)."""
+    del remap, owners
+    refs = {}
+    for link in links:
+        type_guid = (link.payload or {}).get("type_guid") or (
+            link.endpoint_guids[0] if link.endpoint_guids else "")
+        if type_guid:
+            refs[link.owner_guid] = str(type_guid)
+    with _patch_plan_attr(context, "complex_feature_type_refs", refs):
+        skips = cats._run_complex_feature_type_ra_pass(context, target)
+    fails = _failures_from_skips(
+        DeferredLinkKind.COMPLEX_FEATURE_TYPE_RA, skips, links)
+    failed_owners = {f.owner_guid for f in fails}
+    applied = sum(1 for link in links if link.owner_guid not in failed_owners)
+    return applied, fails, list(skips or ())
+
+
+def _apply_struct_type_features_rs(links, target, context, remap, owners, cats):
+    """Repair IFsFeatStrucType.FeaturesRS from plan records (#108 / #294)."""
+    del remap, owners
+    refs = {}
+    for link in links:
+        payload = dict(link.payload or {})
+        members = payload.get("members") or []
+        refs[link.owner_guid] = {
+            "system": payload.get("system") or "",
+            "label": payload.get("label") or link.label or "",
+            "members": tuple(
+                (str(m[0]), str(m[1]) if len(m) > 1 else "")
+                if isinstance(m, (list, tuple)) else (str(m), "")
+                for m in members
+            ),
+        }
+    with _patch_plan_attr(context, "struct_type_feature_refs", refs):
+        skips = cats._run_struct_type_features_rs_pass(context, target)
+    fails = _failures_from_skips(
+        DeferredLinkKind.STRUCT_TYPE_FEATURES_RS, skips, links)
+    failed_owners = {f.owner_guid for f in fails}
+    applied = sum(1 for link in links if link.owner_guid not in failed_owners)
+    return applied, fails, list(skips or ())
+
+
+def _apply_late_rule_refs(links, target, context, remap, owners, cats):
+    """Phon-rule InputPOSesRC + adhoc chains repair (#134 / #294)."""
+    del remap, owners
+    skips = cats._run_late_rule_ref_repair_pass(context, target)
+    # Pass-level sentinel absorbs skips whose source_guid is empty.
+    index_links = tuple(links) + (DeferredLink(
+        kind=DeferredLinkKind.LATE_RULE_REFS,
+        owner_guid=_SCHEDULE_LATE_RULE_REFS,
+    ),)
+    fails = []
+    for skip in skips or ():
+        guid = getattr(skip, "source_guid", "") or ""
+        detail = getattr(skip, "detail", "") or "late rule ref unresolved"
+        owner = guid or _SCHEDULE_LATE_RULE_REFS
+        fails.append(DeferredLinkFailure(
+            kind=DeferredLinkKind.LATE_RULE_REFS,
+            owner_guid=owner,
+            message=detail,
+            exception_type="",
+            endpoint_guids=(),
+        ))
+    del index_links  # documentation: sentinel is the fallback owner above
+    applied = 0 if fails else 1
+    return applied, fails, list(skips or ())
+
+
+def _apply_ref_repoint(links, target, context, remap, owners, cats):
+    """Opt-in stale MsEnvPartOfSpeechRA re-point (#15 / #294)."""
+    del remap, owners
+    plan = getattr(context, "_run_plan", None) if context is not None else None
+    if not getattr(getattr(plan, "selection", None), "repoint_stale_refs", False):
+        return 0, [], []
+    skips = cats._run_ref_repoint_pass(context, target)
+    fails = _failures_from_skips(
+        DeferredLinkKind.REF_REPOINT, skips, links)
+    # Also map skips whose source_guid is an allomorph onto schedule sentinel.
+    if not fails and skips:
+        fails = _failures_from_skips(
+            DeferredLinkKind.REF_REPOINT, skips,
+            links + (DeferredLink(
+                kind=DeferredLinkKind.REF_REPOINT,
+                owner_guid=_SCHEDULE_REF_REPOINT,
+            ),))
     failed_owners = {f.owner_guid for f in fails}
     applied = sum(1 for link in links if link.owner_guid not in failed_owners)
     return applied, fails, list(skips or ())

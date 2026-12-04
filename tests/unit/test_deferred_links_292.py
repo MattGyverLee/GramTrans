@@ -118,13 +118,9 @@ def _matched_nc_overwrite(src="src-vowels", tgt="tgt-vowels"):
 
 def test_schedule_appends_owner_feat_and_matched_nc_after_171():
     # #293 appends ENTRYREF_* after these; assert relative order, not exact
-    # equality of the whole SCHEDULE tuple.
-    assert dl.SCHEDULE[:4] == (
-        dl.DeferredLinkKind.MSA_SLOTS,
-        dl.DeferredLinkKind.MSA_INFL_FEATS,
-        dl.DeferredLinkKind.OWNER_FEAT_STRUCS,
-        dl.DeferredLinkKind.MATCHED_NC_SEGMENTS,
-    )
+    # #294 prepends INFL_FEATURE_LINKS; #292 kinds stay ordered after 17.1.
+    assert dl.DeferredLinkKind.OWNER_FEAT_STRUCS in dl.SCHEDULE
+    assert dl.DeferredLinkKind.MATCHED_NC_SEGMENTS in dl.SCHEDULE
     assert dl.SCHEDULE.index(dl.DeferredLinkKind.MSA_INFL_FEATS) < (
         dl.SCHEDULE.index(dl.DeferredLinkKind.OWNER_FEAT_STRUCS))
     assert dl.SCHEDULE.index(dl.DeferredLinkKind.OWNER_FEAT_STRUCS) < (

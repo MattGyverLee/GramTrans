@@ -22,6 +22,18 @@ from gramtrans.Lib.models import (
 )
 
 
+def _apply_infl_feature_links_via_deferred(ctx, target, tag=None, exec_skips=None):
+    """#294: former ``_ensure_infl_feature_links`` path via deferred_links.apply."""
+    from gramtrans.Lib import deferred_links as _dl
+    plan = getattr(ctx, "_run_plan", None)
+    fmap = getattr(plan, "feature_category_links", None) if plan is not None else {}
+    if fmap is None:
+        fmap = {}
+    links = _dl.links_from_bindings(feature_category_links=fmap)
+    if plan is None and not links:
+        links = _dl.links_from_bindings(feature_category_links={})
+    return _dl.apply(links, target, context=ctx)
+
 class _Feat:
     def __init__(self, guid):
         self.guid = guid.lower()
@@ -221,11 +233,11 @@ def test_zero_action_run_still_links_via_ensure():
     pos = _POS("pos-1")
     target = _Target([pos, fa])
     ctx = _ctx(target, {"pos-1": ["f-a"]}, plan_actions=())
-    xfer_mod._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     assert _writes(ctx) == 1
     assert [f.guid for f in pos.InflectableFeatsRC] == ["f-a"]
-    # latch: a second ensure does not re-run
-    xfer_mod._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    # #294: no latch on deferred apply; membership guard keeps Add count at 1
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     assert pos.InflectableFeatsRC.add_calls == 1
 
 

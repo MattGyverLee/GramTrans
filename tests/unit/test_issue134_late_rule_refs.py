@@ -93,15 +93,18 @@ def test_diverged_rest_left_alone_and_reported():
     assert skips and skips[0].reason == SkipReason.NEEDS_MANUAL
 
 
-def test_ensure_latches_and_noop_without_plan(monkeypatch):
+def test_ensure_stub_is_noop_after_294(monkeypatch):
+    """#294: residual ``_ensure_late_rule_refs`` is a no-op; apply owns the pass."""
     calls = []
     monkeypatch.setattr(categories, "_run_late_rule_ref_repair_pass",
                         lambda ctx, tgt, tag=None: calls.append(1) or [])
     ctx = SimpleNamespace(_run_plan=None)
     transfer._ensure_late_rule_refs(ctx, None, [])
     assert calls == []
-    ctx = SimpleNamespace(_run_plan=object())
-    out = []
-    transfer._ensure_late_rule_refs(ctx, None, out)
-    transfer._ensure_late_rule_refs(ctx, None, out)
+    ctx = SimpleNamespace(_run_plan=object(), _exec_skips=[])
+    transfer._ensure_late_rule_refs(ctx, None, [])
+    assert calls == []
+    from gramtrans.Lib import deferred_links as dl
+    links = dl.links_from_bindings(include_late_rule_refs=True)
+    dl.apply(links, target=None, context=ctx)
     assert calls == [1]

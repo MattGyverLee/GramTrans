@@ -59,37 +59,9 @@ def _bare_exec_ctx(**attrs):
             "171-subpass",
             lambda ctx, tgt: (ctx, tgt, "tag", []),
         ),
-        # #292: owner feat-strucs + matched NC segments moved to
-        # deferred_links.apply; residual ensure stubs are no-ops and no longer
-        # record LeafExecutionFailure.
-        (
-            transfer_mod._ensure_complex_feature_type_ra,
-            "gramtrans.Lib.categories._run_complex_feature_type_ra_pass",
-            GrammarCategory.INFLECTION_FEATURES,
-            "complex-feature-type-ra",
-            lambda ctx, tgt: (ctx, tgt, []),
-        ),
-        (
-            transfer_mod._ensure_struct_type_features_rs,
-            "gramtrans.Lib.categories._run_struct_type_features_rs_pass",
-            GrammarCategory.FEATURE_STRUCT_TYPES,
-            "struct-type-features-rs",
-            lambda ctx, tgt: (ctx, tgt, []),
-        ),
-        (
-            transfer_mod._ensure_late_rule_refs,
-            "gramtrans.Lib.categories._run_late_rule_ref_repair_pass",
-            GrammarCategory.PHONOLOGICAL_RULES,
-            "late-rule-refs",
-            lambda ctx, tgt: (ctx, tgt, []),
-        ),
-        (
-            transfer_mod._ensure_ref_repoint,
-            "gramtrans.Lib.categories._run_ref_repoint_pass",
-            GrammarCategory.AFFIXES,
-            "ref-repoint",
-            lambda ctx, tgt: (ctx, tgt, []),
-        ),
+        # #292/#294: remaining post-leaf ladder moved to deferred_links.apply;
+        # residual ensure stubs are no-ops and no longer record
+        # LeafExecutionFailure (covered in test_deferred_links_294.py).
     ],
 )
 def test_ensure_passes_record_leaf_failure_on_raise(
@@ -99,8 +71,6 @@ def test_ensure_passes_record_leaf_failure_on_raise(
     plan = mock.Mock()
     plan.selection = mock.Mock(repoint_stale_refs=False)
     exec_ctx = _bare_exec_ctx(_run_plan=plan)
-    if helper is transfer_mod._ensure_ref_repoint:
-        plan.selection.repoint_stale_refs = True
     target = object()
     with mock.patch(inner_path, side_effect=RuntimeError("post-pass broke")):
         args = call_args(exec_ctx, target)
@@ -110,7 +80,8 @@ def test_ensure_passes_record_leaf_failure_on_raise(
     assert failures[0].source_guid == f"post-pass:{pass_suffix}"
 
 
-def test_ensure_infl_feature_links_records_missing_plan():
+def test_ensure_infl_feature_links_stub_is_noop_after_294():
+    """#294: residual `_ensure_infl_feature_links` no longer wires/reconciles."""
     failures: list = []
     exec_ctx = _bare_exec_ctx(_run_plan=None)
     with mock.patch(
@@ -119,10 +90,9 @@ def test_ensure_infl_feature_links_records_missing_plan():
         transfer_mod._ensure_infl_feature_links(
             exec_ctx, object(), "tag", [], post_pass_failures=failures,
         )
-    reconcile.assert_called_once()
-    assert len(failures) == 1
-    assert failures[0].source_guid == "post-pass:infl-feature-links"
-    assert "no RunPlan" in failures[0].message
+    reconcile.assert_not_called()
+    assert failures == []
+    assert not hasattr(exec_ctx, "_did_infl_feature_link_ensure")
 
 
 def test_run_post_pass_ensure_increments_leaf_failed_counter():

@@ -286,12 +286,27 @@ class TestMovePass:
         ctx = _ctx(_Proj(), tgt)
         plan = _NS(struct_type_feature_refs={T1: _ref([A])}, actions=())
         object.__setattr__(ctx, "_run_plan", plan)
-        out: list = []
-        transfer._ensure_struct_type_features_rs(ctx, tgt, out)
+        object.__setattr__(ctx, "_exec_skips", [])
+        _apply_struct_features_rs_via_deferred(ctx, tgt)
         assert _guids(t1.FeaturesRS) == [A, X]
+        out = list(ctx._exec_skips)
         assert [s.reason for s in out] == [SkipReason.NEEDS_MANUAL]
-        transfer._ensure_struct_type_features_rs(ctx, tgt, out)  # latched
-        assert len(out) == 1
+        # #294: no latch; second apply does not mutate FeaturesRS further
+        # (target-only Skip may re-report — membership already correct).
+        mutations_before = t1.FeaturesRS.mutations
+        _apply_struct_features_rs_via_deferred(ctx, tgt)
+        assert t1.FeaturesRS.mutations == mutations_before
+        assert _guids(t1.FeaturesRS) == [A, X]
+        assert getattr(ctx, "_struct_type_features_rs_writes", 0) == 0
+
+
+def _apply_struct_features_rs_via_deferred(ctx, target, exec_skips=None):
+    """#294: former ``_ensure_struct_type_features_rs`` via deferred_links.apply."""
+    from gramtrans.Lib import deferred_links as _dl
+    plan = getattr(ctx, "_run_plan", None)
+    refs = getattr(plan, "struct_type_feature_refs", None) or {}
+    links = _dl.links_from_bindings(struct_type_feature_refs=refs)
+    return _dl.apply(links, target, context=ctx)
 
 
 # ============================================================================

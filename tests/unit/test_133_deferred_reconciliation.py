@@ -2,9 +2,9 @@
 
 Enrichment records the intent of every `InflectableFeatsRC` child it defers
 (`deferred_pairs`) and writes nothing; `_run_infl_feature_link_pass` is the
-single writer. `_ensure_infl_feature_links` reconciles the deferred pairs
-against what the pass settled and emits a `DroppedItemRecord` for every
-remainder, on every path:
+single writer. Deferred Links (`deferred_links.apply` / INFL_FEATURE_LINKS)
+reconcile the deferred pairs against what the pass settled and emit a
+`DroppedItemRecord` for every remainder, on every path:
 
   (a) the pair is absent from the link map,
   (b) `_run_plan` is None (the pass never runs),
@@ -34,6 +34,18 @@ from gramtrans.Lib.models import (
     GrammarCategory, PlannedAction, RunContext, SkipReason,
 )
 
+
+def _apply_infl_feature_links_via_deferred(ctx, target, tag=None, exec_skips=None):
+    """#294: former ``_ensure_infl_feature_links`` path via deferred_links.apply."""
+    from gramtrans.Lib import deferred_links as _dl
+    plan = getattr(ctx, "_run_plan", None)
+    fmap = getattr(plan, "feature_category_links", None) if plan is not None else {}
+    if fmap is None:
+        fmap = {}
+    links = _dl.links_from_bindings(feature_category_links=fmap)
+    if plan is None and not links:
+        links = _dl.links_from_bindings(feature_category_links={})
+    return _dl.apply(links, target, context=ctx)
 
 def _ctx(target, links, with_plan=True):
     ctx = RunContext(
@@ -91,7 +103,7 @@ def test_created_pos_deferred_pair_is_written_by_the_pass():
     assert list(created.InflectableFeatsRC) == []
     assert ctx._run_plan.feature_category_links == {"pos-num": ["feat-1"]}
 
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
 
     assert ctx._infl_feature_link_writes == 1
     assert [c.guid for c in created.InflectableFeatsRC] == ["feat-1"]
@@ -100,7 +112,7 @@ def test_created_pos_deferred_pair_is_written_by_the_pass():
 
 def test_created_pos_deferred_pair_with_absent_feature_is_one_drop():
     ctx, target, created = _created_pos_chain(feature_in_target=False)
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     assert list(created.InflectableFeatsRC) == []
     drops = _infl_drops(ctx)
     assert [(d.owner_guid, d.item_guid) for d in drops] == [("pos-num", "feat-1")]
@@ -116,7 +128,7 @@ def test_created_pos_deferred_pair_with_absent_feature_is_one_drop():
 def test_a_pair_absent_from_the_link_map_is_a_named_drop(links):
     ctx, target, created = _created_pos_chain(in_link_map=False)
     object.__setattr__(ctx._run_plan, "feature_category_links", links)
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     drops = [d for d in _infl_drops(ctx) if d.owner_guid == "pos-num"]
     assert len(drops) == 1 and drops[0].item_guid == "feat-1"
     assert "absent from the run's feature_category_links map" in drops[0].reason
@@ -129,7 +141,7 @@ def test_a_pair_absent_from_the_link_map_is_a_named_drop(links):
 def test_no_run_plan_still_reports_every_deferred_pair():
     ctx, target, _created = _created_pos_chain()
     object.__setattr__(ctx, "_run_plan", None)
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     drops = _infl_drops(ctx)
     assert [(d.owner_guid, d.item_guid) for d in drops] == [("pos-num", "feat-1")]
     assert "no RunPlan" in drops[0].reason
@@ -144,7 +156,7 @@ def test_a_raising_pass_still_reports_every_deferred_pair(monkeypatch):
         raise RuntimeError("kaboom")
 
     monkeypatch.setattr(categories, "_run_infl_feature_link_pass", _boom)
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     drops = _infl_drops(ctx)
     assert [(d.owner_guid, d.item_guid) for d in drops] == [("pos-num", "feat-1")]
     assert "raised RuntimeError: kaboom" in drops[0].reason
@@ -164,7 +176,7 @@ def test_a_pass_that_raises_midway_keeps_the_pairs_it_settled(monkeypatch):
     monkeypatch.setattr(categories, "_resolve_target_by_guid", _flaky)
     object.__setattr__(ctx._run_plan, "feature_category_links",
                        {"pos-num": ["feat-1", "feat-2"]})
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     assert [c.guid for c in created.InflectableFeatsRC] == ["feat-1"]
     assert ctx._infl_feature_link_writes == 1
     drops = _infl_drops(ctx)
@@ -174,7 +186,7 @@ def test_a_pass_that_raises_midway_keeps_the_pairs_it_settled(monkeypatch):
 def test_a_write_that_is_dropped_by_the_pass_is_not_reported_twice():
     ctx, target, created = _created_pos_chain()
     created.InflectableFeatsRC.Add = lambda obj: None       # swallowed Add
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     drops = _infl_drops(ctx)
     assert len(drops) == 1 and "WRITE_FAILED" in drops[0].reason
     skip = [s for s in ctx._exec_skips if "WRITE_FAILED" in s.detail]
@@ -188,7 +200,7 @@ def test_unresolvable_target_pos_for_a_deferred_pair_is_a_named_drop():
     ctx, target, created = _created_pos_chain()
     target._objects.pop("pos-num")
     target.POS = base._FakeOps([])
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     drops = _infl_drops(ctx)
     assert len(drops) == 1
     assert "could not resolve the target part of speech" in drops[0].reason
@@ -206,7 +218,7 @@ def test_unresolved_pos_pair_is_in_exactly_one_bucket():
     ctx, target, _created = _created_pos_chain()
     target._objects.pop("pos-num")
     target.POS = base._FakeOps([])
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     skips, drops = _lost_pair_buckets(ctx)
     assert [d.item_guid for d in drops] == ["feat-1"]
     assert skips == []
@@ -216,7 +228,7 @@ def test_unavailable_feats_rc_pair_is_in_exactly_one_bucket():
     """Issue #170: same, when the target POS has no InflectableFeatsRC."""
     ctx, target, created = _created_pos_chain()
     del created.InflectableFeatsRC
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
     skips, drops = _lost_pair_buckets(ctx)
     assert [d.item_guid for d in drops] == ["feat-1"]
     assert skips == []
@@ -276,7 +288,7 @@ def test_without_inflection_features_the_run_only_links_never_creates_or_edits()
         ws_map={}, dropped=ctx._dropped,
         deferred_pairs=ctx._deferred_infl_pairs)
     categories._stash_feature_category_links(src, ctx)
-    transfer._ensure_infl_feature_links(ctx, target, None, ctx._exec_skips)
+    _apply_infl_feature_links_via_deferred(ctx, target, None, ctx._exec_skips)
 
     assert [c.guid for c in created.InflectableFeatsRC] == ["feat-1"]
     # No feature factory was even requested from the target.

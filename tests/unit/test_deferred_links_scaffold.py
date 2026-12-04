@@ -47,14 +47,21 @@ def _empty_plan(**kwargs) -> RunPlan:
 # ---------------------------------------------------------------------------
 
 def test_schedule_includes_msa_slots_and_infl_feats():
-    """#291/#292/#293: live SCHEDULE grows in ladder order."""
+    """#291–#294: live SCHEDULE is the full Deferred Link ladder."""
     assert isinstance(dl.SCHEDULE, tuple)
+    assert dl.DeferredLinkKind.INFL_FEATURE_LINKS in dl.SCHEDULE
     assert dl.DeferredLinkKind.MSA_SLOTS in dl.SCHEDULE
     assert dl.DeferredLinkKind.MSA_INFL_FEATS in dl.SCHEDULE
     assert dl.DeferredLinkKind.OWNER_FEAT_STRUCS in dl.SCHEDULE
     assert dl.DeferredLinkKind.MATCHED_NC_SEGMENTS in dl.SCHEDULE
     assert dl.DeferredLinkKind.ENTRYREF_CREATE in dl.SCHEDULE
     assert dl.DeferredLinkKind.ENTRYREF_WIRE in dl.SCHEDULE
+    assert dl.DeferredLinkKind.COMPLEX_FEATURE_TYPE_RA in dl.SCHEDULE
+    assert dl.DeferredLinkKind.STRUCT_TYPE_FEATURES_RS in dl.SCHEDULE
+    assert dl.DeferredLinkKind.LATE_RULE_REFS in dl.SCHEDULE
+    assert dl.DeferredLinkKind.REF_REPOINT in dl.SCHEDULE
+    assert dl.SCHEDULE.index(dl.DeferredLinkKind.INFL_FEATURE_LINKS) < (
+        dl.SCHEDULE.index(dl.DeferredLinkKind.MSA_SLOTS))
     assert dl.SCHEDULE.index(dl.DeferredLinkKind.MSA_SLOTS) < dl.SCHEDULE.index(
         dl.DeferredLinkKind.MSA_INFL_FEATS)
     assert dl.SCHEDULE.index(dl.DeferredLinkKind.MSA_INFL_FEATS) < (
@@ -65,6 +72,10 @@ def test_schedule_includes_msa_slots_and_infl_feats():
         dl.SCHEDULE.index(dl.DeferredLinkKind.ENTRYREF_CREATE))
     assert dl.SCHEDULE.index(dl.DeferredLinkKind.ENTRYREF_CREATE) < (
         dl.SCHEDULE.index(dl.DeferredLinkKind.ENTRYREF_WIRE))
+    assert dl.SCHEDULE.index(dl.DeferredLinkKind.ENTRYREF_WIRE) < (
+        dl.SCHEDULE.index(dl.DeferredLinkKind.COMPLEX_FEATURE_TYPE_RA))
+    assert dl.SCHEDULE.index(dl.DeferredLinkKind.LATE_RULE_REFS) < (
+        dl.SCHEDULE.index(dl.DeferredLinkKind.REF_REPOINT))
 
 
 def test_deferred_link_kind_documents_ladder_order():
