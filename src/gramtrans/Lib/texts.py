@@ -385,15 +385,14 @@ def _decide_segment_tags(tags, source, target, resolver_cache, dropped):
             continue
         try:
             decision = _references.decide_reference(
-                poss, target, spec, resolver_cache, source=source)
+                poss, target, spec, resolver_cache, source=source,
+                owner_guid=_guid_str(tag), owner_label="", dropped=dropped)
         except Exception:
             decision = None
         if decision is None:
             continue
         decisions.append(decision)
         src_guids.append(_guid_str(tag))
-        if decision.dropped is not None:
-            dropped.append(decision.dropped)
     return tuple(decisions), tuple(src_guids)
 
 
@@ -540,11 +539,13 @@ def _decide_genres(source_text, source, target, resolver_cache, dropped):
         return ()
     for g in genres:
         try:
-            decision = _references.decide_reference(g, target, spec, resolver_cache, source=source)
+            decision = _references.decide_reference(
+                g, target, spec, resolver_cache, source=source,
+                owner_guid=text_guid, owner_label="", dropped=dropped)
         except Exception as e:
             _log.warning("texts.plan: genre %s of text %s could not be decided: %s: %s",
                          _guid_str(g), text_guid, type(e).__name__, e)
-            dropped.append(DroppedItemRecord(
+            _references.append_dropped_once(dropped, DroppedItemRecord(
                 owner_kind="Text", owner_guid=text_guid, owner_label="",
                 field_name=spec.field_name, item_name=_references._item_label(g),
                 item_guid=_guid_str(g),
@@ -555,8 +556,6 @@ def _decide_genres(source_text, source, target, resolver_cache, dropped):
         if decision is None:
             continue
         decisions.append(decision)
-        if decision.dropped is not None:
-            dropped.append(decision.dropped)
     return tuple(decisions)
 
 
@@ -996,14 +995,15 @@ def _rebind_or_drop(decision, target, spec, resolver_cache, source, dropped,
     target-less placeholder."""
     try:
         rebound = _references.rebind_planned_link(
-            decision, target, spec, resolver_cache, source)
+            decision, target, spec, resolver_cache, source,
+            owner_guid=owner_guid or "", owner_label="", dropped=dropped)
     except Exception as e:
         _log.warning("texts.apply: rebind of planned %s link failed: %s: %s",
                      field_name, type(e).__name__, e)
         rebound = None
     if rebound is None:
         src = getattr(decision, "source_item", None)
-        dropped.append(DroppedItemRecord(
+        _references.append_dropped_once(dropped, DroppedItemRecord(
             owner_kind=owner_kind,
             owner_guid=owner_guid or "?",
             owner_label="",
@@ -1062,8 +1062,8 @@ def _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map
         if rebound is None:
             continue
         if rebound is not decision and getattr(rebound, "dropped", None) is not None:
-            # A rebind that re-decided to REPORT_DROPPED carries its own record.
-            dropped.append(rebound.dropped)
+            # A rebind that re-decided to REPORT_DROPPED already collected via
+            # dropped= on rebind (#285); skip unresolvable with no target.
             if getattr(rebound, "target_item", None) is None:
                 continue
         src = getattr(rebound, "source_item", None)
@@ -1071,9 +1071,10 @@ def _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map
             genre = _references.apply_reference(
                 rebound, target, None, spec, resolver_cache, tag,
                 ws_map=ws_map or None, source=source, dropped=dropped,
+                owner_guid=text_guid, owner_label="",
             )
         except _references.UnmappedItemClassError as exc:
-            dropped.append(exc.dropped)  # its own, more specific record
+            _references.append_dropped_once(dropped, exc.dropped)  # already owned
             continue
         except Exception as e:
             _log.warning("texts.apply: genre apply failed for text %s: %s: %s",
@@ -1149,6 +1150,7 @@ def _apply_segment_tags(seg_plan, target, target_text, tgt_seg, resolver_cache,
         possibility = _safe(lambda d=decision: _references.apply_reference(
             d, target, None, spec, resolver_cache, tag,
             ws_map=ws_map or None, source=source, dropped=dropped,
+            owner_guid=seg_plan.source_guid or "", owner_label="",
         ))
         if possibility is None:
             possibility = getattr(decision, "target_item", None)

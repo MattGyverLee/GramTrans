@@ -31,6 +31,7 @@ if __package__:
         ReferenceCardinality,
         ReferenceDecision,
         ReferenceFieldSpec,
+        dropped_dedup_key,
     )
     from . import protection
     from .residue import strip_residue_text
@@ -41,9 +42,59 @@ else:
         ReferenceCardinality,
         ReferenceDecision,
         ReferenceFieldSpec,
+        dropped_dedup_key,
     )
     import protection  # type: ignore
     from residue import strip_residue_text  # type: ignore
+
+
+# ============================================================================
+# Issue #285 -- owned, exactly-once drop emission at the writer
+# ============================================================================
+#
+# Callers used to restamp owner_guid/owner_label onto every hollow drop from
+# decide_reference/apply_reference, then re-implement exactly-once dedup (and
+# separately learn which records were relocations). The writer now stamps
+# owner identity itself and appends through one seam; callers only collect.
+
+
+def append_dropped_once(dropped, record) -> None:
+    """Append ``record`` to ``dropped`` unless an IDENTICAL record is already
+    present. Writer-side helper for reference-module drops (#285).
+
+    Distinct loss reasons on the same published drop identity are all kept
+    here; the collector-level first-loss collapse still happens at callers'
+    `_append_dropped_once` / `_append_dropped` seam.
+
+    No-ops when ``dropped`` is None. Never raises."""
+    if dropped is None or record is None:
+        return
+    for existing in dropped:
+        if existing == record:
+            return
+    dropped.append(record)
+
+
+def _drop_record(*, owner_kind, owner_guid, owner_label, field_name,
+                 item_name, item_guid, reason, relocated=False) -> DroppedItemRecord:
+    """Build a DroppedItemRecord already stamped with owner identity."""
+    return DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=owner_guid or "",
+        owner_label=owner_label or "",
+        field_name=field_name,
+        item_name=item_name,
+        item_guid=item_guid,
+        reason=reason,
+        relocated=relocated,
+    )
+
+
+def _resolve_owner_ids(owner_obj, owner_guid="", owner_label="") -> tuple:
+    """Prefer explicit owner identity; fall back to reading ``owner_obj``."""
+    if owner_guid or owner_label:
+        return owner_guid or "", owner_label or ""
+    return _owner_ids(owner_obj)
 
 
 # ============================================================================
@@ -756,7 +807,8 @@ def _record_planned_create(ancestors, target_list, cache: dict) -> None:
         cache[anc_guid] = PlannedCreate(leaf_guid)
 
 
-def rebind_planned_link(decision, target, spec, cache, source=None):
+def rebind_planned_link(decision, target, spec, cache, source=None,
+                         owner_guid="", owner_label="", dropped=None):
     """Move-side companion for decisions CARRIED OVER from a Preview plan
     (issue #146; e.g. `texts.py` genre/tag decisions, which Move applies from
     `plan.text_plans` instead of re-deciding). A planned LINK has no
@@ -767,8 +819,10 @@ def rebind_planned_link(decision, target, spec, cache, source=None):
             and decision.action == ReferenceAction.LINK
             and decision.target_item is None
             and decision.source_item is not None):
-        return decide_reference(decision.source_item, target, spec, cache,
-                                source=source)
+        return decide_reference(
+            decision.source_item, target, spec, cache, source=source,
+            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+        )
     return decision
 
 
@@ -777,7 +831,7 @@ def rebind_planned_link(decision, target, spec, cache, source=None):
 # ============================================================================
 
 def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dict,
-                      source=None):
+                      source=None, owner_guid="", owner_label="", dropped=None):
     """Pure decision function -- classifies one referenced possibility item.
 
     See `contracts/reference-resolver.md` for the full decision table. Never
@@ -792,6 +846,12 @@ def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dic
     to `None` so every existing 4-positional-arg caller (every test built
     before this parameter existed) is unaffected.
 
+    `owner_guid` / `owner_label` (issue #285): identity of the owning object
+    (LexSense, LexEntry, Text, …). Every REPORT_DROPPED record this function
+    builds is already stamped with that identity -- callers must not restamp.
+    When ``dropped`` is given, the owned record is also appended exactly once
+    via ``append_dropped_once``; callers then only collect (thread the list).
+
     Returns `None` when `source_item` is None (contract: "no-op, not
     emitted") -- callers should simply not invoke `apply_reference` in that
     case, leaving the owner field untouched (FR-007).
@@ -800,6 +860,26 @@ def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dic
         return None
 
     guid = _guid_str(source_item)
+    og = owner_guid or ""
+    ol = owner_label or ""
+
+    def _report(reason, *, target_item=None):
+        record = _drop_record(
+            owner_kind=spec.owner_class,
+            owner_guid=og,
+            owner_label=ol,
+            field_name=spec.field_name,
+            item_name=_item_label(source_item),
+            item_guid=guid,
+            reason=reason,
+        )
+        append_dropped_once(dropped, record)
+        return ReferenceDecision(
+            action=ReferenceAction.REPORT_DROPPED,
+            target_item=target_item,
+            source_item=source_item,
+            dropped=record,
+        )
 
     cached = cache.get(guid) if guid else None
     if cached is not None:
@@ -814,18 +894,7 @@ def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dic
 
     target_list = spec.target_list_path(target)
     if target_list is None:
-        dropped = DroppedItemRecord(
-            owner_kind=spec.owner_class,
-            owner_guid="",
-            owner_label="",
-            field_name=spec.field_name,
-            item_name=_item_label(source_item),
-            item_guid=guid,
-            reason="target list absent",
-        )
-        return ReferenceDecision(
-            action=ReferenceAction.REPORT_DROPPED, source_item=source_item, dropped=dropped,
-        )
+        return _report("target list absent")
 
     target_item = _find_in_possibility_list(target_list, guid)
 
@@ -839,21 +908,10 @@ def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dic
         # degraded type the parser and the affix/stem split cannot interpret.
         # Same stance as `matcher.NATURAL_KEY_BINDINGS["MoMorphType"]`
         # (create_on_miss=False).
-        dropped = DroppedItemRecord(
-            owner_kind=spec.owner_class,
-            owner_guid="",
-            owner_label="",
-            field_name=spec.field_name,
-            item_name=_item_label(source_item),
-            item_guid=guid,
-            reason=(
-                "morph type not in target's morph-types list; not created "
-                "(the list is FLEx's fixed set and a created copy would lose "
-                "its Prefix/Postfix markers)"
-            ),
-        )
-        return ReferenceDecision(
-            action=ReferenceAction.REPORT_DROPPED, source_item=source_item, dropped=dropped,
+        return _report(
+            "morph type not in target's morph-types list; not created "
+            "(the list is FLEx's fixed set and a created copy would lose "
+            "its Prefix/Postfix markers)"
         )
 
     if target_item is None:
@@ -898,21 +956,7 @@ def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dic
     # copy side-effect (side-effect avoidance) -- compatible with
     # constitution v7.0.0 "GOLD is updatable" (protection just means this
     # particular copy does not silently overwrite it).
-    dropped = DroppedItemRecord(
-        owner_kind=spec.owner_class,
-        owner_guid="",
-        owner_label="",
-        field_name=spec.field_name,
-        item_name=_item_label(source_item),
-        item_guid=guid,
-        reason="shared-default diverged",
-    )
-    return ReferenceDecision(
-        action=ReferenceAction.REPORT_DROPPED,
-        target_item=target_item,
-        source_item=source_item,
-        dropped=dropped,
-    )
+    return _report("shared-default diverged", target_item=target_item)
 
 
 # ============================================================================
@@ -1084,7 +1128,8 @@ def _wrap_plain_text(text, ops, target_ws_by_id: dict) -> dict:
 
 
 def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cache: dict, tag,
-                     ws_map=None, source=None, dropped=None):
+                     ws_map=None, source=None, dropped=None,
+                     owner_guid="", owner_label=""):
     """Move-mode executor for one `ReferenceDecision` (contracts/
     reference-resolver.md). Returns the target item the owner should
     reference, or None.
@@ -1102,6 +1147,12 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
     caller (and every unit test built before this parameter existed)
     continues to work unchanged.
 
+    `owner_guid` / `owner_label` (issue #285): identity of the owning object.
+    Prefer these over reading ``owner_obj`` (which is often ``None`` for
+    COLLECTION fields). Every drop this function emits is already owned and
+    appended exactly once via ``append_dropped_once``; callers must not
+    restamp or re-dedup.
+
     `source` (this cycle's structural fix): optional SOURCE FLExProject
     handle (e.g. `context.source_handle`). When given, the UPDATE/CREATE
     write paths key their multistring props by the SOURCE's OWN real
@@ -1115,7 +1166,8 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
     source WS Id that has NO counterpart in the target's registered
     inventory -- a write `ApplySyncableProperties` would otherwise silently
     skip (`ws_map`-translated Id absent from `target_ws_by_id`) -- exactly
-    one `DroppedItemRecord` is appended here instead of the loss going
+    one already-owned `DroppedItemRecord` is appended here (via
+    ``append_dropped_once``, issue #285) instead of the loss going
     unrecorded (Principle I / contracts/dropped-item-report.md never-silent
     gate). Defaults to `None` (no collector -- the drop still isn't written,
     it just isn't reported either, matching every caller built before this
@@ -1130,6 +1182,10 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
     else:
         import conflict  # type: ignore
         from residue import apply_residue  # type: ignore
+
+    # Issue #285: resolve owner identity once; every drop below is stamped.
+    owner_guid, owner_label = _resolve_owner_ids(
+        owner_obj, owner_guid=owner_guid, owner_label=owner_label)
 
     if source is None and decision.action in (
         ReferenceAction.UPDATE, ReferenceAction.CREATE,
@@ -1247,19 +1303,18 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                         # -skip this exact case (no valid target handle for
                         # the mapped Id) -- report it instead of reproducing
                         # that silence (Principle I).
-                        if dropped is not None:
-                            dropped.append(DroppedItemRecord(
-                                owner_kind=spec.owner_class,
-                                owner_guid="",
-                                owner_label="",
-                                field_name=spec.field_name,
-                                item_name=_item_label(source_item),
-                                item_guid=_guid_str(source_item),
-                                reason=(
-                                    f"source writing system {src_id!r} absent "
-                                    "in target"
-                                ),
-                            ))
+                        append_dropped_once(dropped, _drop_record(
+                            owner_kind=spec.owner_class,
+                            owner_guid=owner_guid,
+                            owner_label=owner_label,
+                            field_name=spec.field_name,
+                            item_name=_item_label(source_item),
+                            item_guid=_guid_str(source_item),
+                            reason=(
+                                f"source writing system {src_id!r} absent "
+                                "in target"
+                            ),
+                        ))
                         continue
                     field_props[tgt_id] = text
                 src_props[field_name] = field_props
@@ -1343,10 +1398,10 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
             # unmapped clsid must never silently fall back to the generic
             # factory -- that risks wrong-classing the new item.
             leaf = decision.source_item
-            unmapped_dropped = DroppedItemRecord(
+            unmapped_dropped = _drop_record(
                 owner_kind=spec.owner_class,
-                owner_guid="",
-                owner_label="",
+                owner_guid=owner_guid,
+                owner_label=owner_label,
                 field_name=spec.field_name,
                 item_name=_item_label(leaf),
                 item_guid=_guid_str(leaf),
@@ -1448,7 +1503,7 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                 item_losses = []          # real losses (plain drops)
                 item_relocations = []     # relocated=True records
                 relocation_fallback = []  # the per-WS drops each relocation replaced
-                owner_guid, owner_label = _owner_ids(owner_obj)
+                # owner_guid/owner_label already resolved at apply entry (#285)
                 source_vern_ids = (
                     _source_vernacular_ids(source) if source_handle_to_id else None
                 )
@@ -1465,7 +1520,7 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                                 continue
                             tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
                             if tgt_id not in target_ws_by_id:
-                                pending_drops.append(DroppedItemRecord(
+                                pending_drops.append(_drop_record(
                                     owner_kind=spec.owner_class,
                                     owner_guid=owner_guid,
                                     owner_label=owner_label,
@@ -1503,7 +1558,7 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                                     and _ws_script(best_src_id)
                                     == _ws_script(dest_id)):
                                 field_props = {dest_id: best_text}
-                                item_relocations.append(DroppedItemRecord(
+                                item_relocations.append(_drop_record(
                                     owner_kind=spec.owner_class,
                                     owner_guid=owner_guid,
                                     owner_label=owner_label,
@@ -1556,7 +1611,7 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                     _log.warning(
                         "apply_reference CREATE: ApplySyncableProperties failed "
                         "for %s: %r", _guid_str(anc), exc)
-                    apply_failure = DroppedItemRecord(
+                    apply_failure = _drop_record(
                         owner_kind=spec.owner_class,
                         owner_guid=owner_guid,
                         owner_label=owner_label,
@@ -1568,18 +1623,21 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                             f"could not be copied: {exc!r}"
                         ),
                     )
-                if dropped is not None:
-                    if apply_failure is not None:
-                        # Nothing was written: no relocation happened. The
-                        # failure goes FIRST so it is the loss the
-                        # collector's first-in dedup keeps; the per-WS drops
-                        # the relocations had replaced are losses again.
-                        dropped.append(apply_failure)
-                        dropped.extend(item_losses)
-                        dropped.extend(relocation_fallback)
-                    else:
-                        dropped.extend(item_losses)
-                        dropped.extend(item_relocations)
+                if apply_failure is not None:
+                    # Nothing was written: no relocation happened. The
+                    # failure goes FIRST so it is the loss the
+                    # collector's first-in dedup keeps; the per-WS drops
+                    # the relocations had replaced are losses again.
+                    append_dropped_once(dropped, apply_failure)
+                    for rec in item_losses:
+                        append_dropped_once(dropped, rec)
+                    for rec in relocation_fallback:
+                        append_dropped_once(dropped, rec)
+                else:
+                    for rec in item_losses:
+                        append_dropped_once(dropped, rec)
+                    for rec in item_relocations:
+                        append_dropped_once(dropped, rec)
                 apply_residue(new_obj, ws, tag, class_name=getattr(anc, "ClassName", None))
                 cache[anc_guid] = new_obj
                 created_item = new_obj
@@ -1887,22 +1945,26 @@ def build_thesaurus_spec(target_list) -> "ReferenceFieldSpec":
     )
 
 
-def _thesaurus_drop(src_item, reason) -> "ReferenceDecision":
+def _thesaurus_drop(src_item, reason, owner_guid="", owner_label="",
+                    dropped=None) -> "ReferenceDecision":
     """A REPORT_DROPPED decision carrying a 030-specific `DroppedItemRecord`
     (never-silent) for a thesaurus item whose owning list could not be
-    discovered/mirrored."""
+    discovered/mirrored. Already owned (#285); appended exactly once when
+    ``dropped`` is given."""
+    record = _drop_record(
+        owner_kind="LexSense",
+        owner_guid=owner_guid,
+        owner_label=owner_label,
+        field_name="ThesaurusItemsRC",
+        item_name=_item_label(src_item),
+        item_guid=_guid_str(src_item),
+        reason=reason,
+    )
+    append_dropped_once(dropped, record)
     return ReferenceDecision(
         action=ReferenceAction.REPORT_DROPPED,
         source_item=src_item,
-        dropped=DroppedItemRecord(
-            owner_kind="LexSense",
-            owner_guid="",
-            owner_label="",
-            field_name="ThesaurusItemsRC",
-            item_name=_item_label(src_item),
-            item_guid=_guid_str(src_item),
-            reason=reason,
-        ),
+        dropped=record,
     )
 
 
@@ -1920,7 +1982,8 @@ def _mirror_failure_reason(errors) -> str:
             "(030 dynamic-owner)")
 
 
-def resolve_thesaurus_item(src_item, target, cache: dict, source=None):
+def resolve_thesaurus_item(src_item, target, cache: dict, source=None,
+                           owner_guid="", owner_label="", dropped=None):
     """Resolve one `LexSense.ThesaurusItemsRC` `CmPossibility` (030 US2,
     contracts/thesaurus-dynamic-owner.md). Returns `(decision, spec)`:
 
@@ -1929,7 +1992,10 @@ def resolve_thesaurus_item(src_item, target, cache: dict, source=None):
       discovered on the source or mirrored onto the target (FR-005, G-B3).
     - `(decide_reference(...) decision, spec)` otherwise -- the item's
       create/link/update/report is delegated unchanged to 024's resolver via
-      the synthetic `spec` (FR-004). Never raises on discovery/mirror."""
+      the synthetic `spec` (FR-004). Never raises on discovery/mirror.
+
+    `owner_guid` / `owner_label` / `dropped` (issue #285): forwarded so every
+    drop is already owned and collected exactly once at the writer."""
     if src_item is None:
         return None, None
     src_list = discover_owning_possibility_list(src_item)
@@ -1937,11 +2003,19 @@ def resolve_thesaurus_item(src_item, target, cache: dict, source=None):
         return _thesaurus_drop(
             src_item,
             "owning CmPossibilityList not found on source item "
-            "(030 dynamic-owner)"), None
+            "(030 dynamic-owner)",
+            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+        ), None
     mirror_errors: list = []
     tgt_list = mirror_possibility_list_to_target(
         src_list, target, errors=mirror_errors)
     if tgt_list is None:
-        return _thesaurus_drop(src_item, _mirror_failure_reason(mirror_errors)), None
+        return _thesaurus_drop(
+            src_item, _mirror_failure_reason(mirror_errors),
+            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+        ), None
     spec = build_thesaurus_spec(tgt_list)
-    return decide_reference(src_item, target, spec, cache, source=source), spec
+    return decide_reference(
+        src_item, target, spec, cache, source=source,
+        owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+    ), spec

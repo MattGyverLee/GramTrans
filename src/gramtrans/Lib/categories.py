@@ -7170,22 +7170,18 @@ def _reference_decision_record(owner_kind, owner_guid, spec, decision):
 
 
 # ============================================================================
-# Dropped-item enrichment + exactly-once dedup (feature 024 US4, T022)
+# Dropped-item exactly-once helper + owner labels (feature 024 US4, T022;
+# deepened by issue #285)
 # ============================================================================
 #
-# `references.decide_reference`/`apply_reference` build `DroppedItemRecord`s
-# from a bare source item + `ReferenceFieldSpec` -- neither function has the
-# owning LexEntry/LexSense/MoForm *instance* in scope (only `spec.owner_class`,
-# a bare string), so every record they build carries owner_guid=""/
-# owner_label="" placeholders (contracts/reference-resolver.md's signature
-# never threads owner identity through). This section patches those
-# placeholders in with the real owner instance's identity -- available here,
-# where `_decide_reference_fields`/`_apply_reference_fields` hold both
-# `owner_guid` and `src_obj` -- and enforces the contract's "emitted exactly
-# once per (owner, field, item) triple" invariant regardless of how many
-# times a decide/apply pass re-derives the same drop for the same owner
-# (e.g. a re-walk, or `_apply_reference_fields` internally re-running
-# `decide_reference` before calling `apply_reference`).
+# Issue #285: `references.decide_reference`/`apply_reference` now stamp
+# owner identity themselves and append through `references.append_dropped_
+# once`. Callers of those writers only pass `owner_guid`/`owner_label`/
+# `dropped=` -- they must not restamp. This section still owns:
+#   - `_owner_label_for` (class-aware CitationForm/Gloss/Form labels passed
+#     INTO the writer),
+#   - `_append_dropped_once` for drops THIS module builds itself (non-
+#     reference losses), which delegates to the same seam.
 
 _OWNER_LABEL_FIELD = {
     "LexEntry": "CitationForm",
@@ -7249,10 +7245,10 @@ def _append_dropped_once(dropped: list, record) -> None:
     dropped.append(record)
 
 
-
 def _enrich_dropped(owner_class: str, owner_guid: str, src_obj, record):
-    """Return `record` with the real owner_guid/owner_label patched in
-    (see module comment above -- `references.py` cannot know either)."""
+    """Legacy restamp helper kept for non-reference drop sites that still
+    build hollow records locally. Reference-module drops are already owned
+    (#285) and must not go through this."""
     import dataclasses
     return dataclasses.replace(
         record, owner_guid=owner_guid,
@@ -7289,16 +7285,13 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
                            resolver_cache, tag, ws_map, source, dropped,
                            owner_class, owner_guid, src_obj):
     """`_apply_reference_fields`'s single call point into
-    `references.apply_reference`, isolated so the fail-soft exception
-    handling and the dropped-record enrichment/dedup live in one place.
+    `references.apply_reference`, isolated so fail-soft exception handling
+    lives in one place.
 
-    `apply_reference`'s UPDATE/CREATE arms may append raw (unenriched,
-    owner_guid="") `DroppedItemRecord`(s) directly to `dropped` for the
-    "source WS absent in target" case (its own `dropped=` parameter), and
-    `UnmappedItemClassError` carries one more (`exc.dropped`) for the
-    unmapped-CREATE-factory case. Both are captured here, enriched with the
-    real owner identity, and deduped via `_append_dropped_once` -- exactly
-    once, matching `decision.dropped`'s handling in the caller.
+    Issue #285: owner identity is passed into the writer; drops it appends
+    (WS-absent, relocation, apply-failure) are already owned and exactly-
+    once. Exception-path records this function builds are owned here and
+    collected via `_append_dropped_once`. Callers do not restamp.
 
     Returns `(resolved, ok)`: `ok=False` on any swallowed failure (the
     caller's pre-existing fail-soft `continue`), matching this module's
@@ -7312,9 +7305,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
     collection failed -- a genuine orphan-risk (Principle I: never silent).
     Swallowing that alongside ordinary attribute-shape gaps would hide it
     entirely (no log, no record) and let the orphaned `Create()` vanish
-    without a trace. It is now logged AND surfaced as a `DroppedItemRecord`
-    (enriched with the real owner identity below, same as every other
-    record this function produces).
+    without a trace. It is now logged AND surfaced as a `DroppedItemRecord`.
 
     Issue #42: the `AttributeError`/`TypeError` arm is NO LONGER a silent
     "benign duck-typing gap". Live, it was where every possibility CREATE
@@ -7322,19 +7313,19 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
     factory), so it now logs and records a `DroppedItemRecord` too. All three
     arms still return `ok=False` and never raise.
     """
-    before = len(dropped)
+    owner_label = _owner_label_for(owner_class, src_obj)
     resolved = None
     ok = True
     try:
         resolved = _references.apply_reference(
             decision, target, owner_target, spec, resolver_cache, tag,
-            ws_map=ws_map, source=source, dropped=dropped)
+            ws_map=ws_map, source=source, dropped=dropped,
+            owner_guid=owner_guid, owner_label=owner_label)
     except _references.UnmappedItemClassError as exc:
         # Fail-loud CREATE-time factory gap (bug 2b defensive path,
         # Principle I): never silently fall back to a wrong-classed generic
-        # factory -- surface it as a dropped record instead (raw; enriched
-        # uniformly below alongside any ws-absent records).
-        dropped.append(exc.dropped)
+        # factory -- surface it as a dropped record. Already owned (#285).
+        _append_dropped_once(dropped, exc.dropped)
         ok = False
     except RuntimeError as exc:
         # QC P1 fix: orphan-risk failure from `references._add_to_owner`
@@ -7348,10 +7339,10 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             "-- orphan risk, see references._add_to_owner: %s",
             owner_class, spec.field_name, item_guid, exc, exc_info=True,
         )
-        dropped.append(DroppedItemRecord(
+        _append_dropped_once(dropped, DroppedItemRecord(
             owner_kind=owner_class,
-            owner_guid="",
-            owner_label="",
+            owner_guid=owner_guid,
+            owner_label=owner_label,
             field_name=spec.field_name,
             item_name="",
             item_guid=item_guid,
@@ -7375,23 +7366,16 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             type(exc).__name__, owner_class, spec.field_name, item_guid,
             getattr(decision, "action", None), exc, exc_info=True,
         )
-        dropped.append(DroppedItemRecord(
+        _append_dropped_once(dropped, DroppedItemRecord(
             owner_kind=owner_class,
-            owner_guid="",
-            owner_label="",
+            owner_guid=owner_guid,
+            owner_label=owner_label,
             field_name=spec.field_name,
             item_name=_references_item_label(item) if item is not None else "",
             item_guid=item_guid,
             reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
         ))
         ok = False
-    if len(dropped) > before:
-        raw = dropped[before:]
-        del dropped[before:]
-        for record in raw:
-            _append_dropped_once(
-                dropped, _enrich_dropped(owner_class, owner_guid, src_obj, record),
-            )
     return resolved, ok
 
 
@@ -7408,25 +7392,25 @@ def _decide_reference_fields(owner_class, owner_guid, src_obj, target,
     identical-vs-diverged check compares each item's OWN project's real
     Id-keyed alts instead of the positional (no-resolver) fallback. Defaults
     to `None` (unaffected) so no existing caller need change.
+
+    Issue #285: owner identity is passed into `decide_reference`, which
+    stamps and collects drops itself -- this function does not restamp.
     """
     if __package__:
         from . import references as _references
     else:
         import references as _references  # type: ignore
+    owner_label = _owner_label_for(owner_class, src_obj)
     records = []
     for spec in _references.field_specs_for(owner_class):
         if spec.field_name in skip_fields:
             continue
         for item in _iter_reference_items(spec, src_obj):
             decision = _references.decide_reference(
-                item, target, spec, resolver_cache, source=source)
+                item, target, spec, resolver_cache, source=source,
+                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
             if decision is None:
                 continue
-            if decision.dropped is not None:
-                _append_dropped_once(
-                    dropped,
-                    _enrich_dropped(owner_class, owner_guid, src_obj, decision.dropped),
-                )
             records.append(_reference_decision_record(owner_class, owner_guid, spec, decision))
     return tuple(records)
 
@@ -7486,26 +7470,18 @@ def _add_resolved_to_reference_collection(
             type(exc).__name__, owner_class, field_name, item_guid, exc,
             exc_info=True,
         )
-        _append_dropped_once(
-            dropped,
-            _enrich_dropped(
-                owner_class,
-                owner_guid,
-                src_obj,
-                DroppedItemRecord(
-                    owner_kind=owner_class,
-                    owner_guid="",
-                    owner_label="",
-                    field_name=field_name,
-                    item_name=_references_item_label(item),
-                    item_guid=item_guid,
-                    reason=(
-                        f"reference collection Add failed: "
-                        f"{type(exc).__name__}: {exc}"
-                    ),
-                ),
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind=owner_class,
+            owner_guid=owner_guid,
+            owner_label=_owner_label_for(owner_class, src_obj),
+            field_name=field_name,
+            item_name=_references_item_label(item),
+            item_guid=item_guid,
+            reason=(
+                f"reference collection Add failed: "
+                f"{type(exc).__name__}: {exc}"
             ),
-        )
+        ))
 
 
 def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
@@ -7540,12 +7516,10 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
     never blank a populated target) still holds even under
     `clear_before_add=True`.
 
-    `owner_guid` (feature 024 US4, T022): the owning LexEntry/LexSense/
-    MoForm instance's own source GUID, used ONLY to enrich any
-    `DroppedItemRecord` produced this pass with its real owner identity
-    (`references.py` itself never sees the owner instance, only the field
-    spec -- see the module comment above `_decide_reference_fields`).
-    Defaults to `""` (unenriched -- matches every pre-T022 caller/test that
+    `owner_guid` (feature 024 US4, T022; issue #285): the owning LexEntry/
+    LexSense/MoForm instance's own source GUID, passed INTO
+    `decide_reference`/`apply_reference` so drops leave the writer already
+    owned. Defaults to `""` (matches every pre-T022 caller/test that
     doesn't pass it) so no existing call site breaks.
 
     ATOMIC fields: `apply_reference` is given `new_obj` directly, so it sets
@@ -7587,20 +7561,17 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
     # pass.
     cleared_fields: set = set()
     clear_failed_fields: set = set()
+    owner_label = _owner_label_for(owner_class, src_obj)
     for spec in _references.field_specs_for(owner_class):
         if spec.field_name in skip_fields:
             continue
         atomic = spec.cardinality == ReferenceCardinality.ATOMIC
         for item in _iter_reference_items(spec, src_obj):
             decision = _references.decide_reference(
-                item, target, spec, resolver_cache, source=source)
+                item, target, spec, resolver_cache, source=source,
+                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
             if decision is None:
                 continue
-            if decision.dropped is not None:
-                _append_dropped_once(
-                    dropped,
-                    _enrich_dropped(owner_class, owner_guid, src_obj, decision.dropped),
-                )
             owner_target = new_obj if atomic else None
             resolved, ok = _call_apply_reference(
                 _references, decision, target, owner_target, spec, resolver_cache,
@@ -7635,27 +7606,19 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                                     type(exc).__name__, owner_class,
                                     spec.field_name, exc, exc_info=True,
                                 )
-                                _append_dropped_once(
-                                    dropped,
-                                    _enrich_dropped(
-                                        owner_class,
-                                        owner_guid,
-                                        src_obj,
-                                        DroppedItemRecord(
-                                            owner_kind=owner_class,
-                                            owner_guid="",
-                                            owner_label="",
-                                            field_name=spec.field_name,
-                                            item_name=spec.field_name,
-                                            item_guid="",
-                                            reason=(
-                                                "reference collection Clear "
-                                                "failed during OVERWRITE: "
-                                                f"{type(exc).__name__}: {exc}"
-                                            ),
-                                        ),
+                                _append_dropped_once(dropped, DroppedItemRecord(
+                                    owner_kind=owner_class,
+                                    owner_guid=owner_guid,
+                                    owner_label=owner_label,
+                                    field_name=spec.field_name,
+                                    item_name=spec.field_name,
+                                    item_guid="",
+                                    reason=(
+                                        "reference collection Clear "
+                                        "failed during OVERWRITE: "
+                                        f"{type(exc).__name__}: {exc}"
                                     ),
-                                )
+                                ))
                                 clear_failed_fields.add(spec.field_name)
                                 continue
                         cleared_fields.add(spec.field_name)
@@ -9976,17 +9939,14 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
     else:
         import references as _references  # type: ignore
     owner_guid = _guid_str_from(src_sense)
+    owner_label = _owner_label_for("LexSense", src_sense)
     records = []
     for src_item in list(getattr(src_sense, "ThesaurusItemsRC", None) or []):
         decision, spec = _references.resolve_thesaurus_item(
-            src_item, target, resolver_cache, source=source)
+            src_item, target, resolver_cache, source=source,
+            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
         if decision is None:
             continue
-        if decision.dropped is not None:
-            _append_dropped_once(
-                dropped,
-                _enrich_dropped("LexSense", owner_guid, src_sense, decision.dropped),
-            )
         if spec is None:
             # Unresolvable owning list: no spec to flatten through, so build
             # the REPORT_DROPPED row directly (drop already recorded above).

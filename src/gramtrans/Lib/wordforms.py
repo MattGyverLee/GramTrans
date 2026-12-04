@@ -538,8 +538,11 @@ def resolve_or_report_category(analysis, target, resolver_cache, dropped,
                 absent_before.append(g)
     except Exception:
         absent_before = []
+    owner_guid = _guid_str(analysis) or "?"
     try:
-        decision = _references.decide_reference(category, target, spec, resolver_cache)
+        decision = _references.decide_reference(
+            category, target, spec, resolver_cache,
+            owner_guid=owner_guid, owner_label="", dropped=dropped)
     except Exception:
         decision = None
     finally:
@@ -561,21 +564,20 @@ def resolve_or_report_category(analysis, target, resolver_cache, dropped,
                 and decision.target_item is None)):
         drop = DroppedItemRecord(
             owner_kind="WfiAnalysis",
-            owner_guid=_guid_str(analysis) or "?",
+            owner_guid=owner_guid,
             owner_label="",
             field_name="CategoryRA",
             item_name=_references._item_label(category),
             item_guid=_guid_str(category),
             reason="category not in target part-of-speech list",
         )
-        dropped.append(drop)
+        _references.append_dropped_once(dropped, drop)
         return ReferenceDecision(
             action=ReferenceAction.REPORT_DROPPED,
             source_item=category,
             dropped=drop,
         )
-    if decision.dropped is not None:
-        dropped.append(decision.dropped)
+    # decide_reference already collected decision.dropped when present (#285)
     return decision
 
 
@@ -1146,7 +1148,8 @@ def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_
         try:
             _references.apply_reference(
                 decision, target, None, _pos_spec(), resolver_cache, tag,
-                ws_map=ws_map or None, source=source, dropped=dropped)
+                ws_map=ws_map or None, source=source, dropped=dropped,
+                owner_guid=plan.source_guid or "?", owner_label="")
         except Exception as exc:  # noqa: BLE001 -- reported, never swallowed
             src = getattr(decision, "source_item", None)
             _log.warning(
