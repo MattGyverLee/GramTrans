@@ -573,35 +573,23 @@ def test_the_171_subpass_no_longer_runs_the_new_pass():
 
 
 def test_the_owner_pass_runs_after_the_whole_leaf_loop():
-    """Where it moved TO, asserted on the caller rather than on a string.
-
-    `transfer.execute` must invoke `_ensure_owner_feat_strucs` after the
-    leaf-dispatch loop, so every owner class exists whatever the user selected
-    and whatever order the categories ran in.
+    """#292: owner feat-strucs ride ``_apply_deferred_links`` after the leaf
+    loop (no residual ``_ensure_owner_feat_strucs`` call in execute).
     """
     import inspect
-    from gramtrans.Lib import transfer
+    from gramtrans.Lib import deferred_links as dl, transfer
 
-    assert hasattr(transfer, "_ensure_owner_feat_strucs")
+    assert dl.DeferredLinkKind.OWNER_FEAT_STRUCS in dl.SCHEDULE
     body = inspect.getsource(transfer.execute)
-    assert "_ensure_owner_feat_strucs(exec_ctx" in body
+    assert "_apply_deferred_links(" in body
+    assert "_ensure_owner_feat_strucs(exec_ctx" not in body
 
 
-def test_the_owner_pass_has_its_own_latch_not_the_171_one():
-    """THE SAFETY NET MUST NOT BE DISARMED BY THE THING IT GUARDS.
-
-    While this pass lived inside `_run_171_subpass`, the post-loop
-    `_ensure_171_subpass` that would have re-run it after STEMS was already a
-    no-op: the AFFIX_TEMPLATES tail had set `_did_171_subpass`. A shared latch
-    made the bug unreachable by its own remedy. Separate flags, permanently.
-
-    Asserted BEHAVIOURALLY. The first draft of this test grepped the function
-    source for `_did_171_subpass` and failed on the docstring that explains
-    all of the above -- the same source-text trap this file's
-    `test_the_171_subpass_no_longer_runs_the_new_pass` exists to document.
-    Prose about a flag is not use of a flag.
+def test_owner_feat_strucs_independent_of_171_latch(monkeypatch):
+    """#292: Deferred Links apply owner feat-strucs even when the 17.1 latch
+    is already set (the original shared-latch defect must stay impossible).
     """
-    from gramtrans.Lib import transfer
+    from gramtrans.Lib import deferred_links as dl, transfer
 
     ran = []
 
@@ -609,45 +597,31 @@ def test_the_owner_pass_has_its_own_latch_not_the_171_one():
         pass
 
     ctx = _Ctx()
-    # Exactly the state the AFFIX_TEMPLATES tail leaves behind.
     object.__setattr__(ctx, "_did_171_subpass", True)
     object.__setattr__(ctx, "_run_plan", types.SimpleNamespace(
-        msa_feat_struc_bindings={}, identity_remap={}, msa_owner_entry={}))
+        msa_feat_struc_bindings={}, identity_remap={}, msa_owner_entry={},
+        deferred_links=(),
+    ))
+    monkeypatch.setattr(
+        categories, "_wire_owner_feat_strucs",
+        lambda c, t, p: ran.append(True) or [])
 
-    original = categories._wire_owner_feat_strucs
-    try:
-        categories._wire_owner_feat_strucs = (
-            lambda c, t, p: ran.append(True) or [])
-        transfer._ensure_owner_feat_strucs(ctx, object(), None, [])
-    finally:
-        categories._wire_owner_feat_strucs = original
-
-    assert ran == [True], (
-        "the owner pass was skipped because the 17.1 latch was already set -- "
-        "a shared latch is what made the original defect unreachable by its "
-        "own safety net")
-    assert getattr(ctx, "_did_owner_feat_strucs", False) is True
-
-
-def test_the_owner_pass_is_a_noop_when_already_run():
-    """Idempotent: the latch makes a second call cost nothing, so adding the
-    post-loop call cannot double-write."""
-    from gramtrans.Lib import transfer
-
-    class _Ctx:
-        pass
-
-    ctx = _Ctx()
-    object.__setattr__(ctx, "_did_owner_feat_strucs", True)
-    object.__setattr__(ctx, "_run_plan", object())
-    skips: list = []
-    transfer._ensure_owner_feat_strucs(ctx, object(), None, skips)
-    assert skips == []
+    links = (dl.DeferredLink(
+        kind=dl.DeferredLinkKind.OWNER_FEAT_STRUCS,
+        owner_guid="msa-1", attr="MsFeaturesOA",
+        payload={"owner_guid": "msa-1", "attr": "MsFeaturesOA",
+                 "struc_guid": "s", "type_guid": "", "specs": []},
+    ),)
+    result = dl.apply(links, target=object(), context=ctx)
+    assert ran == [True]
+    assert result.applied_count >= 1
+    # Residual ensure stub is a no-op (dual fire gone).
+    transfer._ensure_owner_feat_strucs(ctx, object(), None, [])
+    assert ran == [True]
 
 
-def test_the_owner_pass_never_raises_without_a_plan():
-    """No plan is not an error: a failure here must not lose the writes the
-    run already made."""
+def test_ensure_owner_feat_strucs_stub_is_noop():
+    """#292: residual ensure stub does not wire and does not raise."""
     from gramtrans.Lib import transfer
 
     class _Ctx:

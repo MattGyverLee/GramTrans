@@ -47,12 +47,18 @@ def _empty_plan(**kwargs) -> RunPlan:
 # ---------------------------------------------------------------------------
 
 def test_schedule_includes_msa_slots_and_infl_feats():
-    """#291: MSA_SLOTS + MSA_INFL_FEATS are live on SCHEDULE."""
+    """#291/#292: live SCHEDULE grows in ladder order."""
     assert isinstance(dl.SCHEDULE, tuple)
     assert dl.DeferredLinkKind.MSA_SLOTS in dl.SCHEDULE
     assert dl.DeferredLinkKind.MSA_INFL_FEATS in dl.SCHEDULE
+    assert dl.DeferredLinkKind.OWNER_FEAT_STRUCS in dl.SCHEDULE
+    assert dl.DeferredLinkKind.MATCHED_NC_SEGMENTS in dl.SCHEDULE
     assert dl.SCHEDULE.index(dl.DeferredLinkKind.MSA_SLOTS) < dl.SCHEDULE.index(
         dl.DeferredLinkKind.MSA_INFL_FEATS)
+    assert dl.SCHEDULE.index(dl.DeferredLinkKind.MSA_INFL_FEATS) < (
+        dl.SCHEDULE.index(dl.DeferredLinkKind.OWNER_FEAT_STRUCS))
+    assert dl.SCHEDULE.index(dl.DeferredLinkKind.OWNER_FEAT_STRUCS) < (
+        dl.SCHEDULE.index(dl.DeferredLinkKind.MATCHED_NC_SEGMENTS))
 
 
 def test_deferred_link_kind_documents_ladder_order():

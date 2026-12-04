@@ -59,20 +59,9 @@ def _bare_exec_ctx(**attrs):
             "171-subpass",
             lambda ctx, tgt: (ctx, tgt, "tag", []),
         ),
-        (
-            transfer_mod._ensure_matched_nc_segments,
-            "gramtrans.Lib.categories._wire_matched_nc_segments",
-            GrammarCategory.NATURAL_CLASSES,
-            "matched-nc-segments",
-            lambda ctx, tgt: (ctx, tgt, []),
-        ),
-        (
-            transfer_mod._ensure_owner_feat_strucs,
-            "gramtrans.Lib.categories._wire_owner_feat_strucs",
-            GrammarCategory.STEMS,
-            "owner-feat-strucs",
-            lambda ctx, tgt: (ctx, tgt, "tag", []),
-        ),
+        # #292: owner feat-strucs + matched NC segments moved to
+        # deferred_links.apply; residual ensure stubs are no-ops and no longer
+        # record LeafExecutionFailure.
         (
             transfer_mod._ensure_complex_feature_type_ra,
             "gramtrans.Lib.categories._run_complex_feature_type_ra_pass",

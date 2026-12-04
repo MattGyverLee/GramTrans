@@ -1823,9 +1823,9 @@ def build_run_plan(
         _run_scope_guids((GrammarCategory.SLOTS,), actions, overwrites, skips),
     )
 
-    # Issue #291: emit Deferred Links for MSA slots + InflFeats from the
-    # scoped binding dicts. Preview surfaces them via preview_lines; Move
-    # applies them once after the leaf walk (no dual fire with the 17.1 tail).
+    # Issue #291/#292: emit Deferred Links from scoped binding dicts + matched
+    # NC overwrites. Preview surfaces them via preview_lines; Move applies
+    # them once after the leaf walk (no dual fire with residual _ensure_*).
     if __package__:
         from . import deferred_links as _deferred_links
     else:
@@ -1843,8 +1843,14 @@ def build_run_plan(
         }
     else:
         _scoped_infl = {}
+    # Owner feat-strucs: keep the FULL binding map (historical
+    # `_ensure_owner_feat_strucs` path). Apply-time destination scoping /
+    # FR-019 reporting lives in `_wire_owner_feat_strucs`.
     _deferred_link_tuple = _deferred_links.links_from_bindings(
-        _msa_slot_bindings, _scoped_infl, _msa_owner_entry)
+        _msa_slot_bindings, _scoped_infl, _msa_owner_entry,
+        msa_feat_struc_bindings=_msa_feat_struc_bindings,
+        matched_nc_overwrites=overwrites,
+    )
 
     # Issue #108: the struct-type `FeaturesRS` edges the post-loop Move pass
     # repairs. Gathered HERE, after the closure pull-in, because a pull-in

@@ -12717,9 +12717,10 @@ def _run_171_subpass(context, target, tag=None):
     skips = []
     # -----------------------------------------------------------------------
     # T119's `_wire_owner_feat_strucs` USED TO BE CALLED HERE AND MUST NOT BE.
-    # Moved to `transfer._ensure_owner_feat_strucs` 2026-08-28.
+    # Moved post-leaf 2026-08-28; #292 migrated it onto deferred_links.
     #
     # Slots + InflFeats USED TO BE CALLED HERE AND MUST NOT BE (#291).
+    # Owner feat-strucs + matched NC segments likewise (#292).
     # They now live on `deferred_links.SCHEDULE` and run once via
     # `deferred_links.apply` after the leaf walk.
     # -----------------------------------------------------------------------
@@ -13037,10 +13038,10 @@ def _wire_owner_feat_strucs(context, target, plan):
 
     `MoStemMsa.MsFeaturesOA`, `MoDerivAffMsa.From/ToMsFeaturesOA` and
     `MoAffixAllomorph.MsEnvFeaturesOA`, from
-    `plan.msa_feat_struc_bindings`. Runs in the same 17.1 sub-pass and for the
-    same sequencing reason as `_wire_msa_infl_feats`: the `IFsClosedFeature` /
-    `IFsSymFeatVal` endpoints must already be in target, and
-    INFLECTION_FEATURES transfers earlier in the same Move.
+    `plan.msa_feat_struc_bindings` (or Deferred Link payloads reconstructed
+    into that shape by ``deferred_links.apply``, issue #292). Sequencing:
+    the `IFsClosedFeature` / `IFsSymFeatVal` endpoints must already be in
+    target, and INFLECTION_FEATURES transfers earlier in the same Move.
 
     THE DEFECT THIS CLOSES IS HOLLOWNESS, NOT ABSENCE, which is why it lands
     as a separate pass over MATCHED owners rather than as more code in
@@ -17162,7 +17163,9 @@ def _wire_matched_nc_segments(context, target, plan):
     WHY HERE, AFTER EVERY CATEGORY. The overwrite loop runs BEFORE the leaf
     creates, so a member this run CREATES (`<U+0259>` above) does not exist yet
     when the UPDATE runs. Wiring there would only converge on a second run.
-    `transfer._ensure_matched_nc_segments` calls this after the leaf loop.
+    ``deferred_links.apply`` (``MATCHED_NC_SEGMENTS``) calls this after the
+    leaf loop (#292); the residual ``transfer._ensure_matched_nc_segments``
+    stub is a no-op.
 
     Each source member is resolved with `_resolve_scoped_referent` -- GUID,
     then this run's identity remap, then the roster natural key -- the SAME

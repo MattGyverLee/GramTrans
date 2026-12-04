@@ -3739,7 +3739,7 @@ class RunPlan:
     # Issue #282 / #290 / #291: ordered Deferred Link decisions
     # (Lib/deferred_links.py). Additive empty default — existing snapshots and
     # callers unchanged. Included in run-report snapshot JSON when non-empty.
-    # #291: Preview fills MSA_SLOTS + MSA_INFL_FEATS via links_from_bindings.
+    # #291/#292: Preview fills live SCHEDULE kinds via links_from_bindings.
     deferred_links: tuple = ()  # tuple[DeferredLink, ...]
 
     def category_count(self, category: GrammarCategory) -> int:
