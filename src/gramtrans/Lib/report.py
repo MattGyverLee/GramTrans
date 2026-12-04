@@ -103,7 +103,9 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
                      not_added=None,
                      text_added: int = 0,
                      text_updated: int = 0,
-                     census=None) -> RunReport:
+                     census=None,
+                     extra_deferred_link_results=(),
+                     extra_deferred_link_failures=()) -> RunReport:
     """Build a finalized RunReport from a RunPlan.
 
     Iterates plan.actions to accumulate per-category added/closure_pulled_in
@@ -154,6 +156,12 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
     without this function caring which. All empty by default -- with no 038
     producers wired yet, every one of these is a no-op and the report renders
     exactly as it did before.
+
+    `extra_deferred_link_results` / `extra_deferred_link_failures` (issue
+    #282 / #290): Move-time Deferred Link apply outcomes. Empty by default
+    while `deferred_links.SCHEDULE` is empty (scaffold). Planned
+    `plan.deferred_links` always flow onto the report for snapshot
+    round-trip, omit-when-empty in `to_snapshot_json`.
     """
     per_category: dict = {}
 
@@ -493,6 +501,10 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
         matches_unattributed=dict(
             sorted(matches_unattributed.items(), key=lambda kv: kv[0].value)
         ),
+        # Issue #282 / #290: planned Deferred Links + apply outcomes.
+        deferred_links=tuple(getattr(plan, "deferred_links", ()) or ()),
+        deferred_link_results=tuple(extra_deferred_link_results),
+        deferred_link_failures=tuple(extra_deferred_link_failures),
     )
 
 
@@ -1971,6 +1983,29 @@ def _to_snapshot_json(self) -> str:
     if leaf_warnings:
         payload["leaf_warnings"] = [
             {"level": w.level, "message": w.message} for w in leaf_warnings
+        ]
+
+    # Issue #282 / #290: Deferred Links — planned decisions + apply outcomes.
+    # Omit-when-empty so a clean pre-migration run stays byte-identical.
+    deferred_links = tuple(getattr(self, "deferred_links", ()) or ())
+    if deferred_links:
+        payload["deferred_links"] = [
+            link.to_dict() if hasattr(link, "to_dict") else dict(link)
+            for link in deferred_links
+        ]
+    deferred_link_results = tuple(
+        getattr(self, "deferred_link_results", ()) or ())
+    if deferred_link_results:
+        payload["deferred_link_results"] = [
+            r.to_dict() if hasattr(r, "to_dict") else dict(r)
+            for r in deferred_link_results
+        ]
+    deferred_link_failures = tuple(
+        getattr(self, "deferred_link_failures", ()) or ())
+    if deferred_link_failures:
+        payload["deferred_link_failures"] = [
+            f.to_dict() if hasattr(f, "to_dict") else dict(f)
+            for f in deferred_link_failures
         ]
 
     # ---- FR-022 / SC-010: the four-outcome disposition block -----------

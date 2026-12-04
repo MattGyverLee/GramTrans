@@ -3736,6 +3736,11 @@ class RunPlan:
     # target that Move will create. Rendered by
     # `preview.render_lexical_relation_decisions`.
     lexical_relation_decisions: tuple = ()  # tuple[ReferenceDecisionRecord, ...]
+    # Issue #282 / #290: ordered Deferred Link decisions (Lib/deferred_links.py).
+    # Additive empty default — existing snapshots and callers unchanged.
+    # Included in run-report snapshot JSON when non-empty. Scaffold: always
+    # empty until #291+ migrates producers onto `deferred_links.plan`.
+    deferred_links: tuple = ()  # tuple[DeferredLink, ...]
 
     def category_count(self, category: GrammarCategory) -> int:
         return sum(1 for a in self.actions if a.category == category)
@@ -4844,6 +4849,15 @@ class RunReport:
     # carry, flattened, so the run-report JSON serializes them (Preview
     # computed them but nothing rendered or serialized them).
     reference_decisions: tuple = ()  # tuple[ReferenceDecisionRecord, ...]
+    # Issue #282 / #290: Deferred Links planned on RunPlan, carried through so
+    # Preview and Move snapshots both round-trip the ordered tuple. Additive
+    # empty default (omit-when-empty in to_snapshot_json).
+    deferred_links: tuple = ()  # tuple[DeferredLink, ...]
+    # Issue #282 / #290: aggregate apply outcomes (`DeferredLinkResult`) and
+    # first-class per-link failures (`DeferredLinkFailure`). Empty by default
+    # — scaffold apply is a no-op; Move will pass extras once kinds migrate.
+    deferred_link_results: tuple = ()  # tuple[DeferredLinkResult, ...]
+    deferred_link_failures: tuple = ()  # tuple[DeferredLinkFailure, ...]
 
     def __post_init__(self) -> None:
         # ---- T080 (SC-010 audit): the ADD bucket's first invariant.
