@@ -3696,20 +3696,20 @@ class RunPlan:
     config_view_records: tuple = ()  # tuple[ConfigViewRecord, ...]
     # Feature 031 (US1, T005/T009): feature->category link bindings gathered
     # during Preview plan-building from each in-scope source
-    # `IPartOfSpeech.InflectableFeatsRC` and consumed by the Move wiring
-    # post-pass (`Lib/categories.py._run_infl_feature_link_pass`, run once after
-    # the leaf loop by `transfer._ensure_infl_feature_links` -- issue #133) that
-    # populates the target POS `InflectableFeatsRC`. Shape mirrors
-    # `lexentry_ref_bindings`: {source_pos_guid: [feature_guid, ...]}.
+    # `IPartOfSpeech.InflectableFeatsRC`. #294: Deprecated as the Move
+    # interface — Preview still gathers here, then copies onto
+    # ``deferred_links`` (``INFL_FEATURE_LINKS``); Move applies via
+    # ``deferred_links.apply``. Shape: {source_pos_guid: [feature_guid, ...]}.
     # Ephemeral per run; not serialised into the run snapshot. See
     # specs/031-fix-inflection-feature-linking/data-model.md (FeatureCategoryLink).
     feature_category_links: dict = field(default_factory=dict)  # str -> list[str]
     # Issue #37: `{complex_feature_guid: struct_type_guid}` -- the source
     # `IFsComplexFeature.TypeRA` edge of every in-scope complex feature,
     # recorded by `categories.inflection_features_plan_action` whether the
-    # feature is planned as an add, a merge or a skip. Consumed by the
-    # post-loop Move tail `categories._run_complex_feature_type_ra_pass` and
-    # rendered by `preview.render_complex_feature_type_refs`. Ephemeral per run.
+    # feature is planned as an add, a merge or a skip. #294: Deprecated as
+    # the Move interface — lives on ``deferred_links``
+    # (``COMPLEX_FEATURE_TYPE_RA``); still rendered by
+    # `preview.render_complex_feature_type_refs`. Ephemeral per run.
     complex_feature_type_refs: dict = field(default_factory=dict)  # str -> str
     # Issue #139: how many TYPE_RA "Wire" rows Preview classified at plan time;
     # the Move tail logs a warning if its write count differs. None = unknown
@@ -3725,8 +3725,8 @@ class RunPlan:
     # `IFsFeatStrucType.FeaturesRS` of every in-scope struct-type (in the
     # target already, or planned for create), members in source order.
     # Gathered by `categories.gather_struct_type_feature_refs` after the
-    # closure pull-in, consumed by the post-loop Move pass
-    # `categories._run_struct_type_features_rs_pass` and rendered by
+    # closure pull-in. #294: Deprecated as the Move interface — lives on
+    # ``deferred_links`` (``STRUCT_TYPE_FEATURES_RS``); still rendered by
     # `preview.render_struct_type_features_rs`. Ephemeral per run.
     struct_type_feature_refs: dict = field(default_factory=dict)
     # Issues #141/#142: the `ReferenceDecisionRecord`s returned by
@@ -3736,10 +3736,11 @@ class RunPlan:
     # target that Move will create. Rendered by
     # `preview.render_lexical_relation_decisions`.
     lexical_relation_decisions: tuple = ()  # tuple[ReferenceDecisionRecord, ...]
-    # Issue #282 / #290 / #291: ordered Deferred Link decisions
+    # Issue #282 / #290–#294: ordered Deferred Link decisions
     # (Lib/deferred_links.py). Additive empty default — existing snapshots and
     # callers unchanged. Included in run-report snapshot JSON when non-empty.
-    # #291/#292/#293: Preview fills live SCHEDULE kinds via links_from_bindings.
+    # #294: Preview fills the full live SCHEDULE via links_from_bindings;
+    # Move post-leaf is essentially apply(plan.deferred_links, target).
     deferred_links: tuple = ()  # tuple[DeferredLink, ...]
 
     def category_count(self, category: GrammarCategory) -> int:

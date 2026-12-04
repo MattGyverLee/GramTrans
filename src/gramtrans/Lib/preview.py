@@ -1823,10 +1823,28 @@ def build_run_plan(
         _run_scope_guids((GrammarCategory.SLOTS,), actions, overwrites, skips),
     )
 
-    # Issue #291/#292/#293: emit Deferred Links from scoped binding dicts +
-    # matched NC overwrites + LexEntryRef create/wire stashes. Preview
-    # surfaces them via preview_lines; Move applies them once after the leaf
-    # walk (no dual fire with residual _ensure_*).
+    # Issue #108: the struct-type `FeaturesRS` edges. Gathered HERE, after
+    # the closure pull-in (a pull-in plans struct-types without switching
+    # their category on), and BEFORE Deferred Links so #294 can put them on
+    # ``RunPlan.deferred_links``. The drops it projects go into `_dropped`
+    # so Preview reports what Move will report.
+    if __package__:
+        from . import categories as _cats108
+    else:
+        import categories as _cats108  # type: ignore
+    try:
+        _struct_type_feature_refs = _cats108.gather_struct_type_feature_refs(
+            context, selection, actions)
+        _cats108.plan_struct_type_features_rs_drops(
+            _struct_type_feature_refs, target, actions, _dropped)
+    except Exception:  # noqa: BLE001 -- never break Preview; logged
+        _log.exception("build_run_plan: struct-type FeaturesRS gather failed")
+        _struct_type_feature_refs = {}
+
+    # Issue #291–#294: emit Deferred Links from scoped binding dicts +
+    # matched NC / LexEntryRef / infl-feat / TypeRA / FeaturesRS / late
+    # rule / ref-repoint decisions. Preview surfaces them via preview_lines;
+    # Move applies them once after the leaf walk (no dual fire).
     if __package__:
         from . import deferred_links as _deferred_links
     else:
@@ -1849,32 +1867,29 @@ def build_run_plan(
     # FR-019 reporting lives in `_wire_owner_feat_strucs`.
     # LexEntryRef create/wire (#293): full stashes (AFFIXES + STEMS plan
     # actions already scoped what was gathered).
+    _ref_repoint_rows = ()
+    _include_ref_repoint = bool(
+        getattr(selection, "repoint_stale_refs", False))
+    if _include_ref_repoint:
+        try:
+            _ref_repoint_rows = tuple(_cats108.compute_ref_repoints(
+                source, target, selection) or ())
+        except Exception:  # noqa: BLE001 -- Preview must not abort
+            _log.exception("build_run_plan: ref-repoint gather failed")
+            _ref_repoint_rows = ()
     _deferred_link_tuple = _deferred_links.links_from_bindings(
         _msa_slot_bindings, _scoped_infl, _msa_owner_entry,
         msa_feat_struc_bindings=_msa_feat_struc_bindings,
         matched_nc_overwrites=overwrites,
         entryref_create_bindings=_entryref_create_bindings,
         lexentry_ref_bindings=_lexentry_ref_bindings,
+        feature_category_links=_feature_category_links,
+        complex_feature_type_refs=_complex_feature_type_refs,
+        struct_type_feature_refs=_struct_type_feature_refs,
+        include_late_rule_refs=True,
+        ref_repoint_rows=_ref_repoint_rows,
+        include_ref_repoint=_include_ref_repoint,
     )
-
-    # Issue #108: the struct-type `FeaturesRS` edges the post-loop Move pass
-    # repairs. Gathered HERE, after the closure pull-in, because a pull-in
-    # plans struct-types without switching their category on; and gathered
-    # from the source rather than inside a planner, because the repairing
-    # re-run plans no action for the (already present) type. The drops it
-    # projects go into `_dropped` so Preview reports what Move will report.
-    if __package__:
-        from . import categories as _cats108
-    else:
-        import categories as _cats108  # type: ignore
-    try:
-        _struct_type_feature_refs = _cats108.gather_struct_type_feature_refs(
-            context, selection, actions)
-        _cats108.plan_struct_type_features_rs_drops(
-            _struct_type_feature_refs, target, actions, _dropped)
-    except Exception:  # noqa: BLE001 -- never break Preview; logged
-        _log.exception("build_run_plan: struct-type FeaturesRS gather failed")
-        _struct_type_feature_refs = {}
 
     # Feature 038 (T073, FR-017, SC-010): the edges now say what was refused
     # or unreachable; this is what tells the user which items therefore ARRIVE

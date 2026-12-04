@@ -221,31 +221,44 @@ class TestTailPass:
         assert len(skips) == 1
 
 
+
+def _apply_complex_type_ra_via_deferred(ctx, target, exec_skips=None):
+    """#294: former ``_ensure_complex_feature_type_ra`` via deferred_links.apply."""
+    from gramtrans.Lib import deferred_links as _dl
+    plan = getattr(ctx, "_run_plan", None)
+    refs = getattr(plan, "complex_feature_type_refs", None) or {}
+    links = _dl.links_from_bindings(complex_feature_type_refs=refs)
+    result = _dl.apply(links, target, context=ctx)
+    return result
+
+
 class TestEnsurePostLoop:
 
     def _plan(self, refs):
         return _NS(actions=(), complex_feature_type_refs=dict(refs))
 
-    def test_runs_with_zero_actions_and_latches(self) -> None:
+    def test_runs_with_zero_actions_via_deferred_links(self) -> None:
         t1 = _FakeType(T1)
         feat = _FakeComplexFeat(F1)
         target = _FakeTarget([feat], [t1])
         ctx = _ctx(target)
         object.__setattr__(ctx, "_run_plan", self._plan({F1: T1}))
         exec_skips: list = []
-        transfer._ensure_complex_feature_type_ra(ctx, target, exec_skips)
+        _apply_complex_type_ra_via_deferred(ctx, target, exec_skips)
         assert feat.TypeRA is t1
+        # #294: no latch — a second apply re-wires an emptied TypeRA
         feat.TypeRA = None
-        transfer._ensure_complex_feature_type_ra(ctx, target, exec_skips)
-        assert feat.TypeRA is None  # latched: ran once
+        _apply_complex_type_ra_via_deferred(ctx, target, exec_skips)
+        assert feat.TypeRA is t1
 
     def test_folds_skips_into_exec_skips(self) -> None:
         target = _FakeTarget([_FakeComplexFeat(F1)], [])
         ctx = _ctx(target)
         object.__setattr__(ctx, "_run_plan", self._plan({F1: T1}))
-        exec_skips: list = []
-        transfer._ensure_complex_feature_type_ra(ctx, target, exec_skips)
-        assert [s.reason for s in exec_skips] == [SkipReason.DEPENDENCY_UNRESOLVED]
+        object.__setattr__(ctx, "_exec_skips", [])
+        _apply_complex_type_ra_via_deferred(ctx, target)
+        assert [s.reason for s in ctx._exec_skips] == [
+            SkipReason.DEPENDENCY_UNRESOLVED]
 
 
 # ============================================================================

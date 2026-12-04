@@ -207,13 +207,12 @@ def _record_post_pass_failure(
 
 
 def _apply_deferred_links(exec_ctx, plan, target, post_pass_failures=None):
-    """Apply Deferred Links once after the leaf walk (#291 / #292 / #293).
+    """Apply Deferred Links once after the leaf walk (#291–#294 / #282).
 
     Plan records on ``plan.deferred_links`` are authoritative for *what* to
-    wire (slots + InflFeats + owner feat-strucs + matched NC segments +
-    LexEntryRef create/wire). Live Target GUID lookup obtains objects; no
-    re-decide / source re-walk. Partial failure continues the schedule and
-    lands as first-class ``DeferredLinkFailure`` records.
+    wire (full ``deferred_links.SCHEDULE``). Live Target GUID lookup obtains
+    objects; no re-decide / source re-walk. Partial failure continues the
+    schedule and lands as first-class ``DeferredLinkFailure`` records.
     """
     links = tuple(getattr(plan, "deferred_links", ()) or ())
     if not links:
@@ -316,85 +315,14 @@ def _ensure_owner_feat_strucs(exec_ctx, target, tag, exec_skips, post_pass_failu
 
 
 def _ensure_infl_feature_links(exec_ctx, target, tag, exec_skips, post_pass_failures=None):
-    """Issue #133: run `categories._run_infl_feature_link_pass` -- the SINGLE
-    writer of a POS's `InflectableFeatsRC` -- once, AFTER the leaf-dispatch
-    loop.
+    """No-op after #294 — InflectableFeatsRC links are Deferred Links.
 
-    It used to be anchored to the last INFLECTION_FEATURES action, so a run
-    that planned no feature action (0-action run, or INFLECTION_FEATURES
-    unselected with the features already in the target) never linked
-    anything. Here every POS and feature of the run exists whatever the
-    selection planned, and `plan.feature_category_links` carries the pairs for
-    every in-scope POS (plus the intent rows `pos_inflectable_feats_execute_
-    action` recorded). Own latch; never raises -- a failure must not lose the
-    run's writes.
+    Kept as a named stub so older unit tests that monkeypatch this symbol
+    keep compiling; ``execute`` no longer calls it. Wiring + reconcile live
+    on ``deferred_links.SCHEDULE`` (``INFL_FEATURE_LINKS``) via
+    ``_apply_deferred_links``.
     """
-    if getattr(exec_ctx, "_did_infl_feature_link_ensure", False):
-        return
-    try:
-        object.__setattr__(exec_ctx, "_did_infl_feature_link_ensure", True)
-    except (AttributeError, TypeError):
-        pass
-    cause = None
-    late_skips = None
-    if getattr(exec_ctx, "_run_plan", None) is None:
-        cause = ("the InflectableFeatsRC link pass did not run: the run has "
-                 "no RunPlan, so there is no link map to write from")
-        _record_post_pass_failure(
-            post_pass_failures,
-            pass_name="infl-feature-links",
-            category=GrammarCategory.INFLECTION_FEATURES,
-            message=cause,
-        )
-    else:
-        try:
-            if __package__:
-                from .categories import _run_infl_feature_link_pass
-            else:
-                from categories import _run_infl_feature_link_pass  # type: ignore
-            late_skips = _run_infl_feature_link_pass(exec_ctx, target, tag)
-        except Exception as exc:  # noqa: BLE001 -- must not lose the run's writes
-            _log.exception(
-                "execute: InflectableFeatsRC link pass FAILED (swallowed)")
-            cause = ("the InflectableFeatsRC link pass raised "
-                     f"{type(exc).__name__}: {exc}")
-            _record_post_pass_failure(
-                post_pass_failures,
-                pass_name="infl-feature-links",
-                category=GrammarCategory.INFLECTION_FEATURES,
-                exc=exc,
-            )
-            # Issue #171: partial skips and the write count are flushed in a
-            # ``finally`` on the pass; recover the skips when the pass did not
-            # return normally.
-            late_skips = getattr(exec_ctx, "_infl_feature_link_skips_stash", None)
-            try:
-                object.__setattr__(exec_ctx, "_infl_feature_link_skips_stash", None)
-            except (AttributeError, TypeError):
-                pass
-    # Issue #133: whatever happened above, every deferred pair is reconciled
-    # against what the pass settled -- none may vanish without a record.
-    try:
-        if __package__:
-            from .categories import _reconcile_deferred_infl_pairs
-        else:
-            from categories import _reconcile_deferred_infl_pairs  # type: ignore
-        _reconcile_deferred_infl_pairs(exec_ctx, cause)
-    except Exception as exc:  # noqa: BLE001 -- reconciliation must not raise out
-        _log.exception(
-            "execute: deferred InflectableFeatsRC reconciliation FAILED "
-            "(swallowed)")
-        _record_post_pass_failure(
-            post_pass_failures,
-            pass_name="infl-feature-links-reconcile",
-            category=GrammarCategory.INFLECTION_FEATURES,
-            exc=exc,
-        )
-    if late_skips and exec_skips is not None:
-        try:
-            exec_skips.extend(late_skips)
-        except (AttributeError, TypeError):
-            pass
+    del exec_ctx, target, tag, exec_skips, post_pass_failures
 
 
 def _ensure_entryref_passes(exec_ctx, target, tag, exec_skips, post_pass_failures=None):
@@ -410,163 +338,47 @@ def _ensure_entryref_passes(exec_ctx, target, tag, exec_skips, post_pass_failure
 
 
 def _ensure_complex_feature_type_ra(exec_ctx, target, exec_skips, post_pass_failures=None):
-    """Issue #37: wire `IFsComplexFeature.TypeRA` AFTER the leaf-dispatch
-    loop, via `categories._run_complex_feature_type_ra_pass`.
+    """No-op after #294 — complex-feature TypeRA is a Deferred Link.
 
-    INFLECTION_FEATURES creates the complex feature one category BEFORE
-    FEATURE_STRUCT_TYPES creates the type it points at, so the create path
-    cannot wire it. Anchoring this to the last action of either category (the
-    `_run_tail_once` idiom) is not enough: a re-run in which both objects
-    already exist plans no action in either category, and that is exactly the
-    run that must repair a `TypeRA` an earlier run left null. Here, after
-    every category, both endpoints exist whatever the selection planned.
-
-    Own latch; never raises (a failure must not lose the run's writes).
+    Kept as a named stub so older unit tests that monkeypatch this symbol
+    keep compiling; ``execute`` no longer calls it. Wiring lives on
+    ``deferred_links.SCHEDULE`` (``COMPLEX_FEATURE_TYPE_RA``) via
+    ``_apply_deferred_links``.
     """
-    if getattr(exec_ctx, "_did_complex_type_ra", False):
-        return
-    if getattr(exec_ctx, "_run_plan", None) is None:
-        return
-    if __package__:
-        from .categories import _run_complex_feature_type_ra_pass
-    else:
-        from categories import _run_complex_feature_type_ra_pass  # type: ignore
-    try:
-        object.__setattr__(exec_ctx, "_did_complex_type_ra", True)
-    except (AttributeError, TypeError):
-        pass
-    try:
-        late_skips = _run_complex_feature_type_ra_pass(exec_ctx, target)
-    except Exception as exc:  # noqa: BLE001
-        _log.exception(
-            "execute: complex-feature TypeRA pass FAILED (swallowed)")
-        _record_post_pass_failure(
-            post_pass_failures,
-            pass_name="complex-feature-type-ra",
-            category=GrammarCategory.INFLECTION_FEATURES,
-            exc=exc,
-        )
-        return
-    if late_skips and exec_skips is not None:
-        try:
-            exec_skips.extend(late_skips)
-        except (AttributeError, TypeError):
-            pass
+    del exec_ctx, target, exec_skips, post_pass_failures
 
 
 def _ensure_struct_type_features_rs(exec_ctx, target, exec_skips, post_pass_failures=None):
-    """Issue #108: repair `IFsFeatStrucType.FeaturesRS` (both feature
-    systems) AFTER the leaf-dispatch loop, via
-    `categories._run_struct_type_features_rs_pass`.
+    """No-op after #294 — struct-type FeaturesRS is a Deferred Link.
 
-    The create paths wire `FeaturesRS` only when the type is created; a type
-    created before its member defns existed stayed incomplete forever,
-    because every later run plans it ALREADY_PRESENT_BY_GUID. The repairing
-    re-run plans no action in the types or the features category, so this
-    cannot be an action-anchored `_run_tail_once` tail; here, after every
-    category, all endpoints of the run exist whatever the selection planned.
-
-    Own latch (never shared with the #37 TypeRA pass); never raises -- a
-    failure must not lose the writes the run already made.
+    Kept as a named stub so older unit tests that monkeypatch this symbol
+    keep compiling; ``execute`` no longer calls it. Wiring lives on
+    ``deferred_links.SCHEDULE`` (``STRUCT_TYPE_FEATURES_RS``) via
+    ``_apply_deferred_links``.
     """
-    if getattr(exec_ctx, "_did_struct_type_features_rs", False):
-        return
-    if getattr(exec_ctx, "_run_plan", None) is None:
-        return
-    if __package__:
-        from .categories import _run_struct_type_features_rs_pass
-    else:
-        from categories import _run_struct_type_features_rs_pass  # type: ignore
-    try:
-        object.__setattr__(exec_ctx, "_did_struct_type_features_rs", True)
-    except (AttributeError, TypeError):
-        pass
-    try:
-        late_skips = _run_struct_type_features_rs_pass(exec_ctx, target)
-    except Exception as exc:  # noqa: BLE001
-        _log.exception(
-            "execute: struct-type FeaturesRS repair pass FAILED (swallowed)")
-        _record_post_pass_failure(
-            post_pass_failures,
-            pass_name="struct-type-features-rs",
-            category=GrammarCategory.FEATURE_STRUCT_TYPES,
-            exc=exc,
-        )
-        return
-    if late_skips and exec_skips is not None:
-        try:
-            exec_skips.extend(late_skips)
-        except (AttributeError, TypeError):
-            pass
+    del exec_ctx, target, exec_skips, post_pass_failures
 
 
 def _ensure_ref_repoint(exec_ctx, target, exec_skips, post_pass_failures=None):
-    """Issue #15 / spec 041: opt-in stale-reference re-point (no-op unless
-    `selection.repoint_stale_refs`). Own latch; never raises."""
-    if getattr(exec_ctx, "_did_ref_repoint", False):
-        return
-    plan = getattr(exec_ctx, "_run_plan", None)
-    if not getattr(getattr(plan, "selection", None), "repoint_stale_refs", False):
-        return
-    if __package__:
-        from .categories import _run_ref_repoint_pass
-    else:
-        from categories import _run_ref_repoint_pass  # type: ignore
-    try:
-        object.__setattr__(exec_ctx, "_did_ref_repoint", True)
-    except (AttributeError, TypeError):
-        pass
-    try:
-        skips = _run_ref_repoint_pass(exec_ctx, target)
-    except Exception as exc:  # noqa: BLE001 -- must not lose the run's writes
-        _log.exception("execute: stale-reference re-point FAILED (swallowed)")
-        _record_post_pass_failure(
-            post_pass_failures,
-            pass_name="ref-repoint",
-            category=GrammarCategory.AFFIXES,
-            exc=exc,
-        )
-        return
-    if skips and exec_skips is not None:
-        try:
-            exec_skips.extend(skips)
-        except (AttributeError, TypeError):
-            pass
+    """No-op after #294 — stale-ref re-point is a Deferred Link.
+
+    Kept as a named stub so older unit tests that monkeypatch this symbol
+    keep compiling; ``execute`` no longer calls it. Wiring lives on
+    ``deferred_links.SCHEDULE`` (``REF_REPOINT``) via
+    ``_apply_deferred_links`` when ``selection.repoint_stale_refs``.
+    """
+    del exec_ctx, target, exec_skips, post_pass_failures
 
 
 def _ensure_late_rule_refs(exec_ctx, target, exec_skips, post_pass_failures=None):
-    """Issue #134: repair phon-rule `InputPOSesRC` and adhoc-prohibition
-    member chains AFTER the leaf-dispatch loop (their targets -- POS,
-    allomorphs, MSAs -- are created by categories that dispatch later).
-    Own latch; never raises."""
-    if getattr(exec_ctx, "_did_late_rule_refs", False):
-        return
-    if getattr(exec_ctx, "_run_plan", None) is None:
-        return
-    if __package__:
-        from .categories import _run_late_rule_ref_repair_pass
-    else:
-        from categories import _run_late_rule_ref_repair_pass  # type: ignore
-    try:
-        object.__setattr__(exec_ctx, "_did_late_rule_refs", True)
-    except (AttributeError, TypeError):
-        pass
-    try:
-        late_skips = _run_late_rule_ref_repair_pass(exec_ctx, target)
-    except Exception as exc:  # noqa: BLE001 -- must not lose the run's writes
-        _log.exception("execute: late rule-reference repair FAILED (swallowed)")
-        _record_post_pass_failure(
-            post_pass_failures,
-            pass_name="late-rule-refs",
-            category=GrammarCategory.PHONOLOGICAL_RULES,
-            exc=exc,
-        )
-        return
-    if late_skips and exec_skips is not None:
-        try:
-            exec_skips.extend(late_skips)
-        except (AttributeError, TypeError):
-            pass
+    """No-op after #294 — late rule-ref repair is a Deferred Link.
+
+    Kept as a named stub so older unit tests that monkeypatch this symbol
+    keep compiling; ``execute`` no longer calls it. Wiring lives on
+    ``deferred_links.SCHEDULE`` (``LATE_RULE_REFS``) via
+    ``_apply_deferred_links``.
+    """
+    del exec_ctx, target, exec_skips, post_pass_failures
 
 
 def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
@@ -1096,26 +908,19 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     if leaf_count:
         report_sink.Info(f"[Move] Leaf-dispatch executed {leaf_count} action(s).")
 
-    # Issue #133: the single InflectableFeatsRC writer, after every POS and
-    # feature of the run exists -- and on a run that planned no action at all.
+    # Issue #291–#294 / #282: Deferred Links once after the leaf walk (full
+    # SCHEDULE: infl-feat links, MSA slots/InflFeats, owner feat-strucs,
+    # matched NC, LexEntryRef create/wire, complex TypeRA, struct
+    # FeaturesRS, late rule refs, ref repoint). Plan records decide *what*;
+    # live Target GUID lookup obtains objects. Dual fire / latches gone.
     _post_pass_failure_start = len(_leaf_execution_failures)
-    _ensure_infl_feature_links(
-        exec_ctx, target, tag, _exec_skips,
-        post_pass_failures=_leaf_execution_failures,
-    )
-
-    # Issue #291/#292/#293 / #282: Deferred Links once after the leaf walk
-    # (MSA slots + InflFeats + owner feat-strucs + matched NC segments +
-    # LexEntryRef create/wire). Plan records decide *what*; live Target GUID
-    # lookup obtains objects. Dual fire removed for these kinds — residual
-    # `_ensure_*` hooks below cover only not-yet-migrated passes.
     _deferred_link_result = _apply_deferred_links(
         exec_ctx, plan, target,
         post_pass_failures=_leaf_execution_failures,
     )
 
     # Residual 17.1 hook (prod-restrict only after #291). Latch still shared
-    # with the AFFIX_TEMPLATES tail for not-yet-migrated phases.
+    # with the AFFIX_TEMPLATES tail (not a Deferred Link).
     _ensure_171_subpass(
         exec_ctx, target, tag, _exec_skips,
         post_pass_failures=_leaf_execution_failures,
@@ -1132,30 +937,6 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
             _leaf_execution_failures, pass_name="reference-form-strucs",
             category=GrammarCategory.GRAM_CATEGORIES, exc=exc)
 
-    # Issue #37: complex-feature TypeRA, after every feature and struct-type
-    # of the run exists -- and on a re-run that planned neither.
-    _ensure_complex_feature_type_ra(
-        exec_ctx, target, _exec_skips,
-        post_pass_failures=_leaf_execution_failures,
-    )
-
-    # Issue #108: struct-type FeaturesRS, after every feature defn and
-    # struct-type of the run exists -- and on a re-run that planned neither.
-    _ensure_struct_type_features_rs(
-        exec_ctx, target, _exec_skips,
-        post_pass_failures=_leaf_execution_failures,
-    )
-
-    # Issue #134: phon-rule InputPOSesRC + adhoc member chains, after every
-    # category (POS / STEMS dispatch after the rules that reference them).
-    _ensure_late_rule_refs(
-        exec_ctx, target, _exec_skips,
-        post_pass_failures=_leaf_execution_failures,
-    )
-    _ensure_ref_repoint(
-        exec_ctx, target, _exec_skips,
-        post_pass_failures=_leaf_execution_failures,
-    )
     leaf_failed += len(_leaf_execution_failures) - _post_pass_failure_start
 
     # Issue #49 (defect 1): handler exit proves nothing -- a handler that
