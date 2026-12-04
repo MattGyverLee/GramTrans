@@ -349,13 +349,15 @@ def test_a_guid_matched_class_is_left_alone(admitted, phoneme_scope):
 
 
 def test_the_pass_is_called_after_the_leaf_loop():
-    """Ordering is the fix: the overwrite loop runs before this run's creates,
-    so the member pass must be called after the leaf-dispatch loop."""
+    """#292: matched NC segments ride Deferred Links after the leaf loop."""
     import inspect
+    from gramtrans.Lib import deferred_links as dl
     src = inspect.getsource(transfer_mod.execute)
     leaf_loop = src.index("for action in plan.actions:")
-    member_pass = src.index("_ensure_matched_nc_segments(")
-    assert member_pass > leaf_loop
+    deferred = src.index("_apply_deferred_links(")
+    assert deferred > leaf_loop
+    assert dl.DeferredLinkKind.MATCHED_NC_SEGMENTS in dl.SCHEDULE
+    assert "_ensure_matched_nc_segments(exec_ctx" not in src
 
 
 # ---------------------------------------------------------------------------

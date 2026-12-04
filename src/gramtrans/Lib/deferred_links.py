@@ -1,6 +1,7 @@
 """Deferred Links — plan-time decisions applied once after the leaf walk.
 
-Issue #282 / #290 scaffold; #291 migrates MSA slots (17.1) + InflFeats.
+Issue #282 / #290 scaffold; #291 migrates MSA slots (17.1) + InflFeats;
+#292 migrates owner feat-strucs + matched NC segments.
 
 Hybrid public surface (design-it-twice on #282):
 
@@ -26,8 +27,9 @@ Power helpers (tests / migration only — not the Preview/Move default path)
 Schedule
 --------
 ``SCHEDULE`` is the fixed, live ordered tuple of ``DeferredLinkKind``. #291
-adds ``MSA_SLOTS`` and ``MSA_INFL_FEATS``. Later tickets (#292–#294) grow it
-further; dual fire remains only for not-yet-migrated passes.
+adds ``MSA_SLOTS`` and ``MSA_INFL_FEATS``; #292 appends ``OWNER_FEAT_STRUCS``
+and ``MATCHED_NC_SEGMENTS``. Later tickets (#293–#294) grow it further;
+dual fire remains only for not-yet-migrated passes.
 
 Apply rules
 -----------
@@ -75,11 +77,14 @@ class DeferredLinkKind(enum.Enum):
     REF_REPOINT = "ref_repoint"
 
 
-#: Live ordered schedule. #291: slots + InflFeats. ``plan`` / ``apply`` walk
-#: this tuple only — enum members not listed here stay inert.
+#: Live ordered schedule. #291: slots + InflFeats; #292: owner feat-strucs +
+#: matched NC segments. ``plan`` / ``apply`` walk this tuple only — enum
+#: members not listed here stay inert.
 SCHEDULE: Tuple[DeferredLinkKind, ...] = (
     DeferredLinkKind.MSA_SLOTS,
     DeferredLinkKind.MSA_INFL_FEATS,
+    DeferredLinkKind.OWNER_FEAT_STRUCS,
+    DeferredLinkKind.MATCHED_NC_SEGMENTS,
 )
 
 
@@ -220,13 +225,20 @@ class DeferredLinkResult:
 # ============================================================================
 
 def links_from_bindings(msa_slot_bindings=None, msa_infl_feat_bindings=None,
-                        owner_entry=None) -> tuple:
+                        owner_entry=None, *,
+                        msa_feat_struc_bindings=None,
+                        matched_nc_overwrites=None) -> tuple:
     """Build the ordered Deferred Link tuple from plan-time binding dicts.
 
     Preview calls this AFTER ``_scope_msa_slot_bindings`` so the links match
     the run's scope. ``owner_entry`` is optional narration only (stored in
     ``payload["entry_guid"]`` for apply-time FR-019 reporting when the plan
     map is absent).
+
+    ``msa_feat_struc_bindings`` (#292) are keyed ``"<owner>|<attr>"`` and carry
+    the full structure payload. ``matched_nc_overwrites`` (#292) are the
+    NATURAL_KEY ``PhNCSegments`` PlannedOverwrite rows whose SegmentsRC
+    membership this run will union after the leaf walk.
     """
     owners = owner_entry or {}
     links: list = []
@@ -255,7 +267,7 @@ def links_from_bindings(msa_slot_bindings=None, msa_infl_feat_bindings=None,
                 payload = dict(binding)
                 if entry and "entry_guid" not in payload:
                     payload["entry_guid"] = entry
-                ends = _infl_feat_endpoint_guids(binding)
+                ends = _feat_struc_endpoint_guids(binding)
                 links.append(DeferredLink(
                     kind=kind,
                     owner_guid=str(msa_guid),
@@ -264,11 +276,56 @@ def links_from_bindings(msa_slot_bindings=None, msa_infl_feat_bindings=None,
                     attr="InflFeatsOA",
                     payload=payload,
                 ))
+        elif kind is DeferredLinkKind.OWNER_FEAT_STRUCS:
+            for key, binding in (msa_feat_struc_bindings or {}).items():
+                if not binding:
+                    continue
+                owner_guid = binding.get("owner_guid") or ""
+                attr = binding.get("attr") or ""
+                if not owner_guid:
+                    # Keep producer defects visible: emit with the map key.
+                    owner_guid = str(key).split("|", 1)[0] if key else ""
+                if not owner_guid:
+                    continue
+                entry = owners.get(owner_guid, "") or owners.get(
+                    str(owner_guid).lower(), "")
+                payload = dict(binding)
+                if entry and "entry_guid" not in payload:
+                    payload["entry_guid"] = entry
+                if key and "binding_key" not in payload:
+                    payload["binding_key"] = str(key)
+                ends = _feat_struc_endpoint_guids(binding)
+                links.append(DeferredLink(
+                    kind=kind,
+                    owner_guid=str(owner_guid),
+                    endpoint_guids=ends,
+                    label=attr or "feat_struc",
+                    attr=attr,
+                    payload=payload,
+                ))
+        elif kind is DeferredLinkKind.MATCHED_NC_SEGMENTS:
+            for ov in _iter_matched_nc_overwrites(matched_nc_overwrites):
+                src = getattr(ov, "source_guid", "") or ""
+                tgt = getattr(ov, "target_guid", "") or ""
+                if not src or not tgt:
+                    continue
+                links.append(DeferredLink(
+                    kind=kind,
+                    owner_guid=str(src),
+                    endpoint_guids=(),
+                    label="SegmentsRC",
+                    attr="SegmentsRC",
+                    payload={
+                        "target_guid": str(tgt),
+                        "object_class": "PhNCSegments",
+                        "match_via": getattr(ov, "match_via", "") or "",
+                    },
+                ))
     return tuple(links)
 
 
-def _infl_feat_endpoint_guids(binding: dict) -> tuple:
-    """Stable Preview endpoints: feature/value GUIDs from InflFeats specs."""
+def _feat_struc_endpoint_guids(binding: dict) -> tuple:
+    """Stable Preview endpoints: feature/value GUIDs from feat-struc specs."""
     ends = []
     for spec in (binding.get("specs") or ()):
         if not isinstance(spec, dict):
@@ -279,7 +336,37 @@ def _infl_feat_endpoint_guids(binding: dict) -> tuple:
             ends.append(str(feat))
         if val:
             ends.append(str(val))
+        nested = spec.get("nested")
+        if isinstance(nested, dict):
+            ends.extend(_feat_struc_endpoint_guids(nested))
     return tuple(ends)
+
+
+# Back-compat alias used by older #291 call sites / tests.
+_infl_feat_endpoint_guids = _feat_struc_endpoint_guids
+
+
+def _iter_matched_nc_overwrites(overwrites) -> list:
+    """NATURAL_KEY ``PhNCSegments`` overwrites that decide matched-NC wiring."""
+    if not overwrites:
+        return []
+    if __package__:
+        from .models import GrammarCategory, MatchBasis
+    else:
+        from models import GrammarCategory, MatchBasis  # type: ignore
+    matched = []
+    for ov in overwrites:
+        if getattr(ov, "category", None) is not GrammarCategory.NATURAL_CLASSES:
+            continue
+        basis = getattr(ov, "match_basis", None)
+        if getattr(basis, "basis", None) is not MatchBasis.NATURAL_KEY:
+            continue
+        if getattr(basis, "object_class", "") != "PhNCSegments":
+            continue
+        if not getattr(ov, "target_guid", ""):
+            continue
+        matched.append(ov)
+    return matched
 
 
 def _active_kinds(scope: Optional[DeferredLinkScope]) -> tuple:
@@ -298,7 +385,10 @@ def plan(source: Any, target: Any,
     """Gather Deferred Link decisions for Preview.
 
     Walks source via the existing populate helpers (no re-decide later).
-    ``target`` is unused for #291 kinds (live lookup happens at apply).
+    ``target`` is unused for #291/#292 kinds (live lookup happens at apply).
+    Matched-NC links need PlannedOverwrite rows; stand-alone ``plan()``
+    cannot invent those, so that kind stays empty unless Preview passes
+    overwrites into ``links_from_bindings``.
     """
     del target  # apply does live Target GUID lookup; plan does not need it
     kinds = _active_kinds(scope)
@@ -307,6 +397,7 @@ def plan(source: Any, target: Any,
 
     slot_bindings: dict = {}
     infl_bindings: dict = {}
+    feat_bindings: dict = {}
     owner_entry: dict = {}
 
     # Local import: preview ↔ deferred_links would cycle at module load.
@@ -319,11 +410,17 @@ def plan(source: Any, target: Any,
         _preview._populate_msa_slot_bindings(source, slot_bindings)
     if DeferredLinkKind.MSA_INFL_FEATS in kinds:
         _preview._populate_msa_infl_feat_bindings(source, infl_bindings)
-    if slot_bindings or infl_bindings:
+    if DeferredLinkKind.OWNER_FEAT_STRUCS in kinds:
+        _preview._populate_msa_feat_struc_bindings(source, feat_bindings)
+    if slot_bindings or infl_bindings or feat_bindings:
         _preview._populate_msa_owner_entry(source, owner_entry)
 
     # Only emit kinds that are active for this scope.
-    all_links = links_from_bindings(slot_bindings, infl_bindings, owner_entry)
+    all_links = links_from_bindings(
+        slot_bindings, infl_bindings, owner_entry,
+        msa_feat_struc_bindings=feat_bindings,
+        matched_nc_overwrites=None,
+    )
     if kinds == SCHEDULE:
         return all_links
     wanted = frozenset(kinds)
@@ -367,6 +464,12 @@ def apply(links: Sequence[DeferredLink], target: Any,
             elif kind is DeferredLinkKind.MSA_INFL_FEATS:
                 n, fails, skips = _apply_msa_infl_feats(
                     kind_links, target, context, remap, owners, _cats)
+            elif kind is DeferredLinkKind.OWNER_FEAT_STRUCS:
+                n, fails, skips = _apply_owner_feat_strucs(
+                    kind_links, target, context, remap, owners, _cats)
+            elif kind is DeferredLinkKind.MATCHED_NC_SEGMENTS:
+                n, fails, skips = _apply_matched_nc_segments(
+                    kind_links, target, context, remap, owners, _cats)
             else:
                 continue
             applied += n
@@ -398,20 +501,21 @@ def apply(links: Sequence[DeferredLink], target: Any,
     )
 
 
-def _wire_plan(bindings_attr: str, bindings: dict, remap: dict, owners: dict):
+def _wire_plan(bindings_attr: str, bindings: dict, remap: dict, owners: dict,
+               **extra):
     """Minimal plan stand-in for the categories wire helpers."""
     from types import SimpleNamespace
-    return SimpleNamespace(
-        **{
-            bindings_attr: bindings,
-            "msa_slot_bindings": bindings if bindings_attr == "msa_slot_bindings"
-            else {},
-            "msa_infl_feat_bindings": bindings if bindings_attr == "msa_infl_feat_bindings"
-            else {},
-            "identity_remap": remap,
-            "msa_owner_entry": owners,
-        }
-    )
+    ns = {
+        "msa_slot_bindings": {},
+        "msa_infl_feat_bindings": {},
+        "msa_feat_struc_bindings": {},
+        "overwrites": (),
+        "identity_remap": remap,
+        "msa_owner_entry": owners,
+    }
+    ns[bindings_attr] = bindings
+    ns.update(extra)
+    return SimpleNamespace(**ns)
 
 
 def _apply_msa_slots(links, target, context, remap, owners, cats):
@@ -439,6 +543,7 @@ def _apply_msa_infl_feats(links, target, context, remap, owners, cats):
     for link in links:
         payload = dict(link.payload or {})
         entry = payload.pop("entry_guid", "") or ""
+        payload.pop("binding_key", None)
         bindings[link.owner_guid] = payload
         if entry and link.owner_guid not in link_owners:
             link_owners[link.owner_guid] = entry
@@ -447,6 +552,71 @@ def _apply_msa_infl_feats(links, target, context, remap, owners, cats):
     skips = cats._wire_msa_infl_feats(context, target, wire_plan)
     fails = _failures_from_skips(
         DeferredLinkKind.MSA_INFL_FEATS, skips, links)
+    failed_owners = {f.owner_guid for f in fails}
+    applied = sum(1 for link in links if link.owner_guid not in failed_owners)
+    return applied, fails, list(skips or ())
+
+
+def _apply_owner_feat_strucs(links, target, context, remap, owners, cats):
+    """Reconstruct ``msa_feat_struc_bindings`` from plan records and wire once."""
+    bindings = {}
+    link_owners = dict(owners)
+    for link in links:
+        payload = dict(link.payload or {})
+        entry = payload.pop("entry_guid", "") or ""
+        key = payload.pop("binding_key", "") or ""
+        attr = link.attr or payload.get("attr") or ""
+        if attr and "attr" not in payload:
+            payload["attr"] = attr
+        if "owner_guid" not in payload:
+            payload["owner_guid"] = link.owner_guid
+        if not key:
+            key = f"{link.owner_guid}|{attr}" if attr else link.owner_guid
+        bindings[key] = payload
+        if entry and link.owner_guid not in link_owners:
+            link_owners[link.owner_guid] = entry
+    wire_plan = _wire_plan(
+        "msa_feat_struc_bindings", bindings, remap, link_owners)
+    skips = cats._wire_owner_feat_strucs(context, target, wire_plan)
+    fails = _failures_from_skips(
+        DeferredLinkKind.OWNER_FEAT_STRUCS, skips, links)
+    failed_owners = {f.owner_guid for f in fails}
+    applied = sum(1 for link in links if link.owner_guid not in failed_owners)
+    return applied, fails, list(skips or ())
+
+
+def _apply_matched_nc_segments(links, target, context, remap, owners, cats):
+    """Apply matched-NC membership from plan records (no re-decide)."""
+    del remap, owners  # NC wire uses source walk + destination target_guid
+    from types import SimpleNamespace
+    if __package__:
+        from .models import GrammarCategory, MatchBasis
+    else:
+        from models import GrammarCategory, MatchBasis  # type: ignore
+    overwrites = []
+    for link in links:
+        tgt = (link.payload or {}).get("target_guid") or ""
+        if not tgt:
+            continue
+        # Duck shape `_wire_matched_nc_segments` reads via getattr — avoid
+        # reconstructing a full PlannedOverwrite / MatchBasisRecord.
+        overwrites.append(SimpleNamespace(
+            category=GrammarCategory.NATURAL_CLASSES,
+            source_guid=link.owner_guid,
+            target_guid=str(tgt),
+            match_via=(link.payload or {}).get("match_via") or "natural_key",
+            match_basis=SimpleNamespace(
+                basis=MatchBasis.NATURAL_KEY,
+                object_class="PhNCSegments",
+            ),
+        ))
+    wire_plan = _wire_plan(
+        "msa_feat_struc_bindings", {}, {}, {},
+        overwrites=tuple(overwrites),
+    )
+    skips = cats._wire_matched_nc_segments(context, target, wire_plan)
+    fails = _failures_from_skips(
+        DeferredLinkKind.MATCHED_NC_SEGMENTS, skips, links)
     failed_owners = {f.owner_guid for f in fails}
     applied = sum(1 for link in links if link.owner_guid not in failed_owners)
     return applied, fails, list(skips or ())

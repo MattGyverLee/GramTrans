@@ -207,12 +207,13 @@ def _record_post_pass_failure(
 
 
 def _apply_deferred_links(exec_ctx, plan, target, post_pass_failures=None):
-    """Issue #291: apply Deferred Links once after the leaf walk.
+    """Apply Deferred Links once after the leaf walk (#291 / #292).
 
     Plan records on ``plan.deferred_links`` are authoritative for *what* to
-    wire (slots + InflFeats for #291). Live Target GUID lookup obtains
-    objects; no re-decide / source re-walk. Partial failure continues the
-    schedule and lands as first-class ``DeferredLinkFailure`` records.
+    wire (slots + InflFeats + owner feat-strucs + matched NC segments). Live
+    Target GUID lookup obtains objects; no re-decide / source re-walk.
+    Partial failure continues the schedule and lands as first-class
+    ``DeferredLinkFailure`` records.
     """
     links = tuple(getattr(plan, "deferred_links", ()) or ())
     if not links:
@@ -279,8 +280,9 @@ def _ensure_171_subpass(exec_ctx, target, tag, exec_skips, post_pass_failures=No
 #: one field written on every run (measured live: `Vowels` reported
 #: "UPDATE applied (1 field(s) written)" on run 2 and never changed). Even a
 #: working write would be wrong here: a source GUID does not name a starter
-#: phoneme matched by natural key. Membership is wired by
-#: `_ensure_matched_nc_segments`, which resolves each member properly.
+#: phoneme matched by natural key. Membership is wired by Deferred Links
+#: (``MATCHED_NC_SEGMENTS`` / ``deferred_links.apply``), which resolves each
+#: member properly.
 _UPDATE_UNWRITABLE_KEYS: dict = {
     GrammarCategory.NATURAL_CLASSES: ("PhonemeGuids",),
     # Issue #22: `Questions` is an aggregate read of QuestionsOS (owned
@@ -292,111 +294,25 @@ _UPDATE_UNWRITABLE_KEYS: dict = {
 
 
 def _ensure_matched_nc_segments(exec_ctx, target, exec_skips, post_pass_failures=None):
-    """Issue #54: run `categories._wire_matched_nc_segments` once, AFTER the
-    leaf-dispatch loop.
+    """No-op after #292 — matched NC segments are Deferred Links.
 
-    The natural-key UPDATE of a starter `PhNCSegments` runs in the overwrite
-    loop, BEFORE this run's phonemes are created, so it cannot reference
-    them; and its only membership carrier (`PhonemeGuids`) is not written by
-    the base `ApplySyncableProperties`. Placed here, every phoneme this run
-    creates already exists. Own latch; never raises.
+    Kept as a named stub so older unit tests that monkeypatch this symbol
+    keep compiling; ``execute`` no longer calls it. Wiring lives on
+    ``deferred_links.SCHEDULE`` (``MATCHED_NC_SEGMENTS``) and runs once via
+    ``_apply_deferred_links``.
     """
-    if getattr(exec_ctx, "_did_matched_nc_segments", False):
-        return
-    plan = getattr(exec_ctx, "_run_plan", None)
-    if plan is None:
-        return
-    if __package__:
-        from .categories import _wire_matched_nc_segments
-    else:
-        from categories import _wire_matched_nc_segments  # type: ignore
-    try:
-        object.__setattr__(exec_ctx, "_did_matched_nc_segments", True)
-    except (AttributeError, TypeError):
-        pass
-    try:
-        late_skips = _wire_matched_nc_segments(exec_ctx, target, plan)
-    except Exception as exc:  # noqa: BLE001
-        _log.exception(
-            "execute: key-matched natural-class member pass FAILED (swallowed)")
-        _record_post_pass_failure(
-            post_pass_failures,
-            pass_name="matched-nc-segments",
-            category=GrammarCategory.NATURAL_CLASSES,
-            exc=exc,
-        )
-        return
-    if late_skips and exec_skips is not None:
-        try:
-            exec_skips.extend(late_skips)
-        except (AttributeError, TypeError):
-            pass
+    del exec_ctx, target, exec_skips, post_pass_failures
 
 
 def _ensure_owner_feat_strucs(exec_ctx, target, tag, exec_skips, post_pass_failures=None):
-    """Run T119's feature-structure owner pass AFTER every category (038,
-    2026-08-28).
+    """No-op after #292 — owner feat-strucs are Deferred Links.
 
-    WHY IT IS HERE AND NOT IN THE 17.1 SUB-PASS, WHERE IT SHIPPED.
-    `categories._wire_owner_feat_strucs` fills `MsFeaturesOA`,
-    `From/ToMsFeaturesOA` and `MsEnvFeaturesOA` on owners that already exist --
-    it is an enrichment post-pass, not a create path. It was called from
-    `_run_171_subpass`, which `_run_tail_once` anchors to the last
-    AFFIX_TEMPLATES action; the execute order is
-    `... AFFIXES -> SLOTS -> AFFIX_TEMPLATES -> STEMS`. So it ran one category
-    BEFORE `MoStemMsa` objects were created, and every `MoStemMsa` owner it
-    asked about resolved to `None`.
-
-    Measured (T124, three sanctioned pairs): `MoStemMsa.MsFeatures`
-    117 / 782 / 104 -> **0 / 0 / 0**, 1,003 objects, the largest single block
-    in the residue -- while `MoDerivAffMsa.From/ToMsFeatures` (17/17) and
-    `MoAffixAllomorph.MsEnvFeatures` (1/1) worked, because those owners hang
-    off AFFIX entries and existed already. The STEMS/AFFIXES split in the
-    measurement IS the schedule and nothing else.
-
-    ITS OWN LATCH, DELIBERATELY. `_ensure_171_subpass` guards on
-    `_did_171_subpass`, which the AFFIX_TEMPLATES tail sets -- so while this
-    pass lived inside that sub-pass, the post-loop safety net that would have
-    re-run it was already disarmed by the time it could have helped. A shared
-    latch made the bug unreachable by its own remedy. This flag is separate so
-    that cannot recur.
-
-    Called after the leaf-dispatch loop, so every owner class exists whatever
-    the user selected -- the same argument `_ensure_171_subpass` makes for
-    itself, applied to ordering rather than to selection.
-
-    Never raises: a failure here must not lose the writes the run already made.
+    Kept as a named stub so older unit tests that monkeypatch this symbol
+    keep compiling; ``execute`` no longer calls it. Wiring lives on
+    ``deferred_links.SCHEDULE`` (``OWNER_FEAT_STRUCS``) and runs once via
+    ``_apply_deferred_links``.
     """
-    if getattr(exec_ctx, "_did_owner_feat_strucs", False):
-        return
-    if __package__:
-        from .categories import _wire_owner_feat_strucs
-    else:
-        from categories import _wire_owner_feat_strucs  # type: ignore
-    plan = getattr(exec_ctx, "_run_plan", None)
-    if plan is None:
-        return
-    try:
-        object.__setattr__(exec_ctx, "_did_owner_feat_strucs", True)
-    except (AttributeError, TypeError):
-        pass
-    try:
-        late_skips = _wire_owner_feat_strucs(exec_ctx, target, plan)
-    except Exception as exc:  # noqa: BLE001
-        _log.exception(
-            "execute: feature-structure owner pass FAILED (swallowed)")
-        _record_post_pass_failure(
-            post_pass_failures,
-            pass_name="owner-feat-strucs",
-            category=GrammarCategory.STEMS,
-            exc=exc,
-        )
-        return
-    if late_skips and exec_skips is not None:
-        try:
-            exec_skips.extend(late_skips)
-        except (AttributeError, TypeError):
-            pass
+    del exec_ctx, target, tag, exec_skips, post_pass_failures
 
 
 def _ensure_infl_feature_links(exec_ctx, target, tag, exec_skips, post_pass_failures=None):
@@ -1253,10 +1169,11 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
         post_pass_failures=_leaf_execution_failures,
     )
 
-    # Issue #291 / #282: Deferred Links (MSA slots + InflFeats) once after the
-    # leaf walk. Replaces dual fire of the AFFIX_TEMPLATES 17.1 tail +
-    # `_ensure_171_subpass` for those kinds. Plan records decide *what*; live
-    # Target GUID lookup obtains objects.
+    # Issue #291/#292 / #282: Deferred Links once after the leaf walk
+    # (MSA slots + InflFeats + owner feat-strucs + matched NC segments).
+    # Plan records decide *what*; live Target GUID lookup obtains objects.
+    # Dual fire removed for these kinds — residual `_ensure_*` hooks below
+    # cover only not-yet-migrated passes.
     _deferred_link_result = _apply_deferred_links(
         exec_ctx, plan, target,
         post_pass_failures=_leaf_execution_failures,
@@ -1269,14 +1186,6 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
         post_pass_failures=_leaf_execution_failures,
     )
 
-    # T119's feature-structure owner pass, AFTER the 17.1 sub-pass and after
-    # every category. It used to run INSIDE that sub-pass, i.e. anchored to
-    # AFFIX_TEMPLATES -- one category before STEMS creates the `MoStemMsa`
-    # objects that own 1,003 of the feature structures it is meant to fill.
-    # Every one of them resolved to a non-existent owner and was discarded
-    # silently. See `_ensure_owner_feat_strucs` for the measurement.
-    _ensure_owner_feat_strucs(exec_ctx, target, tag, _exec_skips, _leaf_execution_failures)
-
     # Issue #137: ReferenceFormsOC structures are created empty during POS
     # dispatch; fill them now that features/values/types all exist.
     try:
@@ -1287,10 +1196,6 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
         _record_post_pass_failure(
             _leaf_execution_failures, pass_name="reference-form-strucs",
             category=GrammarCategory.GRAM_CATEGORIES, exc=exc)
-
-    # Issue #54: a starter `PhNCSegments` the plan matched by natural key gets
-    # its source class's members, after every create (see the helper).
-    _ensure_matched_nc_segments(exec_ctx, target, _exec_skips, _leaf_execution_failures)
 
     # Issue #128: LexEntryRef value merge + C2 wiring, also on a 0-action
     # re-run (see helper). After every category so all lexemes exist.
