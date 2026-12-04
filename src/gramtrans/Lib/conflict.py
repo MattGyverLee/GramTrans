@@ -299,7 +299,11 @@ def _find_target_pos_by_guid(target, guid):
             import categories as _categories  # type: ignore
     except ImportError:  # pragma: no cover -- categories.py is always present
         return None
-    return _categories._resolve_target_pos(target, guid)
+    # Explicit None kwargs (T094 pin): destination GUID, so the natural key
+    # must stay inert. Omitting the keywords would look like a pre-T094
+    # two-positional call site.
+    return _categories._resolve_target_pos(
+        target, guid, src_pos=None, source_handle=None)
 
 
 def _is_live_project(project) -> bool:

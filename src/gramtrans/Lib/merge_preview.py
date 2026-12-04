@@ -993,7 +993,11 @@ def _find_target_pos_by_guid(target: Any, guid: str) -> Any:
             import categories as _categories  # type: ignore
     except ImportError:  # pragma: no cover -- categories.py is always present
         return None
-    found = _categories._resolve_target_pos(target, guid)
+    # Explicit None kwargs (T094 pin): per-side GUID, so the natural key
+    # must stay inert. Omitting the keywords would look like a pre-T094
+    # two-positional call site.
+    found = _categories._resolve_target_pos(
+        target, guid, src_pos=None, source_handle=None)
     return _unwrap(found) if found is not None else None
 
 
