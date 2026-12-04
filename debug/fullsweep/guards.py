@@ -206,6 +206,14 @@ def _counts_by_class(census: dict) -> dict:
 _CONTROL_MODULES: dict[str, tuple] = {}
 
 
+def control_source_bytes(path: Path) -> bytes:
+    """A control module's content with CRLF folded to LF. The hash must follow
+    the source, not the checkout: ``core.autocrlf`` gives the same commit LF
+    bytes on one machine and CRLF on another, and hashing raw bytes made a
+    control recorded on one read as stale on the other."""
+    return Path(path).read_bytes().replace(b"\r\n", b"\n")
+
+
 def guard_module_hash(guard_name: str, *, module_path: Optional[Path] = None) -> str:
     """FR-180: the staleness signal for a guard's negative control is a content
     hash of the module(s) the guard's own logic lives in.
@@ -221,7 +229,7 @@ def guard_module_hash(guard_name: str, *, module_path: Optional[Path] = None) ->
         paths = _CONTROL_MODULES.get(guard_name) or (Path(__file__),)
     digest = hashlib.sha256()
     for path in paths:
-        digest.update(Path(path).read_bytes())
+        digest.update(control_source_bytes(path))
     return "sha256:%s" % digest.hexdigest()
 
 

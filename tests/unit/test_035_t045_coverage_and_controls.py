@@ -335,21 +335,40 @@ def test_a_field_plane_controls_staleness_covers_both_its_modules(name):
     recorded = guards.guard_module_hash(name)
     both = hashlib.sha256()
     for fname in ("compare.py", "fieldplane.py"):
-        both.update((base / fname).read_bytes())
+        both.update(guards.control_source_bytes(base / fname))
     assert recorded == "sha256:%s" % both.hexdigest()
 
     for fname in ("compare.py", "fieldplane.py"):
-        only_one = hashlib.sha256((base / fname).read_bytes()).hexdigest()
+        only_one = hashlib.sha256(
+            guards.control_source_bytes(base / fname)).hexdigest()
         assert recorded != "sha256:%s" % only_one
 
 
 def test_the_fifteen_guards_still_hash_their_own_module_alone():
     """The multi-module table must not have changed the fifteen: their
     recorded hashes would all go stale at once for no reason."""
-    guards_py = (_ROOT / "debug" / "fullsweep" / "guards.py").read_bytes()
+    guards_py = guards.control_source_bytes(
+        _ROOT / "debug" / "fullsweep" / "guards.py")
     expected = "sha256:%s" % hashlib.sha256(guards_py).hexdigest()
     for name in guards.GUARD_NAMES:
         assert guards.guard_module_hash(name) == expected
+
+
+def test_a_controls_hash_does_not_depend_on_the_checkouts_line_endings(tmp_path):
+    """The same commit checks out LF on one machine and CRLF on another
+    (``core.autocrlf``). A control recorded on either must stay current on
+    both, or CI reports it stale while the recording machine reports it fine."""
+    lf = tmp_path / "lf.py"
+    crlf = tmp_path / "crlf.py"
+    lf.write_bytes(b"def rule():\n    return 1\n")
+    crlf.write_bytes(b"def rule():\r\n    return 1\r\n")
+    assert (guards.guard_module_hash("x", module_path=lf)
+            == guards.guard_module_hash("x", module_path=crlf))
+
+    edited = tmp_path / "edited.py"
+    edited.write_bytes(b"def rule():\n    return 2\n")
+    assert (guards.guard_module_hash("x", module_path=edited)
+            != guards.guard_module_hash("x", module_path=lf))
 
 
 @pytest.mark.parametrize("name", sorted(CONTRACT_FIELD_PLANE_CONTROLS))
