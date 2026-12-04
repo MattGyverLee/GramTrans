@@ -309,12 +309,9 @@ def _decide_reversal_category(src_entry, entry_guid: str, target_index_ref, form
     must be an index, not a project, for this one field.
 
     Every `DroppedItemRecord` this produces -- the guard's own, or one
-    unpacked from `decide_reference`'s `ReferenceDecision.dropped` (which
-    arrives with `owner_guid=""`/`owner_label=""` placeholders; `references.py`
-    itself never sees the owning `ReversalIndexEntry` instance) -- is
-    enriched with the REAL owner identity before being appended to the
-    shared `dropped` collector (mirrors `categories._enrich_dropped`). The
-    US1 stub never dropped anything; reporting is new in US2.
+    from `decide_reference` -- is already stamped with the REAL owner
+    identity (issue #285). The US1 stub never dropped anything; reporting
+    is new in US2.
     """
     src_pos = getattr(src_entry, "PartOfSpeechRA", None)
     if src_pos is None:
@@ -335,21 +332,15 @@ def _decide_reversal_category(src_entry, entry_guid: str, target_index_ref, form
             item_guid=references._guid_str(src_pos),
             reason="target reversal category list absent",
         )
-        dropped.append(record)
+        references.append_dropped_once(dropped, record)
         return ReferenceDecision(
             action=ReferenceAction.REPORT_DROPPED, source_item=src_pos, dropped=record,
         )
 
     spec = REVERSAL_FIELD_MAP["PartOfSpeechRA"].reference_spec
-    decision = references.decide_reference(
-        src_pos, target_index_ref, spec, resolver_cache, source=None)
-    if decision is not None and decision.dropped is not None:
-        import dataclasses
-        enriched = dataclasses.replace(
-            decision.dropped, owner_guid=entry_guid, owner_label=owner_label)
-        dropped.append(enriched)
-        decision = dataclasses.replace(decision, dropped=enriched)
-    return decision
+    return references.decide_reference(
+        src_pos, target_index_ref, spec, resolver_cache, source=None,
+        owner_guid=entry_guid, owner_label=owner_label, dropped=dropped)
 
 
 def _gate_form_alts(form_alts: dict, target_ws_ids, entry_guid: str, dropped) -> dict:
@@ -922,13 +913,8 @@ def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, r
     resolved this to `REPORT_DROPPED` with `target_item=None` at plan time,
     so there is nothing left to write here).
 
-    Mirrors `categories._call_apply_reference`'s enrichment posture: any
-    RAW (`owner_guid=""`) `DroppedItemRecord` `apply_reference` appends to
-    `dropped` itself via its own `dropped=` collector (the "source writing
-    system absent in target" case, surfaced during UPDATE/CREATE), or that
-    `UnmappedItemClassError` carries (`exc.dropped`), is patched with the
-    real `ReversalIndexEntry` identity before this function returns --
-    `references.py` never sees the owning entry instance."""
+    Issue #285: owner identity is passed into `apply_reference`; drops it
+    emits are already owned and exactly-once. Callers do not restamp."""
     if pos_decision is None or target_index is None:
         return
     import dataclasses
@@ -937,20 +923,20 @@ def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, r
         base_spec,
         target_list_path=lambda _project, _idx=target_index: _idx.PartsOfSpeechOA,
     )
-    before = len(dropped)
     try:
         references.apply_reference(
             pos_decision, target_project, new_entry, apply_spec, resolver_cache, tag,
             ws_map=ws_map, source=source, dropped=dropped,
+            owner_guid=entry_guid, owner_label=owner_label,
         )
     except references.UnmappedItemClassError as exc:
-        dropped.append(exc.dropped)
+        references.append_dropped_once(dropped, exc.dropped)  # already owned
     except RuntimeError as exc:
         _log.warning(
             "reversals._apply_pos_decision: RuntimeError applying "
             "PartOfSpeechRA for entry=%s: %s", entry_guid, exc, exc_info=True,
         )
-        dropped.append(DroppedItemRecord(
+        references.append_dropped_once(dropped, DroppedItemRecord(
             owner_kind="ReversalIndexEntry", owner_guid=entry_guid,
             owner_label=owner_label, field_name="PartOfSpeechRA",
             item_name="", item_guid="",
@@ -958,14 +944,6 @@ def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, r
         ))
     except (AttributeError, TypeError):
         pass
-    if len(dropped) > before:
-        raw = dropped[before:]
-        del dropped[before:]
-        for record in raw:
-            if not record.owner_guid:
-                record = dataclasses.replace(
-                    record, owner_guid=entry_guid, owner_label=owner_label)
-            dropped.append(record)
 
 
 def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_cache,

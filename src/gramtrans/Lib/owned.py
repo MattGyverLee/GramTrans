@@ -56,7 +56,7 @@ import logging
 
 if __package__:
     from .models import (
-        dropped_identity as _dropped_identity,
+        dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
         OwnedCreateKind,
         OwnedObjectSpec,
@@ -68,7 +68,7 @@ if __package__:
     from . import references as _references
 else:
     from models import (  # type: ignore
-        dropped_identity as _dropped_identity,
+        dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
         OwnedCreateKind,
         OwnedObjectSpec,
@@ -352,25 +352,20 @@ def _matches_owner_class(spec, src_owner) -> bool:
 
 
 def _dropped_key(record) -> tuple:
-    """Same dedup identity key as `categories._dropped_key` (contract:
-    "emitted exactly once per (owner, field, item) triple")."""
-    return _dropped_identity(record)
+    """Same dedup identity key as `categories._dropped_key` / issue #169
+    relocation-aware `dropped_dedup_key`."""
+    return _dropped_dedup_key(record)
 
 
 def _append_dropped(dropped: list, record) -> None:
-    """Append `record` unless an equivalent one (same `_dropped_key`) is
-    already present -- mirrors `categories._append_dropped_once`."""
-    key = _dropped_key(record)
-    for existing in dropped:
-        if _dropped_key(existing) == key:
-            return
-    dropped.append(record)
+    """Append `record` unless an equivalent one is already present.
+    Delegates to `references.append_dropped_once` (issue #285)."""
+    _references.append_dropped_once(dropped, record)
 
 
 def _enrich(record, owner_guid: str, owner_label: str):
-    """Patch the real owner identity into a raw `DroppedItemRecord` built by
-    `decide_reference`/`apply_reference` (which have no owner-instance
-    context, only `spec.owner_class`) -- mirrors `categories._enrich_dropped`."""
+    """Legacy restamp for locally-built hollow records. Reference-module
+    drops are already owned (#285) and must not go through this."""
     return dataclasses.replace(record, owner_guid=owner_guid, owner_label=owner_label)
 
 
@@ -418,19 +413,19 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
         atomic = spec.cardinality == ReferenceCardinality.ATOMIC
         for item in _iter_ref_items(spec, src_child):
             decision = _references.decide_reference(
-                item, target, spec, resolver_cache, source=source)
+                item, target, spec, resolver_cache, source=source,
+                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
             if decision is None:
                 continue
-            if decision.dropped is not None:
-                _append_dropped(dropped, _enrich(decision.dropped, owner_guid, owner_label))
             owner_target = new_child if atomic else None
             try:
                 resolved = _references.apply_reference(
                     decision, target, owner_target, spec, resolver_cache, tag,
                     ws_map=ws_map, source=source, dropped=dropped,
+                    owner_guid=owner_guid, owner_label=owner_label,
                 )
             except _references.UnmappedItemClassError as exc:
-                _append_dropped(dropped, _enrich(exc.dropped, owner_guid, owner_label))
+                _append_dropped(dropped, exc.dropped)  # already owned (#285)
                 continue
             except RuntimeError as exc:
                 _log.error(
@@ -619,17 +614,17 @@ def _create_owner_plus_type_child(spec, src_child, new_owner, ctx, tag, resolver
 
     if type_spec is not None and source_type_item is not None:
         decision = _references.decide_reference(
-            source_type_item, target, type_spec, resolver_cache, source=source)
+            source_type_item, target, type_spec, resolver_cache, source=source,
+            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
         if decision is not None:
-            if decision.dropped is not None:
-                _append_dropped(dropped, _enrich(decision.dropped, owner_guid, owner_label))
             try:
                 resolved_type = _references.apply_reference(
                     decision, target, None, type_spec, resolver_cache, tag,
                     ws_map=ws_map, source=source, dropped=dropped,
+                    owner_guid=owner_guid, owner_label=owner_label,
                 )
             except _references.UnmappedItemClassError as exc:
-                _append_dropped(dropped, _enrich(exc.dropped, owner_guid, owner_label))
+                _append_dropped(dropped, exc.dropped)  # already owned (#285)
             except RuntimeError as exc:
                 _log.error(
                     "owned._create_owner_plus_type_child: apply_reference "
@@ -960,11 +955,10 @@ def _plan_child_ref_decisions(child_refs, src_child, ctx, resolver_cache, droppe
     for spec in child_refs:
         for item in _iter_ref_items(spec, src_child):
             decision = _references.decide_reference(
-                item, target, spec, resolver_cache, source=source)
+                item, target, spec, resolver_cache, source=source,
+                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
             if decision is None:
                 continue
-            if decision.dropped is not None:
-                _append_dropped(dropped, _enrich(decision.dropped, owner_guid, owner_label))
             src_item = decision.source_item
             records.append(ReferenceDecisionRecord(
                 owner_kind=spec.owner_class,
