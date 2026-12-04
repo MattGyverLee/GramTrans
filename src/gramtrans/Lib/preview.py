@@ -2115,9 +2115,9 @@ def _target_pos_infl_feat_guids(target, pos_guid, *, src_pos=None,
     render as 'Link'). Used only to label already-linked pairs as SKIP (C1
     DEDUP); never mutates the target.
 
-    Issue #133: the POS is resolved with `_target_pos_for_source_guid` (a
-    `target.POS.GetAll(recursive=True)` GUID scan, then the roster-admitted
-    natural key) -- the same idiom every other Preview probe uses. The old
+    Issue #133 / #284: the POS is resolved with `_target_pos_for_source_guid`
+    -- the one category-presence seam (`categories._resolve_target_pos`:
+    identity first, roster-admitted natural key second). The old
     `target.get_object_by_guid` exists only on offline fakes, so against a
     live project object `getter is None` made EVERY pair render as "Link"
     even when it was already wired. `pos_guid` is the SOURCE category GUID, so
@@ -4891,14 +4891,13 @@ def _emit_template(target,
 
 def _target_pos_for_source_guid(target, src_pos_guid: str, *, src_pos=None,
                                 source_handle=None):
-    """The destination category a SOURCE category GUID names -- identity
-    first, roster-admitted natural key second (T106).
+    """#284 load-order wrapper around `categories._resolve_target_pos`.
 
-    Both keywords default to None and BOTH are required for step 2: the key is
-    the category's `Name` (which a GUID string cannot supply) and it is scoped
-    to the source writing systems (which only the source handle can supply).
-    A caller that can reach only one of them gets exactly the pre-038 identity
-    answer, which keeps this additive for every existing fake.
+    Identity first, roster-admitted natural key second. Both keywords default
+    to None and BOTH are required for step 2: the key is the category's
+    `Name` (which a GUID string cannot supply) and it is scoped to the
+    source writing systems (which only the source handle can supply). A
+    caller that can reach only one of them gets exactly the identity answer.
 
     Lazy import for the load-order reason `owned._resolve_target_pos_by_guid`
     documents.
@@ -4911,7 +4910,7 @@ def _target_pos_for_source_guid(target, src_pos_guid: str, *, src_pos=None,
         else:
             import categories as _categories  # type: ignore
     except ImportError:  # pragma: no cover -- categories.py is always present
-        return _find_pos_by_guid(target, src_pos_guid)
+        return None
     return _categories._resolve_target_pos(
         target, src_pos_guid, src_pos=src_pos, source_handle=source_handle)
 
@@ -4920,19 +4919,14 @@ def _target_has_pos_guid(target, guid_str: str, *, src_pos=None,
                          source_handle=None) -> bool:
     """Is the category `guid_str` names present in the destination?
 
+    #284: presence is the one seam's answer, not a second open-coded scan.
     T106: BOTH callers mean *is this CATEGORY present*, not *is this exact
     object present* -- one branches straight into "create a new category" and
     the other tells the user "Entry X will have no Part of Speech". Post-T091
-    a category reused under a different GUID is present, and a GUID-only probe
-    calls it absent: the first caller then plans a DUPLICATE and the second
-    emits a warning about a loss that will not happen. The opt-in keywords are
-    what let the probe answer the question the callers are actually asking.
+    a category reused under a different GUID is present; without the
+    keywords the probe correctly says absent (identity alone cannot see the
+    reuse).
     """
-    for pos in target.POS.GetAll(recursive=True):
-        if _guid_str(_unwrap(pos)) == guid_str:
-            return True
-    if src_pos is None or source_handle is None:
-        return False
     return _target_pos_for_source_guid(
         target, guid_str, src_pos=src_pos,
         source_handle=source_handle) is not None
@@ -4940,15 +4934,13 @@ def _target_has_pos_guid(target, guid_str: str, *, src_pos=None,
 
 def _target_has_template_guid(target, owner_pos_guid: str, tpl_guid: str, *,
                               src_owner_pos=None, source_handle=None) -> bool:
-    target_pos = _find_pos_by_guid(target, owner_pos_guid)
-    if target_pos is None:
-        # T106: `owner_pos_guid` is the owning category's SOURCE GUID. A miss
-        # here made the planner emit an ADD for a template the destination
-        # already holds -- a DUPLICATE rather than a lost item, the opposite
-        # direction from T095's defect and the same root cause.
-        target_pos = _target_pos_for_source_guid(
-            target, owner_pos_guid, src_pos=src_owner_pos,
-            source_handle=source_handle)
+    # #284: owner presence goes through the one seam (identity, then key).
+    # T106: `owner_pos_guid` is the owning category's SOURCE GUID. A miss
+    # here used to make the planner emit an ADD for a template the
+    # destination already holds -- a DUPLICATE rather than a lost item.
+    target_pos = _target_pos_for_source_guid(
+        target, owner_pos_guid, src_pos=src_owner_pos,
+        source_handle=source_handle)
     if target_pos is None:
         return False
     for t in target.MorphRules.GetAllAffixTemplatesForPOS(target_pos):
@@ -4959,12 +4951,10 @@ def _target_has_template_guid(target, owner_pos_guid: str, tpl_guid: str, *,
 
 def _target_has_slot_guid(target, owner_pos_guid: str, slot_guid: str, *,
                           src_owner_pos=None, source_handle=None) -> bool:
-    target_pos = _find_pos_by_guid(target, owner_pos_guid)
-    if target_pos is None:
-        # T106: same source-side owner GUID, same duplicate-on-miss shape.
-        target_pos = _target_pos_for_source_guid(
-            target, owner_pos_guid, src_pos=src_owner_pos,
-            source_handle=source_handle)
+    # #284 / T106: same source-side owner GUID, same one-seam resolve.
+    target_pos = _target_pos_for_source_guid(
+        target, owner_pos_guid, src_pos=src_owner_pos,
+        source_handle=source_handle)
     if target_pos is None:
         return False
     for s in target.POS.GetAffixSlots(target_pos):
@@ -4973,15 +4963,14 @@ def _target_has_slot_guid(target, owner_pos_guid: str, slot_guid: str, *,
     return False
 
 
-def _find_pos_by_guid(target, guid_str: str):
-    """Identity only. T106: every caller reaches it through one of the probes
-    above, which supply the natural-key second step when they can; keeping
-    this one identity-pure is what lets those probes stay additive."""
-    for pos in target.POS.GetAll(recursive=True):
-        concrete = _unwrap(pos)
-        if _guid_str(concrete) == guid_str:
-            return concrete
-    return None
+def _find_pos_by_guid(handle, guid_str: str):
+    """#284: identity-only half of the one seam (any project handle).
+
+    Used for source-side GUID lookups and as a local name for "find this
+    GUID in this handle". Destination *presence* with a source GUID goes
+    through `_target_pos_for_source_guid` so the natural key can answer.
+    """
+    return _target_pos_for_source_guid(handle, guid_str)
 
 
 # ============================================================================

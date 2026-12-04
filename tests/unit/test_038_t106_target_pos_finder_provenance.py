@@ -405,18 +405,36 @@ def test_the_destination_side_sites_stay_identity_only():
     """THE OTHER HALF OF THE TASK, and the half a blanket sweep would have got
     wrong. Each of these holds a GUID Preview already resolved on the
     destination side; re-deriving it from the name could OVERRIDE a recorded
-    T091 reuse."""
+    T091 reuse.
+
+    #284: they still call without natural-key kwargs (identity only). The
+    scan itself now lives in `categories._resolve_target_pos`; the local
+    names are thin delegates. Provenance is which kwargs are passed, not
+    which module open-codes `POS.GetAll`.
+    """
     ow = _fn_source("transfer.py", "_execute_overwrite")
     assert "_find_target_pos_by_guid(target, tgt_guid)" in ow
+    # Must NOT pass src_pos on the destination-GUID branch.
+    pos_branch = ow.split("if cat == GrammarCategory.POS:")[1].split(
+        "if cat == GrammarCategory.AFFIX_TEMPLATES:")[0]
+    assert "src_pos=" not in pos_branch
+    assert "source_handle=" not in pos_branch
 
     coc = _fn_source("conflict.py", "collect_overwrite_conflicts")
     assert "finder(target, ow.target_guid)" in coc
-    assert "_target_pos_for_source_guid" not in coc
+    # The pos branch must not invent source kwargs for a dest GUID.
+    pos_coc = coc.split('if cat == "pos":')[1].split('elif cat == "entry":')[0]
+    assert "src_pos=" not in pos_coc
 
     mp = (SRC_DIR / "merge_preview.py").read_text(encoding="utf-8")
     assert '"pos": ("POS", _find_target_pos_by_guid, False, False),' in mp
     assert ('"gram_cat": ("GramCat", _find_target_gram_cat_by_guid, False, '
             'False),') in mp
+    # Local finders must delegate to the one seam, not open-code a scan.
+    assert "categories._resolve_target_pos" in _fn_source(
+        "merge_preview.py", "_find_target_pos_by_guid")
+    assert "return _find_target_pos_by_guid(target, guid)" in _fn_source(
+        "merge_preview.py", "_find_target_gram_cat_by_guid")
 
 
 def test_every_correct_as_is_site_says_why_in_the_code():
@@ -428,6 +446,7 @@ def test_every_correct_as_is_site_says_why_in_the_code():
                                   "collect_overwrite_conflicts")):
         body = _fn_source(module_name, fn_name)
         assert "T106" in body, (module_name, fn_name)
+        assert "#284" in body or "284" in body, (module_name, fn_name)
 
 
 # ===========================================================================

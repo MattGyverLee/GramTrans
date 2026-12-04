@@ -6456,7 +6456,14 @@ def _report_owner_pos_unresolved(context, category, source_guid, pos_guid,
 
 def _resolve_target_pos(target, src_pos_guid, *, src_pos=None,
                         source_handle=None):
-    """The target `IPartOfSpeech` corresponding to `src_pos_guid`, or None.
+    """THE category-presence seam (#284): the target `IPartOfSpeech` for
+    `src_pos_guid`, or None.
+
+    Every other module answers "is this category already in the destination?"
+    by calling this function (directly or via a thin load-order wrapper). No
+    other module open-codes a `POS.GetAll` scan for that question. Callers do
+    not choose between an identity-only finder and a natural-key finder: they
+    always call this one seam and pass whatever context they hold.
 
     IDENTITY FIRST, ALWAYS (FR-001). The GUID scan below is authoritative and
     short-circuits; the natural key is consulted only when it finds nothing.
@@ -6478,12 +6485,17 @@ def _resolve_target_pos(target, src_pos_guid, *, src_pos=None,
     The fallback is inert unless BOTH halves of the basis are present: 035's
     roster must admit `PartOfSpeech` and `matcher.NATURAL_KEY_BINDINGS` must
     bind it. `src_pos` and `source_handle` are keyword-only and default to
-    None, so every pre-038 two-positional call site keeps its exact previous
-    behaviour and opts in only by passing them.
+    None, so a caller that holds only a DESTINATION GUID (T106's
+    correct-as-is sites: plan `target_guid`, per-side merge-preview lookup)
+    gets exactly the identity answer -- the natural key never re-derives a
+    decision Preview already recorded (Principle III).
 
     Parameters:
-        target:        the destination project handle.
-        src_pos_guid:  the source category's GUID.
+        target:        the destination project handle (or any handle whose
+                       `POS.GetAll` should be scanned -- Preview also uses
+                       this for a source-side identity lookup).
+        src_pos_guid:  the category GUID being resolved (source or destination;
+                       identity compares against objects in `target`).
         src_pos:       the source category OBJECT. Required for the fallback --
                        the key is its Name, and a GUID string cannot supply it.
         source_handle: the SOURCE project handle. Required for the fallback,
@@ -6495,9 +6507,10 @@ def _resolve_target_pos(target, src_pos_guid, *, src_pos=None,
         # No GUID means no identity AND no natural key: the fallback needs the
         # source object, and a caller with no GUID has not got one either.
         return None
+    want = str(src_pos_guid).lower()
     for pos in _iter_pos(target):
         pos_obj = _as_pos(pos)
-        if _guid_str_from(pos_obj) == src_pos_guid:
+        if _guid_str_from(pos_obj) == want:
             return pos_obj
     return _resolve_target_pos_by_natural_key(target, src_pos, source_handle)
 

@@ -979,11 +979,22 @@ def _obj_guid(obj: Any) -> str:
 
 
 def _find_target_pos_by_guid(target: Any, guid: str) -> Any:
-    """Locate a POS in target by GUID (recursive)."""
-    for p in target.POS.GetAll(recursive=True):
-        if _guid_eq(_obj_guid(p), guid):
-            return _unwrap(p)
-    return None
+    """#284: thin delegate to `categories._resolve_target_pos` (identity
+    only when called without `src_pos`/`source_handle`).
+
+    T106: `_PROPS_TABLE["pos"]` is called once per SIDE -- source handle
+    with `source_guid`, target handle with `target_guid` -- so neither is a
+    cross-project lookup. The natural-key kwargs stay omitted on purpose.
+    """
+    try:
+        if __package__:
+            from . import categories as _categories
+        else:
+            import categories as _categories  # type: ignore
+    except ImportError:  # pragma: no cover -- categories.py is always present
+        return None
+    found = _categories._resolve_target_pos(target, guid)
+    return _unwrap(found) if found is not None else None
 
 
 def _find_target_entry_by_guid(target: Any, guid: str) -> Any:
@@ -1080,20 +1091,16 @@ def _find_target_stratum_by_guid(target: Any, guid: str) -> Any:
 
 
 def _find_target_gram_cat_by_guid(target: Any, guid: str) -> Any:
-    """T023 — locate a GrammaticalCategory (IPartOfSpeech) in target by GUID.
+    """T023 / #284 — GrammaticalCategory is `IPartOfSpeech` under ``POS``.
 
-    Accessor: ``POS`` (IPartOfSpeech), NOT ``GramCat`` (IFsFeatStrucType).
-    categories.py:gram_categories_enumerate_source (L343-348) and
-    gram_categories_plan_action (L367-370) both use target.POS.GetAll();
-    the transfer path creates/enumerates IPartOfSpeech objects, so the
-    preview finder must use the same subsystem or GUIDs will never match
-    and the preview pane will be blank for every GRAM_CATEGORIES edit-copy.
-    Uses recursive=True because POS has SubPossibilitiesOS sub-categories.
+    Same question as `_find_target_pos_by_guid`, so the same seam answers it
+    (`categories._resolve_target_pos`). Accessor is ``POS``, NOT ``GramCat``
+    (`IFsFeatStrucType`); the transfer path creates/enumerates
+    `IPartOfSpeech`, and a different subsystem would blank every
+    GRAM_CATEGORIES edit-copy pane. Identity-only (no natural-key kwargs)
+    for the same per-side T106 reason as `"pos"`.
     """
-    for gc in target.POS.GetAll(recursive=True):
-        if _guid_eq(_obj_guid(gc), guid):
-            return _unwrap(gc)
-    return None
+    return _find_target_pos_by_guid(target, guid)
 
 
 def _find_target_variant_type_by_guid(target: Any, guid: str) -> Any:
@@ -1271,11 +1278,12 @@ def _ws_defs(handle: Any) -> list[tuple[str, Any]]:
 
 _PROPS_TABLE: dict[str, tuple[Any, ...]] = {
     # (ops_attr, finder_fn, needs_owner, is_gap)
-    # T106: identity-only is CORRECT here. `props_for` is called once per side
-    # -- source handle with `source_guid`, target handle with `target_guid` --
-    # so neither is a cross-project lookup, and the target GUID is one Preview
-    # already resolved (including via a T091 natural-key reuse, where
-    # `_plan_natural_key_match` records the DESTINATION object's own GUID).
+    # T106 + #284: identity-only via the one seam (no natural-key kwargs).
+    # `props_for` is called once per side -- source handle with `source_guid`,
+    # target handle with `target_guid` -- so neither is a cross-project
+    # lookup, and the target GUID is one Preview already resolved (including
+    # via a T091 natural-key reuse, where `_plan_natural_key_match` records
+    # the DESTINATION object's own GUID).
     "pos": ("POS", _find_target_pos_by_guid, False, False),
     "entry": ("LexEntry", _find_target_entry_by_guid, False, False),
     "sense": ("Senses", _find_target_sense_by_guid, True, False),
@@ -1286,7 +1294,7 @@ _PROPS_TABLE: dict[str, tuple[Any, ...]] = {
     "environment": ("Environments", _find_target_environment_by_guid, False, False),
     "phon_rule": ("PhonRules", _find_target_phon_rule_by_guid, False, False),
     "stratum": ("Strata", _find_target_stratum_by_guid, False, False),
-    # T106: identity-only is CORRECT here, same reasoning as "pos" above.
+    # T106 + #284: same one-seam identity lookup as "pos" above.
     "gram_cat": ("GramCat", _find_target_gram_cat_by_guid, False, False),
     "inflection_feature": (
         "InflectionFeatures",
