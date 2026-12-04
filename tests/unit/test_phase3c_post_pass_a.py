@@ -14,7 +14,7 @@ duck-typed target exposing `get_object_by_guid(guid)`:
   (detail ``<field> component <guid> unresolved``). See
   contracts/post-pass-a.md.
 
-- ``categories._run_171_subpass(context, target, tag=None)`` — reads
+- ``categories._wire_msa_slots(context, target, getattr(context, '_run_plan', None))`` — reads
   ``context._run_plan.msa_slot_bindings`` (``{src_msa_guid: [src_slot_guid,
   ...]}``) plus ``plan.identity_remap``, then wires each MSA's SlotsRC in
   source order. See contracts/msa-slot-wiring.md.
@@ -287,7 +287,7 @@ def test_171_wires_slots_in_order() -> None:
     target = _FakeTarget({"msa-1": msa, "a": s1, "b": s2, "c": s3})
     ctx = _ctx_171({"msa-1": ["a", "b", "c"]})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert msa.SlotsRC.add_log == [s1, s2, s3]
@@ -300,7 +300,7 @@ def test_171_resolves_msa_via_identity_remap() -> None:
     target = _FakeTarget({"msa-new": msa, "slot-1": slot})
     ctx = _ctx_171({"msa-src": ["slot-1"]}, identity_remap={"msa-src": "msa-new"})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert msa.SlotsRC.add_log == [slot]
@@ -326,7 +326,7 @@ def test_171_unresolved_msa_for_an_affix_not_in_the_destination_is_not_reported(
     ctx = _ctx_171({"msa-missing": ["slot-1"]},
                    msa_owner_entry={"msa-missing": "entry-gone"})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     records = _link_records(ctx)
@@ -349,7 +349,7 @@ def test_171_unresolved_msa_for_an_affix_in_the_destination_is_reported() -> Non
     ctx = _ctx_171({"msa-missing": ["slot-1"]},
                    msa_owner_entry={"msa-missing": "entry-here"})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert len(skips) == 1
     assert skips[0].reason == SkipReason.DEPENDENCY_UNRESOLVED
@@ -367,7 +367,7 @@ def test_171_unresolved_slot() -> None:
     target = _FakeTarget({"msa-1": msa, "present": present})  # "missing" absent
     ctx = _ctx_171({"msa-1": ["present", "missing"]})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert msa.SlotsRC.add_log == [present]
     assert len(skips) == 1
@@ -382,7 +382,7 @@ def test_171_idempotent_rerun() -> None:
     target = _FakeTarget({"msa-1": msa, "slot-1": slot})
     ctx = _ctx_171({"msa-1": ["slot-1"]})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert msa.SlotsRC.add_log == []
@@ -392,7 +392,7 @@ def test_171_idempotent_rerun() -> None:
 def test_171_empty_bindings_noop() -> None:
     """Empty plan bindings → no work, empty skip list."""
     ctx = _ctx_171({})
-    assert categories._run_171_subpass(ctx, _FakeTarget({}), tag=None) == []
+    assert categories._wire_msa_slots(ctx, _FakeTarget({}), getattr(ctx, '_run_plan', None)) == []
 
 
 def test_171_skips_are_skip_instances() -> None:
@@ -405,8 +405,7 @@ def test_171_skips_are_skip_instances() -> None:
     entry = _FakeObj("entry-here")
     ctx = _ctx_171({"msa-missing": ["slot-1"]},
                    msa_owner_entry={"msa-missing": "entry-here"})
-    skips = categories._run_171_subpass(
-        ctx, _FakeTarget({"entry-here": entry}), tag=None)
+    skips = categories._wire_msa_slots(ctx, _FakeTarget({"entry-here": entry}), getattr(ctx, '_run_plan', None))
     assert skips and all(isinstance(s, Skip) for s in skips)
 
 
@@ -486,7 +485,7 @@ def test_171_wires_via_live_repo_fallback(_stub_lcm_and_system) -> None:
     target = _FakeLiveTarget({"msa-1": msa, "slot-1": slot})
     ctx = _ctx_171({"msa-1": ["slot-1"]})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert msa.SlotsRC.add_log == [slot]
@@ -592,7 +591,7 @@ def test_171_casts_bare_msa_and_slot(_stub_lcm_with_interfaces) -> None:
     target = _FakeLiveTarget({"msa-1": msa_bare, "slot-1": slot_bare})
     ctx = _ctx_171({"msa-1": ["slot-1"]})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert msa_slots.add_log == [slot_view]  # the CAST slot was wired

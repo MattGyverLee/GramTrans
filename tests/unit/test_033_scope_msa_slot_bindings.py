@@ -174,7 +174,7 @@ def _partial_selection() -> Selection:
 def _run_consumer(plan, target):
     ctx = _ctx(object(), target)
     object.__setattr__(ctx, "_run_plan", plan)
-    return categories._run_171_subpass(ctx, target, tag=None)
+    return categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
 
 # ============================================================================

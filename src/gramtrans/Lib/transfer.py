@@ -206,22 +206,41 @@ def _record_post_pass_failure(
     ))
 
 
+def _apply_deferred_links(exec_ctx, plan, target, post_pass_failures=None):
+    """Issue #291: apply Deferred Links once after the leaf walk.
+
+    Plan records on ``plan.deferred_links`` are authoritative for *what* to
+    wire (slots + InflFeats for #291). Live Target GUID lookup obtains
+    objects; no re-decide / source re-walk. Partial failure continues the
+    schedule and lands as first-class ``DeferredLinkFailure`` records.
+    """
+    links = tuple(getattr(plan, "deferred_links", ()) or ())
+    if not links:
+        return None
+    if __package__:
+        from . import deferred_links as _deferred_links
+    else:
+        import deferred_links as _deferred_links  # type: ignore
+    try:
+        return _deferred_links.apply(links, target, context=exec_ctx)
+    except Exception as exc:  # noqa: BLE001 -- must not lose the run's writes
+        _log.exception("execute: deferred_links.apply FAILED (swallowed)")
+        _record_post_pass_failure(
+            post_pass_failures,
+            pass_name="deferred-links",
+            category=GrammarCategory.AFFIXES,
+            exc=exc,
+        )
+        return None
+
+
 def _ensure_171_subpass(exec_ctx, target, tag, exec_skips, post_pass_failures=None):
-    """Run the 17.1 sub-pass if the AFFIX_TEMPLATES tail did not (FR-333).
+    """Run the residual 17.1 hook if the AFFIX_TEMPLATES tail did not.
 
-    `categories._run_171_subpass` wires `MoInflAffMsa.SlotsRC` (the affix's
-    template column) and `MSA.InflFeatsOA`. It is normally driven by
-    `_run_tail_once` on the LAST executed AFFIX_TEMPLATES action -- which
-    quietly makes it conditional on the USER'S SELECTION. A run that transfers
-    affixes without also selecting affix templates has zero AFFIX_TEMPLATES
-    actions, so the tail never fires: every transferred affix MSA keeps an
-    empty SlotsRC and no inflection features, and nothing in the report says
-    so.
-
-    Called after the leaf-dispatch loop, where every category (slots included)
-    has finished, so all wiring endpoints exist. The `_did_171_subpass` flag
-    the tail sets makes this a no-op when the tail already ran, so the two
-    paths never double-execute.
+    After #291, ``categories._run_171_subpass`` no longer wires SlotsRC /
+    InflFeatsOA (those are Deferred Links applied once via
+    ``_apply_deferred_links``). It still runs T122 prod-restrict under the
+    same latch so dual fire for not-yet-migrated phases stays safe.
 
     Never raises: a failure here must not lose the writes the run already made.
     """
@@ -1226,20 +1245,6 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     if leaf_count:
         report_sink.Info(f"[Move] Leaf-dispatch executed {leaf_count} action(s).")
 
-    # FR-333 safety net -- the 17.1 sub-pass must not depend on the SELECTION.
-    #
-    # `_run_171_subpass` (MoInflAffMsa.SlotsRC + MSA.InflFeatsOA wiring) is
-    # normally driven by `_run_tail_once` on the LAST executed AFFIX_TEMPLATES
-    # action. That makes it silently conditional on the user having selected
-    # affix templates: a run that transfers AFFIXES/STEMS without them has zero
-    # AFFIX_TEMPLATES actions, the tail never fires, and every transferred
-    # affix MSA is left with an empty SlotsRC -- the affixes are not linked to
-    # any template column -- plus no inflection features. Nothing reported it.
-    #
-    # Running it here instead is safe in both directions: the leaf-dispatch
-    # loop above has finished EVERY category (slots included), so all wiring
-    # endpoints exist, and `_did_171_subpass` makes this a no-op when the
-    # template tail already ran it.
     # Issue #133: the single InflectableFeatsRC writer, after every POS and
     # feature of the run exists -- and on a run that planned no action at all.
     _post_pass_failure_start = len(_leaf_execution_failures)
@@ -1248,6 +1253,17 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
         post_pass_failures=_leaf_execution_failures,
     )
 
+    # Issue #291 / #282: Deferred Links (MSA slots + InflFeats) once after the
+    # leaf walk. Replaces dual fire of the AFFIX_TEMPLATES 17.1 tail +
+    # `_ensure_171_subpass` for those kinds. Plan records decide *what*; live
+    # Target GUID lookup obtains objects.
+    _deferred_link_result = _apply_deferred_links(
+        exec_ctx, plan, target,
+        post_pass_failures=_leaf_execution_failures,
+    )
+
+    # Residual 17.1 hook (prod-restrict only after #291). Latch still shared
+    # with the AFFIX_TEMPLATES tail for not-yet-migrated phases.
     _ensure_171_subpass(
         exec_ctx, target, tag, _exec_skips,
         post_pass_failures=_leaf_execution_failures,
@@ -1520,6 +1536,14 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
         # denominator, and so a suppressed NOT_IN_RUN binding stays countable
         # rather than merely absent.
         extra_affix_slot_links=tuple(_affix_slot_links),
+        # Issue #291 / #282: Deferred Link apply outcomes.
+        extra_deferred_link_results=(
+            (_deferred_link_result,) if _deferred_link_result is not None else ()
+        ),
+        extra_deferred_link_failures=(
+            tuple(getattr(_deferred_link_result, "failures", ()) or ())
+            if _deferred_link_result is not None else ()
+        ),
     )
 
 

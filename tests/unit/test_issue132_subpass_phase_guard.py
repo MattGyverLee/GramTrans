@@ -5,6 +5,11 @@ From the never-silent audit (#132) and impl-111 section 5: a raise from
 `_run_171_subpass`, so productivity restrictions never ran when infl-feats
 raised (and vice versa). Also: when `SlotsRC.Add` raises but read-back shows
 the slot present, the MSA is LINKED (#111 rule) but the Add error was silent.
+
+After #291, slots + InflFeats moved to ``deferred_links.apply`` /
+``_wire_msa_slots``; ``_run_171_subpass`` keeps only prod-restrict. The
+Add-raise LINKED case is asserted on `_wire_msa_slots`; prod-restrict
+isolation stays on `_run_171_subpass`.
 """
 from __future__ import annotations
 
@@ -80,7 +85,7 @@ def test_linked_records_add_error_when_readback_succeeds(caplog):
     ctx = _ctx({"msa-1": ["slot-1"]}, {"msa-1": "entry-1"})
     target = _Target({"msa-1": msa, "slot-1": slot})
     with caplog.at_level("WARNING"):
-        categories._run_171_subpass(ctx, target)
+        categories._wire_msa_slots(ctx, target, ctx._run_plan)
     recs = list(getattr(ctx, "_affix_slot_links", []) or [])
     assert len(recs) == 1
     assert recs[0].outcome == AffixSlotLinkOutcome.LINKED
@@ -89,33 +94,10 @@ def test_linked_records_add_error_when_readback_succeeds(caplog):
                for r in caplog.records)
 
 
-def test_infl_feats_raise_still_runs_prod_restrict(monkeypatch):
+def test_prod_restrict_raise_is_isolated(monkeypatch):
+    """#291: `_run_171_subpass` only runs prod-restrict; a raise is recorded."""
     ctx = _ctx({}, {})
     target = _Target({})
-
-    def _boom(*_a, **_k):
-        raise RuntimeError("infl feats exploded")
-
-    monkeypatch.setattr(categories, "_wire_msa_infl_feats", _boom)
-    prod_calls = []
-
-    def _prod(context, tgt):
-        prod_calls.append(1)
-        return []
-
-    monkeypatch.setattr(categories, "_wire_prod_restrictions", _prod)
-    skips = categories._run_171_subpass(ctx, target)
-    assert prod_calls == [1]
-    assert any(s.source_guid == "171-subpass:infl-feats"
-               and s.reason == SkipReason.DEPENDENCY_UNRESOLVED
-               for s in skips)
-
-
-def test_prod_restrict_raise_after_infl_feats(monkeypatch):
-    ctx = _ctx({}, {})
-    target = _Target({})
-    monkeypatch.setattr(
-        categories, "_wire_msa_infl_feats", lambda *_a, **_k: [])
     monkeypatch.setattr(
         categories, "_wire_prod_restrictions",
         lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("prod boom")))
@@ -123,3 +105,25 @@ def test_prod_restrict_raise_after_infl_feats(monkeypatch):
     assert any(s.source_guid == "171-subpass:prod-restrict"
                and s.category == GrammarCategory.INFLECTION_FEATURES
                for s in skips)
+
+
+def test_infl_feats_no_longer_gate_prod_restrict_in_171(monkeypatch):
+    """#291: infl-feats left the 17.1 sub-pass; prod-restrict still runs."""
+    ctx = _ctx({}, {})
+    target = _Target({})
+    prod_calls = []
+
+    def _prod(context, tgt):
+        prod_calls.append(1)
+        return []
+
+    monkeypatch.setattr(categories, "_wire_prod_restrictions", _prod)
+    # Even if someone patches _wire_msa_infl_feats, _run_171_subpass must not
+    # call it (#291 moved InflFeats to deferred_links).
+    monkeypatch.setattr(
+        categories, "_wire_msa_infl_feats",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("should not run")))
+    skips = categories._run_171_subpass(ctx, target)
+    assert prod_calls == [1]
+    assert not any(getattr(s, "source_guid", "") == "171-subpass:infl-feats"
+                   for s in skips)

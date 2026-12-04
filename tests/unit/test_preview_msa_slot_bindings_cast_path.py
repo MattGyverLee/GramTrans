@@ -407,7 +407,7 @@ def test_cast_path_output_is_the_shape_run_171_subpass_consumes(cast_mode):
         identity_remap={},
     ))
 
-    skips = categories._run_171_subpass(ctx, target)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert list(target_msa.SlotsRC) == target_slots

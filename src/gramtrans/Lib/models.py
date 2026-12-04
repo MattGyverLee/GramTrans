@@ -3736,10 +3736,10 @@ class RunPlan:
     # target that Move will create. Rendered by
     # `preview.render_lexical_relation_decisions`.
     lexical_relation_decisions: tuple = ()  # tuple[ReferenceDecisionRecord, ...]
-    # Issue #282 / #290: ordered Deferred Link decisions (Lib/deferred_links.py).
-    # Additive empty default — existing snapshots and callers unchanged.
-    # Included in run-report snapshot JSON when non-empty. Scaffold: always
-    # empty until #291+ migrates producers onto `deferred_links.plan`.
+    # Issue #282 / #290 / #291: ordered Deferred Link decisions
+    # (Lib/deferred_links.py). Additive empty default — existing snapshots and
+    # callers unchanged. Included in run-report snapshot JSON when non-empty.
+    # #291: Preview fills MSA_SLOTS + MSA_INFL_FEATS via links_from_bindings.
     deferred_links: tuple = ()  # tuple[DeferredLink, ...]
 
     def category_count(self, category: GrammarCategory) -> int:

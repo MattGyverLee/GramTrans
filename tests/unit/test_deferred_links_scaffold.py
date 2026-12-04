@@ -46,9 +46,13 @@ def _empty_plan(**kwargs) -> RunPlan:
 # Module surface + empty stubs
 # ---------------------------------------------------------------------------
 
-def test_schedule_is_empty_fixed_tuple():
-    assert dl.SCHEDULE == ()
+def test_schedule_includes_msa_slots_and_infl_feats():
+    """#291: MSA_SLOTS + MSA_INFL_FEATS are live on SCHEDULE."""
     assert isinstance(dl.SCHEDULE, tuple)
+    assert dl.DeferredLinkKind.MSA_SLOTS in dl.SCHEDULE
+    assert dl.DeferredLinkKind.MSA_INFL_FEATS in dl.SCHEDULE
+    assert dl.SCHEDULE.index(dl.DeferredLinkKind.MSA_SLOTS) < dl.SCHEDULE.index(
+        dl.DeferredLinkKind.MSA_INFL_FEATS)
 
 
 def test_deferred_link_kind_documents_ladder_order():
@@ -60,8 +64,12 @@ def test_deferred_link_kind_documents_ladder_order():
     assert names[-1] == "REF_REPOINT"
 
 
-def test_plan_and_apply_are_empty_noops():
-    links = dl.plan(source=object(), target=object(),
+def test_plan_over_empty_source_returns_empty():
+    """No lexicon → no deferred links (plan still walks SCHEDULE safely)."""
+    class _Empty:
+        LangProject = type("LP", (), {"LexDbOA": None})()
+
+    links = dl.plan(source=_Empty(), target=object(),
                     scope=dl.DeferredLinkScope())
     assert links == ()
     result = dl.apply(links, target=object())
@@ -83,10 +91,10 @@ def test_preview_lines_and_apply_only_power_helpers():
     assert "msa_slots" in lines[0]
     assert "msa-1" in lines[0]
 
+    # apply_only with no resolvable endpoints → failure records, not a raise.
     result = dl.apply_only(
         (link,), target=object(), kinds=(dl.DeferredLinkKind.MSA_SLOTS,))
-    assert result.applied_count == 0
-    assert result.failures == ()
+    assert isinstance(result, dl.DeferredLinkResult)
 
 
 def test_deferred_link_rejects_empty_owner():

@@ -280,18 +280,26 @@ def test_wire_reports_non_closed_value_instead_of_dropping_it():
 
 
 def test_subpass_runs_the_feature_wiring():
-    """_run_171_subpass must drive the new pass, not just SlotsRC."""
+    """#291: InflFeats wiring is deferred_links.apply / `_wire_msa_infl_feats`."""
+    from gramtrans.Lib import deferred_links as dl
+
     msa = _TgtMSA("msa-1")
     target = _FakeTarget({"msa-1": msa, "feat-1": _Obj("feat-1"),
                           "val-1": _Obj("val-1")})
-    ctx = types.SimpleNamespace(_run_plan=_plan({"msa-1": {
+    binding = {
         "struc_guid": "struc-1", "type_guid": "",
         "specs": [{"spec_guid": "spec-1", "feature": "feat-1", "value": "val-1"}],
-    }}))
+    }
+    links = dl.links_from_bindings({}, {"msa-1": binding})
+    ctx = types.SimpleNamespace(
+        _run_plan=_plan({"msa-1": binding}),
+        _exec_skips=[],
+        _affix_slot_links=[],
+    )
 
-    skips = categories._run_171_subpass(ctx, target)
+    result = dl.apply(links, target, context=ctx)
 
-    assert skips == []
+    assert result.failures == ()
     assert _pairs(msa) == {("feat-1", "val-1")}
 
 

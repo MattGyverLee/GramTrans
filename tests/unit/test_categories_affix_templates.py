@@ -9,7 +9,7 @@ Covers:
 - T039 17.1 idempotent rerun — pre-wired target → 0 net writes, 0 new skips.
 - T040 17.1 unbound affix — empty source SlotsRC → no binding stashed.
 
-The 17.1 sub-pass (`_run_171_subpass`) is pure-Python over `plan.msa_slot_bindings`
+The 17.1 slot wire (`_wire_msa_slots`, #291) is pure-Python over `plan.msa_slot_bindings`
 + `plan.identity_remap`, resolving target objects through the `get_object_by_guid`
 hook — so it runs host-free with duck-typed fakes.
 """
@@ -216,7 +216,7 @@ def test_171_basic_wiring() -> None:
     target = _FakeTarget171({"msa-1": msa, "slot-1": slot})
     ctx = _ctx_with_plan({"msa-1": ["slot-1"]})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert msa.SlotsRC.add_log == [slot]
@@ -229,7 +229,7 @@ def test_171_multi_slot_per_msa() -> None:
     target = _FakeTarget171({"msa-1": msa, "a": s1, "b": s2, "c": s3})
     ctx = _ctx_with_plan({"msa-1": ["a", "b", "c"]})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert msa.SlotsRC.add_log == [s1, s2, s3]
@@ -242,7 +242,7 @@ def test_171_unresolved_slot() -> None:
     target = _FakeTarget171({"msa-1": msa, "present": s1})  # "missing" absent
     ctx = _ctx_with_plan({"msa-1": ["present", "missing"]})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert msa.SlotsRC.add_log == [s1]
     assert len(skips) == 1
@@ -267,8 +267,7 @@ def test_171_unresolved_msa_is_only_a_failure_when_the_affix_is_here() -> None:
     # (a) the affix is NOT in the destination -- nothing was promised.
     ctx_absent = _ctx_with_plan({"msa-missing": ["slot-1"]},
                                 msa_owner_entry={"msa-missing": "entry-gone"})
-    skips_absent = categories._run_171_subpass(
-        ctx_absent, _FakeTarget171({"slot-1": slot}), tag=None)
+    skips_absent = categories._wire_msa_slots(ctx_absent, _FakeTarget171({"slot-1": slot}), getattr(ctx_absent, '_run_plan', None))
     assert skips_absent == []
     records = list(getattr(ctx_absent, "_affix_slot_links", []))
     assert [r.outcome for r in records] == [AffixSlotLinkOutcome.NOT_IN_RUN]
@@ -277,9 +276,7 @@ def test_171_unresolved_msa_is_only_a_failure_when_the_affix_is_here() -> None:
     entry = _FakeSlotObj("entry-here")
     ctx_present = _ctx_with_plan({"msa-missing": ["slot-1"]},
                                  msa_owner_entry={"msa-missing": "entry-here"})
-    skips_present = categories._run_171_subpass(
-        ctx_present,
-        _FakeTarget171({"slot-1": slot, "entry-here": entry}), tag=None)
+    skips_present = categories._wire_msa_slots(ctx_present, _FakeTarget171({"slot-1": slot, "entry-here": entry}), getattr(ctx_present, '_run_plan', None))
     assert len(skips_present) == 1
     assert skips_present[0].reason == SkipReason.DEPENDENCY_UNRESOLVED
     assert skips_present[0].source_guid == "entry-here"
@@ -295,7 +292,7 @@ def test_171_resolves_msa_via_identity_remap() -> None:
     target = _FakeTarget171({"msa-new": msa, "slot-1": slot})
     ctx = _ctx_with_plan({"msa-src": ["slot-1"]}, identity_remap={"msa-src": "msa-new"})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert msa.SlotsRC.add_log == [slot]
@@ -308,7 +305,7 @@ def test_171_idempotent_rerun() -> None:
     target = _FakeTarget171({"msa-1": msa, "slot-1": slot})
     ctx = _ctx_with_plan({"msa-1": ["slot-1"]})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert msa.SlotsRC.add_log == []  # membership guard suppressed the Add
@@ -365,4 +362,4 @@ def test_171_unbound_affix() -> None:
 
     # And a 17.1 pass over the empty bindings does nothing.
     ctx2 = _ctx_with_plan(bindings)
-    assert categories._run_171_subpass(ctx2, _FakeTarget171({}), tag=None) == []
+    assert categories._wire_msa_slots(ctx2, _FakeTarget171({}), getattr(ctx2, '_run_plan', None)) == []

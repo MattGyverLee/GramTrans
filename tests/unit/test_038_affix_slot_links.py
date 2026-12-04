@@ -293,7 +293,7 @@ def test_linked_is_recorded_when_the_column_is_made():
     ctx = _ctx({"msa-1": ["slot-1"]}, owners={"msa-1": "entry-1"})
     target = _Target({"msa-1": msa, "slot-1": slot, "entry-1": _Obj("entry-1")})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert msa.SlotsRC.add_log == [slot]
@@ -311,7 +311,7 @@ def test_a_partially_linked_affix_counts_as_slot_missing():
     ctx = _ctx({"msa-1": ["present", "gone"]}, owners={"msa-1": "entry-1"})
     target = _Target({"msa-1": msa, "present": present})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert msa.SlotsRC.add_log == [present]
     assert [s.reason for s in skips] == [SkipReason.DEPENDENCY_UNRESOLVED]
@@ -331,8 +331,7 @@ def test_the_slot_skip_names_the_affix_that_lost_its_column():
     msa = _MSA("msa-1")
     ctx = _ctx({"msa-1": ["gone"]}, owners={"msa-1": "entry-1"})
 
-    skips = categories._run_171_subpass(
-        ctx, _Target({"msa-1": msa}), tag=None)
+    skips = categories._wire_msa_slots(ctx, _Target({"msa-1": msa}), getattr(ctx, '_run_plan', None))
 
     assert "entry_guid=entry-1" in skips[0].detail
     assert "msa_guid=msa-1" in skips[0].detail
@@ -343,7 +342,7 @@ def test_msa_missing_is_reported_against_the_affix_when_the_affix_is_here():
     ctx = _ctx({"msa-1": ["slot-1"]}, owners={"msa-1": "entry-1"})
     target = _Target({"entry-1": _Obj("entry-1"), "slot-1": _Obj("slot-1")})
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    skips = categories._wire_msa_slots(ctx, target, getattr(ctx, '_run_plan', None))
 
     assert len(skips) == 1
     assert skips[0].category is GrammarCategory.AFFIXES
@@ -361,7 +360,7 @@ def test_not_in_run_is_counted_and_not_reported():
     """
     ctx = _ctx({"msa-1": ["slot-1"]}, owners={"msa-1": "entry-gone"})
 
-    skips = categories._run_171_subpass(ctx, _Target({}), tag=None)
+    skips = categories._wire_msa_slots(ctx, _Target({}), getattr(ctx, '_run_plan', None))
 
     assert skips == []
     (record,) = _records(ctx)
@@ -375,8 +374,7 @@ def test_an_already_present_column_is_recorded_as_linked_without_rewriting():
     msa = _MSA("msa-1", prewired=[slot])
     ctx = _ctx({"msa-1": ["slot-1"]}, owners={"msa-1": "entry-1"})
 
-    skips = categories._run_171_subpass(
-        ctx, _Target({"msa-1": msa, "slot-1": slot}), tag=None)
+    skips = categories._wire_msa_slots(ctx, _Target({"msa-1": msa, "slot-1": slot}), getattr(ctx, '_run_plan', None))
 
     assert skips == []
     assert msa.SlotsRC.add_log == []

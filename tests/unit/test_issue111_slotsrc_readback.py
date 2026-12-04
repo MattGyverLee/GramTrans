@@ -118,7 +118,7 @@ def _run(mode, extra_ok=False):
         bindings["msa-2"] = ["slot-2"]
         owners["msa-2"] = "entry-2"
     ctx = _ctx(bindings, owners)
-    skips = categories._run_171_subpass(ctx, _Target(objs), tag=None)
+    skips = categories._wire_msa_slots(ctx, _Target(objs), getattr(ctx, '_run_plan', None))
     return ctx, skips, bad, good
 
 
@@ -216,15 +216,13 @@ def test_a_raising_add_reaches_the_console_with_its_reason():
 
 
 def test_a_raising_add_does_not_escape_the_ensure_safety_net():
-    """`transfer._ensure_171_subpass` used to log-and-swallow a raise from the
-    pass; now there is nothing to swallow and the record carries the loss."""
-    from gramtrans.Lib import transfer
-
+    """#291: slot wiring is deferred_links / `_wire_msa_slots`; a raising Add
+    must still land as WRITE_FAILED on the AffixSlotLinkRecord (not escape)."""
     bad, slot = _MSA("msa-1", "raise"), _Obj("slot-1")
     ctx = _ctx({"msa-1": ["slot-1"]}, {"msa-1": "entry-1"})
-    exec_skips: list = []
-    transfer._ensure_171_subpass(
-        ctx, _Target({"msa-1": bad, "slot-1": slot}), None, exec_skips)
+    categories._wire_msa_slots(
+        ctx, _Target({"msa-1": bad, "slot-1": slot}),
+        getattr(ctx, "_run_plan", None))
 
     (rec,) = _records(ctx)
     assert rec.outcome is AffixSlotLinkOutcome.WRITE_FAILED
@@ -255,8 +253,7 @@ def test_an_already_present_slot_is_linked_without_an_add():
     msa, slot = _MSA("msa-1"), _Obj("slot-1")
     msa.SlotsRC._items.append(slot)
     ctx = _ctx({"msa-1": ["slot-1"]}, {"msa-1": "entry-1"})
-    categories._run_171_subpass(
-        ctx, _Target({"msa-1": msa, "slot-1": slot}), tag=None)
+    categories._wire_msa_slots(ctx, _Target({"msa-1": msa, "slot-1": slot}), getattr(ctx, '_run_plan', None))
     assert msa.SlotsRC.add_calls == 0
     assert [r.outcome for r in _records(ctx)] == [AffixSlotLinkOutcome.LINKED]
 
@@ -264,8 +261,7 @@ def test_an_already_present_slot_is_linked_without_an_add():
 def test_unresolved_plus_unwritten_is_one_write_failed_record():
     msa, present = _MSA("msa-1", "noop"), _Obj("present")
     ctx = _ctx({"msa-1": ["present", "gone"]}, {"msa-1": "entry-1"})
-    skips = categories._run_171_subpass(
-        ctx, _Target({"msa-1": msa, "present": present}), tag=None)
+    skips = categories._wire_msa_slots(ctx, _Target({"msa-1": msa, "present": present}), getattr(ctx, '_run_plan', None))
 
     (rec,) = _records(ctx)
     assert rec.outcome is AffixSlotLinkOutcome.WRITE_FAILED
