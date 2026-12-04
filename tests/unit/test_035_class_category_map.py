@@ -198,9 +198,11 @@ def test_feature_system_split_classes_carry_the_038_join_key(cmap):
 
 def test_lex_entry_ref_is_stems_only_per_G3(cmap):
     """object-inventory.md TABLE 1 lists LexEntryRef as 'AFFIXES, STEMS'; G3
-    measures that ``_run_entryref_create_pass`` is invoked ONLY from
-    ``stems_execute_action``. Mapping it to affixes would let an affixes-only
-    run report coverage of a class it cannot create."""
+    maps create coverage to STEMS only. (#293 moved the create/wire runners
+    onto ``deferred_links.apply``, but the category map still attributes
+    LexEntryRef to stems — mapping it to affixes would let an affixes-only
+    run report coverage of a class whose primary create path is STEMS-scoped
+    stash.)"""
     assert cmap.categories_for("LexEntryRef") == ("stems",)
 
 

@@ -1,10 +1,10 @@
 """Issue #128 follow-up (QC P1-1): an AFFIXES-only plan (no STEMS action).
 
-`transfer._ensure_entryref_passes` must run the LexEntryRef C1/C2 passes on a
-plan whose only actions are AFFIXES, and must honour the domain ruling: C1
-skips an owner absent from the target and never creates an entry, C2 wires
-only components that already exist, in-scope refs get their Summary, and the
-latches stop a second run from re-executing either pass.
+Deferred Links (`ENTRYREF_CREATE` + `ENTRYREF_WIRE`, #293) must run the
+LexEntryRef C1/C2 passes on a plan whose only actions are AFFIXES, and must
+honour the domain ruling: C1 skips an owner absent from the target and never
+creates an entry, C2 wires only components that already exist, in-scope refs
+get their Summary. Residual `_ensure_entryref_passes` is a no-op after #293.
 
 Host-free (same fakes as test_issue128_entryref_postpass.py).
 """
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import types
 
-from gramtrans.Lib import categories, transfer
+from gramtrans.Lib import deferred_links as dl, transfer
 from gramtrans.Lib.models import GrammarCategory, SkipReason
 
 from _fakes_entryref import FakeLexeme, ctx_create_and_wire, ref_record
@@ -47,10 +47,23 @@ def _world():
     return target, existing_ref, affix_in, recs, wire
 
 
+def _apply_entryref(ctx, target):
+    plan = ctx._run_plan
+    links = dl.links_from_bindings(
+        entryref_create_bindings=getattr(
+            plan, "entryref_create_bindings", None) or {},
+        lexentry_ref_bindings=getattr(
+            plan, "lexentry_ref_bindings", None) or {},
+    )
+    result = dl.apply(links, target, context=ctx)
+    # Fold skips from deferred apply into the collector (same as Move).
+    return result
+
+
 def test_affixes_only_runs_c1_c2_without_creating_or_inventing(_stub_lcm):
     target, ref, affix_in, recs, wire = _world()
     ctx = _affixes_only_ctx(recs, wire)
-    transfer._ensure_entryref_passes(ctx, target, None, ctx._exec_skips)
+    _apply_entryref(ctx, target)
 
     # (d) in-scope affix's ref gets its value fields
     assert ref.HideMinorEntry == 1
@@ -67,7 +80,8 @@ def test_affixes_only_runs_c1_c2_without_creating_or_inventing(_stub_lcm):
     assert any("stem-absent" in s.detail for s in ctx._exec_skips)
 
 
-def test_affixes_only_latches_stop_a_double_run(_stub_lcm, monkeypatch):
+def test_affixes_only_apply_is_idempotent_on_second_run(_stub_lcm, monkeypatch):
+    from gramtrans.Lib import categories
     target, _ref, _e, recs, wire = _world()
     ctx = _affixes_only_ctx(recs, wire)
     calls = {"c1": 0, "c2": 0}
@@ -83,9 +97,23 @@ def test_affixes_only_latches_stop_a_double_run(_stub_lcm, monkeypatch):
 
     monkeypatch.setattr(categories, "_run_entryref_create_pass", c1)
     monkeypatch.setattr(categories, "_run_post_pass_a", c2)
-    transfer._ensure_entryref_passes(ctx, target, None, ctx._exec_skips)
+    _apply_entryref(ctx, target)
     n_skips = len(ctx._exec_skips)
-    transfer._ensure_entryref_passes(ctx, target, None, ctx._exec_skips)
+    # Fresh context (no latches — Dual fire gone; idempotency is in the
+    # runners themselves: INV-1 + membership guards).
+    ctx2 = _affixes_only_ctx(recs, wire)
+    monkeypatch.setattr(categories, "_run_entryref_create_pass", c1)
+    monkeypatch.setattr(categories, "_run_post_pass_a", c2)
+    _apply_entryref(ctx2, target)
 
-    assert calls == {"c1": 1, "c2": 1}
-    assert len(ctx._exec_skips) == n_skips
+    assert calls == {"c1": 2, "c2": 2}  # apply runs both kinds each time
+    # Second run adds the same unresolved skips again (idempotent writes).
+    assert len(ctx2._exec_skips) == n_skips
+
+
+def test_ensure_stub_does_not_run_c1_c2(_stub_lcm):
+    target, ref, _affix, recs, wire = _world()
+    ctx = _affixes_only_ctx(recs, wire)
+    transfer._ensure_entryref_passes(ctx, target, None, ctx._exec_skips)
+    assert ref.hide_sets == 0
+    assert ctx._exec_skips == []

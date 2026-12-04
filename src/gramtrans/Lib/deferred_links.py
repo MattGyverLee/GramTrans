@@ -1,7 +1,8 @@
 """Deferred Links — plan-time decisions applied once after the leaf walk.
 
 Issue #282 / #290 scaffold; #291 migrates MSA slots (17.1) + InflFeats;
-#292 migrates owner feat-strucs + matched NC segments.
+#292 migrates owner feat-strucs + matched NC segments; #293 migrates
+LexEntryRef create (C1) + wire (C2 / post-pass A).
 
 Hybrid public surface (design-it-twice on #282):
 
@@ -28,8 +29,9 @@ Schedule
 --------
 ``SCHEDULE`` is the fixed, live ordered tuple of ``DeferredLinkKind``. #291
 adds ``MSA_SLOTS`` and ``MSA_INFL_FEATS``; #292 appends ``OWNER_FEAT_STRUCS``
-and ``MATCHED_NC_SEGMENTS``. Later tickets (#293–#294) grow it further;
-dual fire remains only for not-yet-migrated passes.
+and ``MATCHED_NC_SEGMENTS``; #293 appends ``ENTRYREF_CREATE`` and
+``ENTRYREF_WIRE``. Later ticket (#294) grows it further; dual fire remains
+only for not-yet-migrated passes.
 
 Apply rules
 -----------
@@ -65,8 +67,10 @@ class DeferredLinkKind(enum.Enum):
     OWNER_FEAT_STRUCS = "owner_feat_strucs"
     #: Matched natural-class segment membership (#292).
     MATCHED_NC_SEGMENTS = "matched_nc_segments"
-    #: LexEntryRef create + wire (#293).
-    ENTRYREF = "entryref"
+    #: LexEntryRef container create + value merge (C1; #293).
+    ENTRYREF_CREATE = "entryref_create"
+    #: LexEntryRef component/primary wire (C2 / post-pass A; #293).
+    ENTRYREF_WIRE = "entryref_wire"
     #: Complex feature ``TypeRA`` (#294 / #37).
     COMPLEX_FEATURE_TYPE_RA = "complex_feature_type_ra"
     #: Struct-type ``FeaturesRS`` (#294 / #108).
@@ -78,13 +82,15 @@ class DeferredLinkKind(enum.Enum):
 
 
 #: Live ordered schedule. #291: slots + InflFeats; #292: owner feat-strucs +
-#: matched NC segments. ``plan`` / ``apply`` walk this tuple only — enum
-#: members not listed here stay inert.
+#: matched NC segments; #293: LexEntryRef create then wire. ``plan`` /
+#: ``apply`` walk this tuple only — enum members not listed here stay inert.
 SCHEDULE: Tuple[DeferredLinkKind, ...] = (
     DeferredLinkKind.MSA_SLOTS,
     DeferredLinkKind.MSA_INFL_FEATS,
     DeferredLinkKind.OWNER_FEAT_STRUCS,
     DeferredLinkKind.MATCHED_NC_SEGMENTS,
+    DeferredLinkKind.ENTRYREF_CREATE,
+    DeferredLinkKind.ENTRYREF_WIRE,
 )
 
 
@@ -227,7 +233,9 @@ class DeferredLinkResult:
 def links_from_bindings(msa_slot_bindings=None, msa_infl_feat_bindings=None,
                         owner_entry=None, *,
                         msa_feat_struc_bindings=None,
-                        matched_nc_overwrites=None) -> tuple:
+                        matched_nc_overwrites=None,
+                        entryref_create_bindings=None,
+                        lexentry_ref_bindings=None) -> tuple:
     """Build the ordered Deferred Link tuple from plan-time binding dicts.
 
     Preview calls this AFTER ``_scope_msa_slot_bindings`` so the links match
@@ -239,6 +247,9 @@ def links_from_bindings(msa_slot_bindings=None, msa_infl_feat_bindings=None,
     the full structure payload. ``matched_nc_overwrites`` (#292) are the
     NATURAL_KEY ``PhNCSegments`` PlannedOverwrite rows whose SegmentsRC
     membership this run will union after the leaf walk.
+
+    ``entryref_create_bindings`` / ``lexentry_ref_bindings`` (#293) are the
+    LexEntryRef C1/C2 stashes gathered by ``_stash_entry_bindings``.
     """
     owners = owner_entry or {}
     links: list = []
@@ -321,7 +332,129 @@ def links_from_bindings(msa_slot_bindings=None, msa_infl_feat_bindings=None,
                         "match_via": getattr(ov, "match_via", "") or "",
                     },
                 ))
+        elif kind is DeferredLinkKind.ENTRYREF_CREATE:
+            for entry_guid, records in (entryref_create_bindings or {}).items():
+                if not entry_guid or not records:
+                    continue
+                ends = tuple(
+                    str(rec.get("ref_guid"))
+                    for rec in records
+                    if isinstance(rec, dict) and rec.get("ref_guid")
+                )
+                links.append(DeferredLink(
+                    kind=kind,
+                    owner_guid=str(entry_guid),
+                    endpoint_guids=ends,
+                    label="EntryRefsOS",
+                    attr="EntryRefsOS",
+                    payload={"records": _entryref_records_payload(records)},
+                ))
+        elif kind is DeferredLinkKind.ENTRYREF_WIRE:
+            create_map = entryref_create_bindings or {}
+            wire_map = lexentry_ref_bindings or {}
+            # Emit a wire link for every entry that has either a union wire
+            # dict or per-ref create records (C2 prefers the latter).
+            owners_seen = set()
+            for entry_guid in list(wire_map) + list(create_map):
+                if not entry_guid or entry_guid in owners_seen:
+                    continue
+                owners_seen.add(entry_guid)
+                wire = wire_map.get(entry_guid) or {}
+                records = create_map.get(entry_guid) or ()
+                ends = _entryref_wire_endpoints(wire, records)
+                if not ends and not records and not wire:
+                    continue
+                links.append(DeferredLink(
+                    kind=kind,
+                    owner_guid=str(entry_guid),
+                    endpoint_guids=ends,
+                    label="ComponentLexemesRS",
+                    attr="ComponentLexemesRS",
+                    payload={
+                        "wire": _entryref_wire_payload(wire),
+                        "records": _entryref_records_payload(records),
+                    },
+                ))
     return tuple(links)
+
+
+def _guid_ish(item) -> str:
+    """Best-effort GUID string from a live LCM item or a plain guid str."""
+    if item is None:
+        return ""
+    if isinstance(item, str):
+        return item
+    for attr in ("guid", "Guid"):
+        val = getattr(item, attr, None)
+        if val is not None and str(val):
+            return str(val)
+    return ""
+
+
+def _entryref_records_payload(records) -> list:
+    """Snapshot-safe copies of per-ref create records (live type objs → GUIDs).
+
+    Apply prefers the live ``plan.entryref_create_bindings`` records when the
+    run context still carries them (C3 needs source ILexEntryType objects).
+    Payload copies keep Preview / snapshots JSON-friendly.
+    """
+    out = []
+    for rec in records or ():
+        if not isinstance(rec, dict):
+            continue
+        out.append({
+            "ref_guid": rec.get("ref_guid") or "",
+            "ref_type": rec.get("ref_type"),
+            "components": list(rec.get("components") or ()),
+            "primaries": list(rec.get("primaries") or ()),
+            "show_complex_forms_in": list(
+                rec.get("show_complex_forms_in") or ()),
+            "hide_minor_entry": rec.get("hide_minor_entry"),
+            "summary": dict(rec.get("summary") or {}),
+            "variant_entry_types": [
+                g for g in (_guid_ish(x) for x in
+                            (rec.get("variant_entry_types") or ()))
+                if g
+            ],
+            "complex_entry_types": [
+                g for g in (_guid_ish(x) for x in
+                            (rec.get("complex_entry_types") or ()))
+                if g
+            ],
+        })
+    return out
+
+
+def _entryref_wire_payload(wire) -> dict:
+    if not isinstance(wire, dict):
+        return {}
+    return {
+        "ComponentLexemesRS": list(wire.get("ComponentLexemesRS") or ()),
+        "PrimaryLexemesRS": list(wire.get("PrimaryLexemesRS") or ()),
+        "ShowComplexFormsInRS": list(wire.get("ShowComplexFormsInRS") or ()),
+    }
+
+
+def _entryref_wire_endpoints(wire, records) -> tuple:
+    ends = []
+    seen = set()
+    for guid in list((wire or {}).get("ComponentLexemesRS") or ()) + list(
+            (wire or {}).get("PrimaryLexemesRS") or ()) + list(
+            (wire or {}).get("ShowComplexFormsInRS") or ()):
+        g = str(guid) if guid else ""
+        if g and g not in seen:
+            seen.add(g)
+            ends.append(g)
+    for rec in records or ():
+        if not isinstance(rec, dict):
+            continue
+        for key in ("components", "primaries", "show_complex_forms_in"):
+            for guid in rec.get(key) or ():
+                g = str(guid) if guid else ""
+                if g and g not in seen:
+                    seen.add(g)
+                    ends.append(g)
+    return tuple(ends)
 
 
 def _feat_struc_endpoint_guids(binding: dict) -> tuple:
@@ -385,10 +518,11 @@ def plan(source: Any, target: Any,
     """Gather Deferred Link decisions for Preview.
 
     Walks source via the existing populate helpers (no re-decide later).
-    ``target`` is unused for #291/#292 kinds (live lookup happens at apply).
-    Matched-NC links need PlannedOverwrite rows; stand-alone ``plan()``
-    cannot invent those, so that kind stays empty unless Preview passes
-    overwrites into ``links_from_bindings``.
+    ``target`` is unused for #291/#292/#293 kinds (live lookup happens at
+    apply). Matched-NC and LexEntryRef links need Preview-time stashes /
+    PlannedOverwrite rows; stand-alone ``plan()`` cannot invent those, so
+    those kinds stay empty unless Preview passes them into
+    ``links_from_bindings``.
     """
     del target  # apply does live Target GUID lookup; plan does not need it
     kinds = _active_kinds(scope)
@@ -420,6 +554,8 @@ def plan(source: Any, target: Any,
         slot_bindings, infl_bindings, owner_entry,
         msa_feat_struc_bindings=feat_bindings,
         matched_nc_overwrites=None,
+        entryref_create_bindings=None,
+        lexentry_ref_bindings=None,
     )
     if kinds == SCHEDULE:
         return all_links
@@ -469,6 +605,12 @@ def apply(links: Sequence[DeferredLink], target: Any,
                     kind_links, target, context, remap, owners, _cats)
             elif kind is DeferredLinkKind.MATCHED_NC_SEGMENTS:
                 n, fails, skips = _apply_matched_nc_segments(
+                    kind_links, target, context, remap, owners, _cats)
+            elif kind is DeferredLinkKind.ENTRYREF_CREATE:
+                n, fails, skips = _apply_entryref_create(
+                    kind_links, target, context, remap, owners, _cats)
+            elif kind is DeferredLinkKind.ENTRYREF_WIRE:
+                n, fails, skips = _apply_entryref_wire(
                     kind_links, target, context, remap, owners, _cats)
             else:
                 continue
@@ -617,6 +759,124 @@ def _apply_matched_nc_segments(links, target, context, remap, owners, cats):
     skips = cats._wire_matched_nc_segments(context, target, wire_plan)
     fails = _failures_from_skips(
         DeferredLinkKind.MATCHED_NC_SEGMENTS, skips, links)
+    failed_owners = {f.owner_guid for f in fails}
+    applied = sum(1 for link in links if link.owner_guid not in failed_owners)
+    return applied, fails, list(skips or ())
+
+
+def _entryref_run_plan(context, remap, *, create_bindings=None,
+                       wire_bindings=None):
+    """Thin plan stand-in for ``_run_entryref_create_pass`` / ``_run_post_pass_a``.
+
+    Prefer live plan stashes for C3 entry-type objects when the owner is in
+    ``create_bindings`` already on the real plan; otherwise use the
+    reconstructed maps from Deferred Link payloads.
+    """
+    from types import SimpleNamespace
+    plan = getattr(context, "_run_plan", None) if context is not None else None
+    live_create = (
+        getattr(plan, "entryref_create_bindings", None) or {}) if plan else {}
+    live_wire = (
+        getattr(plan, "lexentry_ref_bindings", None) or {}) if plan else {}
+    live_remap = (
+        getattr(plan, "identity_remap", None) or {}) if plan else {}
+    in_plan = (
+        getattr(plan, "in_plan_entries", None) if plan is not None else None)
+
+    merged_create = dict(create_bindings or {})
+    # Prefer live records (source ILexEntryType objects) when present.
+    for owner, records in live_create.items():
+        if owner in merged_create and records:
+            merged_create[owner] = list(records)
+    merged_wire = dict(wire_bindings if wire_bindings is not None else live_wire)
+    return SimpleNamespace(
+        entryref_create_bindings=merged_create,
+        lexentry_ref_bindings=merged_wire,
+        identity_remap=dict(remap or live_remap or {}),
+        in_plan_entries=in_plan,
+    )
+
+
+def _swap_run_plan(context, new_plan):
+    """Context manager: point ``context._run_plan`` at ``new_plan``, then restore."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _cm():
+        if context is None:
+            yield new_plan
+            return
+        prev = getattr(context, "_run_plan", None)
+        try:
+            object.__setattr__(context, "_run_plan", new_plan)
+        except (AttributeError, TypeError):
+            try:
+                context._run_plan = new_plan
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            yield new_plan
+        finally:
+            try:
+                object.__setattr__(context, "_run_plan", prev)
+            except (AttributeError, TypeError):
+                try:
+                    context._run_plan = prev
+                except Exception:  # noqa: BLE001
+                    pass
+
+    return _cm()
+
+
+def _apply_entryref_create(links, target, context, remap, owners, cats):
+    """C1: create LexEntryRef containers + value merge from plan records."""
+    del owners
+    create_bindings = {}
+    for link in links:
+        records = (link.payload or {}).get("records")
+        if records is None:
+            continue
+        create_bindings[link.owner_guid] = list(records)
+    wire_plan = _entryref_run_plan(
+        context, remap, create_bindings=create_bindings, wire_bindings={})
+    with _swap_run_plan(context, wire_plan):
+        skips = cats._run_entryref_create_pass(context, target, None)
+    fails = _failures_from_skips(
+        DeferredLinkKind.ENTRYREF_CREATE, skips, links)
+    failed_owners = {f.owner_guid for f in fails}
+    applied = sum(1 for link in links if link.owner_guid not in failed_owners)
+    return applied, fails, list(skips or ())
+
+
+def _apply_entryref_wire(links, target, context, remap, owners, cats):
+    """C2: wire Component/Primary/ShowComplexFormsIn from plan records."""
+    del owners
+    create_bindings = {}
+    wire_bindings = {}
+    for link in links:
+        payload = link.payload or {}
+        records = payload.get("records")
+        wire = payload.get("wire")
+        if records is not None:
+            create_bindings[link.owner_guid] = list(records)
+        if wire is not None:
+            wire_bindings[link.owner_guid] = dict(wire)
+        elif link.owner_guid not in wire_bindings:
+            # Ensure C2 iterates this owner even when only per-ref records
+            # exist (union dict empty → per_ref path still runs).
+            wire_bindings[link.owner_guid] = {
+                "ComponentLexemesRS": [],
+                "PrimaryLexemesRS": [],
+            }
+    wire_plan = _entryref_run_plan(
+        context, remap,
+        create_bindings=create_bindings,
+        wire_bindings=wire_bindings,
+    )
+    with _swap_run_plan(context, wire_plan):
+        skips = cats._run_post_pass_a(context, target, None)
+    fails = _failures_from_skips(
+        DeferredLinkKind.ENTRYREF_WIRE, skips, links)
     failed_owners = {f.owner_guid for f in fails}
     applied = sum(1 for link in links if link.owner_guid not in failed_owners)
     return applied, fails, list(skips or ())

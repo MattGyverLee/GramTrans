@@ -3605,10 +3605,10 @@ class RunPlan:
     # `_run_post_pass_a` (C2) now prefers these per-ref records and falls
     # back to that dict only when none exist, see issue #32).
     # Gathered read-only at plan time (`Lib/categories.py._stash_entry_
-    # bindings`, extended) and consumed by the Move wiring post-pass
-    # `Lib/categories.py._run_entryref_create_pass` (C1, registered via
-    # `_run_tail_once` as the FRONT HALF of the STEMS tail, immediately
-    # before `_run_post_pass_a`). Shape:
+    # bindings`, extended) and consumed by Deferred Links (#293):
+    # `ENTRYREF_CREATE` → `_run_entryref_create_pass` (C1) then
+    # `ENTRYREF_WIRE` → `_run_post_pass_a` (C2), once after the leaf walk.
+    # Shape:
     #   {src_entry_guid: [
     #       {"ref_guid": <src LexEntryRef guid str>,
     #        "ref_type": <int 0=variant|1=complex-form>,
@@ -3739,7 +3739,7 @@ class RunPlan:
     # Issue #282 / #290 / #291: ordered Deferred Link decisions
     # (Lib/deferred_links.py). Additive empty default — existing snapshots and
     # callers unchanged. Included in run-report snapshot JSON when non-empty.
-    # #291/#292: Preview fills live SCHEDULE kinds via links_from_bindings.
+    # #291/#292/#293: Preview fills live SCHEDULE kinds via links_from_bindings.
     deferred_links: tuple = ()  # tuple[DeferredLink, ...]
 
     def category_count(self, category: GrammarCategory) -> int:

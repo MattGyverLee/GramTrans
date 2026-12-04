@@ -1379,9 +1379,9 @@ def build_run_plan(
     # Feature 027 (Complex Forms & Variants, US1/US2/US3, contract C1): the
     # parallel, richer per-ref LexEntryRef CREATION binding accumulator --
     # SAME threading convention as `_lexentry_ref_bindings` above, gathered
-    # by the SAME `_stash_entry_bindings` call site (extended) and consumed
-    # by the Move wiring post-pass `_run_entryref_create_pass` (the front
-    # half of the STEMS tail, immediately before `_run_post_pass_a`).
+    # by the SAME `_stash_entry_bindings` call site (extended). #293: consumed
+    # by Deferred Links (`ENTRYREF_CREATE` / `ENTRYREF_WIRE`) via
+    # `links_from_bindings` → `deferred_links.apply` after the leaf walk.
     _entryref_create_bindings: dict = {}
     object.__setattr__(context, '_entryref_create_bindings', _entryref_create_bindings)
     # Feature 031 (US1, T009): feature->category link accumulator, written by
@@ -1823,9 +1823,10 @@ def build_run_plan(
         _run_scope_guids((GrammarCategory.SLOTS,), actions, overwrites, skips),
     )
 
-    # Issue #291/#292: emit Deferred Links from scoped binding dicts + matched
-    # NC overwrites. Preview surfaces them via preview_lines; Move applies
-    # them once after the leaf walk (no dual fire with residual _ensure_*).
+    # Issue #291/#292/#293: emit Deferred Links from scoped binding dicts +
+    # matched NC overwrites + LexEntryRef create/wire stashes. Preview
+    # surfaces them via preview_lines; Move applies them once after the leaf
+    # walk (no dual fire with residual _ensure_*).
     if __package__:
         from . import deferred_links as _deferred_links
     else:
@@ -1846,10 +1847,14 @@ def build_run_plan(
     # Owner feat-strucs: keep the FULL binding map (historical
     # `_ensure_owner_feat_strucs` path). Apply-time destination scoping /
     # FR-019 reporting lives in `_wire_owner_feat_strucs`.
+    # LexEntryRef create/wire (#293): full stashes (AFFIXES + STEMS plan
+    # actions already scoped what was gathered).
     _deferred_link_tuple = _deferred_links.links_from_bindings(
         _msa_slot_bindings, _scoped_infl, _msa_owner_entry,
         msa_feat_struc_bindings=_msa_feat_struc_bindings,
         matched_nc_overwrites=overwrites,
+        entryref_create_bindings=_entryref_create_bindings,
+        lexentry_ref_bindings=_lexentry_ref_bindings,
     )
 
     # Issue #108: the struct-type `FeaturesRS` edges the post-loop Move pass

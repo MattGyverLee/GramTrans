@@ -2,10 +2,11 @@
 0-action re-run, and `Summary` copied as a run-preserving ITsString.
 
 Covers:
-- `transfer._ensure_entryref_passes` runs C1 (value merge) + C2 on a plan with
-  ZERO actions, so an edited source `HideMinorEntry` / `Summary` reaches a ref
-  that already exists; it is a no-op when the STEMS tail already ran (latches),
-  idempotent on a second run, and never raises.
+- Deferred Links (`ENTRYREF_CREATE` + `ENTRYREF_WIRE`, #293) run C1 (value
+  merge) + C2 on a plan with ZERO actions, so an edited source
+  `HideMinorEntry` / `Summary` reaches a ref that already exists; idempotent
+  on a second run, and never raises. Residual `_ensure_entryref_passes` is a
+  no-op stub after #293.
 - `categories._tss_remap_ws_runs` keeps every run + its properties and
   translates each run's WS handle source -> target (embedded WS runs too).
 - `_merge_entryref_value_fields` writes that ITsString (not plain text) when
@@ -21,7 +22,7 @@ import types
 
 import pytest
 
-from gramtrans.Lib import categories, transfer
+from gramtrans.Lib import categories, deferred_links as dl, transfer
 from gramtrans.Lib.categories import (
     _merge_entryref_value_fields,
     _tss_remap_ws_runs,
@@ -197,7 +198,7 @@ def test_merge_idempotent_second_pass_writes_nothing(_fw_props):
 
 
 # ---------------------------------------------------------------------------
-# 0-action re-run
+# 0-action re-run via Deferred Links (#293)
 # ---------------------------------------------------------------------------
 
 def _ctx(records):
@@ -208,13 +209,24 @@ def _ctx(records):
     return ctx
 
 
+def _apply_entryref(ctx, target):
+    plan = ctx._run_plan
+    links = dl.links_from_bindings(
+        entryref_create_bindings=getattr(
+            plan, "entryref_create_bindings", None) or {},
+        lexentry_ref_bindings=getattr(
+            plan, "lexentry_ref_bindings", None) or {},
+    )
+    return dl.apply(links, target, context=ctx)
+
+
 def test_zero_action_rerun_merges_edited_hide_and_summary(_stub_lcm):
     existing = _Ref("ref-1", hide=0, summary=_MultiString({10: "old"}))
     target = _Target({"entry-1": _Entry("entry-1", refs=[existing])})
     ctx = _ctx([ref_record("ref-1", hide_minor_entry=1,
                            summary={"en": "edited"})])
 
-    transfer._ensure_entryref_passes(ctx, target, None, ctx._exec_skips)
+    _apply_entryref(ctx, target)
 
     assert existing.HideMinorEntry == 1
     assert existing.Summary.get_String(10).Text == "edited"
@@ -226,23 +238,23 @@ def test_zero_action_rerun_second_pass_makes_zero_writes(_stub_lcm):
     target = _Target({"entry-1": _Entry("entry-1", refs=[existing])})
     recs = [ref_record("ref-1", hide_minor_entry=1, summary={"en": "edited"})]
 
-    transfer._ensure_entryref_passes(_ctx(recs), target, None, [])
+    _apply_entryref(_ctx(recs), target)
     hide_sets, sets = existing.hide_sets, len(existing.Summary.set_log)
-    transfer._ensure_entryref_passes(_ctx(recs), target, None, [])
+    _apply_entryref(_ctx(recs), target)
 
     assert (existing.hide_sets, len(existing.Summary.set_log)) == (hide_sets, sets)
 
 
-def test_ensure_is_a_noop_when_the_stems_tail_already_ran(_stub_lcm):
+def test_ensure_stub_is_noop_after_293(_stub_lcm):
+    """#293: residual `_ensure_entryref_passes` no longer wires; latches gone."""
     existing = _Ref("ref-1", hide=0)
     target = _Target({"entry-1": _Entry("entry-1", refs=[existing])})
     ctx = _ctx([ref_record("ref-1", hide_minor_entry=1)])
-    object.__setattr__(ctx, "_did_entryref_create_pass", True)
-    object.__setattr__(ctx, "_did_post_pass_a", True)
 
     transfer._ensure_entryref_passes(ctx, target, None, [])
 
     assert existing.hide_sets == 0
+    assert not hasattr(ctx, "_did_entryref_create_pass")
 
 
 def test_ensure_with_no_lexicon_in_scope_is_a_noop(_stub_lcm):
@@ -253,9 +265,11 @@ def test_ensure_with_no_lexicon_in_scope_is_a_noop(_stub_lcm):
     assert ctx._exec_skips == []
 
 
-def test_ensure_never_raises(_stub_lcm, monkeypatch):
+def test_deferred_apply_never_raises(_stub_lcm, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("x")
     monkeypatch.setattr(categories, "_run_entryref_create_pass", boom)
     ctx = _ctx([ref_record("ref-1")])
-    transfer._ensure_entryref_passes(ctx, _Target({}), None, [])  # no raise
+    result = _apply_entryref(ctx, _Target({}))
+    assert any(f.kind is dl.DeferredLinkKind.ENTRYREF_CREATE
+               for f in result.failures)

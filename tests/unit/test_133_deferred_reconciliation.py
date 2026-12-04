@@ -293,20 +293,14 @@ def test_without_inflection_features_the_run_only_links_never_creates_or_edits()
 # factory creates anything (`test_without_inflection_features_...`).
 
 
-# ---- #128 P2-5: the entry-ref import guard cannot raise out of execute() ----
+# ---- #293: residual `_ensure_entryref_passes` is a no-op stub --------------
 
-def test_entryref_import_failure_is_recorded_not_raised(monkeypatch):
+def test_entryref_ensure_stub_is_noop_after_293(monkeypatch):
+    """#128's import-guard lived on `_ensure_entryref_passes`; #293 moved
+    LexEntryRef create/wire onto deferred_links.apply and left the ensure
+    helper as a no-op stub (dual fire gone)."""
     ctx = _ctx(base._FakeProject([]), {})
-    import builtins
-    real_import = builtins.__import__
-
-    def _fail(name, globals=None, locals=None, fromlist=(), level=0):
-        if fromlist and "_run_entryref_create_pass" in fromlist:
-            raise ImportError("simulated")
-        return real_import(name, globals, locals, fromlist, level)
-
-    monkeypatch.setattr(builtins, "__import__", _fail)
+    before = list(ctx._dropped)
     transfer._ensure_entryref_passes(ctx, ctx.target_handle, None, [])
-    monkeypatch.undo()
-    assert any("entry-ref safety-net passes did not run" in d.reason
-               for d in ctx._dropped)
+    assert list(ctx._dropped) == before
+    assert not hasattr(ctx, "_did_entryref_create_pass")
