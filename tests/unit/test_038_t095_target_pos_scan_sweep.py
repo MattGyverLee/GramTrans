@@ -394,6 +394,12 @@ def test_the_exception_feature_planner_still_plans_a_value_that_is_not_wired(
 #: `module: {function: why this target-POS scan is not a resolution}`.
 #: NOT a suppression list: every entry states why a GUID scan is the right
 #: question at that site, or names the task that will answer it.
+#:
+#: #284 closed the T106-classified *presence* finders
+#: (`conflict`/`merge_preview`/`preview`/`transfer` `_find_*_pos_by_guid` and
+#: the presence probe): they no longer open-code `target.POS.GetAll`. They
+#: call `categories._resolve_target_pos` (via thin wrappers). What remains
+#: below are walks that are NOT category-presence resolution.
 _ALLOWED_TARGET_POS_SCANS = {
     "categories.py": {
         "_target_iter":
@@ -406,43 +412,7 @@ _ALLOWED_TARGET_POS_SCANS = {
             "scans every category's StemNamesOC for a STEM NAME guid; the "
             "category is walked, not resolved",
     },
-    "conflict.py": {
-        "_find_target_pos_by_guid":
-            "T106 CLASSIFIED: its one caller passes `ow.target_guid`, already "
-            "a DESTINATION GUID -- the same value the function uses as a "
-            "destination identity key two lines down. Identity-only is the "
-            "right question; the natural key would re-derive a decision "
-            "Preview recorded and could override a T091 reuse",
-    },
-    "merge_preview.py": {
-        "_find_target_pos_by_guid":
-            "T106 CLASSIFIED: `_PROPS_TABLE[\"pos\"]` is called once per SIDE "
-            "-- source handle with `source_guid`, target handle with "
-            "`target_guid` -- so neither is a cross-project lookup. The one "
-            "source-side caller left (`_find_gap_object`) has no source handle "
-            "to give the key and its miss is absorbed by a fallback",
-        "_find_target_gram_cat_by_guid":
-            "T106 CLASSIFIED: same per-side dispatch as `\"pos\"` above; "
-            "identity-only is correct",
-    },
-    "preview.py": {
-        "_target_has_pos_guid":
-            "T106 ANSWERED: both callers mean 'is this CATEGORY present', not "
-            "'is this object present' -- one branches into creating a "
-            "duplicate, the other warns of a loss that will not happen. The "
-            "scan is now step 1 of two, with opt-in keywords carrying the key",
-        "_find_pos_by_guid":
-            "T106 CLASSIFIED: kept identity-PURE on purpose. Every caller "
-            "reaches it through a probe above, and those probes supply the "
-            "natural-key second step -- which is what keeps them additive",
-    },
     "transfer.py": {
-        "_find_target_pos_by_guid":
-            "T106 SEPARATED: of six callers, one passes `overwrite."
-            "target_guid` (destination-side, correctly identity-only) and "
-            "five passed a SOURCE GUID and now route through "
-            "`_target_pos_for_source_guid`. The finder stays because the "
-            "destination-side caller still needs exactly this question",
         "_execute_overwrite":
             "the SLOTS fallback scans every category's affix slots for a SLOT "
             "guid; the category is walked, not resolved",
@@ -453,11 +423,8 @@ _ALLOWED_TARGET_POS_SCANS = {
     },
 }
 
-#: T106 -- the scans above are the ones that SURVIVED classification. Nothing
-#: was closed by deleting an allowlist entry: every finder here is still the
-#: right question for at least one caller, so the count is unchanged at 10 and
-#: `test_the_pin_can_see_the_scans_that_remain`'s floor still holds. What
-#: changed is that no entry now defers to a future task.
+#: #284 -- presence finders left this set; the residue is the non-resolution
+#: walks above. Floor dropped with the closed finders (was 10 under T106).
 
 
 def _target_pos_scans():
@@ -531,9 +498,10 @@ def test_the_four_swept_sites_no_longer_scan_the_target():
 def test_the_pin_can_see_the_scans_that_remain():
     """Guard against the pin passing because it found nothing -- the failure
     mode a source-reading test actually has (T094 added the same guard to its
-    own pin for the same reason)."""
+    own pin for the same reason). #284: floor is the non-resolution residue
+    (3 categories walks + 2 transfer slot walks)."""
     found = _target_pos_scans()
-    assert sum(len(v) for v in found.values()) >= 10, found
+    assert sum(len(v) for v in found.values()) >= 5, found
     assert set(found) == set(_ALLOWED_TARGET_POS_SCANS), (
         sorted(found), sorted(_ALLOWED_TARGET_POS_SCANS))
 

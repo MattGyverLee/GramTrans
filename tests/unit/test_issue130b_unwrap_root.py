@@ -103,8 +103,13 @@ def test_row3_slot_name_both_modules():
 
 
 def test_row4_preview_target_has_slot_guid(monkeypatch):
-    monkeypatch.setattr(preview, "_find_pos_by_guid", lambda t, g: object(),
-                        raising=False)
+    # #284: `_target_has_slot_guid` resolves the owning POS through the one
+    # category-presence seam (`_target_pos_for_source_guid`), not a separate
+    # `_find_pos_by_guid` scan. Stub the seam so this row still proves the
+    # slot unwrap/GUID match under `GetAffixSlots`.
+    monkeypatch.setattr(
+        preview, "_target_pos_for_source_guid",
+        lambda t, g, **kw: object(), raising=False)
     assert preview._target_has_slot_guid(_target([_Wrapper(_Raw("g1"))]),
                                          "pos", "g1") is True
 

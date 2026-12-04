@@ -1234,11 +1234,11 @@ def _owner_of(obj):
 
 def _resolve_target_pos_by_guid(target, pos_guid: str, *, src_pos=None,
                                 source_handle=None):
-    """Resolve the target `IPartOfSpeech` whose GUID is `pos_guid`, by
-    reusing `categories._resolve_target_pos` (the SAME owner-POS-lookup
-    idiom `categories.stem_names_execute_action` already uses) -- lazy
-    import for the same load-order reason every other `owned.py` ->
-    `categories.py` call already documents.
+    """#284 load-order wrapper around `categories._resolve_target_pos`.
+
+    Same owner-POS-lookup idiom `categories.stem_names_execute_action`
+    already uses -- lazy import for the same load-order reason every other
+    `owned.py` -> `categories.py` call already documents.
 
     T094: the function NAME still says "by guid" and the identity scan is
     still authoritative, but a GUID is no longer sufficient. Once T091 lets

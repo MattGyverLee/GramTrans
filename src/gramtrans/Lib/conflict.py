@@ -284,12 +284,26 @@ def _find_target_allo_by_guid(target, guid, owner_entry_guid=""):
 
 
 def _find_target_pos_by_guid(target, guid):
-    from SIL.LCModel import ICmObject  # lazy
-    for p in target.POS.GetAll(recursive=True):
-        concrete = _unwrap(p)
-        if str(ICmObject(concrete).Guid).lower() == guid.lower():
-            return concrete
-    return None
+    """#284: thin delegate to `categories._resolve_target_pos` (identity
+    only when called without `src_pos`/`source_handle`).
+
+    T106: the one caller passes `ow.target_guid` -- already a DESTINATION
+    GUID -- so omitting the natural-key kwargs is deliberate. The scan
+    itself lives in one place; this name remains only because `_OW_OPS`
+    looks it up by string via `globals()`.
+    """
+    try:
+        if __package__:
+            from . import categories as _categories
+        else:
+            import categories as _categories  # type: ignore
+    except ImportError:  # pragma: no cover -- categories.py is always present
+        return None
+    # Explicit None kwargs (T094 pin): destination GUID, so the natural key
+    # must stay inert. Omitting the keywords would look like a pre-T094
+    # two-positional call site.
+    return _categories._resolve_target_pos(
+        target, guid, src_pos=None, source_handle=None)
 
 
 def _is_live_project(project) -> bool:
@@ -356,15 +370,16 @@ def collect_overwrite_conflicts(plan, source, target, prior_logs_by_guid=None):
             continue
         # Look up source object.
         if cat == "pos":
-            # T106: identity-only, and DELIBERATELY so. `ow.target_guid` is
-            # already a DESTINATION GUID -- the same value this function uses a
-            # few lines down as a destination identity key
-            # (`prior_logs_by_guid.get(ow.target_guid)`), and every producer of
-            # a POS overwrite either verified the GUID present in the target or
-            # took it from the matched destination object itself. Routing it
-            # through the natural key would re-derive a decision Preview
-            # already recorded, and could override a T091 reuse with a fresh
-            # name match. Principle III.
+            # T106 + #284: same seam as every other category-presence lookup
+            # (`categories._resolve_target_pos`), called WITHOUT natural-key
+            # kwargs. `ow.target_guid` is already a DESTINATION GUID -- the
+            # same value this function uses a few lines down as a destination
+            # identity key (`prior_logs_by_guid.get(ow.target_guid)`), and
+            # every producer of a POS overwrite either verified the GUID
+            # present in the target or took it from the matched destination
+            # object itself. Passing `src_pos` here would re-derive a decision
+            # Preview already recorded and could override a T091 reuse.
+            # Principle III.
             tgt_obj = finder(target, ow.target_guid)
             src_obj = None
             for p in source.POS.GetAll(recursive=True):

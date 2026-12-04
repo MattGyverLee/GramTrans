@@ -257,12 +257,18 @@ def test_the_pin_can_see_every_site_the_filing_named():
     natural-key reuse. Both wrappers pass `src_pos=` AND `source_handle=`, so
     the load-bearing assertion above covers them unchanged; only this guard's
     file set had to move, and it is recorded rather than relaxed.
+
+    #284 WIDENED IT AGAIN: `conflict.py` and `merge_preview.py` stop
+    open-coding identity-only POS scans and call the same seam (with
+    explicit `src_pos=None, source_handle=None` for destination / per-side
+    GUIDs). The load-bearing assertion above still covers them; only this
+    guard's file set moves.
     """
     sites = dict(_production_call_sites())
     assert len(sites) >= 13, sites
     files = {where.split(":")[0] for where in sites}
-    assert files == {"categories.py", "owned.py",
-                     "preview.py", "transfer.py"}, files
+    assert files == {"categories.py", "conflict.py", "merge_preview.py",
+                     "owned.py", "preview.py", "transfer.py"}, files
 
 
 # ---------------------------------------------------------------------------

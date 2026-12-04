@@ -2155,43 +2155,29 @@ def _find_source_first_template_for_pos(source, owner_pos_guid: str):
 
 
 def _find_target_pos_by_guid(target, guid_str: str):
-    """Identity only: the destination category whose GUID *is* `guid_str`.
+    """#284: thin name for the destination-GUID half of the one seam.
 
-    T106: this is the right question ONLY when the caller already holds a
-    DESTINATION GUID -- a plan item's `target_guid`, or a GUID this run just
-    created in the destination. Six callers reach it and they do not agree:
-    one passes `overwrite.target_guid` (correct, and routing it through the
-    natural key would re-derive a decision Preview already recorded), five
-    pass a SOURCE GUID and want `_target_pos_for_source_guid` instead. The
-    split is deliberate and is pinned in
-    `tests/unit/test_038_t106_target_pos_finder_provenance.py`.
+    Calls `categories._resolve_target_pos` WITHOUT natural-key kwargs, so the
+    answer is identity-only. T106: this is the right question ONLY when the
+    caller already holds a DESTINATION GUID -- a plan item's `target_guid`,
+    or a GUID this run just created. A SOURCE GUID wants
+    `_target_pos_for_source_guid` (same seam, with the keywords). The
+    provenance split is now which kwargs are passed, not which scanner runs;
+    pinned in `tests/unit/test_038_t106_target_pos_finder_provenance.py` and
+    `tests/unit/test_issue284_category_presence_resolver.py`.
     """
-    for pos in target.POS.GetAll(recursive=True):
-        concrete = _unwrap(pos)
-        if _guid_str(concrete) == guid_str:
-            return _cast_pos(concrete)
-    return None
+    return _target_pos_for_source_guid(target, guid_str)
 
 
 def _target_pos_for_source_guid(target, src_pos_guid: str, *, src_pos=None,
                                 source_handle=None):
-    """The destination category a SOURCE category GUID names -- identity
-    first, roster-admitted natural key second (T106, T095's shape one module
-    out).
+    """#284 load-order wrapper around `categories._resolve_target_pos`.
 
-    THE INVARIANT THIS REPLACES is the one T091 ended: "a category's
-    destination GUID is its source GUID". Once the planner REUSES a same-named
-    destination category instead of duplicating it, a source category can be
-    present in the destination under a different GUID, and
-    `_find_target_pos_by_guid` reads that as absent.
-
-    `src_pos` and `source_handle` are keyword-only and both default to None,
-    mirroring `_resolve_target_pos`'s own opt-in shape, so a caller (or a unit
-    fake) that passes neither gets exactly the pre-038 identity answer. The
-    natural key needs BOTH -- the key is the category's `Name`, which a GUID
-    string cannot supply, and `source_handle` supplies the source writing-system
-    handles the key is scoped to -- so a site that can reach only one of them
-    gains nothing and should say so rather than look fixed.
+    Identity first, roster-admitted natural key second. Callers that hold a
+    SOURCE category GUID pass `src_pos` + `source_handle`; callers that hold
+    only a DESTINATION GUID omit both and get the identity answer. Same
+    seam either way -- provenance is which kwargs are available, not which
+    module scans `POS.GetAll`.
 
     Lazy import for the same load-order reason every other `-> categories.py`
     call in this package documents (`owned._resolve_target_pos_by_guid`).
@@ -2204,9 +2190,14 @@ def _target_pos_for_source_guid(target, src_pos_guid: str, *, src_pos=None,
         else:
             import categories as _categories  # type: ignore
     except ImportError:  # pragma: no cover -- categories.py is always present
-        return _find_target_pos_by_guid(target, src_pos_guid)
-    return _categories._resolve_target_pos(
+        return None
+    found = _categories._resolve_target_pos(
         target, src_pos_guid, src_pos=src_pos, source_handle=source_handle)
+    if found is None:
+        return None
+    # Preserve the pre-#284 cast shape callers of `_find_target_pos_by_guid`
+    # depended on (`_cast_pos` after unwrap).
+    return _cast_pos(_unwrap(found))
 
 
 def _find_target_template_by_guid(target, target_pos, guid_str: str):
@@ -4570,14 +4561,15 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
     # Per-category lookup + apply
     if cat == GrammarCategory.POS:
         src_obj = _find_source_pos_by_guid(source, src_guid)
-        # T106: DELIBERATELY identity-only. `overwrite.target_guid` is already a
-        # DESTINATION GUID -- every producer either verified the GUID present in
-        # the target (`preview._emit_present_outcome`,
+        # T106 + #284: same seam (`categories._resolve_target_pos`), called
+        # WITHOUT natural-key kwargs. `overwrite.target_guid` is already a
+        # DESTINATION GUID -- every producer either verified the GUID present
+        # in the target (`preview._emit_present_outcome`,
         # `categories._plan_gold_reserved_edit`) or took it from the matched
-        # destination object itself (`categories._plan_natural_key_match`, which
-        # is exactly the post-T091 reuse case). Routing this through the natural
-        # key would re-derive a decision Preview already made and recorded, and
-        # could override a recorded reuse with a fresh name match. Principle III.
+        # destination object itself (`categories._plan_natural_key_match`,
+        # the post-T091 reuse case). Passing `src_pos` here would re-derive a
+        # decision Preview already made and could override a recorded reuse.
+        # Principle III.
         tgt_obj = _find_target_pos_by_guid(target, tgt_guid)
         if tgt_obj is None and dest.resolved:
             tgt_obj = _cast_existing_to_pos(_unwrap(dest.obj))
