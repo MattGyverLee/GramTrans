@@ -15506,45 +15506,31 @@ def stems_plan_action(piece, context, ws_mapping):
 
 def stems_execute_action(action, context, ws_mapping, tag):
     """Owned-child closure write for the stem LexEntry (same closure as AFFIXES,
-    MSA dispatch including MoStemMsa). Tail block: run the 027 create-then-wire
-    STEMS tail once (on the last stem) after all stem writes complete --
-    `_run_entryref_create_pass` (C1) creates each in-closure LexEntryRef
-    container FIRST, then `_run_post_pass_a` (C2, FR-340) wires its
-    ComponentLexemesRS/PrimaryLexemesRS -- `_run_post_pass_a` was previously
-    unreachable (no create site existed; see the "Cycle-16 lead adjudication"
-    note above `_report_dropped_entry_refs`) and is now reachable because C1
-    runs first, in the SAME tail, on the SAME `_run_tail_once` "last STEMS
-    action" timing (research.md Decision 6)."""
+    MSA dispatch including MoStemMsa).
+
+    LexEntryRef create (C1) + wire (C2 / post-pass A) USED TO run here via
+    ``_run_tail_once`` on the last STEMS action. #293 migrated both onto
+    ``deferred_links.SCHEDULE`` (``ENTRYREF_CREATE`` then ``ENTRYREF_WIRE``);
+    ``deferred_links.apply`` runs them once after the leaf walk. Dual fire
+    with ``transfer._ensure_entryref_passes`` is gone — that residual is a
+    no-op stub.
+    """
+    del ws_mapping  # unused; signature shared with other execute_action hooks
     source = context.source_handle
-    target = context.target_handle
     src_guid = action.source_guid
     src_entry = _find_target_obj_by_guid(_iter_lex_entries(source), src_guid)
     # Issue #45/#49/#68: a missing source entry (or a closure walk that
     # declines) must be an explicit skip, not a silent None that the engine
-    # would count as "added". Mirrors affixes_execute_action. The tail passes
-    # below still run (they key off the LAST stem action, which may be a skip).
-    outcome = None
-    new_entry = None
+    # would count as "added". Mirrors affixes_execute_action.
     if src_entry is None:
-        outcome = ActionOutcome.skipped(
+        return ActionOutcome.skipped(
             "source object %s not found in the source project" % src_guid)
-    else:
-        new_entry = _walk_lex_entry_closure(
-            src_entry, context, tag, GrammarCategory.STEMS)
-        if new_entry is None:
-            outcome = ActionOutcome.skipped(
-                "entry closure for %s declined (nothing written)" % src_guid)
-
-    # Tail block (front: entry-ref container creation, 027 US1/US3 contract
-    # C1) -- MUST run before _run_post_pass_a's wiring (C2): a ref's
-    # container has to exist before its component/primary lexemes can be
-    # wired into it.
-    _run_tail_once(context, target, tag, "_did_entryref_create_pass",
-                   GrammarCategory.STEMS, _run_entryref_create_pass)
-    # Tail block (post-pass A, C2) — run once after all stems complete.
-    _run_tail_once(context, target, tag, "_did_post_pass_a",
-                   GrammarCategory.STEMS, _run_post_pass_a)
-    return outcome if outcome is not None else new_entry
+    new_entry = _walk_lex_entry_closure(
+        src_entry, context, tag, GrammarCategory.STEMS)
+    if new_entry is None:
+        return ActionOutcome.skipped(
+            "entry closure for %s declined (nothing written)" % src_guid)
+    return new_entry
 
 
 # ============================================================================
