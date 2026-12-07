@@ -78,7 +78,8 @@
   "unmapped_class_reasons": {
     "post-pass-no-category": "Created by a post-pass over ctx._copy_set rather than by any category's execute_action, so no category can be credited with creating it.",
     "reference-create-arm-only": "Created on demand by the reference CREATE arm (Lib/references.py:1119) under whichever category is resolving the referring field. It has no category of its own, and no single category may claim coverage of it.",
-    "never-created-referenced-only": "Referenced by the engine but created by no path at all. Every source project using it registers a permanent expected loss (object-inventory.md G4.8)."
+    "never-created-referenced-only": "Referenced by the engine but created by no path at all. Every source project using it registers a permanent expected loss (object-inventory.md G4.8).",
+    "owned-only-never-created": "Owned by an in-scope object and present in source projects, but neither created nor referenced by any engine path (object-inventory.md TABLE 2 note). It is absent from the target by construction; the count census reports the shortfall and no category can be credited with it."
   },
   "categoryless_reasons": {
     "no-lcm-object-created": "The category dispatches and does real work, but creates no LCM object on the coverage floor -- it wires references or mutates schema. Zero comparisons is CORRECT for it, and is not evidence of coverage.",
@@ -112,6 +113,17 @@
       "qualifier": "Lib/references.py:1119, typed by ItemClsid 26. Created on demand by whichever category is dispatching when LexSense.AnthroCodesRC is resolved; it has no category of its own."
     },
     {
+      "class": "CmDomainQ",
+      "owning_feature_system": null,
+      "categories": [],
+      "also_created_via": [],
+      "unmapped_reason": "owned-only-never-created",
+      "inventory_tables": [
+        2
+      ],
+      "qualifier": "No create site: Lib/categories.py:4983 and Lib/transfer.py:287 state semantic-domain Questions are out of scope. 7938 per project, shipped with the stock CmSemanticDomain owners."
+    },
+    {
       "class": "CmFile",
       "owning_feature_system": null,
       "categories": [
@@ -139,6 +151,17 @@
         1
       ],
       "qualifier": "Once per target. Target-side container (Local Pictures) with no source counterpart and a deliberately minted GUID (Lib/pictures.py:417-423, object-inventory.md G4.1)."
+    },
+    {
+      "class": "CmPerson",
+      "owning_feature_system": null,
+      "categories": [],
+      "also_created_via": [],
+      "unmapped_reason": "owned-only-never-created",
+      "inventory_tables": [
+        2
+      ],
+      "qualifier": "No create or link site in Lib. Owned by an in-scope list; 1 (Ejagham Mini) / 6 (Mbugwe) instances."
     },
     {
       "class": "CmPicture",
@@ -181,6 +204,21 @@
         2
       ],
       "qualifier": "Two create sites: the SEMANTIC_DOMAINS category (Lib/categories.py:2797) and the reference CREATE arm (Lib/references.py:1119, ItemClsid 66) when LexSense.SemanticDomainsRC is resolved."
+    },
+    {
+      "class": "CmTranslation",
+      "owning_feature_system": null,
+      "categories": [
+        "affixes",
+        "stems",
+        "texts"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Two create paths. Entry closure (affixes/stems): flexicon ExampleOperations owns LexExampleSentence.TranslationsOC (Lib/owned.py:12-22, 103-105). Texts: Lib/texts.py:1600/:1605 Segments.SetFreeTranslation / SetLiteralTranslation create the segment CmTranslation inside flexicon. No direct Create in Lib; GUIDs are not preserved."
     },
     {
       "class": "FsClosedFeature",
@@ -235,6 +273,20 @@
         1
       ],
       "qualifier": null
+    },
+    {
+      "class": "FsComplexValue",
+      "owning_feature_system": null,
+      "categories": [
+        "affixes",
+        "stems"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Lib/categories.py:13345 _add_complex_value (IFsComplexValueFactory) <- _apply_feat_struc_rows :13483 <- _wire_msa_infl_feats :12900 / _wire_owner_feat_strucs :13009. Post-passes over MSA-owned feature structures, so credited to the same categories as FsFeatStruc (_FEAT_STRUC_OWNER_CATEGORIES :13000-13005: STEMS and AFFIXES)."
     },
     {
       "class": "FsFeatStruc",
@@ -480,6 +532,20 @@
       "qualifier": "LexemeFormOA first, then each AlternateFormsOS member. Concrete subclass of the abstract MoForm that TABLE 2 references."
     },
     {
+      "class": "MoAffixProcess",
+      "owning_feature_system": null,
+      "categories": [
+        "affixes",
+        "stems"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Lib/categories.py:11527 _reproduce_affix_process (IMoAffixProcessFactory), called from _walk_entry_allomorphs :11723 under AFFIXES and STEMS."
+    },
+    {
       "class": "MoAlloAdhocProhib",
       "owning_feature_system": null,
       "categories": [
@@ -491,6 +557,20 @@
         1
       ],
       "qualifier": null
+    },
+    {
+      "class": "MoCopyFromInput",
+      "owning_feature_system": null,
+      "categories": [
+        "affixes",
+        "stems"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Lib/categories.py:10526 factory table, built inside _reproduce_affix_process (MoAffixProcess.Output). Frontier class from the cycle-8 closure walk; categorised as MoAffixProcess."
     },
     {
       "class": "MoDerivAffMsa",
@@ -583,6 +663,20 @@
         1
       ],
       "qualifier": "Owned per-POS."
+    },
+    {
+      "class": "MoInsertPhones",
+      "owning_feature_system": null,
+      "categories": [
+        "affixes",
+        "stems"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Lib/categories.py:10527, same path as MoCopyFromInput (MoAffixProcess.Output). Cycle-8 frontier class."
     },
     {
       "class": "MoMorphAdhocProhib",
@@ -708,6 +802,19 @@
       "qualifier": "Referenced by PhSimpleContextBdry.FeatureStructureRA and never created. Its absence leaves FeatureStructureRA UNSET with only a [WARN] print and no DroppedItemRecord (Lib/categories.py:8811-8816) -- object-inventory.md G4.6 records this as an engine never-silent violation the sweep will surface as an uncorroborated silent unset."
     },
     {
+      "class": "PhCode",
+      "owning_feature_system": null,
+      "categories": [
+        "phonemes"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Lib/categories.py:16387 _wire_phoneme_codes (IPhCodeFactory at :16427), a post-pass registered at :16236 and credited to PHONEMES. Owner PhPhoneme.CodesOS. T045h: flexicon's phoneme GetSyncableProperties still omits CodesOS; the engine carries it."
+    },
+    {
       "class": "PhEnvironment",
       "owning_feature_system": null,
       "categories": [
@@ -734,6 +841,19 @@
         2
       ],
       "qualifier": "Created in the in-rule constraint pre-pass into FeatConstraintsOS. An unresolved constraint RAISES (Lib/categories.py:8794) -- the one referenced class that fails loud."
+    },
+    {
+      "class": "PhIterationContext",
+      "owning_feature_system": null,
+      "categories": [
+        "phonological_rules"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Lib/categories.py:19399, :19485 (IPhIterationContextFactory in _phon_rule_apply_body)."
     },
     {
       "class": "PhMetathesisRule",
@@ -777,6 +897,19 @@
       "qualifier": null
     },
     {
+      "class": "PhPhonRuleFeat",
+      "owning_feature_system": null,
+      "categories": [
+        "phonological_rules"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Lib/categories.py:17835-17837 _create_rule_feat (IPhPhonRuleFeatFactory) <- _resolve_rule_rc_item :17859 <- _phon_rule_apply_body."
+    },
+    {
       "class": "PhPhoneme",
       "owning_feature_system": null,
       "categories": [
@@ -788,7 +921,7 @@
         1,
         2
       ],
-      "qualifier": "Owner PhonologicalDataOA.PhonemeSetsOS[0].PhonemesOC; returns None SILENTLY when the target has no phoneme set. Its CodesOS (PhCode) is carried by nothing and produces no drop record (G4.5)."
+      "qualifier": "Owner PhonologicalDataOA.PhonemeSetsOS[0].PhonemesOC; returns None SILENTLY when the target has no phoneme set. Its CodesOS (PhCode) is created by _wire_phoneme_codes (Lib/categories.py:16387); see the PhCode row."
     },
     {
       "class": "PhRegularRule",
@@ -880,6 +1013,20 @@
         1
       ],
       "qualifier": "Internal."
+    },
+    {
+      "class": "PhVariable",
+      "owning_feature_system": null,
+      "categories": [
+        "affixes",
+        "stems"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Lib/categories.py:10517 factory table, built inside _reproduce_affix_process (MoAffixProcess.Input). Cycle-8 frontier class."
     },
     {
       "class": "PunctuationForm",

@@ -486,7 +486,7 @@ the comparator's verdict for each -- no corpus-wide run needed.
   > via FLExToolsMCP against liblcm 11.0.0), so no `.fwdata` can carry a row for them by
   > construction. Filing them as corpus gaps would put two permanent `NOT-EVALUATED` rows
   > on every artifact forever and teach a reader to skim past the bucket -- the habit
-  > FR-136 exists to prevent. Roster: **69** in-scope classes, 66 present, 3 absent.
+  > FR-136 exists to prevent. Roster: **69** in-scope classes, 66 present, 3 absent. **UPDATED T045h/T069 (2026-12-07): the roster is now 80** (11 owned classes added; 34 owned-but-OUT classes sit in `excluded_present_unmeasured`; the 69 above is the original T044 figure).
 
 **Wave 3b -- the real blocker, discovered 2026-08-19 by batch 1's live run. RE-ORDERED
 2026-08-19 to run BEFORE T045:**
@@ -1127,7 +1127,7 @@ points, then the corrections to claims already written in this file.
         implemented.
       - The matcher input is `value_findings` grouped by (class, field).
 
-- [ ] **T045h** [US2] **NEW 2026-09-24 (cycle 6).** Owned-class coverage. Classes owned
+- [x] **T045h** [US2] **NEW 2026-09-24 (cycle 6).** Owned-class coverage. Classes owned
       by in-scope objects but outside the 69 are GUID-recorded and never field-read
       (cycle6-domain.md). Ruling: **add at minimum `PhCode` (phoneme graphemes) and
       `CmTranslation` (example translations) to `in_scope_classes`, and record an
@@ -1192,6 +1192,7 @@ points, then the corrections to claims already written in this file.
         to the exact new values with a reason, never loosened into bounds. CP-1, CP-4
         and the count are verified by a direct `derive_class_list()` call or a new
         hermetic test, because no existing unit test cross-checks them.
+      - **LANDED 2026-12-07 (cycle 9, branch 035-engine-gap-ledger).** 11 IN classes; 34 OUT classes in the new `excluded_present_unmeasured` field; `CENSUS_ADDITIONS` emptied; `REQUIRED_CLASS_COUNT` 72 -> 80 (measured). `tests/unit/test_035_t045h_floor_and_class_list.py` cross-checks CP-1, CP-4 and the count through `derive_class_list()`. T069 discharged in the same change.
 
 - [ ] **T045i** [US2] **NEW 2026-12-07 (cycle 8).** Class-agnostic field reader and
       census rework: scope as recorded under T045d's RE-SCOPED 2026-09-24 block, items
@@ -2072,7 +2073,7 @@ reachable, bounded, disclosed, and self-retiring.
   > tokens (`CENSUS_CLEAN` and peers). Retiring `PASS_WITH_ALLOWLIST` from this
   > feature's token list touches nothing 038 reads.
 
-- [ ] **T069** [P] **NEW 2026-09-19 (cycle-6 reconciliation).** ABSORBED into T045h
+- [x] **T069** [P] **NEW 2026-09-19 (cycle-6 reconciliation).** ABSORBED into T045h
       2026-12-07 (cycle7-domain.md R2/R3); check this box in the same commit that lands
       T045h. Absorb 038's three
       `owed_to_035` debts into the coverage floor. `src/gramtrans/Lib/census.py:298-327`
