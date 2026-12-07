@@ -1,7 +1,7 @@
 {
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
-  "last_cycle": 9,
+  "last_cycle": 10,
   "spurts_completed": 10,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
@@ -36,10 +36,11 @@
     "tasks.md-aligned-T045i-added-T069-absorbed-f40bc0a",
     "cycle8-owned-class-closure-walk-fixpoint-level2-92bc1ff",
     "frontier-MoCopyFromInput-MoInsertPhones-PhVariable-ruled-IN-by-lead-under-R1",
-    "cycle9-landing-order-decided-OPTION-A-by-user"
+    "cycle9-landing-order-decided-OPTION-A-by-user",
+    "cycle9-T045h-landed-83a030f-on-branch-verification-PASS-QC-79-FIX-ISSUES"
   ],
   "next_checkpoint": "T045h (+T069 absorbed) landed atomically on 035-engine-gap-ledger, verified + QC'd, then merged to main as one unit with main CI green",
-  "next_entry": "Cycle 9 dispatched: lex-programmer merges main (>= the cycle-9 decision commit) into 035-engine-gap-ledger, runs a pre-change check_suite_baseline, lands T045h+T069 per tasks.md RULED block (11 IN classes incl. CmDomainQ + 3 frontier), commits+pushes the BRANCH only; then lex-verification + lex-qc in parallel. Merge to main ONLY on lead approval. Chain after: T045i -> T045g -> T035.",
+  "next_entry": "Cycle 10 fix round dispatched on 035-engine-gap-ledger (NOT merged): lex-programmer fixes QC P1.1 (present_unmeasured dead on real sweep path -- classify_coverage at record_plane_2_measurements gets source_objects lacking the 34 OUT classes; add a separate OUT-class byte scan feeding that survey, failure visible not zeroed, test through real wiring), P1.2 (R7 test asserts PhCode/CmTranslation unreachable; COVERAGE_CLAIM/FIELD_LOSS_CLAIM documented temporary), P2s (status_for OUT classes, census.py:325 wrap, MoInsertNC/MoModifyFromInput reasons, abstract claims checked). Then lex-verification + lex-qc in parallel. Merge to main ONLY on lead approval.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -61,7 +62,9 @@
     "STILL UNIMPLEMENTED, recorded as a decision but never landed: tests/integration/harness/full_run.py:48-50 still reads 'exclude: frozenset = frozenset({GrammarCategory.STEMS})'. The recorded decision was to make the exclude set an explicit REQUIRED argument; G3 names this exact default as the invisible default argument FR-135 forbids. Not on T045e's path.",
     "RESOLVED (was: PRE-EXISTING AND GROWING, 31 unit failures across 026/028/031). After merging main into 035-fullsweep-fidelity for T045e the branch reads 4926 passed / 4 failed. 038's work on main closed the 026/028/031 debt; the earlier 'it GREW by 3 while nobody owned it' note is now historical. The only remaining 4 failures are the capability-fingerprint drift recorded above.",
     "R2 PREMISE STALE (cycle 8): MoAffixProcess HAS a create path on main since 107ffbd3 (_reproduce_affix_process, categories.py:11487). IN verdict stands; the 'measures as lost, ledger it' rationale must be re-measured before T045g seeds an entry.",
-    "SPEC FILES ARE NOT ADDITIVE HERE (cycle 8): 038's census.py on main reads 035's object-inventory.md and contracts/coverage-floor.json at run time; the CLAUDE.md specs-to-main rule's no-conflict premise fails for these files."
+    "SPEC FILES ARE NOT ADDITIVE HERE (cycle 8): 038's census.py on main reads 035's object-inventory.md and contracts/coverage-floor.json at run time; the CLAUDE.md specs-to-main rule's no-conflict premise fails for these files.",
+    "CYCLE 9 QC P2, DEFERRED TO T045g (not a merge blocker, no live census in CI): CmDomainQ (7938) and CmPerson are census-required with engine_can_create True but have no create site, and the class map marks them owned-only-never-created. Two truth sources disagree. Do NOT flip NEVER_CREATED_CLASSES without evidence: census.py is shared with 038 on main, and stock semantic-domain questions may be template furniture (cf. CmAgent ruling). Cycle 10 verification byte-counts them in source vs Target with a GUID-overlap sample; decide in the T045g plan.",
+    "DEFERRED (pre-existing, low risk): coverage.py classify_coverage silently skips an excluded_not_measurable class that has instances; it should be a contradiction. Not in cycle 10 scope."
   ],
   "updated": "2026-12-07",
   "agent_tooling_constraint": "STRUCTURAL, not transient -- three cycles running, work was assigned that the agent's own tool declaration made impossible. Declared tools: lex-domain = Read/Grep/Glob/WebFetch (CANNOT reach live LCM or FLExToolsMCP, and cannot Write its own report -- never schedule it for live verification); lex-qc, lex-author, lex-synthesis = Read/Grep/Glob (read-only, no report file); lex-doc, lex-simplify = no Bash (CANNOT COMMIT -- the main session must commit on their behalf); lex-verification = Read/Grep/Glob/Bash (no Write/Edit -- can measure and report to stdout, cannot author files); lex-programmer, lex-logscan, lex-archivist = have Bash (can commit). Route live verification to lex-verification, never lex-domain.",
