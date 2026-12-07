@@ -1040,7 +1040,7 @@ points, then the corrections to claims already written in this file.
   > object), uncast `ICmObject` proxies make `GetSyncableProperties` return `{}`
   > **silently** for six classes, its keys are not model field names, its surface is
   > sparse per object, and the engine uses it for only 12 of 69 classes. Ruling
-  > (research.md **D-02a**, spec **FR-052/FR-056/FR-065/FR-066 amended, FR-190 new**;
+  > (research.md **D-02a**, spec **FR-052/FR-056/FR-065/FR-066 amended, FR-194 new**;
   > reviews/cycle6-domain.md, cycle6-author.md, cycle6-lead-synthesis.md):
   > the census reads **every stored, non-virtual model field** through one
   > class-agnostic metadata reader; `GetSyncableProperties` leaves the census path.
@@ -1078,7 +1078,7 @@ points, then the corrections to claims already written in this file.
   > `contracts/expected-divergent.json`, `tests/unit/test_035_compare.py`,
   > `debug/run_fullcopy_sweep.py` (comments at :28, :353)
 
-- [ ] **T045g** [US2] **NEW 2026-09-24 (cycle 6).** The engine-gap ledger (FR-190):
+- [ ] **T045g** [US2] **NEW 2026-09-24 (cycle 6).** The engine-gap ledger (FR-194):
       new tracked contract `contracts/engine-gap-ledger.json`, loader, exact
       (class, field) match with no patterns, evidence + open-issue checks (FR-119
       terms), stale entry (zero matches in a run) invalidates the run, engine-bug

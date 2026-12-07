@@ -107,7 +107,7 @@ dispatched on `CellarPropertyType`. flexicon `GetSyncableProperties` is removed
 from the census path entirely. The only exclusion is the EXPECTED_DIVERGENT
 roster (FR-052/FR-066). Fields the engine is measured not to carry are reported
 as per-field losses and may be dispositioned only by the engine-gap ledger
-(FR-190), which labels a loss and never removes a field from comparison.
+(FR-194), which labels a loss and never removes a field from comparison.
 
 **Why D-02 did not hold** (live measurements, Ejagham Mini, ops
 `op-133436809-002`, `op-133459014-003`; reviews/cycle6-*.md):
@@ -126,7 +126,7 @@ as per-field losses and may be dispositioned only by the engine-gap ledger
 4. *"Principle II forbids reading LibLCM directly"* -- Principle II governs
    module code; the `debug/` harness already reads LCM directly.
 5. *"Every unwritable field reports as loss forever"* -- that is the true cost,
-   and the answer is an explicit, self-checking ledger (FR-190), not borrowing a
+   and the answer is an explicit, self-checking ledger (FR-194), not borrowing a
    merge API's key list as a proxy.
 
 **Feasibility (live, reviews/cycle6-domain.md).** 6,880 in-scope objects,

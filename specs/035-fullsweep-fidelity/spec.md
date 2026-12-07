@@ -728,13 +728,13 @@ into modules — that division is a `plan.md` concern, not a `spec.md` concern.
   permitted. A field the transfer engine is measured not to carry is
   reported as a per-field loss, and may be dispositioned as a known engine
   gap only by an exact-match entry on the git-tracked engine-gap ledger
-  (FR-190), which never removes the field from comparison. The per-class
+  (FR-194), which never removes the field from comparison. The per-class
   set of fields measured as lost, and the subset of it covered by ledger
   entries, MUST be enumerated in every artifact, and any growth of either
   between runs MUST be reported as reduced coverage, never silently
   absorbed. *(Amended 2026-09-24, cycle 6: previously keyed on "the transfer
   engine's own syncable-properties surface"; see research.md D-02a.)*
-- **FR-190 (engine-gap ledger)**: A measured per-field loss MAY be
+- **FR-194 (engine-gap ledger)**: A measured per-field loss MAY be
   dispositioned as a known engine gap only by an entry on a git-tracked
   engine-gap ledger, distinct from both the EXPECTED_DIVERGENT roster and
   the loss allowlist. Each entry MUST match exactly one (class, field) pair,
@@ -750,6 +750,7 @@ into modules — that division is a `plan.md` concern, not a `spec.md` concern.
   NOT report a clean pass; its best available verdict is pass-with-allowlist
   (exit code 0). The ledger never removes a field from comparison, and
   adding an entry MUST be a recorded, reviewable act.
+  *(Renumbered from a duplicate FR-190 on 2026-12-07, cycle 7; wording unchanged.)*
 
 **E.2 — EXPECTED_DIVERGENT roster**
 
@@ -822,7 +823,7 @@ into modules — that division is a `plan.md` concern, not a `spec.md` concern.
 - **FR-066**: The complete EXPECTED_DIVERGENT roster for a given class MUST
   be exactly this document's enumerated exclusions; a comparator
   implementation MUST NOT substitute, in whole or in part, the interactive
-  merge-preview UI's exclusion set, the engine-gap ledger (FR-190), or any
+  merge-preview UI's exclusion set, the engine-gap ledger (FR-194), or any
   flexicon property surface for this roster. The per-class measured-lost
   set and its ledger-covered subset (FR-052) MUST be enumerated per class in
   every artifact, and any growth of either between runs MUST be reported as
