@@ -1,7 +1,7 @@
 {
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
-  "last_cycle": 10,
+  "last_cycle": 11,
   "spurts_completed": 10,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
@@ -40,7 +40,7 @@
     "cycle9-T045h-landed-83a030f-on-branch-verification-PASS-QC-79-FIX-ISSUES"
   ],
   "next_checkpoint": "T045h (+T069 absorbed) landed atomically on 035-engine-gap-ledger, verified + QC'd, then merged to main as one unit with main CI green",
-  "next_entry": "Cycle 10 fix round dispatched on 035-engine-gap-ledger (NOT merged): lex-programmer fixes QC P1.1 (present_unmeasured dead on real sweep path -- classify_coverage at record_plane_2_measurements gets source_objects lacking the 34 OUT classes; add a separate OUT-class byte scan feeding that survey, failure visible not zeroed, test through real wiring), P1.2 (R7 test asserts PhCode/CmTranslation unreachable; COVERAGE_CLAIM/FIELD_LOSS_CLAIM documented temporary), P2s (status_for OUT classes, census.py:325 wrap, MoInsertNC/MoModifyFromInput reasons, abstract claims checked). Then lex-verification + lex-qc in parallel. Merge to main ONLY on lead approval.",
+  "next_entry": "Cycle 11 dispatched: lex-programmer merges 035-engine-gap-ledger (83a030f+0c0f56c) into main with --no-ff from the MAIN checkout, pushes, runs the suite + check_shared_exceptions on main, watches regression.yml CI. On return the lead ticks T045h/T069, updates STATUS.md, and hands off to T045i. NOT yet merged at the time this was written.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -76,6 +76,14 @@
       "question": "Spec-to-main vs atomic change: src/gramtrans/Lib/census.py on main parses 035 object-inventory.md and coverage-floor.json at run time, so a contracts-first commit turns main CI red (3 failures, CP-4). User picks A (atomic on worktree, merge; recommended), B (one commit on main), or C (split, main red).",
       "decision": "OPTION A -- the whole atomic T045h(+T069) change, contract files included, is built and verified on branch 035-engine-gap-ledger and merged to main as one unit. Main never goes red.",
       "explicitly_not_decided": "No CLAUDE.md amendment was requested; CLAUDE.md is NOT to be edited."
+    },
+    {
+      "date": "2026-12-07",
+      "cycle": 10,
+      "decided_by": "lex-lead",
+      "question": "QC (cycle10-qc.md) conditioned APPROVE-MERGE on adding a census.py row to specs/034-standalone-windows-app/plan.md's shared-code exception table. Add it?",
+      "decision": "NO ROW. Merge approved without it, overriding QC's process condition. Grounds: (1) .github/workflows/regression.yml:73-80 scopes check_shared_exceptions.py to 034-/039- refs and states features 035-038 changed Lib/ without rows and are not governed -- the table is a per-feature allow-list, not a repo-wide ledger; (2) precedent: 038 put census.py on main with no row; (3) the project CLAUDE.md forbids editing another feature's spec files from an unrelated worktree and the user has not authorized it; (4) the script diffs against the merge-base with main, so once merged no 034-/039- branch inherits census.py as a change. FACT CORRECTION: cycle10-verification.md says the table has 18 rows and proposes row 22; rows 1-22 already exist (row 22 = Lib/ui/ws_font_delegate.py). Any future row would be 23.",
+      "also_confirmed": "census.py +12/-37 vs origin/main is INTENDED: the T069 absorption (CENSUS_ADDITIONS emptied per its own owed_to_035 drop-in-the-same-change rule; REQUIRED_CLASS_COUNT 72 -> 80 = 69 + 11 + 0) plus the cycle-10 comment rewrap."
     }
   ]
 }
