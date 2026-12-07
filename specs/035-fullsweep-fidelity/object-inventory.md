@@ -122,8 +122,17 @@ Sorted by GrammarCategory, then class. "GUID preserved?" cites the create call.
 | CmSemanticDomain | Semantic domain | (reference CREATE arm) | `Lib/references.py:1119` (`ItemClsid` 66) | yes | Same class as the SEMANTIC_DOMAINS row; different create site. |
 | LexEntryType | Variant / complex-form type | (reference CREATE arm) | `Lib/references.py:1119` (`ItemClsid` 5118) | yes | |
 | PartOfSpeech | Part of speech (reversal category) | (reference CREATE arm) | `Lib/references.py:1112` | yes -- owner-taking `Create(guid, owner)` special case | Scoped to `ReversalIndex.PartsOfSpeechOA`, never `LangProject.PartsOfSpeechOA`. |
+| PhCode | Phoneme grapheme (code) | PHONEMES (post-pass) | `Lib/categories.py:16387` `_wire_phoneme_codes` (`IPhCodeFactory` at `:16427`; post-pass registered `:16236`) | not probed by T045h (create site only) | Added by T045h/T069. Owner `PhPhoneme.CodesOS`. |
+| CmTranslation | Free / literal translation | AFFIXES, STEMS, TEXTS | No direct `Create` in `Lib/`: flexicon `ExampleOperations` (`Lib/owned.py:12-22`) for `LexExampleSentence.TranslationsOC`; `Segments.SetFreeTranslation`/`SetLiteralTranslation` (`Lib/texts.py:1600`, `:1605`) for segments | no -- created inside flexicon | Added by T045h/T069. |
+| MoAffixProcess | Affix-process allomorph | AFFIXES, STEMS | `Lib/categories.py:11527` `_reproduce_affix_process` (`IMoAffixProcessFactory`), called from `_walk_entry_allomorphs` (`:11723`) | not probed by T045h (create site only) | Added by T045h/T069. Supersedes the "no create path" claim: 038 T053-T058 added one. |
+| MoCopyFromInput | Affix-process output (copy) | AFFIXES, STEMS | `Lib/categories.py:10526` factory table, built in `_reproduce_affix_process` | not probed by T045h (create site only) | Cycle-8 closure-walk frontier class; owned by `MoAffixProcess.Output`. |
+| MoInsertPhones | Affix-process output (insert) | AFFIXES, STEMS | `Lib/categories.py:10527`, same path | not probed by T045h (create site only) | Cycle-8 frontier class; `MoAffixProcess.Output`. |
+| PhVariable | Affix-process input (variable) | AFFIXES, STEMS | `Lib/categories.py:10517` factory table, same path | not probed by T045h (create site only) | Cycle-8 frontier class; `MoAffixProcess.Input`. |
+| FsComplexValue | Complex feature value | AFFIXES, STEMS | `Lib/categories.py:13345` `_add_complex_value` (`IFsComplexValueFactory`) <- `_apply_feat_struc_rows` (`:13483`) <- `_wire_msa_infl_feats` (`:12900`) / `_wire_owner_feat_strucs` (`:13009`) | not probed by T045h (create site only) | Added by T045h. Post-pass; category = FsFeatStruc's (`_FEAT_STRUC_OWNER_CATEGORIES`). |
+| PhIterationContext | Rule iteration context | PHONOLOGICAL_RULES | `Lib/categories.py:19399`, `:19485` (`_phon_rule_apply_body`) | not probed by T045h (create site only) | Added by T045h. |
+| PhPhonRuleFeat | Rule feature (phonological) | PHONOLOGICAL_RULES | `Lib/categories.py:17835-17837` `_create_rule_feat` (`IPhPhonRuleFeatFactory`) | not probed by T045h (create site only) | Added by T045h. |
 
-**Distinct LCM classes in TABLE 1: 65.** (70 rows; `FsFeatStrucType`, `FsClosedFeature`,
+**Distinct LCM classes in TABLE 1: 74** (65 plus the nine T045h/T069 additions; 79 rows; `FsFeatStrucType`, `FsClosedFeature`,
 `LexEntryType`, `CmSemanticDomain`, `PartOfSpeech`, `MoStemMsa`, `LexExampleSentence`,
 `ReversalIndexEntry` each appear more than once because they are created at more than one
 site or under more than one category.)
@@ -176,8 +185,10 @@ site or under more than one category.)
 | CmFile | Picture file | `CmPicture.PictureFileRA` | reused by content-hash dedup within the target, else created | wiring wrapped in `try/except (AttributeError, TypeError): pass` |
 | LexEntry / LexSense (copied) | Entry / Sense | `LexReference.TargetsRS` | by identity against `ctx._copy_set`, rebuilt in SOURCE order | partial-member policy in `_evaluate_lexical_relation`; members outside the copy set are reported |
 | Writing system | Writing system | every multistring alt, `ws_map` translation | by language tag through `WSMapping`; created when `create_in_target=True` (`api._ensure_writing_systems`) | alt is dropped and reported; see TABLE 4 |
+| CmPerson | Person (informant) | owned by an in-scope list; NO create or link site in `Lib/` | not resolved: the engine never reads or writes it | permanent expected loss; reported by the count census only (T045h) |
+| CmDomainQ | Semantic-domain question | owned by `CmSemanticDomain.QuestionsOS`; NO create or link site (`Lib/categories.py:4983`, `Lib/transfer.py:287`) | not resolved: Questions are out of scope | permanent expected loss unless the target already ships the stock questions (T045h) |
 
-**Distinct referenced classes in TABLE 2: 24** (`CmPossibility`, `CmAnthroItem`,
+**Distinct referenced classes in TABLE 2: 26** (24 originally; T045h added the owned-only `CmPerson` and `CmDomainQ`; the 24 were `CmPossibility`, `CmAnthroItem`,
 `CmSemanticDomain`, `LexEntryType`, `MoMorphType`, `PhEnvironment`, `MoStemName`,
 `PartOfSpeech`, `LexRefType`, `LexAppendix`, `PhBdryMarker`, `PhPhoneme`, `PhNCSegments`,
 `PhNCFeatures`, `PhFeatureConstraint`, `MoStratum`, `FsClosedFeature`, `FsSymFeatVal`,
@@ -199,7 +210,7 @@ an LCM side effect.
 | Name / Abbreviation / Description / Gloss / Definition multistrings | every synced class | `GetSyncableProperties` -> `ApplySyncableProperties(item, props, ws_map=...)` | yes -- field census (spec FR-051) |
 | `CmTranslation` | `LexExampleSentence` | flexicon `ExampleOperations` owns `TranslationsOC` end-to-end. Deliberately NOT an `OWNED_OBJECT_MAP` row -- a second walk-driven path was removed as a duplicate-object bug (`Lib/owned.py:20-26`) | only by counting `TranslationsOC`; GramTrans has no create site and therefore no GUID guarantee |
 | `FsFeatStruc` + `FsClosedValue` on `PhPhoneme.FeaturesOA` | `PhPhoneme` | flexicon `PhonemeOperations.__ApplyFeatures` creates them with a bare `factory.Create()` (flexicon `PhonemeOperations.py:1472`, `:1491`) | GUID is NOT preserved on this path; only the (feature,value) pair is |
-| `PhCode` (`CodesOS`) | `PhPhoneme` | NOT CARRIED. flexicon's phoneme `GetSyncableProperties` explicitly states "Does not include CodesOS" | no -- and it is not reported as a drop either |
+| `PhCode` (`CodesOS`) | `PhPhoneme` | CARRIED by GramTrans, not flexicon: flexicon's phoneme `GetSyncableProperties` omits `CodesOS`, but `_wire_phoneme_codes` (`Lib/categories.py:16387`) creates each `PhCode`. Now TABLE 1 (T045h/T069) | by count; measured 43 -> 25, 89 -> 25 before the T121 wiring |
 | `CmAgentEvaluation` | `WfiAnalysis` | created by LCM as a side effect of `WfiAnalyses.ApproveAnalysis` / `RejectAnalysis` (`Lib/wordforms.py:1034`) | only indirectly, via approval state |
 | `StText` (`Text.ContentsOA`) | `Text` | created by `Texts.Create(..., contents_guid=)` | yes -- it has its own GUID |
 | `Segment` free / literal translation | `Segment` | `Segments.SetFreeTranslation` / `SetLiteralTranslation` (`Lib/texts.py:1337`, `:1342`); these create the underlying `CmTranslation` internally | by content only |
@@ -297,7 +308,7 @@ GramTrans create site** are:
 | `CmTranslation` | created by flexicon `ExampleOperations` and by `Segments.SetFreeTranslation` | none -- deliberately removed as a duplicate-object bug (`owned.py:20-26`) |
 | `CmAgentEvaluation` | created by LCM on `ApproveAnalysis` / `RejectAnalysis` | none |
 | `FsFeatStruc` / `FsClosedValue` (phoneme-owned) | created by flexicon `PhonemeOperations.__ApplyFeatures` with bare `Create()` | GramTrans creates these classes elsewhere (MSA / MsEnv), but not on the phoneme path |
-| `PhCode` | would appear only if flexicon created one; it does not carry `CodesOS` at all | none, and no drop record either |
+| `PhCode` | created by GramTrans `_wire_phoneme_codes` (`Lib/categories.py:16387`), not by flexicon; see TABLE 1 | none from flexicon; the engine wires it |
 | `CmObject` subclasses auto-created by LCM `Contents` assignment (segments, `StTxtPara` parse artifacts) | LCM side effects | none |
 
 These are the rows a naive reading of "26 audited classes" would mistake for engine
@@ -371,7 +382,7 @@ census the spec describes. Those are:
    `Create(..., guid=)`, so a pre-existing target wordform is reused under a foreign GUID by
    design (`wordforms.py:1077-1087`). No requirement acknowledges deliberate
    identity-substitution as a legitimate outcome.
-5. **`PhCode`** -- not carried at all, and not reported as a drop. A field census over
+5. **`PhCode`** -- (STALE as of T045h: now created by `_wire_phoneme_codes` and listed in TABLE 1.) Originally: not carried at all, and not reported as a drop. A field census over
    `PhPhoneme` will see `CodesOS` missing in the target; without a requirement it will be
    scored as unexplained loss with no drop record to corroborate it (which FR-091 says
    should be treated as corroborating detail -- but there is nothing to corroborate).
@@ -404,7 +415,7 @@ TABLE 1 class name.
 |---|---|---|
 | `PhFeatureConstraint` | `Lib/categories.py:8668` | **0** (also 0 for `feature_constraint`, `FeatureConstraint`) |
 | `CmFolder` ("Local Pictures") | `Lib/pictures.py:422` | **0** (also 0 for `CmFolder`, `Local Pictures`) |
-| `PhCode` | not created -- carried by nothing | **0** |
+| `PhCode` | `Lib/categories.py:16387` (`_wire_phoneme_codes`; the earlier "not created" reading is stale) | **0** |
 
 Two more are borderline and worth flagging:
 

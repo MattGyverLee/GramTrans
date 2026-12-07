@@ -3700,6 +3700,11 @@ class TestProcessMorphologyLoss:
 
     @pytest.mark.parametrize("pair", sorted(MEASURED_CENSUS_SNAPSHOTS))
     def test_the_addition_is_declared_as_owed_back_to_035(self, pair):
+        """Asserts about the RECORDED snapshot only (historical evidence of the
+        72-class census taken while the ledger still carried this entry). The
+        LIVE ledger was emptied by T045h/T069; see
+        tests/unit/test_035_t045h_floor_and_class_list.py. Snapshots are
+        recorded live output and are deliberately not regenerated."""
         artifact = load_measured_census(pair)
         additions = {
             entry["class"]: entry

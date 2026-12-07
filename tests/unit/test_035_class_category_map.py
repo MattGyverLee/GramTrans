@@ -149,9 +149,13 @@ def test_class_roster_is_derivable_from_the_inventory_prose(cmap):
         )
 
 
-def test_the_ten_unmapped_classes_are_exactly_the_recorded_ones(cmap):
+def test_the_twelve_unmapped_classes_are_exactly_the_recorded_ones(cmap):
     """Pinned deliberately. Moving a class into or out of the unmapped set is a
-    coverage decision, so it has to be made by editing this list."""
+    coverage decision, so it has to be made by editing this list.
+
+    Ten -> twelve at T045h/T069 (2026-12-07): CmPerson and CmDomainQ went IN
+    the floor but have no create or link site anywhere in Lib/, so they take
+    the new reason ``owned-only-never-created`` rather than a category."""
     assert dict(cmap.unmapped_classes) == {
         "CmAnthroItem": "reference-create-arm-only",
         "CmPossibility": "reference-create-arm-only",
@@ -163,6 +167,8 @@ def test_the_ten_unmapped_classes_are_exactly_the_recorded_ones(cmap):
         "LexRefType": "never-created-referenced-only",
         "PhBdryMarker": "never-created-referenced-only",
         "PunctuationForm": "never-created-referenced-only",
+        "CmPerson": "owned-only-never-created",
+        "CmDomainQ": "owned-only-never-created",
     }
 
 
@@ -217,7 +223,7 @@ def test_excluding_stems_strands_exactly_lex_entry_ref(cmap):
 
 def test_unmapped_classes_are_not_reported_as_excluded_reach(cmap):
     """A permanent structural hole must not be attributed to a per-run
-    exclusion. Excluding everything still leaves the ten unmapped classes out
+    exclusion. Excluding everything still leaves the twelve unmapped classes out
     of the reachable-only-through-excluded bucket."""
     everything = list(cmap.category_vocabulary)
     stranded = set(C.categories_reachable_only_through_excluded(cmap, everything))
@@ -393,10 +399,13 @@ def test_unmatched_feature_system_discriminator_raises(cmap):
 
 
 def test_dropping_a_categorys_only_carrier_raises_at_load(tmp_path, base_doc):
-    """``PhPhoneme`` is the sole class carrying ``phonemes``. Deleting its row
-    leaves the category carried by nothing and declared empty by nothing, and
-    the loader refuses before any lookup can return a cheerful zero for it."""
-    base_doc["classes"] = [r for r in base_doc["classes"] if r["class"] != "PhPhoneme"]
+    """``PhPhoneme`` and ``PhCode`` are the two classes carrying ``phonemes``
+    (PhCode joined at T045h/T069; before that PhPhoneme was the sole carrier).
+    Deleting BOTH rows leaves the category carried by nothing and declared empty
+    by nothing, and the loader refuses before any lookup can return a cheerful
+    zero for it."""
+    base_doc["classes"] = [r for r in base_doc["classes"]
+                           if r["class"] not in ("PhPhoneme", "PhCode")]
     with pytest.raises(C.ClassCategoryMapError, match=r"neither carrying a class nor.*phonemes|"
                                                       r"'phonemes'\] neither carrying"):
         C.load_class_category_map(_write(tmp_path, base_doc))

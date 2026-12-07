@@ -1,0 +1,191 @@
+"""Feature 035 -- T045h(+T069): the floor, the exclusion field, and the class
+list, cross-checked through ``census.derive_class_list()``.
+
+Hermetic: no FLEx project, no LCM. CP-1 (inventory == floor), CP-4 (floor and
+additions ledger disjoint) and the required-class count are exercised through
+the real derivation, which no earlier unit test did.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[2]
+for _p in (_ROOT, _ROOT / "src"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from debug.fullsweep import coverage as C  # noqa: E402
+from gramtrans.Lib import census  # noqa: E402
+
+FLOOR_JSON = (_ROOT / "specs" / "035-fullsweep-fidelity" / "contracts"
+              / C.COVERAGE_FLOOR_NAME)
+
+IN_SET = {
+    "PhCode", "CmTranslation", "MoAffixProcess", "FsComplexValue",
+    "PhIterationContext", "PhPhonRuleFeat", "CmPerson", "CmDomainQ",
+    "MoCopyFromInput", "MoInsertPhones", "PhVariable",
+}
+
+
+@pytest.fixture
+def doc():
+    return json.loads(FLOOR_JSON.read_text(encoding="utf-8"))
+
+
+def _write(tmp_path, doc) -> Path:
+    p = tmp_path / C.COVERAGE_FLOOR_NAME
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    return p
+
+
+# ---- derive_class_list: CP-1, CP-4 and the count -------------------------
+
+
+def test_derive_class_list_measures_exactly_80_required_classes():
+    cl = census.derive_class_list()
+    assert cl.derivation_check["result"] == "match"       # CP-1
+    assert len(cl.required_classes) == 80
+    assert census.REQUIRED_CLASS_COUNT == 80
+    # 69 original floor classes + 11 T045h classes + 0 additions.
+    assert len(cl.required_classes) == 69 + len(IN_SET) + len(census.CENSUS_ADDITIONS)
+    # Row count = required + the two abstract excluded_not_measurable rows.
+    assert cl.required_class_count == 82
+
+
+def test_the_additions_ledger_is_empty_and_every_in_class_is_on_the_floor():
+    assert census.CENSUS_ADDITIONS == ()
+    cl = census.derive_class_list()
+    assert IN_SET <= set(cl.required_classes)
+    for name in IN_SET:
+        assert cl.entry_for(name).in_class_list_via == "coverage_floor"
+
+
+def test_cp4_a_floor_class_also_in_the_ledger_raises():
+    with pytest.raises(census.CoverageIncomplete, match="CP-4"):
+        census.derive_class_list(additions=({"class": "PhCode"},))
+
+
+def test_cp1_a_floor_class_missing_from_the_inventory_raises(tmp_path):
+    for rel in (census.INVENTORY_DOCUMENT, census.COVERAGE_FLOOR_DOCUMENT):
+        dest = tmp_path / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text((_ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
+    inv = tmp_path / census.INVENTORY_DOCUMENT
+    inv.write_text(
+        "\n".join(line for line in inv.read_text(encoding="utf-8").splitlines()
+                  if not line.startswith("| PhCode |")), encoding="utf-8")
+    with pytest.raises(census.CoverageIncomplete, match="PhCode"):
+        census.derive_class_list(tmp_path)
+
+
+def test_no_owned_out_class_leaks_into_the_census_roster():
+    cl = census.derive_class_list()
+    floor = C.load_coverage_floor()
+    assert not (set(floor.excluded_present_unmeasured) & set(cl.classes))
+
+
+# ---- the new exclusion field ---------------------------------------------
+
+
+def test_shipped_floor_in_set_and_out_set():
+    floor = C.load_coverage_floor()
+    assert IN_SET <= set(floor.in_scope_classes)
+    assert len(floor.in_scope_classes) == 80
+    assert "CmDomainQ" in floor.in_scope_classes       # RULED block overrides R1
+    out = floor.excluded_present_unmeasured
+    assert len(out) == 34
+    assert all(reason.strip() for reason in out.values())
+    for name in ("CmAgentEvaluation", "CmPossibilityList", "Note", "MoInsertNC",
+                 "FsAbstractStructure", "PhContextOrVar", "Publication"):
+        assert name in out
+    assert "CmDomainQ" not in out
+
+
+def test_the_three_lists_are_pairwise_disjoint():
+    floor = C.load_coverage_floor()
+    a = set(floor.in_scope_classes)
+    b = set(floor.excluded_not_measurable)
+    c = set(floor.excluded_present_unmeasured)
+    assert not (a & b) and not (a & c) and not (b & c)
+
+
+def test_as_dict_round_trips_the_new_field(tmp_path):
+    floor = C.load_coverage_floor()
+    again = C.load_coverage_floor(_write(tmp_path, floor.as_dict()))
+    assert dict(again.excluded_present_unmeasured) == dict(floor.excluded_present_unmeasured)
+    assert again.in_scope_classes == tuple(floor.in_scope_classes)
+
+
+def test_new_key_is_not_silently_dropped(tmp_path, doc):
+    doc["excluded_present_unmeasured"].append({"class": "ZzTest", "reason": "x"})
+    floor = C.load_coverage_floor(_write(tmp_path, doc))
+    assert "ZzTest" in floor.excluded_present_unmeasured
+
+
+def test_exclusion_without_reason_raises(tmp_path, doc):
+    doc["excluded_present_unmeasured"][0]["reason"] = "  "
+    with pytest.raises(C.CoverageFloorError, match="no recorded reason"):
+        C.load_coverage_floor(_write(tmp_path, doc))
+
+
+@pytest.mark.parametrize("other", ["in_scope_classes", "excluded_not_measurable"])
+def test_overlap_with_floor_or_abstract_list_raises(tmp_path, doc, other):
+    victim = doc["excluded_present_unmeasured"][0]["class"]
+    if other == "in_scope_classes":
+        doc[other].append(victim)
+    else:
+        doc[other].append({"class": victim, "reason": "abstract"})
+    with pytest.raises(C.CoverageFloorError, match="BOTH"):
+        C.load_coverage_floor(_write(tmp_path, doc))
+
+
+def test_duplicate_exclusion_raises(tmp_path, doc):
+    doc["excluded_present_unmeasured"].append(dict(doc["excluded_present_unmeasured"][0]))
+    with pytest.raises(C.CoverageFloorError, match="more than once"):
+        C.load_coverage_floor(_write(tmp_path, doc))
+
+
+def test_present_unmeasured_class_is_reported_and_never_clean():
+    floor = C.load_coverage_floor()
+    survey = {c: 1 for c in floor.in_scope_classes if c not in floor.known_absent_names}
+    survey["Note"] = 5
+    rpt = C.classify_coverage(floor, survey=survey)
+    assert [x["class"] for x in rpt.present_unmeasured] == ["Note"]
+    assert rpt.present_unmeasured[0]["status"] == C.STATUS_PRESENT_UNMEASURED
+    assert rpt.present_unmeasured[0]["source_instances"] == 5
+    assert not rpt.contradictions          # subtracted at add-or-record
+    assert rpt.reports_clean is False
+    assert rpt.as_dict()["present_unmeasured"][0]["class"] == "Note"
+
+
+def test_unlisted_present_class_is_still_an_add_or_record_contradiction():
+    floor = C.load_coverage_floor()
+    survey = {c: 1 for c in floor.in_scope_classes if c not in floor.known_absent_names}
+    survey["ZzUnknown"] = 3
+    rpt = C.classify_coverage(floor, survey=survey)
+    assert [c["class"] for c in rpt.contradictions] == ["ZzUnknown"]
+    assert not rpt.present_unmeasured
+
+
+# ---- R7 markers ----------------------------------------------------------
+
+
+def test_r7_claim_wording_and_unreadable_classes_are_not_clean():
+    floor = C.load_coverage_floor()
+    d = C.classify_coverage(floor, survey=None).as_dict()
+    assert d["coverage_claim"] == "listed, not compared"
+    assert d["field_loss"] == "not measured"
+    from debug.fullsweep.field_dispatch import partition_dispatchable
+    dispatchable, unreachable = partition_dispatchable(sorted(IN_SET))
+    # Every IN class is either readable or explicitly unreachable (never dropped).
+    assert set(dispatchable) | set(unreachable) == IN_SET
+    rpt = C.classify_coverage(
+        floor, survey={c: 1 for c in floor.in_scope_classes},
+        comparisons={c: 0 for c in floor.in_scope_classes})
+    for name in IN_SET:
+        row = next(r for r in rpt.classes if r.class_name == name)
+        assert row.status == C.STATUS_NOT_EVALUATED

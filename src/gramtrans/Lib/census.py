@@ -291,40 +291,13 @@ _CLASS_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9]+$")
 # CP-3 / CP-4 ledgers
 # ---------------------------------------------------------------------------
 
-#: CP-4 -- the three classes measured in `census-evidence.md` section 0 that are
-#: absent from the 035 floor. Each is `owed_to_035: true`: the addition must be
-#: dropped in the same change that adds it to the floor, so the ledger cannot
-#: rot into a second truth source (a class in BOTH is `COVERAGE_INCOMPLETE`).
-CENSUS_ADDITIONS: tuple = (
-    {
-        "class": "MoAffixProcess",
-        "rationale": (
-            "Absent from object-inventory.md entirely, because the engine has "
-            "no create path for it -- the class the transfer silently "
-            "downgraded. A truth-source gap, not a corpus gap."
-        ),
-        "measured_evidence": "Ejagham 13 -> 0, Ngoreme 1 -> 0",
-        "owed_to_035": True,
-    },
-    {
-        "class": "PhCode",
-        "rationale": (
-            "object-inventory.md TABLE 3 (ride-along): flexicon's phoneme "
-            "GetSyncableProperties explicitly does not include CodesOS, so "
-            "nothing carries it and nothing reports the drop."
-        ),
-        "measured_evidence": "43 -> 25, 89 -> 25",
-        "owed_to_035": True,
-    },
-    {
-        "class": "CmTranslation",
-        "rationale": (
-            "Reached through the texts path; never projected into the floor."
-        ),
-        "measured_evidence": "Ngoreme 7925 -> 2",
-        "owed_to_035": True,
-    },
-)
+#: CP-4 -- the census additions ledger: classes measured to exist in a corpus
+#: but absent from the 035 floor. Each entry is `owed_to_035: true`: the
+#: addition must be dropped in the same change that adds it to the floor, so
+#: the ledger cannot rot into a second truth source (a class in BOTH is
+#: `COVERAGE_INCOMPLETE`). EMPTY since T045h/T069 (2026-12-07), which moved the
+#: last three (`MoAffixProcess`, `PhCode`, `CmTranslation`) into the floor.
+CENSUS_ADDITIONS: tuple = ()
 
 #: CP-3 -- the classes `object-inventory.md` TABLE 2 records as NEVER created
 #: by any path. They are `gate_scope: "advisory"` and cannot by themselves fail
@@ -344,19 +317,19 @@ NOT_EVALUATED_CLASS_REASONS: dict = {
     "CmAnthroItem": "OUT_OF_SCOPE_CLASS",
 }
 
-#: CP-1's arithmetic: `in_scope_classes` (69) + `census_additions` (3). Held as
+#: CP-1's arithmetic: `in_scope_classes` (80) + `census_additions` (0). Held as
 #: a constant so a change in either truth source has to be a deliberate edit
 #: here as well as there.
 #:
 #: NOTE ON THE TWO COUNTS. This is the REQUIRED class count of
-#: fidelity-census.md 3.2 ("therefore 72"). It is NOT necessarily
+#: fidelity-census.md 3.2 (72 when written; 80 since T045h/T069, which put 11 classes in the floor and emptied the 3-entry additions ledger: 69 + 11 + 0). It is NOT necessarily
 #: `len(classes)`: the same section also requires a NOT_EVALUATED row for each
 #: `excluded_not_measurable` class, and `$defs.classRow.in_class_list_via` has
 #: an `"excluded_not_measurable"` member precisely so those rows can say how
 #: they got in. The artifact's `required_class_count` is therefore emitted as
 #: the ROW count (invariant 1 is `len(classes) == required_class_count` and is
 #: what the validator enforces); `REQUIRED_CLASS_COUNT` stays the CP-1 figure.
-REQUIRED_CLASS_COUNT: int = 72
+REQUIRED_CLASS_COUNT: int = 80
 
 
 # ---------------------------------------------------------------------------

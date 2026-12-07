@@ -116,6 +116,17 @@ REASON_PRESENT_BUT_NEVER_COMPARED = "present-corpus-wide-but-zero-comparisons-pe
 CONTRADICTION_ABSENT_CLASS_NOW_PRESENT = "floor-says-absent-but-survey-found-instances"
 CONTRADICTION_CLASS_NOT_ON_FLOOR = "survey-found-a-class-the-floor-does-not-enumerate"
 
+#: T045h / cycle7-domain.md R7: until a class-agnostic field reader covers a
+#: class, the floor LISTS it; it does not claim the class was COMPARED, and the
+#: per-field loss section says "not measured" rather than "0 lost".
+COVERAGE_CLAIM = "listed, not compared"
+FIELD_LOSS_CLAIM = "not measured"
+
+#: T045h (cycle 9): the status an owned-but-OUT class reports when a run's
+#: source holds instances. It is NEVER clean and NEVER "not on the floor": the
+#: floor knows the class and has recorded, with a reason, that nothing reads it.
+STATUS_PRESENT_UNMEASURED = "present-unmeasured"
+
 
 class CoverageFloorError(HarnessError):
     """The floor contract itself is malformed or self-contradictory."""
@@ -167,6 +178,14 @@ class CoverageFloor:
     in_scope_classes: tuple
     known_absent_corpus_wide: tuple  # tuple[AbsentClass, ...]
     excluded_not_measurable: Mapping = field(default_factory=dict)
+    #: T045h (cycle 9, cycle7-domain.md R1): classes owned by an in-scope object
+    #: that are deliberately OUT of the roster, ``{class: reason}``. Distinct
+    #: from ``excluded_not_measurable`` (abstract, CANNOT have an instance):
+    #: these CAN have instances, and a run whose source holds any reports
+    #: ``present-unmeasured`` (never clean). Kept separate because
+    #: ``Lib/census.py`` treats every ``excluded_not_measurable`` row as a class
+    #: the inventory must list (CP-1) and emits a census row for it.
+    excluded_present_unmeasured: Mapping = field(default_factory=dict)
     path: Optional[Path] = None
 
     @property
@@ -202,6 +221,10 @@ class CoverageFloor:
             "in_scope_classes": list(self.in_scope_classes),
             "excluded_not_measurable": [
                 {"class": c, "reason": r} for c, r in sorted(self.excluded_not_measurable.items())
+            ],
+            "excluded_present_unmeasured": [
+                {"class": c, "reason": r}
+                for c, r in sorted(self.excluded_present_unmeasured.items())
             ],
             "known_absent_corpus_wide": [a.as_dict() for a in self.known_absent_corpus_wide],
         }
@@ -257,6 +280,23 @@ def load_coverage_floor(path: Optional[Path] = None) -> CoverageFloor:
             )
         excluded[name] = reason
 
+    unmeasured = {}
+    for row in raw.get("excluded_present_unmeasured") or ():
+        name, reason = row.get("class"), (row.get("reason") or "").strip()
+        if not name:
+            raise CoverageFloorError("[FR-136] an excluded_present_unmeasured row has no class name")
+        if not reason:
+            raise CoverageFloorError(
+                "[FR-136] %r is excluded as present-unmeasured with no recorded "
+                "reason. An unexplained omission is an invisible coverage gap." % name
+            )
+        if name in unmeasured:
+            raise CoverageFloorError(
+                "[FR-136] coverage floor %s lists %r more than once in "
+                "excluded_present_unmeasured" % (p, name)
+            )
+        unmeasured[name] = reason
+
     absent = []
     for row in raw.get("known_absent_corpus_wide") or ():
         name = row.get("class")
@@ -271,7 +311,8 @@ def load_coverage_floor(path: Optional[Path] = None) -> CoverageFloor:
 
     floor = CoverageFloor(
         schema_version=version, in_scope_classes=in_scope,
-        known_absent_corpus_wide=tuple(absent), excluded_not_measurable=excluded, path=p,
+        known_absent_corpus_wide=tuple(absent), excluded_not_measurable=excluded,
+        excluded_present_unmeasured=unmeasured, path=p,
     )
 
     # Self-consistency: an absence recorded for a class the roster does not
@@ -289,6 +330,16 @@ def load_coverage_floor(path: Optional[Path] = None) -> CoverageFloor:
             "[FR-136] coverage floor %s lists %r as BOTH in-scope and "
             "not-measurable" % (p, overlap)
         )
+    # One class, one disposition: no class on two of the three lists.
+    for label, a, b in (
+        ("in-scope and present-unmeasured", set(in_scope), set(unmeasured)),
+        ("not-measurable and present-unmeasured", set(excluded), set(unmeasured)),
+    ):
+        both = sorted(a & b)
+        if both:
+            raise CoverageFloorError(
+                "[FR-136] coverage floor %s lists %r as BOTH %s" % (p, both, label)
+            )
     return floor
 
 
@@ -450,6 +501,9 @@ class CoverageReport:
     contradictions: tuple = ()
     survey_measured: bool = False
     floor_path: Optional[str] = None
+    #: T045h: owned-but-OUT classes the source holds instances of. Each is a
+    #: dict ``{class, status: "present-unmeasured", source_instances, reason}``.
+    present_unmeasured: tuple = ()
 
     def bucket(self, name: str) -> tuple:
         if name not in COVERAGE_BUCKETS:
@@ -476,7 +530,8 @@ class CoverageReport:
         reports the same success status as a full-coverage run, and no later
         change may "fix" this by making it return True with a gap open.
         """
-        return bool(self.classes) and not self.not_evaluated and not self.contradictions
+        return (bool(self.classes) and not self.not_evaluated
+                and not self.contradictions and not self.present_unmeasured)
 
     def status_for(self, class_name: str) -> str:
         for c in self.classes:
@@ -507,6 +562,8 @@ class CoverageReport:
             "floor": self.floor_path,
             "survey_measured": self.survey_measured,
             "counts": self.counts(),
+            "coverage_claim": COVERAGE_CLAIM,
+            "field_loss": FIELD_LOSS_CLAIM,
             "reports_clean": self.reports_clean,
             BUCKET_ATTEMPTED_AND_CLEAN: [c.class_name for c in self.bucket(BUCKET_ATTEMPTED_AND_CLEAN)],
             BUCKET_ATTEMPTED_WITH_FINDINGS: [
@@ -521,6 +578,7 @@ class CoverageReport:
                 for c in self.bucket(BUCKET_REACHABLE_ONLY_THROUGH_EXCLUDED)
             ],
             "contradictions": [dict(x) for x in self.contradictions],
+            "present_unmeasured": [dict(x) for x in self.present_unmeasured],
             "per_class": [c.as_dict() for c in self.classes],
         }
 
@@ -573,6 +631,7 @@ def classify_coverage(
 
     contradictions: list = []
     rows: list = []
+    present_unmeasured: list = []
 
     for cls in floor.in_scope_classes:
         absent_pin = floor.absent_entry(cls)
@@ -639,8 +698,18 @@ def classify_coverage(
         ))
 
     if instances is not None:
+        for cls in sorted(set(floor.excluded_present_unmeasured)):
+            n_out = int(instances.get(cls, 0) or 0)
+            if n_out:
+                present_unmeasured.append({
+                    "class": cls,
+                    "status": STATUS_PRESENT_UNMEASURED,
+                    "source_instances": n_out,
+                    "reason": floor.excluded_present_unmeasured[cls],
+                })
         for cls in sorted(set(instances) - set(floor.in_scope_classes)
-                          - set(floor.excluded_not_measurable)):
+                          - set(floor.excluded_not_measurable)
+                          - set(floor.excluded_present_unmeasured)):
             if not instances.get(cls):
                 continue
             contradictions.append({
@@ -655,6 +724,7 @@ def classify_coverage(
         project=project, classes=tuple(rows), contradictions=tuple(contradictions),
         survey_measured=instances is not None,
         floor_path=str(floor.path) if floor.path else None,
+        present_unmeasured=tuple(present_unmeasured),
     )
     report.assert_no_unmeasured_class_reports_clean()
     return report

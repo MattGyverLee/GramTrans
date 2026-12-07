@@ -1,17 +1,21 @@
 {
   "schema_version": 1,
-  "_source": "in_scope_classes is the union of object-inventory.md TABLE 1 (65 primary classes the engine creates) and TABLE 2's referenced-only classes, minus the classes listed in excluded_not_measurable. known_absent_corpus_wide is MEASURED, not asserted -- see class-presence-survey.md.",
+  "_source": "in_scope_classes is the union of object-inventory.md TABLE 1 (65 primary classes the engine creates) and TABLE 2's referenced-only classes, minus the classes listed in excluded_not_measurable. known_absent_corpus_wide is MEASURED, not asserted -- see class-presence-survey.md. T045h (2026-12-07): 11 owned classes with real authored instances were added (PhCode, CmTranslation, MoAffixProcess, FsComplexValue, PhIterationContext, PhPhonRuleFeat, CmPerson, CmDomainQ, and the MoAffixProcess-owned frontier classes MoCopyFromInput, MoInsertPhones, PhVariable); every other owned class is in excluded_present_unmeasured with a reason (cycle7-domain.md R1, cycle8-programmer-closure.md).",
   "in_scope_classes": [
     "CmAgent",
     "CmAnthroItem",
+    "CmDomainQ",
     "CmFile",
     "CmFolder",
+    "CmPerson",
     "CmPicture",
     "CmPossibility",
     "CmSemanticDomain",
+    "CmTranslation",
     "FsClosedFeature",
     "FsClosedValue",
     "FsComplexFeature",
+    "FsComplexValue",
     "FsFeatStruc",
     "FsFeatStrucType",
     "FsSymFeatVal",
@@ -29,7 +33,9 @@
     "LexSense",
     "MoAdhocProhibGr",
     "MoAffixAllomorph",
+    "MoAffixProcess",
     "MoAlloAdhocProhib",
+    "MoCopyFromInput",
     "MoDerivAffMsa",
     "MoEndoCompound",
     "MoExoCompound",
@@ -37,6 +43,7 @@
     "MoInflAffixSlot",
     "MoInflAffixTemplate",
     "MoInflClass",
+    "MoInsertPhones",
     "MoMorphAdhocProhib",
     "MoMorphType",
     "MoStemAllomorph",
@@ -46,11 +53,14 @@
     "MoUnclassifiedAffixMsa",
     "PartOfSpeech",
     "PhBdryMarker",
+    "PhCode",
     "PhEnvironment",
     "PhFeatureConstraint",
+    "PhIterationContext",
     "PhMetathesisRule",
     "PhNCFeatures",
     "PhNCSegments",
+    "PhPhonRuleFeat",
     "PhPhoneme",
     "PhRegularRule",
     "PhSegRuleRHS",
@@ -59,6 +69,7 @@
     "PhSimpleContextBdry",
     "PhSimpleContextNC",
     "PhSimpleContextSeg",
+    "PhVariable",
     "PunctuationForm",
     "ReversalIndex",
     "ReversalIndexEntry",
@@ -80,6 +91,144 @@
     {
       "class": "MoMorphSynAnalysis",
       "reason": "abstract LCM base class (no IMoMorphSynAnalysisFactory exists; subclasses MoStemMsa / MoInflAffMsa / MoDerivAffMsa / MoUnclassifiedAffixMsa carry every instance). Absent from every .fwdata by construction, not by corpus gap."
+    }
+  ],
+  "excluded_present_unmeasured": [
+    {
+      "class": "ChkTerm",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "CmAgentEvaluation",
+      "reason": "Shipped default parser-agent and annotation-definition records, identical across projects; not grammar content."
+    },
+    {
+      "class": "CmAnnotationDefn",
+      "reason": "Shipped default parser-agent and annotation-definition records, identical across projects; not grammar content."
+    },
+    {
+      "class": "CmCustomItem",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "CmLocation",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "CmMedia",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "CmMediaContainer",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "CmPossibilityList",
+      "reason": "Container for the reversal-index parts-of-speech list; unreachable until ReversalIndex itself is dispatchable (T070); revisit with it."
+    },
+    {
+      "class": "FsAbstractStructure",
+      "reason": "Abstract; no instances can exist."
+    },
+    {
+      "class": "FsDisjunctiveValue",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "FsFeatStrucDisj",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "FsFeatureSpecification",
+      "reason": "Abstract; no instances can exist."
+    },
+    {
+      "class": "FsNegatedValue",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "FsOpenValue",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "FsSharedValue",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "MoAdhocProhib",
+      "reason": "Abstract; no instances can exist."
+    },
+    {
+      "class": "MoAffixForm",
+      "reason": "Abstract; no instances can exist."
+    },
+    {
+      "class": "MoDeriv",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "MoDerivStepMsa",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "MoInsertNC",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "MoModifyFromInput",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "MoReferralRule",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "MoRuleMapping",
+      "reason": "Abstract; no instances can exist."
+    },
+    {
+      "class": "Note",
+      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+    },
+    {
+      "class": "PhContextOrVar",
+      "reason": "Abstract; no instances can exist."
+    },
+    {
+      "class": "PhPhonContext",
+      "reason": "Abstract; no instances can exist."
+    },
+    {
+      "class": "PhSimpleContext",
+      "reason": "Abstract; no instances can exist."
+    },
+    {
+      "class": "PubHFSet",
+      "reason": "print-layout configuration, not language description"
+    },
+    {
+      "class": "Publication",
+      "reason": "print-layout configuration, not language description"
+    },
+    {
+      "class": "ScrFootnote",
+      "reason": "Scripture/Paratext content, outside lexicon and grammar scope"
+    },
+    {
+      "class": "ScrTxtPara",
+      "reason": "Scripture/Paratext content, outside lexicon and grammar scope"
+    },
+    {
+      "class": "StFootnote",
+      "reason": "Scripture/Paratext content, outside lexicon and grammar scope"
+    },
+    {
+      "class": "StJournalText",
+      "reason": "Scripture/Paratext content, outside lexicon and grammar scope"
+    },
+    {
+      "class": "StPara",
+      "reason": "Abstract; no instances can exist."
     }
   ],
   "known_absent_corpus_wide": [
