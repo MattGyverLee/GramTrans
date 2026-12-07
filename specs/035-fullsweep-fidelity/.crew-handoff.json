@@ -2,7 +2,7 @@
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
   "last_cycle": 11,
-  "spurts_completed": 10,
+  "spurts_completed": 11,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
   "tasks_done": [
@@ -37,10 +37,12 @@
     "cycle8-owned-class-closure-walk-fixpoint-level2-92bc1ff",
     "frontier-MoCopyFromInput-MoInsertPhones-PhVariable-ruled-IN-by-lead-under-R1",
     "cycle9-landing-order-decided-OPTION-A-by-user",
-    "cycle9-T045h-landed-83a030f-on-branch-verification-PASS-QC-79-FIX-ISSUES"
+    "cycle9-T045h-landed-83a030f-on-branch-verification-PASS-QC-79-FIX-ISSUES",
+    "cycle10-fix-round-0c0f56c-verification-PASS-QC-approve",
+    "T045h-T069-MERGED-to-main-3f16525-suite-6833-0-CI-47919095134-SUCCESS"
   ],
-  "next_checkpoint": "T045h (+T069 absorbed) landed atomically on 035-engine-gap-ledger, verified + QC'd, then merged to main as one unit with main CI green",
-  "next_entry": "Cycle 11 dispatched: lex-programmer merges 035-engine-gap-ledger (83a030f+0c0f56c) into main with --no-ff from the MAIN checkout, pushes, runs the suite + check_shared_exceptions on main, watches regression.yml CI. On return the lead ticks T045h/T069, updates STATUS.md, and hands off to T045i. NOT yet merged at the time this was written.",
+  "next_checkpoint": "T045i landed on a 035 branch, verified (unit + live read-only roster/field checks per T045d RE-SCOPED (f)) and QC'd, merged to main by the safe worktree procedure",
+  "next_entry": "Cycle 12: plan T045i (class-agnostic field reader + census rework, T045d RE-SCOPED items (a)-(f)) over the final 80-class roster. Branch: reuse 035-engine-gap-ledger after git merge --ff-only origin/main in its own worktree (if user keeps it) or cut a fresh branch off origin/main. Then T045g, then T035.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -64,7 +66,9 @@
     "R2 PREMISE STALE (cycle 8): MoAffixProcess HAS a create path on main since 107ffbd3 (_reproduce_affix_process, categories.py:11487). IN verdict stands; the 'measures as lost, ledger it' rationale must be re-measured before T045g seeds an entry.",
     "SPEC FILES ARE NOT ADDITIVE HERE (cycle 8): 038's census.py on main reads 035's object-inventory.md and contracts/coverage-floor.json at run time; the CLAUDE.md specs-to-main rule's no-conflict premise fails for these files.",
     "CYCLE 9 QC P2, DEFERRED TO T045g (not a merge blocker, no live census in CI): CmDomainQ (7938) and CmPerson are census-required with engine_can_create True but have no create site, and the class map marks them owned-only-never-created. Two truth sources disagree. Do NOT flip NEVER_CREATED_CLASSES without evidence: census.py is shared with 038 on main, and stock semantic-domain questions may be template furniture (cf. CmAgent ruling). Cycle 10 verification byte-counts them in source vs Target with a GUID-overlap sample; decide in the T045g plan.",
-    "DEFERRED (pre-existing, low risk): coverage.py classify_coverage silently skips an excluded_not_measurable class that has instances; it should be a contradiction. Not in cycle 10 scope."
+    "DEFERRED (pre-existing, low risk): coverage.py classify_coverage silently skips an excluded_not_measurable class that has instances; it should be a contradiction. Not in cycle 10 scope.",
+    "CHECK_SHARED_EXCEPTIONS EXIT 1 AT CYCLE 11, EXPLAINED (not a defect): the script diffs three-dot origin/main...HEAD; the programmer ran it in the merge worktree BEFORE pushing, so origin/main was still a336a74 and the diff held census.py. Post-push on main: exit 0. --base a336a74: exit 1, reproduced. The cycle-10 ruling's point (4) holds: a three-dot diff carries only a branch's own commits, so no 034-/039- branch inherits census.py. Side note: the script parses 18 rows (distinct allowed paths) from 034 plan.md's table, versus the 22 numbered rows the cycle-10 log counts.",
+    "MERGE-WORKTREE PATH TRAP: test_object_census snapshot tests assert no 'temp'/'tmp' in the repo path, so a merge worktree under %TEMP% fails 2 tests spuriously. Put merge worktrees beside the repo."
   ],
   "updated": "2026-12-07",
   "agent_tooling_constraint": "STRUCTURAL, not transient -- three cycles running, work was assigned that the agent's own tool declaration made impossible. Declared tools: lex-domain = Read/Grep/Glob/WebFetch (CANNOT reach live LCM or FLExToolsMCP, and cannot Write its own report -- never schedule it for live verification); lex-qc, lex-author, lex-synthesis = Read/Grep/Glob (read-only, no report file); lex-doc, lex-simplify = no Bash (CANNOT COMMIT -- the main session must commit on their behalf); lex-verification = Read/Grep/Glob/Bash (no Write/Edit -- can measure and report to stdout, cannot author files); lex-programmer, lex-logscan, lex-archivist = have Bash (can commit). Route live verification to lex-verification, never lex-domain.",
@@ -84,6 +88,22 @@
       "question": "QC (cycle10-qc.md) conditioned APPROVE-MERGE on adding a census.py row to specs/034-standalone-windows-app/plan.md's shared-code exception table. Add it?",
       "decision": "NO ROW. Merge approved without it, overriding QC's process condition. Grounds: (1) .github/workflows/regression.yml:73-80 scopes check_shared_exceptions.py to 034-/039- refs and states features 035-038 changed Lib/ without rows and are not governed -- the table is a per-feature allow-list, not a repo-wide ledger; (2) precedent: 038 put census.py on main with no row; (3) the project CLAUDE.md forbids editing another feature's spec files from an unrelated worktree and the user has not authorized it; (4) the script diffs against the merge-base with main, so once merged no 034-/039- branch inherits census.py as a change. FACT CORRECTION: cycle10-verification.md says the table has 18 rows and proposes row 22; rows 1-22 already exist (row 22 = Lib/ui/ws_font_delegate.py). Any future row would be 23.",
       "also_confirmed": "census.py +12/-37 vs origin/main is INTENDED: the T069 absorption (CENSUS_ADDITIONS emptied per its own owed_to_035 drop-in-the-same-change rule; REQUIRED_CLASS_COUNT 72 -> 80 = 69 + 11 + 0) plus the cycle-10 comment rewrap."
+    },
+    {
+      "date": "2026-12-07",
+      "cycle": 11,
+      "decided_by": "user (main session asked after auto mode flagged the lead's plan)",
+      "question": "The lead's cycle-11 merge plan rolled back with git reset --hard ORIG_HEAD in the user's main checkout, which would wipe the user's uncommitted tracked changes. Proceed?",
+      "decision": "SAFE PROCEDURE instead: merge + full suite in a temporary clean worktree off origin/main; push HEAD:main only if green; then git merge --ff-only origin/main in the user's checkout. Executed; 3f16525 pushed.",
+      "standing_rule": "No crew plan may reset, stash, or clean the user's main checkout. Stage by explicit path only there."
     }
-  ]
+  ],
+  "merged_to_main": {
+    "sha": "3f16525",
+    "report": "specs/035-fullsweep-fidelity/reviews/cycle11-programmer-merge.md",
+    "report_commit": "c5f64ba",
+    "ci_run": "47919095134 success",
+    "suite": "6833 passed / 0 failed"
+  },
+  "branch_disposition": "035-engine-gap-ledger at 0c0f56c is fully contained in main (0 commits ahead); worktree clean. Keep/remove is the USER's call. Lead recommends keep and ff-only to origin/main at T045i start. stash@{0} is in shared refs/stash, unaffected either way."
 }

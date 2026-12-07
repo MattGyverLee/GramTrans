@@ -1193,6 +1193,12 @@ points, then the corrections to claims already written in this file.
         and the count are verified by a direct `derive_class_list()` call or a new
         hermetic test, because no existing unit test cross-checks them.
       - **LANDED 2026-12-07 (cycle 9, branch 035-engine-gap-ledger).** 11 IN classes; 34 OUT classes in the new `excluded_present_unmeasured` field; `CENSUS_ADDITIONS` emptied; `REQUIRED_CLASS_COUNT` 72 -> 80 (measured). `tests/unit/test_035_t045h_floor_and_class_list.py` cross-checks CP-1, CP-4 and the count through `derive_class_list()`. T069 discharged in the same change.
+      - **MERGED TO MAIN 2026-12-07 (cycle 11): `3f16525`** (--no-ff of `83a030f` + cycle-10 fixes `0c0f56c`), suite 6833 passed / 0 failed, test_034 contract+fwglobals 156 passed, CI regression run 47919095134 SUCCESS. Acceptance, bullet by bullet (evidence: `reviews/cycle9-verification.md`, `cycle10-verification.md`, `cycle11-programmer-merge.md`):
+        new `CoverageFloor` field `excluded_present_unmeasured` parses with non-empty reasons, 0 overlap with in-scope/`excluded_not_measurable`, `as_dict` round-trips all 34 rows [MET];
+        T069 atomic -- `CENSUS_ADDITIONS == ()`, TABLE 1 rows added, stale PhCode text at `object-inventory.md` marked stale, `REQUIRED_CLASS_COUNT` 80 measured by `derive_class_list()` [MET];
+        IN set = the 11 ruled classes, all in `required_classes` [MET]; OUT classes report present-unmeasured, survey wired on the real sweep path, a failing scan is visible not empty [MET, cycle 10];
+        CP-1/CP-4/count pinned by a hermetic test [MET]; no test loosened, `known-failures.txt` empty and unchanged [MET].
+        Carried forward, NOT part of T045h acceptance: CmDomainQ/CmPerson census-required vs owned-only-never-created disagreement (QC P2, decide in T045g plan); R2 re-measure of MoAffixProcess before T045g seeds.
 
 - [ ] **T045i** [US2] **NEW 2026-12-07 (cycle 8).** Class-agnostic field reader and
       census rework: scope as recorded under T045d's RE-SCOPED 2026-09-24 block, items
@@ -2089,6 +2095,9 @@ reachable, bounded, disclosed, and self-retiring.
       about the roster. This raises the roster above 69, and T044's note above must be
       updated with it · `specs/035-fullsweep-fidelity/contracts/coverage-floor.json`,
       `src/gramtrans/Lib/census.py`
+      **DISCHARGED, MERGED 2026-12-07 (cycle 11, `3f16525`):** all three `owed_to_035`
+      entries removed from `CENSUS_ADDITIONS` (now `()`) in the same change that added
+      MoAffixProcess, PhCode and CmTranslation to the floor; T044's note updated (roster 80).
 
 - [ ] **T070** [P] **NEW 2026-09-19 (cycle-6, T045d follow-on).** Account for the
       dispatch table's unmapped residue -- every in-scope class that is in NEITHER

@@ -1,5 +1,38 @@
 # GramTrans — Session Handoff
 
+## Session log — 2026-12-07 (035 cycle 11 -- T045h(+T069) MERGED to main; next pickup T045i)
+
+**Landed:** `035-engine-gap-ledger` (`83a030f` T045h+T069 + `0c0f56c` cycle-10 fixes) merged
+to main as **`3f16525`** (--no-ff), pushed. Suite 6833 passed / 0 failed; test_034
+contract+fwglobals 156 passed; CI regression run 47919095134 SUCCESS. Report:
+`specs/035-fullsweep-fidelity/reviews/cycle11-programmer-merge.md` (`c5f64ba`). T045h and
+T069 ticked in tasks.md with per-bullet acceptance. Roster is now 80 in-scope classes, 34
+owned-but-OUT classes in `excluded_present_unmeasured`, `CENSUS_ADDITIONS == ()`.
+
+**Process override (user-approved):** the lead's merge plan rolled back with
+`git reset --hard ORIG_HEAD` in the main checkout, which would have wiped the user's
+uncommitted tracked files. The user approved a SAFE procedure instead: merge + full suite in
+a temporary clean worktree off origin/main, push `HEAD:main` only if green, then
+`git merge --ff-only origin/main` in the user's checkout. **Standing rule: no plan may
+reset/stash/clean the user's main checkout.** That checkout carries unrelated dirty files --
+stage by explicit path only. Also: a worktree path containing "temp"/"tmp" under %TEMP%
+trips `test_object_census` snapshot asserts; put merge worktrees beside the repo.
+
+**check_shared_exceptions anomaly, explained:** it exited 1 ("Unlisted shared-code change:
+Lib/census.py") because it ran pre-push, with `origin/main` still at `a336a74`, and the
+script diffs three-dot `origin/main...HEAD`. Re-run on main post-push: exit 0. With
+`--base a336a74`: exit 1, reproduced. The cycle-10 no-034-row ruling stands: a three-dot
+diff contains only a branch's own commits, so a 034-/039- branch sees census.py only if it
+edits census.py itself.
+
+**Next pickup: T045i** (class-agnostic field reader + census rework, T045d RE-SCOPED items
+(a)-(f)), then T045g (engine-gap ledger), then the T035 batch-1 re-run. Branch
+`035-engine-gap-ledger` (0c0f56c, fully contained in main) and its worktree
+`D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger` (clean) still exist; the
+keep/remove decision is the user's (lead recommends keep and fast-forward to origin/main at
+T045i start). `stash@{0}` (autostash, 038 spec-context events) lives in the shared
+`refs/stash`, not in that worktree; untouched.
+
 ## Session log — 2026-12-07 (035 cycle 9 -- needs_human CLEARED, option A, T045h dispatched)
 
 The cycle-8 landing-order question was answered by the user (via AskUserQuestion):
