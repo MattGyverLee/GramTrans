@@ -1197,7 +1197,11 @@ points, then the corrections to claims already written in this file.
         new `CoverageFloor` field `excluded_present_unmeasured` parses with non-empty reasons, 0 overlap with in-scope/`excluded_not_measurable`, `as_dict` round-trips all 34 rows [MET];
         T069 atomic -- `CENSUS_ADDITIONS == ()`, TABLE 1 rows added, stale PhCode text at `object-inventory.md` marked stale, `REQUIRED_CLASS_COUNT` 80 measured by `derive_class_list()` [MET];
         IN set = the 11 ruled classes, all in `required_classes` [MET]; OUT classes report present-unmeasured, survey wired on the real sweep path, a failing scan is visible not empty [MET, cycle 10];
-        CP-1/CP-4/count pinned by a hermetic test [MET]; no test loosened, `known-failures.txt` empty and unchanged [MET].
+        CP-1/CP-4/count pinned by a hermetic test [MET]; no test loosened, `known-failures.txt` empty and unchanged [MET];
+        category rule -- all 11 IN classes have `class-category-map.json` rows; CmPerson and CmDomainQ (no create site) carry `categories: []` + new `unmapped_reason` `owned-only-never-created` [MET, checked at a933d7b's follow-up];
+        R7 markers -- `coverage.py` `COVERAGE_CLAIM = "listed, not compared"`, `STATUS_PRESENT_UNMEASURED`; pinned by `test_r7_specific_no_reader_classes_are_unreachable_and_unmeasured` and the `coverage_claim` asserts in `test_035_t045h_floor_and_class_list.py` [MET];
+        moved pins re-pinned exactly with a reason -- `test_the_ten_unmapped...` -> `test_the_twelve_unmapped_classes_are_exactly_the_recorded_ones` (exact dict, docstring gives the reason); `REQUIRED_CLASS_COUNT` 72 -> 80 exact; the phonemes-sole-carrier test now deletes both PhPhoneme and PhCode [MET].
+        Note: the R7 "no field reader -> unmeasured" marker is met for the classes the dispatch table cannot reach TODAY; whether it still holds once T045i's class-agnostic reader lands is T045i's to re-check.
         Carried forward, NOT part of T045h acceptance: CmDomainQ/CmPerson census-required vs owned-only-never-created disagreement (QC P2, decide in T045g plan); R2 re-measure of MoAffixProcess before T045g seeds.
 
 - [ ] **T045i** [US2] **NEW 2026-12-07 (cycle 8).** Class-agnostic field reader and
