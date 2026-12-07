@@ -617,6 +617,63 @@ def build_field_plane(
         artifact.field_plane = record
 
 
+def survey_for_coverage(
+    artifact,
+    floor,
+    source_objects: dict,
+    *,
+    projects_root: Optional[str],
+    source_name: Optional[str],
+):
+    """Cycle 10 (P1.1): the survey ``classify_coverage`` reads, OUT classes included.
+
+    ``source_objects`` comes from ``source_inventory``, which holds IN-scope
+    classes only, so without this the ``excluded_present_unmeasured`` loop reads
+    zero for every OUT class and ``present_unmeasured`` is dead. A SEPARATE byte
+    scan (``scan_class_presence`` over ``floor.excluded_present_unmeasured``,
+    source project only) is merged in. It is deliberately NOT the FR-098
+    corroborating scan: widening that one would emit corroboration records for
+    classes with no census.
+
+    Returns ``(survey, out_survey_measured)``. A failed or impossible scan
+    returns ``out_survey_measured=False`` and records an ``artifact.errors``
+    entry; the OUT keys are then ABSENT from the survey, never filled with 0.
+    """
+    survey = dict(source_objects)
+    out_classes = sorted(floor.excluded_present_unmeasured)
+    if not out_classes:
+        return survey, True
+    err = ""
+    try:
+        if not source_name:
+            err = "no source project name was supplied"
+        else:
+            scan = scan_class_presence(
+                resolve_projects_root(projects_root),
+                classes=out_classes, projects=[source_name])
+            if scan.get("projects_scanned"):
+                counts = scan.get("instances") or {}
+                for cls in out_classes:
+                    survey[cls] = int(counts.get(cls, 0) or 0)
+                return survey, True
+            err = ("the source project was not found on disk (missing=%r, "
+                   "skipped=%r)" % (scan.get("missing"), scan.get("skipped")))
+    except Exception as exc:  # noqa: BLE001 -- recorded, never silently zeroed
+        err = "%s: %s" % (type(exc).__name__, exc)
+        artifact.errors.append({
+            "phase": "census_2",
+            "error": "[T045h] the OUT-class survey scan failed: %s" % err,
+            "traceback": traceback.format_exc(),
+        })
+        return survey, False
+    artifact.errors.append({
+        "phase": "census_2",
+        "error": "[T045h] OUT-class survey not measured: %s" % err,
+        "traceback": "",
+    })
+    return survey, False
+
+
 def record_plane_2_measurements(
     artifact,
     comparator,
@@ -626,6 +683,8 @@ def record_plane_2_measurements(
     contracts_dir: Path,
     excluded_records: Sequence[dict] = (),
     plane1_census_path: Optional[str] = None,
+    projects_root: Optional[str] = None,
+    source_name: Optional[str] = None,
 ) -> None:
     """Put plane 2's output where the artifact and the guards read it.
 
@@ -672,9 +731,13 @@ def record_plane_2_measurements(
     comparisons["classes_outside_class_category_map"] = outside
 
     floor = load_coverage_floor(Path(contracts_dir) / COVERAGE_FLOOR_NAME)
+    coverage_survey, out_survey_measured = survey_for_coverage(
+        artifact, floor, source_objects,
+        projects_root=projects_root, source_name=source_name)
     coverage_report = classify_coverage(
         floor,
-        survey=source_objects,
+        survey=coverage_survey,
+        excluded_survey_measured=out_survey_measured,
         comparisons=performed,
         findings_by_class=comparator.findings_by_class(),
         reachable_only_through_excluded=categories_reachable_only_through_excluded(
@@ -1128,6 +1191,8 @@ def run_one_project(
                 contracts_dir=Path(contracts_dir),
                 excluded_records=excluded_records,
                 plane1_census_path=plane1_census_path,
+                projects_root=projects_root,
+                source_name=source_name,
             )
 
         # ---- T045b: the three distortion detectors (FR-098/099/102) ------

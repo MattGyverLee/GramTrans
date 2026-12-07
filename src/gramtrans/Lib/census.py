@@ -322,7 +322,9 @@ NOT_EVALUATED_CLASS_REASONS: dict = {
 #: here as well as there.
 #:
 #: NOTE ON THE TWO COUNTS. This is the REQUIRED class count of
-#: fidelity-census.md 3.2 (72 when written; 80 since T045h/T069, which put 11 classes in the floor and emptied the 3-entry additions ledger: 69 + 11 + 0). It is NOT necessarily
+#: fidelity-census.md 3.2 (72 when written; 80 since T045h/T069, which put 11
+#: classes in the floor and emptied the 3-entry additions ledger:
+#: 69 + 11 + 0). It is NOT necessarily
 #: `len(classes)`: the same section also requires a NOT_EVALUATED row for each
 #: `excluded_not_measurable` class, and `$defs.classRow.in_class_list_via` has
 #: an `"excluded_not_measurable"` member precisely so those rows can say how

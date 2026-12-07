@@ -189,3 +189,51 @@ def test_r7_claim_wording_and_unreadable_classes_are_not_clean():
     for name in IN_SET:
         row = next(r for r in rpt.classes if r.class_name == name)
         assert row.status == C.STATUS_NOT_EVALUATED
+
+
+def test_r7_specific_no_reader_classes_are_unreachable_and_unmeasured():
+    """Cycle 10 (P1.2): name classes with no field reader, not a tautology.
+
+    PhCode and CmTranslation have no dispatch entry today, so they must be
+    ``unreachable`` and read "not evaluated"/"unmeasured" with NO comparisons
+    forced to 0 (an empty ``comparisons`` mapping means "measured, none
+    performed"). When T045i lands a reader this test SHOULD be revisited, which
+    is the point: the claim constants are temporary.
+    """
+    from debug.fullsweep.field_dispatch import partition_dispatchable
+    dispatchable, unreachable = partition_dispatchable(sorted(IN_SET))
+    for name in ("PhCode", "CmTranslation"):
+        assert name in unreachable
+        assert name not in dispatchable
+    floor = C.load_coverage_floor()
+    rpt = C.classify_coverage(
+        floor, survey={c: 1 for c in floor.in_scope_classes
+                       if c not in floor.known_absent_names},
+        comparisons={})
+    d = rpt.as_dict()
+    assert d["coverage_claim"] == C.COVERAGE_CLAIM == "listed, not compared"
+    assert d["field_loss"] == C.FIELD_LOSS_CLAIM == "not measured"
+    for name in ("PhCode", "CmTranslation"):
+        assert rpt.status_for(name) == C.STATUS_NOT_EVALUATED
+    assert rpt.reports_clean is False
+
+
+def test_status_for_excluded_present_unmeasured_class_never_raises():
+    floor = C.load_coverage_floor()
+    base = {c: 1 for c in floor.in_scope_classes if c not in floor.known_absent_names}
+    present = C.classify_coverage(floor, survey=dict(base, Note=5))
+    assert present.status_for("Note") == C.STATUS_PRESENT_UNMEASURED
+    absent = C.classify_coverage(floor, survey=dict(base, Note=0))
+    assert absent.status_for("Note") == C.STATUS_NOT_EVALUATED
+    unknown = C.classify_coverage(floor, survey=dict(base))
+    assert unknown.status_for("Note") == C.STATUS_NOT_EVALUATED
+    with pytest.raises(C.CoverageFloorError):
+        unknown.status_for("ZzNotAClass")
+
+
+def test_out_reasons_for_moinsertnc_and_momodifyfrominput_state_the_measurement():
+    floor = C.load_coverage_floor()
+    for cls in ("MoInsertNC", "MoModifyFromInput"):
+        reason = floor.excluded_present_unmeasured[cls]
+        assert "rarely used" not in reason
+        assert "_PROCESS_UNEXERCISED_CLASSES" in reason

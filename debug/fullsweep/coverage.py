@@ -119,6 +119,12 @@ CONTRADICTION_CLASS_NOT_ON_FLOOR = "survey-found-a-class-the-floor-does-not-enum
 #: T045h / cycle7-domain.md R7: until a class-agnostic field reader covers a
 #: class, the floor LISTS it; it does not claim the class was COMPARED, and the
 #: per-field loss section says "not measured" rather than "0 lost".
+#:
+#: TEMPORARY (cycle 10): these two constants are unconditional, which is true
+#: ONLY until a class-agnostic field reader lands (T045i). After that they
+#: would be stale and misleading for every class the reader covers, so they
+#: MUST become conditional (per class, driven by whether a reader exists)
+#: in the same change that lands T045i.
 COVERAGE_CLAIM = "listed, not compared"
 FIELD_LOSS_CLAIM = "not measured"
 
@@ -504,6 +510,12 @@ class CoverageReport:
     #: T045h: owned-but-OUT classes the source holds instances of. Each is a
     #: dict ``{class, status: "present-unmeasured", source_instances, reason}``.
     present_unmeasured: tuple = ()
+    #: Cycle 10: False means the run's OUT-class survey (the byte scan over
+    #: ``excluded_present_unmeasured``) was NOT taken, so "no present_unmeasured
+    #: entries" is silence, not an all-clear. Never read as zero instances.
+    excluded_survey_measured: bool = True
+    #: Names of the floor's excluded_present_unmeasured classes (for status_for).
+    excluded_present_unmeasured_names: tuple = ()
 
     def bucket(self, name: str) -> tuple:
         if name not in COVERAGE_BUCKETS:
@@ -531,12 +543,21 @@ class CoverageReport:
         change may "fix" this by making it return True with a gap open.
         """
         return (bool(self.classes) and not self.not_evaluated
-                and not self.contradictions and not self.present_unmeasured)
+                and not self.contradictions and not self.present_unmeasured
+                and self.excluded_survey_measured)
 
     def status_for(self, class_name: str) -> str:
         for c in self.classes:
             if c.class_name == class_name:
                 return c.status
+        # T045h: an owned-but-OUT class is known to the floor. Present -> the
+        # present-unmeasured status; absent or never surveyed -> not evaluated.
+        # Never clean, and never "not on the floor".
+        if class_name in self.excluded_present_unmeasured_names:
+            for x in self.present_unmeasured:
+                if x["class"] == class_name and x.get("source_instances", 0) > 0:
+                    return STATUS_PRESENT_UNMEASURED
+            return STATUS_NOT_EVALUATED
         raise CoverageFloorError(
             "[FR-136] %r is not on the coverage floor, so this run has no coverage "
             "statement about it at all" % (class_name,)
@@ -579,6 +600,7 @@ class CoverageReport:
             ],
             "contradictions": [dict(x) for x in self.contradictions],
             "present_unmeasured": [dict(x) for x in self.present_unmeasured],
+            "excluded_survey_measured": self.excluded_survey_measured,
             "per_class": [c.as_dict() for c in self.classes],
         }
 
@@ -591,6 +613,7 @@ def classify_coverage(
     findings_by_class: Optional[Mapping] = None,
     reachable_only_through_excluded: Sequence[str] = (),
     project: str = "",
+    excluded_survey_measured: bool = True,
 ) -> CoverageReport:
     """Intersect the tracked floor with the MEASURED survey (FR-133..FR-137).
 
@@ -725,6 +748,8 @@ def classify_coverage(
         survey_measured=instances is not None,
         floor_path=str(floor.path) if floor.path else None,
         present_unmeasured=tuple(present_unmeasured),
+        excluded_survey_measured=bool(excluded_survey_measured),
+        excluded_present_unmeasured_names=tuple(sorted(floor.excluded_present_unmeasured)),
     )
     report.assert_no_unmeasured_class_reports_clean()
     return report

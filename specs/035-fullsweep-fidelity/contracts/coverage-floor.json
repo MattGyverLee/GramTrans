@@ -172,11 +172,11 @@
     },
     {
       "class": "MoInsertNC",
-      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+      "reason": "Absent from every calibration corpus (0 instances in the corpus prescan, held in categories.py _PROCESS_UNEXERCISED_CLASSES); no field reader"
     },
     {
       "class": "MoModifyFromInput",
-      "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
+      "reason": "Absent from every calibration corpus (0 instances in the corpus prescan, held in categories.py _PROCESS_UNEXERCISED_CLASSES); no field reader"
     },
     {
       "class": "MoReferralRule",
