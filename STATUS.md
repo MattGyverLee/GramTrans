@@ -1,6 +1,22 @@
 # GramTrans — Session Handoff
 
-## Session log — 2026-12-07 (035 cycles 6-8 -- T045h ruled, closure walk done, STOPPED at needs_human)
+## Session log — 2026-12-07 (035 cycle 9 -- needs_human CLEARED, option A, T045h dispatched)
+
+The cycle-8 landing-order question was answered by the user (via AskUserQuestion):
+**Option A.** The whole atomic T045h(+T069) change, contract files included, is built and
+verified on `035-engine-gap-ledger` and merged to main as ONE unit; main never goes red. No
+CLAUDE.md amendment was requested -- CLAUDE.md is not to be edited. Decision recorded in
+`specs/035-fullsweep-fidelity/.crew-handoff.json` (`decision_log`) and in tasks.md's T045h
+RULED block. Status is back to `in_progress`.
+
+**Cycle 9 dispatched:** lex-programmer merges main into `035-engine-gap-ledger`, takes a
+pre-change `check_suite_baseline`, lands T045h+T069 per the RULED block (11 IN classes:
+PhCode, CmTranslation, MoAffixProcess, FsComplexValue, PhIterationContext, PhPhonRuleFeat,
+CmPerson, CmDomainQ, MoCopyFromInput, MoInsertPhones, PhVariable), pushes the BRANCH only.
+Then lex-verification + lex-qc in parallel. **Merge to main only on the lead's explicit
+approval after both pass.** Chain after: T045i -> T045g -> T035.
+
+## Session log — 2026-12-07 (035 cycles 6-8 -- T045h ruled, closure walk done, STOPPED at needs_human; RESOLVED cycle 9, see above)
 
 Feature **035-fullsweep-fidelity**, crew cycles 6-8. Live implementation worktree:
 `D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger`, branch `035-engine-gap-ledger`

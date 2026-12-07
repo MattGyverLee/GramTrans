@@ -1,7 +1,7 @@
 {
   "feature": "035-fullsweep-fidelity",
-  "status": "needs_human",
-  "last_cycle": 8,
+  "status": "in_progress",
+  "last_cycle": 9,
   "spurts_completed": 10,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
@@ -35,10 +35,11 @@
     "FR-190-renumbered-FR-194-cc5e0de",
     "tasks.md-aligned-T045i-added-T069-absorbed-f40bc0a",
     "cycle8-owned-class-closure-walk-fixpoint-level2-92bc1ff",
-    "frontier-MoCopyFromInput-MoInsertPhones-PhVariable-ruled-IN-by-lead-under-R1"
+    "frontier-MoCopyFromInput-MoInsertPhones-PhVariable-ruled-IN-by-lead-under-R1",
+    "cycle9-landing-order-decided-OPTION-A-by-user"
   ],
-  "next_checkpoint": "T045h (+T069 absorbed) landed atomically, main CI green",
-  "next_entry": "BLOCKED on user choice of landing order (A recommended: whole atomic T045h change incl. contract files on 035-engine-gap-ledger, merged to main as one unit). Then lex-programmer merges main into 035-engine-gap-ledger, lands T045h per tasks.md RULED block (11 IN classes, CENSUS_ADDITIONS emptied, TABLE 1 rows, CoverageFloor exclusion field, R7 markers, re-pinned tests, REQUIRED_CLASS_COUNT measured), verifies with direct derive_class_list() + full check_suite_baseline, merges. Chain after: T045i -> T045g -> T035.",
+  "next_checkpoint": "T045h (+T069 absorbed) landed atomically on 035-engine-gap-ledger, verified + QC'd, then merged to main as one unit with main CI green",
+  "next_entry": "Cycle 9 dispatched: lex-programmer merges main (>= the cycle-9 decision commit) into 035-engine-gap-ledger, runs a pre-change check_suite_baseline, lands T045h+T069 per tasks.md RULED block (11 IN classes incl. CmDomainQ + 3 frontier), commits+pushes the BRANCH only; then lex-verification + lex-qc in parallel. Merge to main ONLY on lead approval. Chain after: T045i -> T045g -> T035.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -64,5 +65,14 @@
   ],
   "updated": "2026-12-07",
   "agent_tooling_constraint": "STRUCTURAL, not transient -- three cycles running, work was assigned that the agent's own tool declaration made impossible. Declared tools: lex-domain = Read/Grep/Glob/WebFetch (CANNOT reach live LCM or FLExToolsMCP, and cannot Write its own report -- never schedule it for live verification); lex-qc, lex-author, lex-synthesis = Read/Grep/Glob (read-only, no report file); lex-doc, lex-simplify = no Bash (CANNOT COMMIT -- the main session must commit on their behalf); lex-verification = Read/Grep/Glob/Bash (no Write/Edit -- can measure and report to stdout, cannot author files); lex-programmer, lex-logscan, lex-archivist = have Bash (can commit). Route live verification to lex-verification, never lex-domain.",
-  "blocker": "Spec-to-main vs atomic change: src/gramtrans/Lib/census.py on main parses 035 object-inventory.md and coverage-floor.json at run time, so a contracts-first commit turns main CI red (3 failures, CP-4). User picks A (atomic on worktree, merge; recommended), B (one commit on main), or C (split, main red)."
+  "decision_log": [
+    {
+      "date": "2026-12-07",
+      "cycle": 9,
+      "decided_by": "user (asked directly by the main session via AskUserQuestion)",
+      "question": "Spec-to-main vs atomic change: src/gramtrans/Lib/census.py on main parses 035 object-inventory.md and coverage-floor.json at run time, so a contracts-first commit turns main CI red (3 failures, CP-4). User picks A (atomic on worktree, merge; recommended), B (one commit on main), or C (split, main red).",
+      "decision": "OPTION A -- the whole atomic T045h(+T069) change, contract files included, is built and verified on branch 035-engine-gap-ledger and merged to main as one unit. Main never goes red.",
+      "explicitly_not_decided": "No CLAUDE.md amendment was requested; CLAUDE.md is NOT to be edited."
+    }
+  ]
 }

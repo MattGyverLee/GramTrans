@@ -1169,6 +1169,12 @@ points, then the corrections to claims already written in this file.
         `IMoAffixProcessFactory` at :11527. R2's IN verdict stands; its ledger rationale
         does not. The 13->0 / 1->0 loss figures must be re-measured before T045g seeds
         any ledger entry for it.
+      - **LANDING ORDER DECIDED 2026-12-07 (cycle 9): OPTION A, by the user.** The whole
+        atomic T045h(+T069) change, contract files (`coverage-floor.json`,
+        `class-category-map.json`, `object-inventory.md`) INCLUDED, is built and verified
+        on branch `035-engine-gap-ledger` and reaches main by ONE merge, never by a
+        contracts-first commit to main. No CLAUDE.md amendment was requested. History of
+        the question follows.
       - **LANDING ORDER: needs_human (cycle 8).** A contracts-first commit to main turns
         main CI RED (3 failures; `derive_class_list` raises CP-4 first), because
         `src/gramtrans/Lib/census.py` on main parses `object-inventory.md` and
