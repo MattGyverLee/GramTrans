@@ -509,6 +509,10 @@ the comparator's verdict for each -- no corpus-wide run needed.
 > **SUPERSEDED AGAIN 2026-09-24** by the cycle-6 ruling (see T045d's note): the chain is
 > now **T044 → T045d → T045h → T045e → T045f → T045g → T045a(c) → T045b → T045 → T035**
 > (T045c already done).
+> **SUPERSEDED 2026-12-07 (cycle 8):** remaining chain is T045h (absorbs T069) ->
+> T045i -> T045g -> T035 re-run. T045h first because it fixes the in-scope set
+> before T045i's roster and live checks; T045g after T045i because seeding the
+> ledger needs measured loss data (cycle7-domain.md R7).
 > T045c is last of the wiring tasks on purpose: it is unreachable until the answering
 > set is complete, and it is the thing that fires when it is.
 
@@ -1033,6 +1037,12 @@ points, then the corrections to claims already written in this file.
       target-side read must NOT inherit, since reading `Target<N>` is the sweep's whole job.
       · `debug/fullsweep/census.py`, new dispatch module, `debug/probe_field_census_api.py`
 
+  > **2026-12-07 (cycle 8):** this re-scope is now tracked as T045i. NOT LANDED was
+  > verified 2026-12-07: no `debug/fullsweep/field_reader.py`; the `flid<200` ceiling is
+  > still at `field_dispatch.py:380/420`; `StTxtPara.ParseIsCurrent` is on no roster
+  > (cycle7-verification.md B). The box stays [x] because the accessor-dispatch code
+  > really landed at `00627d6` (built vs stale, as with T047).
+  >
   > **RE-SCOPED 2026-09-24 -- cycle 6, user-ratified. The task text above is
   > superseded in its approach; its goal (a working `field_source`) stands.**
   > Live probes (Ejagham Mini, `op-133436809-002`, `op-133459014-003`) found the
@@ -1090,15 +1100,76 @@ points, then the corrections to claims already written in this file.
       · `contracts/engine-gap-ledger.json` (new), `debug/fullsweep/allowlist.py` or a new
       module, `debug/fullsweep/verdict.py`, `debug/run_fullcopy_sweep.py`
 
+      **Cycle 8 additions (2026-12-07; cycle7-domain.md R5-R7 + Explore facts). Runs
+      after T045i.**
+      - R5 matching: join per-loss drop records on (class, field_name, guid), carrying
+        the reason string, against the signature set with compiled patterns. A ledger
+        entry is refused if any measured loss for its exact (class, field) has a joined
+        drop record whose reason `re.search`-matches any signature (IGNORECASE, as
+        `guards.py:874`). A consumed loss is refused by the same test before
+        consumption. Signatures take precedence over the ledger. A loss with no drop
+        record is a silent engine gap: ledger-eligible, with a recorded "no-reason"
+        flag. EBS-001 matches `#\d+`, so a reason citing an issue is itself a hit.
+      - R6 fail-closed: if any entry exists and its issue state is unverifiable (no
+        network, gh missing, API error, rate limit), the entry is invalid and the run
+        gets ALLOWLIST_INVALID (exit 8); the message distinguishes "unverifiable" from
+        "closed". Record check time and issue state per entry. An EMPTY ledger makes no
+        network call. No GitHub issue-open checker exists, so it must be built
+        fail-closed.
+      - R7 markers: empty ledger labeled "unseeded, no loss data", not "no gaps"; the
+        stale-entry rule stays dormant until T045i; seeding is blocked until T045i; the
+        per-field loss section says "not measured", never "0 lost / 0 unexplained".
+      - The only prod caller, `run_fullcopy_sweep.py:1277`, passes no
+        `allowlist_consumed`.
+      - ALLOWLIST_INVALID (exit 8) is assigned outside `verdict_for_guard_results`;
+        adding a verdict token or a guard breaks the totality pins.
+      - Signatures match reason strings only; their precedence over the ledger is not
+        implemented.
+      - The matcher input is `value_findings` grouped by (class, field).
+
 - [ ] **T045h** [US2] **NEW 2026-09-24 (cycle 6).** Owned-class coverage. Classes owned
       by in-scope objects but outside the 69 are GUID-recorded and never field-read
       (cycle6-domain.md). Ruling: **add at minimum `PhCode` (phoneme graphemes) and
       `CmTranslation` (example translations) to `in_scope_classes`, and record an
       explicit, reasoned exclusion for every other one** (CmDomainQ, the Fs*Value
-      family, MoAffixProcess, MoDerivStepMsa, Note, CmMedia, ...). Contract-only: T045d's
-      reader is class-agnostic, so no code change should be needed. Must precede T045e,
+      family, MoAffixProcess, MoDerivStepMsa, Note, CmMedia, ...). Must precede T045e,
       whose category map needs the final class list.
-      · `contracts/coverage-floor.json`, `object-inventory.md`
+      · `contracts/coverage-floor.json`, `contracts/class-category-map.json`,
+      `object-inventory.md`, `debug/fullsweep/coverage.py`,
+      `src/gramtrans/Lib/census.py`, tests
+
+      **RULED 2026-12-07 (cycle 8; cycle7-domain.md R1-R4, R7; cycle7-explore-impact.md
+      items 1 and 5). Supersedes the "Contract-only" claim and the exclusion list above.**
+      - NOT contract-only. `load_coverage_floor` drops unknown keys, so a new
+        `CoverageFloor` exclusion field is needed (`coverage.py`: parse with a non-empty
+        reason, an overlap check, `as_dict` round-trip, and subtraction at the
+        add-or-record contradiction).
+      - ABSORBS T069 atomically (R2/R3). In one change: remove the three
+        `CENSUS_ADDITIONS` `owed_to_035` entries; add TABLE 1 rows in
+        `object-inventory.md`; fix the stale PhCode text at `object-inventory.md` :202,
+        :300, :407; set `REQUIRED_CLASS_COUNT` and its pins to the MEASURED new value.
+      - IN set: PhCode, CmTranslation, MoAffixProcess, FsComplexValue,
+        PhIterationContext, PhPhonRuleFeat, CmPerson (R1), plus CmDomainQ, IN by R1's
+        own condition, because `derive_class_list`'s class set is floor plus
+        `CENSUS_ADDITIONS` only and so cannot flag a 7,938 -> 0 shortfall. Any further
+        members come from the cycle-8 closure walk (pending).
+      - OUT: every other owned class, with R1's verbatim reasons. Each one reports
+        "present-unmeasured", never clean, if a run's source holds instances.
+      - Category rule: the create site decides (T045e semantics). A class with no
+        create site gets categories [] plus an `unmapped_reason` (R4 fallback). Add a
+        new reason key if "never-created-referenced-only" does not fit an owned-only
+        class.
+      - Acceptance includes R7 markers. An IN class with no field reader is reported
+        "unmeasured", never covered. The coverage claim says "listed", not "compared".
+        Pinned tests that move (ten unmapped, `REQUIRED_CLASS_COUNT`=72) are re-pinned
+        to the exact new values with a reason, never loosened into bounds. CP-1, CP-4
+        and the count are verified by a direct `derive_class_list()` call or a new
+        hermetic test, because no existing unit test cross-checks them.
+
+- [ ] **T045i** [US2] **NEW 2026-12-07 (cycle 8).** Class-agnostic field reader and
+      census rework: scope as recorded under T045d's RE-SCOPED 2026-09-24 block, items
+      (a)-(f). Runs after T045h so its roster (c) and live checks (f) cover the final
+      in-scope set.
 
   > **DONE 2026-09-19** (`00627d6`, branch `035-fullsweep-fidelity`).
   > `debug/fullsweep/field_dispatch.py` (526 lines) implements the real
@@ -1974,7 +2045,9 @@ reachable, bounded, disclosed, and self-retiring.
   > tokens (`CENSUS_CLEAN` and peers). Retiring `PASS_WITH_ALLOWLIST` from this
   > feature's token list touches nothing 038 reads.
 
-- [ ] **T069** [P] **NEW 2026-09-19 (cycle-6 reconciliation).** Absorb 038's three
+- [ ] **T069** [P] **NEW 2026-09-19 (cycle-6 reconciliation).** ABSORBED into T045h
+      2026-12-07 (cycle7-domain.md R2/R3); check this box in the same commit that lands
+      T045h. Absorb 038's three
       `owed_to_035` debts into the coverage floor. `src/gramtrans/Lib/census.py:298-327`
       (`CENSUS_ADDITIONS`) carries three entries flagged `owed_to_035: True`, and NONE
       of the three appears in `contracts/coverage-floor.json`'s 69 `in_scope_classes`:
