@@ -1,10 +1,10 @@
 {
   "feature": "035-fullsweep-fidelity",
-  "status": "in_progress",
-  "last_cycle": 2,
-  "spurts_completed": 9,
-  "implementation_branch": "035-fullsweep-fidelity",
-  "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-fullsweep",
+  "status": "needs_human",
+  "last_cycle": 8,
+  "spurts_completed": 10,
+  "implementation_branch": "035-engine-gap-ledger",
+  "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
   "tasks_done": [
     "cycle5-structural-qc-8of8-pass",
     "cycle5-domain-identity-4of4-pass",
@@ -30,10 +30,15 @@
     "T069-filed-038s-three-owed_to_035-debts",
     "T070-filed-dispatch-table-unmapped-residue",
     "cycle5-identity-points-ALL-CLOSED-2-by-repository-API-ruling-1-live",
-    "T045e-DONE-class-category-map.json-71-entries-69-classes-22+8-categories-43-tests"
+    "T045e-DONE-class-category-map.json-71-entries-69-classes-22+8-categories-43-tests",
+    "cycle7-domain-rulings-R1-R7",
+    "FR-190-renumbered-FR-194-cc5e0de",
+    "tasks.md-aligned-T045i-added-T069-absorbed-f40bc0a",
+    "cycle8-owned-class-closure-walk-fixpoint-level2-92bc1ff",
+    "frontier-MoCopyFromInput-MoInsertPhones-PhVariable-ruled-IN-by-lead-under-R1"
   ],
-  "next_checkpoint": "T045f (give plane-2 output a home in ProjectArtifact: comparisons / census / coverage / link_findings / depth blocks, per contracts/artifact-schema.md lines 69-127). Then T045a(c) -> T045b -> T045c -> T045 -> T035. BLOCKER AHEAD OF T035: the T023 capability fingerprint no longer matches the live flexicon (rev 18a293b vs pinned 5994acc; GramCatOperations.ApplySyncableProperties.declared reads False where the fingerprint pins True). Preflight exits 6, so any run through preflight is refused until the override is restored or the pin is deliberately updated.",
-  "next_entry": "T045e LANDED. contracts/class-category-map.json is the ONE tracked class -> GrammarCategory join, shared with 038's census: 71 entries over 69 classes (set-equal to coverage-floor.json in_scope_classes), 22 categories carrying a class and 8 recorded as carrying none -- the full 30-member vocabulary, so no category is merely unmentioned. FsFeatStrucType and FsClosedFeature are split on owning_feature_system, spelled exactly as 038's classRow discriminator (Amendment A1), so the join is single-valued across both instruments. Reader in debug/fullsweep/coverage.py; project_comparisons_to_categories is the ONLY sanctioned bridge and returns None (never {}) when unmeasured. MEASURED RESULT: guard_comparisons_performed now returns pass/fail instead of not-evaluated. Two adjudications: LexEntryRef is STEMS-only per G3 (excluding STEMS strands exactly it, now a test), and PunctuationForm is a fourth never-created-referenced-only class. Ten classes map to no category, each with a reason; the loader refuses an unexplained empty list. 43 tests; after merging main into the branch the full unit suite reads 4926 passed / 4 failed -- the 31 pre-existing 026/028/031 failures are GONE (038's work on main closed them), and the only remaining 4 are the fingerprint drift below. THIRD ADJUDICATION forced by that merge: POS is NOT a dead Phase-0 category -- transfer.py carries it in _LEAF_DISPATCH_CATEGORIES as the pick-driven ALIAS of GRAM_CATEGORIES and its execute_action IS gram_categories_execute_action, so PartOfSpeech maps to [gram_categories, pos]. Caught by this task's own dispatch test, not by review. Spec artifacts on main; code on branch 035-fullsweep-fidelity at the worktree.",
+  "next_checkpoint": "T045h (+T069 absorbed) landed atomically, main CI green",
+  "next_entry": "BLOCKED on user choice of landing order (A recommended: whole atomic T045h change incl. contract files on 035-engine-gap-ledger, merged to main as one unit). Then lex-programmer merges main into 035-engine-gap-ledger, lands T045h per tasks.md RULED block (11 IN classes, CENSUS_ADDITIONS emptied, TABLE 1 rows, CoverageFloor exclusion field, R7 markers, re-pinned tests, REQUIRED_CLASS_COUNT measured), verifies with direct derive_class_list() + full check_suite_baseline, merges. Chain after: T045i -> T045g -> T035.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -53,8 +58,11 @@
     "T045d found three NEW unreachable classes beyond the three mandated: ReversalIndex and ReversalIndexEntry (Operations classes do not override GetSyncableProperties) and TextTag (no ITextTag reference anywhere in installed flexicon). The reversal hole collides with corpus selection -- the structural-depth axis leader is reversal-heavy, so it would be selected for content that currently cannot be read at all. Assessed under T070.",
     "NEW, BLOCKS T035: the T023 capability fingerprint no longer matches the live dependency. tests/unit/test_035_sweep_safety.py fails 4 tests (verified pre-existing with T045e's edit stashed): flexicon is now rev 18a293b, not the pinned 5994acc, and GramCatOperations.ApplySyncableProperties.declared reads False where the fingerprint pins True -- one of the eight declared overrides this repo's CLAUDE.md requires for MCP-indexer visibility. run_preflight() exits 6. FR-125/FR-132 working as designed; needs the flexicon override restored or a DELIBERATE re-pin, not a silent tolerance.",
     "STILL UNIMPLEMENTED, recorded as a decision but never landed: tests/integration/harness/full_run.py:48-50 still reads 'exclude: frozenset = frozenset({GrammarCategory.STEMS})'. The recorded decision was to make the exclude set an explicit REQUIRED argument; G3 names this exact default as the invisible default argument FR-135 forbids. Not on T045e's path.",
-    "RESOLVED (was: PRE-EXISTING AND GROWING, 31 unit failures across 026/028/031). After merging main into 035-fullsweep-fidelity for T045e the branch reads 4926 passed / 4 failed. 038's work on main closed the 026/028/031 debt; the earlier 'it GREW by 3 while nobody owned it' note is now historical. The only remaining 4 failures are the capability-fingerprint drift recorded above."
+    "RESOLVED (was: PRE-EXISTING AND GROWING, 31 unit failures across 026/028/031). After merging main into 035-fullsweep-fidelity for T045e the branch reads 4926 passed / 4 failed. 038's work on main closed the 026/028/031 debt; the earlier 'it GREW by 3 while nobody owned it' note is now historical. The only remaining 4 failures are the capability-fingerprint drift recorded above.",
+    "R2 PREMISE STALE (cycle 8): MoAffixProcess HAS a create path on main since 107ffbd3 (_reproduce_affix_process, categories.py:11487). IN verdict stands; the 'measures as lost, ledger it' rationale must be re-measured before T045g seeds an entry.",
+    "SPEC FILES ARE NOT ADDITIVE HERE (cycle 8): 038's census.py on main reads 035's object-inventory.md and contracts/coverage-floor.json at run time; the CLAUDE.md specs-to-main rule's no-conflict premise fails for these files."
   ],
-  "updated": "2026-09-19",
-  "agent_tooling_constraint": "STRUCTURAL, not transient -- three cycles running, work was assigned that the agent's own tool declaration made impossible. Declared tools: lex-domain = Read/Grep/Glob/WebFetch (CANNOT reach live LCM or FLExToolsMCP, and cannot Write its own report -- never schedule it for live verification); lex-qc, lex-author, lex-synthesis = Read/Grep/Glob (read-only, no report file); lex-doc, lex-simplify = no Bash (CANNOT COMMIT -- the main session must commit on their behalf); lex-verification = Read/Grep/Glob/Bash (no Write/Edit -- can measure and report to stdout, cannot author files); lex-programmer, lex-logscan, lex-archivist = have Bash (can commit). Route live verification to lex-verification, never lex-domain."
+  "updated": "2026-12-07",
+  "agent_tooling_constraint": "STRUCTURAL, not transient -- three cycles running, work was assigned that the agent's own tool declaration made impossible. Declared tools: lex-domain = Read/Grep/Glob/WebFetch (CANNOT reach live LCM or FLExToolsMCP, and cannot Write its own report -- never schedule it for live verification); lex-qc, lex-author, lex-synthesis = Read/Grep/Glob (read-only, no report file); lex-doc, lex-simplify = no Bash (CANNOT COMMIT -- the main session must commit on their behalf); lex-verification = Read/Grep/Glob/Bash (no Write/Edit -- can measure and report to stdout, cannot author files); lex-programmer, lex-logscan, lex-archivist = have Bash (can commit). Route live verification to lex-verification, never lex-domain.",
+  "blocker": "Spec-to-main vs atomic change: src/gramtrans/Lib/census.py on main parses 035 object-inventory.md and coverage-floor.json at run time, so a contracts-first commit turns main CI red (3 failures, CP-4). User picks A (atomic on worktree, merge; recommended), B (one commit on main), or C (split, main red)."
 }

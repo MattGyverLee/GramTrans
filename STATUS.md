@@ -1,5 +1,55 @@
 # GramTrans — Session Handoff
 
+## Session log — 2026-12-07 (035 cycles 6-8 -- T045h ruled, closure walk done, STOPPED at needs_human)
+
+Feature **035-fullsweep-fidelity**, crew cycles 6-8. Live implementation worktree:
+`D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger`, branch `035-engine-gap-ledger`
+(at `92bc1ff`; it has merged main through `cc5e0de` but NOT `f40bc0a` or this commit).
+The old `035-fullsweep-fidelity` branch is already merged into main.
+
+**Landed this stretch (all spec-side, on main):** cycle-7 domain rulings R1-R7
+(`reviews/cycle7-domain.md`); ledger renumbered FR-190 -> FR-194 (`cc5e0de`); tasks.md aligned
+to the rulings, new **T045i** (class-agnostic field reader, scope = T045d's RE-SCOPED items
+(a)-(f)), T069 absorbed into T045h (`f40bc0a`). Chain is now
+**T045h(+T069) -> T045i -> T045g -> T035**.
+
+**Closure walk done** (`reviews/cycle8-programmer-closure.md`, tracked script
+`debug/probe_owned_class_walk.py` @ `92bc1ff`). Fixpoint after level 2. Three frontier
+classes carry instances -- `MoCopyFromInput` 193, `MoInsertPhones` 165, `PhVariable` 79
+(Mbugwe), all owned by IN `MoAffixProcess`, all already created by the engine. **Lead
+ruling: IN under R1's stated criterion** (overridable by lex-domain). Final T045h IN set is
+11 classes; `REQUIRED_CLASS_COUNT` is to be MEASURED after the change, not pre-asserted.
+
+**R2 premise found stale.** R2 said `MoAffixProcess` has no create path. Main has had one
+since `107ffbd3` (038 T053-T058): `_reproduce_affix_process`, `categories.py:11487`. IN
+verdict stands; the "measures as lost, belongs on the ledger" rationale does not. Re-measure
+before T045g seeds anything for it.
+
+**STOPPED -- needs_human: how T045h lands.** A contracts-first commit to main (PhCode +
+CmTranslation into floor and map only) turns main CI RED: 3 failures in
+`check_suite_baseline` (empty `known-failures.txt`), `derive_class_list()` raising
+CoverageIncomplete CP-4 first. Root cause: `src/gramtrans/Lib/census.py` ON MAIN parses
+`specs/035-fullsweep-fidelity/object-inventory.md` and `contracts/coverage-floor.json` at
+run time, so these spec files are not "additive-per-feature" -- the CLAUDE.md git rule's
+premise does not hold for them. Options put to the user:
+- **A (recommended):** land the whole atomic T045h+T069 change -- contract files included --
+  on `035-engine-gap-ledger`, verify, merge to main as one unit. Main never red. Cost: the
+  contract data files reach main by merge, not direct commit. The rule's purpose (queue
+  visibility) is already met: the ruled T045h block is on main.
+- **B:** one commit straight to main (code + contracts). Green, but implementation skips the
+  worktree.
+- **C:** split per the rule; main red until merge. Breaks SC-011.
+- Rejected: adding the 3 tests to `known-failures.txt` (loosens the gate).
+- Optional, user's call only: a CLAUDE.md amendment such as "spec contracts parsed at run
+  time by code on main travel with that code change."
+
+**Pickup once answered (option A):** lex-programmer merges main (>= this commit) into
+`035-engine-gap-ledger`, lands T045h atomically per tasks.md's RULED block (11 IN classes,
+CENSUS_ADDITIONS emptied, TABLE 1 rows, CoverageFloor exclusion field, R7 markers, re-pinned
+tests), verifies by a direct `derive_class_list()` call plus a full
+`python .github/scripts/check_suite_baseline.py`, then merges to main. Then
+lex-verification + lex-qc in parallel.
+
 ## Session log — 2026-09-19 (035 RESUMED — ordering settled, T045d landed, T050 claim corrected)
 
 Feature **035-fullsweep-fidelity** was resumed via `/speckit-companion-resume` and ran two

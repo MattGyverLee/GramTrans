@@ -1153,6 +1153,27 @@ points, then the corrections to claims already written in this file.
         own condition, because `derive_class_list`'s class set is floor plus
         `CENSUS_ADDITIONS` only and so cannot flag a 7,938 -> 0 shortfall. Any further
         members come from the cycle-8 closure walk (pending).
+      - **CLOSURE WALK DONE 2026-12-07 (cycle 8, `cycle8-programmer-closure.md`, script
+        `debug/probe_owned_class_walk.py` @ 92bc1ff).** Fixpoint after level 2. Three
+        frontier classes carry instances: `MoCopyFromInput` (Mbugwe 193),
+        `MoInsertPhones` (165), `PhVariable` (79), all owned by the IN class
+        `MoAffixProcess` (Output/Input) and all already created by the engine
+        (`categories.py` factory table ~10517-10527). **Lead ruling (application of R1's
+        stated criterion, overridable by lex-domain): all three are IN, categories as
+        `MoAffixProcess`.** Every other frontier class is abstract or zero-instance and
+        goes OUT under R1's reasons. Final IN set: 11 classes. `REQUIRED_CLASS_COUNT` is
+        set to the value `derive_class_list()` MEASURES after the change, not pre-asserted.
+      - **R2 PREMISE STALE (found cycle 8, open for T045g).** R2 says `MoAffixProcess`
+        "has no create path, so it will measure as lost". Main has carried one since
+        `107ffbd3` (038 T053-T058): `_reproduce_affix_process`, `categories.py:11487`,
+        `IMoAffixProcessFactory` at :11527. R2's IN verdict stands; its ledger rationale
+        does not. The 13->0 / 1->0 loss figures must be re-measured before T045g seeds
+        any ledger entry for it.
+      - **LANDING ORDER: needs_human (cycle 8).** A contracts-first commit to main turns
+        main CI RED (3 failures; `derive_class_list` raises CP-4 first), because
+        `src/gramtrans/Lib/census.py` on main parses `object-inventory.md` and
+        `contracts/coverage-floor.json` at run time. The specs-to-main rule and a green
+        main cannot both hold at any intermediate commit. Awaiting the user's choice.
       - OUT: every other owned class, with R1's verbatim reasons. Each one reports
         "present-unmeasured", never clean, if a run's source holds instances.
       - Category rule: the create site decides (T045e semantics). A class with no
