@@ -2680,7 +2680,7 @@
       "class": "StTxtPara",
       "field": "ParseIsCurrent",
       "rationale": "Recomputed parser bookkeeping: whether the paragraph's analysis-parse is up to date on the target. The target recomputes it from its own parser state, never copying it, so it is the FR-061 analogue (a recomputed value, not user data). Whether the analyses themselves arrived is measured by comparing the WfiAnalysis objects, not by this flag.",
-      "fr": "FR-061",
+      "fr": "FR-053",
       "basis": "enumerated-per-class-from-live-lcm-metadata"
     },
     {

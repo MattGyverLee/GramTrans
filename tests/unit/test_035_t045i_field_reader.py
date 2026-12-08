@@ -726,6 +726,15 @@ def test_undecodable_object_data_with_no_typed_guid_raises_not_skips(fake_clr):
         FR.lcm_str_prop(props, 0)
 
 
+def test_decodable_object_data_with_no_typed_guid_falls_back_to_the_plain_value(fake_clr):
+    """field_reader fallback (tpt 6): the typed-GUID call fails but the value
+    DID decode, so nothing is lost -- the plain value is returned verbatim
+    rather than raising (raising is reserved for the undecodable case)."""
+    fake_clr["fail"] = True
+    props = _ReflectedProps("plain-link-text", FR.KTPT_OBJECT_DATA, undecodable=False)
+    assert FR.lcm_str_prop(props, 0) == ("plain-link-text", FR.KTPT_OBJECT_DATA)
+
+
 def test_any_other_undecodable_str_property_raises_not_skips(fake_clr):
     props = _ReflectedProps(None, 99, undecodable=True)
     with pytest.raises(FR.FieldReaderError, match="Refusing to skip"):

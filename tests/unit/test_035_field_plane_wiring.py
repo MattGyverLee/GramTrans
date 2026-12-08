@@ -711,3 +711,39 @@ def test_a_cap_is_recorded_because_a_cap_is_an_exclusion(monkeypatch):
     # object count.
     assert side.cost["objects_read"] == 1
     assert side.cost["field_reads"] == proj.reader.reads == 1   # one object read
+
+
+def test_an_in_class_absent_from_the_enumeration_is_not_measured_never_compared(
+        monkeypatch, tmp_path):
+    """QC cycle 15 P2-1: ``wanted = present & set(classes)`` silently drops an
+    IN class the project does not enumerate. Prove that drop is REPORTED as
+    not-evaluated (class-missing-from-corpus-survey), never as compared/clean."""
+    import json
+    from debug.fullsweep import coverage as cov
+
+    in_scope = ["PartOfSpeech", "WfiWordform"]
+    proj, opener = _install_fake_gather(monkeypatch, {"PartOfSpeech": [GUID_A]})
+    side = _gather(proj, opener, classes=in_scope)
+
+    # the gather never read, censused or covered the absent class
+    assert "WfiWordform" not in side.census.values
+    assert "WfiWordform" not in side.census.coverage
+    assert "WfiWordform" not in side.unreadable_classes
+    assert side.cost["classes_measured"] == 1
+
+    floor_path = tmp_path / "floor.json"
+    floor_path.write_text(json.dumps({
+        "schema_version": 1, "in_scope_classes": in_scope,
+        "excluded_not_measurable": [], "known_absent_corpus_wide": []}),
+        encoding="utf-8")
+    report = cov.classify_coverage(
+        cov.load_coverage_floor(floor_path),
+        survey={c: len(g) for c, g in side.objects_by_class.items()},
+        comparisons={c: len(v) for c, v in side.census.values.items()})
+    absent = next(r for r in report.bucket(cov.BUCKET_NEVER_ATTEMPTED)
+                  if r.class_name == "WfiWordform")
+    assert absent.bucket == cov.BUCKET_NEVER_ATTEMPTED
+    assert absent.status == cov.STATUS_NOT_EVALUATED
+    assert absent.reason == cov.REASON_NOT_IN_SURVEY
+    assert absent.status != cov.STATUS_CLEAN
+
