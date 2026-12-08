@@ -811,7 +811,12 @@ class FieldPlaneComparator:
         class_category_map=None,
         in_scope_classes=None,
         ws_mapping_mode=None,
+        ledger=None,
     ) -> None:
+        # T045g: a ``ledger.LedgerMatcher`` (or None). Consumption happens
+        # HERE because a finding makes payload_equal False, which the object
+        # plane would bucket as unaccounted.
+        self.ledger = ledger
         # Inline ws=/baseWs= run annotations bypass the mapping, so they may be
         # compared only when the mapping is the identity AND the mode is full
         # (or unstated by a unit caller). See ``NOT_COMPARED_INLINE_WS``.
@@ -889,7 +894,21 @@ class FieldPlaneComparator:
         return ((owner, str(field_name or ""), item) in self._drops_owner_field_item
                 or (owner, item) in self._drops_owner_item)
 
-    def _record(self, comparison: FieldComparison, source_id: str) -> None:
+    def _ledger_match(self, comparison: FieldComparison, source_id: str):
+        """T045g: exact (class, field) ledger match for an ELIGIBLE finding.
+        Returns the ``LedgerMatch`` or None (no ledger / ineligible / no entry)."""
+        if self.ledger is None or not comparison.is_finding:
+            return None
+        from .ledger import is_ledger_eligible  # noqa: PLC0415
+        row = {"kind": comparison.rule, "subtype": comparison.subtype,
+               "target_value": comparison.target_value}
+        if not is_ledger_eligible(row):
+            return None
+        m = self.ledger.match(comparison.class_name, comparison.field_name, source_id)
+        return m if m.entry is not None else None
+
+    def _record(self, comparison: FieldComparison, source_id: str,
+                ledger_match=None) -> None:
         counters = self._counters(comparison.class_name)
         rule = counters["rules"].setdefault(
             comparison.rule, {"performed": 0, "findings": 0, "refused": 0})
@@ -920,7 +939,11 @@ class FieldPlaneComparator:
             counters["findings"] += 1
             rule["findings"] += 1
             per_field["findings"] += 1
-            self._value_findings.append(self._finding_row(comparison, source_id))
+            row = self._finding_row(comparison, source_id)
+            marker = ledger_match.as_marker() if ledger_match is not None else None
+            if marker is not None:
+                row["ledger"] = marker      # FR-194: still published, now marked
+            self._value_findings.append(row)
 
     def _finding_row(self, comparison: FieldComparison, source_id: str) -> dict:
         category = None
@@ -974,6 +997,7 @@ class FieldPlaneComparator:
 
         performed = 0
         found = 0
+        covered_ids: list = []
         for field_name in sorted(set(src_obj) | set(tgt_obj)):
             source_value = src_obj.get(field_name)
             target_value = tgt_obj.get(field_name)
@@ -992,11 +1016,14 @@ class FieldPlaneComparator:
                 field_type=self._field_type(class_name, field_name),
                 inline_ws_ok=self.inline_ws_ok,
             )
-            self._record(comparison, source_id)
+            lmatch = self._ledger_match(comparison, source_id)
+            self._record(comparison, source_id, lmatch)
             if comparison.performed:
                 performed += 1
                 if comparison.is_finding:
                     found += 1
+                    if lmatch is not None and lmatch.covered:
+                        covered_ids.append(lmatch.entry.id)
 
         if performed == 0:
             # Every field of this object was refused (or the class has no
@@ -1007,6 +1034,11 @@ class FieldPlaneComparator:
         counters["objects_compared"] += 1
         if found:
             counters["objects_with_findings"] += 1
+            if len(covered_ids) == found:
+                # EVERY finding is ledger-covered (FR-194). One uncovered
+                # finding keeps the object unaccounted.
+                from .compare import LedgerExplained  # noqa: PLC0415
+                return LedgerExplained(covered_ids)
             return False
         return True
 
@@ -1034,9 +1066,19 @@ class FieldPlaneComparator:
 
     def field_loss_block(self, **kw) -> dict:
         """The artifact's per-field lost / ledger-covered block
-        (``census.field_loss_block``). ``ledger_covered`` is left unset until
-        T045g seeds a ledger, which makes that half read ``"unseeded"``."""
+        (``census.field_loss_block``). ``ledger_covered`` stays unset (the half
+        reads ``"unseeded"``) unless a ledger WITH entries is attached (T045g).
+        ``lost_by_field`` is restricted to ledger-ELIGIBLE findings once such a
+        ledger is attached; the other findings stay published as findings."""
         from .census import field_loss_block  # noqa: PLC0415
+        if self.ledger is not None and self.ledger.entries:
+            from .ledger import is_ledger_eligible  # noqa: PLC0415
+            eligible: dict = {}
+            for row in self._value_findings:
+                if is_ledger_eligible(row):
+                    eligible.setdefault(row["class"], set()).add(row["field"])
+            kw.setdefault("eligible", {c: sorted(f) for c, f in eligible.items()})
+            kw.setdefault("ledger_covered", self.ledger.covered_by_class())
         return field_loss_block(self.field_counters(), **kw)
 
     def value_findings(self) -> list:

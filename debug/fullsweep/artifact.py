@@ -198,6 +198,12 @@ class ProjectArtifact:
     #: "never declared" under another.
     writing_system_mapping: dict = field(default_factory=dict)
 
+    #: T045g / FR-194: the engine-gap ledger's per-run record -- entries in
+    #: scope, matched/consumed counts, no-drop-reason flags, signature
+    #: refusals, stale entries and the per-entry issue checks (state and
+    #: check time). Empty when the ledger is empty.
+    engine_gap_ledger: dict = field(default_factory=dict)
+
     #: What the plane-2 gather could and could not read, per project: the
     #: classes it measured, the ones whose flexicon accessor RAISED, the ones
     #: with no dispatch at all, and the cost (field reads, seconds). A

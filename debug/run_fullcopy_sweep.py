@@ -97,6 +97,10 @@ for _p in (_ROOT, _ROOT / "src", _ROOT / "tests" / "integration", _ROOT / "debug
         sys.path.insert(0, str(_p))
 
 from debug.fullsweep import *  # noqa: F401,F403,E402 -- the package's public surface
+from debug.fullsweep.ledger import (  # noqa: E402 -- T045g engine-gap ledger
+    DropJoinIndex, LedgerInvalid, LedgerMatcher, compile_signatures,
+    finalize_verdict, load_ledger, verify_issues,
+)
 
 VALID_RUN_INTENTS = ("baseline", "gate")
 
@@ -537,6 +541,7 @@ def build_field_plane(
     max_objects_per_class: Optional[int],
     natural_key_roster,
     drops: Sequence = (),
+    ledger=None,
 ):
     """Read both projects' field planes and return the payload comparator
     ``reconcile_objects`` will call -- or ``None``, with the reason recorded.
@@ -607,6 +612,7 @@ def build_field_plane(
             class_category_map=cmap,
             in_scope_classes=in_scope,
             ws_mapping_mode=ws_mapping_mode,
+            ledger=ledger,
         )
         record.update({
             "measured": True,
@@ -910,6 +916,8 @@ def run_one_project(
     max_objects_per_class: Optional[int] = None,
     gather_side: Callable = gather_field_plane_side,
     preflight_record: Optional[dict] = None,
+    ledger_entries: Optional[Sequence] = None,
+    issue_checker: Optional[Callable] = None,
 ) -> ProjectArtifact:
     """FR-043: restore -> census -> Move #1 -> census -> Move #2 -> census ->
     restore, for exactly one project, with the write-safety choke point
@@ -1035,9 +1043,34 @@ def run_one_project(
     # change which losses count as explained.
     measured["engine_bug_signatures"] = load_engine_bug_signatures(
         contracts_dir=Path(contracts_dir))
-    if allowlist_matcher is None:
-        allowlist_matcher = LossAllowlistMatcher(
-            entries=load_loss_allowlist(contracts_dir=Path(contracts_dir)))
+    # T045g / FR-115 / FR-194 / R6: an invalid loss allowlist or engine-gap
+    # ledger (load failure, bad entry, issue closed OR unverifiable) is
+    # ALLOWLIST_INVALID, exit 8. It returns here -- before any database is
+    # touched, and before the try/finally that would restore the target and
+    # run guards whose not-evaluated results would read VACUOUS.
+    ledger_issue_records: list = []
+    try:
+        if allowlist_matcher is None:
+            allowlist_matcher = LossAllowlistMatcher(
+                entries=load_loss_allowlist(contracts_dir=Path(contracts_dir)))
+        if ledger_entries is None:
+            ledger_entries = load_ledger(contracts_dir=Path(contracts_dir))
+        ledger_issue_records = verify_issues(
+            ledger_entries, source_name, issue_checker=issue_checker)
+    except (LossAllowlistInvalid, LedgerInvalid) as exc:
+        artifact.status = "failed"
+        artifact.reason = "ALLOWLIST_INVALID: %s" % (exc,)
+        artifact.verdict = "ALLOWLIST_INVALID"
+        artifact.exit_code = exit_code_for("ALLOWLIST_INVALID")
+        artifact.errors.append({"phase": "setup", "error": artifact.reason,
+                                "traceback": ""})
+        artifact.finished_at = time.time()
+        flush_artifact(artifact, artifacts_dir)
+        print("[ERROR] %s" % artifact.reason)
+        return artifact
+    ledger_matcher = LedgerMatcher(
+        entries=ledger_entries, project=source_name,
+        signatures=compile_signatures(measured["engine_bug_signatures"]))
     if natural_key_roster is None:
         natural_key_roster = NaturalKeyRoster.load(Path(contracts_dir))
 
@@ -1158,6 +1191,8 @@ def run_one_project(
             scope="%s:source_inventory" % source_name)
         oplog.note_measurement("source_inventory")
         drop_records = drop_records_from_artifact(artifact.drops)
+        # T045g R5: the raw (owner_guid, normalized field) join, keeping reasons.
+        ledger_matcher.drop_index = DropJoinIndex.from_artifact_drops(artifact.drops)
 
         # ---- plane 2: the FIELD plane (T045a part c) ---------------------
         # Built BEFORE the reconciliation because it IS the reconciliation's
@@ -1173,6 +1208,7 @@ def run_one_project(
             ws_mapping_mode=ws_mapping_mode,
             max_objects_per_class=max_objects_per_class,
             natural_key_roster=natural_key_roster, drops=drop_records,
+            ledger=ledger_matcher,
         )
 
         # ---- plane 1: the object-level reconciliation (T045a part b) -----
@@ -1351,7 +1387,17 @@ def run_one_project(
         artifact.guards = guard_block_as_dict(guard_results)
         artifact.guard_inputs_measured = sorted(measured)
         assert_guard_block_complete(artifact.guards)
-        artifact.verdict = verdict_for_guard_results(guard_results)
+        _consumed = bool(allowlist_matcher.counts) or ledger_matcher.any_consumed()
+        artifact.verdict = verdict_for_guard_results(
+            guard_results, allowlist_consumed=_consumed)
+        # T045g: stale / signature-refused ledger entries invalidate the run
+        # (known only after matching). No new token, no new guard.
+        artifact.verdict = finalize_verdict(
+            artifact.verdict, ledger_matcher,
+            field_plane_ran=("comparisons" in measured))
+        artifact.engine_gap_ledger = dict(
+            ledger_matcher.as_dict(), issue_checks=ledger_issue_records,
+            invalidations=ledger_matcher.invalidations())
         artifact.exit_code = exit_code_for(artifact.verdict)
         assert_guard_block_complete(artifact.guards)
 

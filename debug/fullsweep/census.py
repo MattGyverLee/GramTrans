@@ -433,17 +433,26 @@ def omitted_growth(previous: Mapping[str, Iterable[str]],
 LEDGER_UNSEEDED = "unseeded"
 
 
-def lost_fields_by_class(field_counters: Mapping[str, Mapping]) -> dict:
+def lost_fields_by_class(field_counters: Mapping[str, Mapping], *,
+                         eligible: Optional[Mapping[str, Iterable[str]]] = None) -> dict:
     """``{class: [field, ...]}`` for every field with at least one finding this
     run. ``field_counters`` is ``{class: {field: {"performed", "findings",
     "refused"}}}`` -- the comparator's per-class ``fields`` block. A field that
     was compared and clean, or refused, is NOT lost; refusals are published
-    separately by the comparator, never folded into either number."""
-    return {
-        cls: sorted(f for f, row in fields.items() if (row or {}).get("findings"))
-        for cls, fields in sorted((field_counters or {}).items())
-        if any((row or {}).get("findings") for row in fields.values())
-    }
+    separately by the comparator, never folded into either number.
+
+    ``eligible`` (T045g): when given, only fields with at least one
+    ledger-ELIGIBLE finding (``ledger.is_ledger_eligible``) count as lost;
+    ``None`` (the default) keeps the unfiltered behaviour."""
+    out: dict = {}
+    for cls, fields in sorted((field_counters or {}).items()):
+        names = sorted(f for f, row in fields.items() if (row or {}).get("findings"))
+        if eligible is not None:
+            allowed = set(eligible.get(cls, ()))
+            names = [f for f in names if f in allowed]
+        if names:
+            out[cls] = names
+    return out
 
 
 def field_loss_block(
@@ -452,6 +461,7 @@ def field_loss_block(
     ledger_covered: Optional[Mapping[str, Iterable[str]]] = None,
     previous_lost: Optional[Mapping[str, Iterable[str]]] = None,
     previous_ledger_covered: Optional[Mapping[str, Iterable[str]]] = None,
+    eligible: Optional[Mapping[str, Iterable[str]]] = None,
 ) -> dict:
     """The artifact's per-field lost / ledger-covered block.
 
@@ -467,7 +477,7 @@ def field_loss_block(
                 "ledger_covered_by_field": LEDGER_UNSEEDED,
                 "lost_growth_since_previous_run": "not measured",
                 "ledger_growth_since_previous_run": LEDGER_UNSEEDED}
-    lost = lost_fields_by_class(field_counters)
+    lost = lost_fields_by_class(field_counters, eligible=eligible)
     block = {"lost_by_field": lost}
     if ledger_covered is None:
         block["ledger_covered_by_field"] = LEDGER_UNSEEDED
