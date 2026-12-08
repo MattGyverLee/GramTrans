@@ -164,6 +164,34 @@ the sweep stamps its own revision and dirty-tree flag onto every artifact.
 | `UNEXPLAINED_LOSS` | The `findings` list. Every finding carries the concrete source value, the concrete target value, and the real class/category/field. |
 | `INCOMPLETE` | Which corpus project has no artifact. Any single `INCOMPLETE` forbids overall success even if everything that ran was clean. |
 
+### Unlisted-class HarnessError
+
+`HarnessError [R7] N class(es) are on no coverage floor list: CmCell (29), ...`
+means the SOURCE project holds objects of a class that is in none of
+`in_scope_classes`, `excluded_present_unmeasured` or `excluded_not_measurable`
+in `contracts/coverage-floor.json`. The run refuses to start (it is checked from
+a read-only byte scan of the source before the first Target write) because such a
+class can be neither compared nor honestly listed as out of scope. The message
+names EVERY unlisted class with its instance count; the failure is recorded in
+the artifact (`reason`, `errors`, phase `setup`).
+
+To fix it:
+
+1. Regenerate the survey: `python debug/survey_class_presence.py` (read-only,
+   LCM-free; refuses `Target`). It rewrites
+   `contracts/class-presence-corpus.json` with the whole-corpus counts and the
+   per-project scans.
+2. Add each named class to `excluded_present_unmeasured` in
+   `contracts/coverage-floor.json` as `{"class": "X", "reason": "..."}`. The
+   reason must say what the class is and that it is not transferred or not
+   compared. A class the engine creates, or that should transfer, gets an
+   "UNMEASURED CANDIDATE for in_scope ... Listed, not compared; never reported
+   clean." reason plus a follow-up id. Never write "lossless" or "clean".
+3. Do not move a class into `in_scope_classes` as part of this fix: that changes
+   `census.REQUIRED_CLASS_COUNT`, which is shared with feature 038.
+4. `tests/unit/test_035_t045h_floor_and_class_list.py` checks that every class
+   with instances in the committed survey is on exactly one list.
+
 ---
 
 ## 6. Adding an allowlist entry (read this before you do)
