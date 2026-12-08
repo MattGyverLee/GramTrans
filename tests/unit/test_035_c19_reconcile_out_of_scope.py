@@ -101,6 +101,15 @@ def load_driver():
     return mod
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_projects_root(monkeypatch, tmp_path_factory):
+    """Point the FR-017 single-authority projects root at an empty tmp dir so
+    these tests never depend on a real FieldWorks install (absent on CI).
+    The safety check itself is untouched; the dir merely has to exist."""
+    root = tmp_path_factory.mktemp("projects_root")
+    monkeypatch.setenv("GRAMTRANS_PROJECTS_ROOT", str(root))
+
+
 _REAL_GUARDS = frozenset({"TOTAL-ACCOUNTING"})
 
 
