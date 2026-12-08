@@ -1,7 +1,7 @@
 {
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
-  "last_cycle": 20,
+  "last_cycle": 21,
   "spurts_completed": 12,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
@@ -47,8 +47,8 @@
     "cycle18-synthesis-T045g-NOT-MERGED-fix-round-cycle19-P0-reconcile-R7-crash-on-main-confirmed",
     "cycle19-T045g-fix-round-b1e6545-offline-PASS-QC-92-live-FAIL-unrostered-CmCell"
   ],
-  "next_checkpoint": "T045g cycle 20: roster every corpus-present class on the coverage floor (45 unrostered classes, 16 in Ejagham Mini), on branch 035-engine-gap-ledger; live CLI project run reaches a REAL verdict; cycle 21 = merge via safe procedure if green",
-  "next_entry": "Cycle 20 dispatched. Group 1: lex-domain dispositions for 45 unrostered classes (main session saves reviews/cycle20-domain.md). Group 2: lex-programmer on the worktree (tracked corpus scan, floor edit, all-at-once unrostered check, tests; reviews/cycle20-programmer.md). Group 3 (parallel): lex-verification offline (cycle20-verification.md), lex-qc delta (cycle20-qc.md), lex-verification live CLI (cycle20-verification-live.md). Then lead synthesis; if a real verdict is reached, cycle 21 merge.",
+  "next_checkpoint": "T045g MERGED to main via the safe procedure (cycle 21), then post-merge bookkeeping by the lead",
+  "next_entry": "Cycle 21 dispatched: lex-programmer pre-merge text fold-in on the branch (optional, aborts if pinned) + safe merge of 035-engine-gap-ledger to main (Closes #308; Refs #309-#312), report specs/035-fullsweep-fidelity/reviews/cycle21-programmer-merge.md. On return the lead ticks T045g, updates STATUS.md/merged_to_main, quickstart step 2 issue citations, and hands off to T072.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -196,6 +196,31 @@
         "The corpus scan becomes tracked evidence on the branch beside coverage-floor.json (Option A: the floor test reads it).",
         "Expected live verdict is declared BEFORE the run: a real non-pass verdict (empty ledger, #305/#306 open) is CORRECT. This is T045g acceptance, NOT a T035 baseline (UD-3). Never widen build_ws_mapping_for_mode."
       ]
+    },
+    {
+      "date": "2026-12-08",
+      "cycle": 20,
+      "decided_by": "lex-lead",
+      "question": "Cycle-20 synthesis: is T045g merge-ready given the live verdict, artifact status 'failed', missing lost_ledger_eligible_by_field and no per-class OUT split?",
+      "decision": "MERGE APPROVED (cycle 21, safe procedure). The declared acceptance -- a REAL verdict from the CLI project run -- is met: UNEXPLAINED_LOSS, exit 1 == artifact exit_code, 7/7 phases, no HarnessError, no not-evaluated guard. (1) CORRECTION of the lead's own cycle-20 criterion 'status not failed': artifact.status is 'passed' only with zero findings (run_fullcopy_sweep.py:1360), so it is necessarily 'failed' on an expected UNEXPLAINED_LOSS run; idempotency verified passed in the artifact (34/34 unchanged). (2) lost_ledger_eligible_by_field absent by design while the ledger is unseeded (census.py:489-491) -> T074(b) publishes 'unseeded'. (3) Per-class OUT split computed (compare.py:288-294) but not serialised; 0 present/absent strings in the artifact -> T074(a), T035 prerequisite. (4) coverage.field_loss 'not measured' is the all-classes-compared rollup (coverage.py:615), distinct from field_plane.measured=true; not a contradiction. (5) Text-only QC P2s folded in pre-merge (issue citations, CmMediaURI, CmFilter-ownership-unverified, projects_scanned 197) unless any pin moves; code P2s -> T074. (6) CATEGORY-COVERAGE and NO-EXTRA residue -> T075.",
+      "post_merge_baseline": {
+        "project_pair": "Ejagham Mini -> Target",
+        "branch_head": "0f31696",
+        "verdict": "UNEXPLAINED_LOSS",
+        "failing_guards": {
+          "CATEGORY-COVERAGE": "12 enabled categories never measured nor recorded excluded (incl. allomorph, custom_fields)",
+          "TOTAL-ACCOUNTING": "13,054 of 15,142 unaccounted",
+          "PLAN-CONSERVATION": "7 category discrepancies",
+          "NO-EXTRA": "206 newly-present objects with no source"
+        },
+        "buckets": {
+          "transferred_equal_payload": 1471,
+          "already_present_equal_payload_verified": 400,
+          "out_of_scope": 217,
+          "ledger_explained_engine_gap": 0,
+          "unaccounted": 13054
+        }
+      }
     }
   ],
   "merged_to_main": [
@@ -247,19 +272,41 @@
       "decided_by": "user",
       "decision": "WAIT for #305 and #306 to land before running T035, so the pilot can pass on its own drop-reason acceptance (FR-160/FR-161/SC-005). Do NOT plan a red, attributed baseline T035 run.",
       "supersedes": "cycle-16 ruling 'red attributed baseline vs wait for #305/#306 is a REAL choice ... decide it at T045g's close'"
+    },
+    {
+      "id": "UD-4-styles-annotations-charts-scope",
+      "decided": "2026-12-08",
+      "decided_by": "user",
+      "cycle": 20,
+      "decision": "User-created styles (StStyle) and text annotations (CmBaseAnnotation) MUST eventually transfer; discourse charts (DsConstChart, ConstChart*) stay OUT of product scope. StStyle and CmBaseAnnotation carry 'UNMEASURED CANDIDATE' reasons on the coverage floor (applied by the programmer mid-build on the T045g branch), not furniture wording.",
+      "issues": "#311 StStyle, #312 CmBaseAnnotation"
+    },
+    {
+      "id": "UD-5-follow-up-issues-filed",
+      "decided": "2026-12-08",
+      "decided_by": "user",
+      "cycle": 20,
+      "decision": "An issue per follow-up, filed with needs-triage + enhancement: #309 FsOpenFeature (created at categories.py:1871-1904, no comparator; relates to #29 which says non-closed features are skipped -- reconcile), #310 VirtualOrdering, #311 StStyle, #312 CmBaseAnnotation. Also #308 (reconcile crash, fixed on the branch d7ff5c0; closes via the T045g merge)."
     }
   ],
   "t035_open_items": [
     "Identity-aware OwnerPlacement owner rule: now task T072 (created cycle 17), must land before T035.",
     "WAIT for #305 and #306 to land before running T035 (user decision 2026-12-08, cycle 17).",
     "Retire/relocate debug/fullsweep/field_dispatch.py (QC cycle 13 P2 follow-up).",
-    "T073 (CmDomainQ/CmPerson census scope, created cycle 18) must land before T035, or the pilot census reports 7,938 CmDomainQ as lost."
+    "T073 (CmDomainQ/CmPerson census scope, created cycle 18) must land before T035, or the pilot census reports 7,938 CmDomainQ as lost.",
+    "T074 (artifact observability: per-class OUT split, 'unseeded' eligible key, cycle-20 QC code P2s) must land before T035.",
+    "T075 (attribute CATEGORY-COVERAGE 12 unmeasured categories and NO-EXTRA 206) before T035."
   ],
   "related_issues_not_035": {
     "#304": "3 pre-existing integration failures on main (test_038_no_silent_skips bucket vocabulary; two test_phase3c 171 slot tests)",
     "#305": "non-active-WS alternatives not transferred (UD-1)",
     "#306": "custom-field values never copied (UD-2; child of #135)",
     "#307": "MsEnvFeatures: Move returns with no drop record when create/assign fails while Preview shows LINK (owned.py:1962-1976)",
-    "deepen_relabels": "#283/#286/#287/#289 -> ready-for-human (P2; #283 from P1); #288 -> P3, still needs-triage"
+    "deepen_relabels": "#283/#286/#287/#289 -> ready-for-human (P2; #283 from P1); #288 -> P3, still needs-triage",
+    "#308": "reconcile R7 crash on main's CLI project path; fixed on 035-engine-gap-ledger d7ff5c0; closes with the T045g merge",
+    "#309": "FsOpenFeature transfer/comparator (relates to #29)",
+    "#310": "VirtualOrdering",
+    "#311": "StStyle (UD-4)",
+    "#312": "CmBaseAnnotation (UD-4)"
   }
 }

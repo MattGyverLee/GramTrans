@@ -1291,6 +1291,59 @@ points, then the corrections to claims already written in this file.
         prior-artifact plumbing); `consumed` counted on objects still unaccounted
         through another finding (verdict unaffected).
 
+      **USER DECISIONS 2026-12-08 (cycle 20; decided_by: user).**
+      - Product scope: user-created styles (`StStyle`) and text annotations
+        (`CmBaseAnnotation`) MUST eventually transfer. Discourse charts (`DsConstChart`,
+        `ConstChart*`) stay OUT of product scope. On the floor, StStyle and
+        CmBaseAnnotation carry "UNMEASURED CANDIDATE" reasons, not furniture wording.
+      - Follow-up issues filed at the user's request (needs-triage + enhancement):
+        **#309** FsOpenFeature (GramTrans creates them at categories.py:1871-1904 with no
+        comparator; relates to #29, which says non-closed features are skipped --
+        reconcile), **#310** VirtualOrdering, **#311** StStyle, **#312** CmBaseAnnotation.
+        Also **#308** (the reconcile crash; fixed on the branch at d7ff5c0, closes with
+        the T045g merge).
+
+      **CYCLE 20 SYNTHESIS (lead, 2026-12-08) -> MERGE APPROVED (cycle 21).**
+      Domain dispositions for all 45 unlisted classes (cycle20-domain.md); branch head
+      0f31696 (cycle20-programmer.md); offline 8/8 PASS, MERGE-READY (cycle20-verification.md);
+      QC 90 APPROVE-MERGE, 0 P0/P1 (cycle20-qc.md); live CLI `project` run Ejagham Mini ->
+      Target reached a REAL verdict, UNEXPLAINED_LOSS, exit 1 == artifact exit_code 1, all 7
+      phases, no HarnessError, no not-evaluated guard (cycle20-verification-live.md).
+      - **"status not failed" criterion CORRECTED (lead's own cycle-20 criterion was
+        self-contradictory).** `artifact.status` is "passed" only when there are no
+        findings (run_fullcopy_sweep.py:1360), so it can never be other than "failed"
+        on a run whose expected verdict is UNEXPLAINED_LOSS. The crash signals are
+        HarnessError / phase_reached / not-evaluated guards, all clean. Idempotency
+        actually passed (artifact `idempotency.passed` true, 34/34 written classes
+        unchanged, diverged_classes empty), so the reason string's "idempotency
+        divergence" half is a fixed template, not a measurement.
+      - **`lost_ledger_eligible_by_field` absent: BY DESIGN, not merge-blocking.**
+        debug/fullsweep/census.py:489-491 publishes it only when a ledger is seeded;
+        the ledger is empty, so nothing can be consumed. But a silently omitted key is
+        the pattern R7 forbids -> T074 publishes "unseeded" instead.
+      - **Per-class OUT split: a real deliverable gap, not merge-blocking.** compare.py
+        :288-294 records each OUT object with its floor reason and present/absent-in-target
+        clause, but the artifact serialises only the bucket total (217); the strings
+        "present in the target by identity" / "absent from the target" occur 0 times in
+        the live artifact. The cycle-19 "kept distinct" clause is met in memory only ->
+        T074, a T035 prerequisite.
+      - **Two different "not measured" claims.** `coverage.field_loss: "not measured"` is
+        the coverage rollup (coverage.py:615: "measured" only when EVERY listed class was
+        compared, and OUT classes never are). `field_plane.measured: true` is the field
+        plane itself. Not a contradiction; do not re-flag.
+      - **Post-merge baseline (Ejagham Mini -> Target, 0f31696):** failing guards
+        CATEGORY-COVERAGE (12 enabled categories never measured nor recorded excluded,
+        incl. allomorph, custom_fields), TOTAL-ACCOUNTING (13,054 of 15,142 unaccounted),
+        PLAN-CONSERVATION (7 category discrepancies), NO-EXTRA (206 newly-present objects
+        with no source). Buckets: 1,471 transferred_equal, 400 already_present_equal, 217
+        out_of_scope, 0 ledger_explained. #305/#306/T072/T073 plausibly explain much of
+        TOTAL-ACCOUNTING; CATEGORY-COVERAGE and NO-EXTRA do not obviously map -> T075.
+      - Pre-merge fold-in (text only, on the branch): floor reasons cite #309-#312
+        instead of "Follow-up D1-D4"; CmMediaURI reason loses its open question;
+        CmRow/CmCell/CmFilter ownership marked unverified; known_absent projects_scanned
+        90 -> 197. Aborted (merge 0f31696 as-is) if any test/hash/negative control pins
+        that text. Code P2s go to T074.
+
 - [x] **T045h** [US2] **NEW 2026-09-24 (cycle 6).** Owned-class coverage. Classes owned
       by in-scope objects but outside the 69 are GUID-recorded and never field-read
       (cycle6-domain.md). Ruling: **add at minimum `PhCode` (phoneme graphemes) and
@@ -2438,6 +2491,36 @@ reachable, bounded, disclosed, and self-retiring.
       038 census tests on main still pass · `specs/035-fullsweep-fidelity/contracts/coverage-floor.json`,
       `specs/035-fullsweep-fidelity/object-inventory.md`, `src/gramtrans/Lib/census.py`,
       `debug/fullsweep/coverage.py`, `debug/fullsweep/census.py`, tests
+
+- [ ] **T074** **NEW 2026-12-08 (cycle 20 synthesis). T035 PREREQUISITE.** Artifact
+      observability and the cycle-20 QC code P2s (harness only, `debug/`). Sequenced after
+      the T045g merge.
+      (a) Publish the per-class OUT split in the artifact: for each OUT class, count,
+      floor list + reason, and present-in-target vs absent-from-target counts (the detail
+      compare.py:288-294 already computes and the artifact drops).
+      (b) `census.field_loss.lost_ledger_eligible_by_field` reads "unseeded" (the
+      `LEDGER_UNSEEDED` string) when no ledger is seeded, instead of being omitted.
+      (c) The artifact `reason` on a findings run names what actually failed (findings
+      vs idempotency divergence), not the fixed two-cause template at
+      run_fullcopy_sweep.py:1360-1362.
+      (d) The unlisted-class up-front failure path (run_fullcopy_sweep.py:1178-1185) sets
+      `verdict` and `exit_code` like the ALLOWLIST_INVALID path (:1133).
+      (e) The Mini-65 driver test (test_035_c19_reconcile_out_of_scope.py ~:468) asserts
+      the verdict/status, not only the absence of a HarnessError.
+      (f) `debug/survey_class_presence.py`: `--check` mode comparing counts against the
+      committed class-presence-corpus.json, ignoring `generated_at`.
+      (g) Comment at `unlisted_source_classes` (~:562): a known_absent class with count > 0
+      is treated as unlisted on purpose.
+      Acceptance: hermetic tests for (a)-(e); a live CLI `project` run shows the per-class
+      OUT split and the "unseeded" key; negative controls re-recorded if hashes move.
+
+- [ ] **T075** **NEW 2026-12-08 (cycle 20 synthesis). T035 PREREQUISITE.** Attribute the
+      post-T045g live baseline (Ejagham Mini -> Target): CATEGORY-COVERAGE's 12 enabled
+      categories never measured nor recorded excluded (incl. allomorph, custom_fields) and
+      NO-EXTRA's 206 newly-present objects with no source object. Read-only analysis from
+      a live artifact; for each, name the owning cause (#305, #306, T072, T073, a coverage
+      gap in the harness, or a new defect). Any new GitHub issue needs the user's approval
+      before filing.
 
 - [ ] **T064** [P] Crash-resume evidence: a simulated mid-project kill leaves a partial artifact
       naming the last completed phase, in place of no evidence at all (FR-150, SC-009) ·
