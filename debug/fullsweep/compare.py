@@ -244,7 +244,7 @@ def reconcile_objects(
     remap: Optional[object] = None,
     matcher: Optional[object] = None,
     drops: Sequence[DropRecord] = (),
-    out_of_scope: Optional[Callable[[str, str], bool]] = None,
+    out_of_scope: Optional[Callable[[str, str], object]] = None,
     natural_key_lookup: Optional[Callable[[str, str], Optional[list]]] = None,
 ) -> ObjectAccounting:
     """FR-097: walk EVERY in-scope source identifier and put it in exactly one
@@ -280,9 +280,18 @@ def reconcile_objects(
             return natural_key_lookup(_c, source_id)
 
         for source_id in sorted(source_census[class_name]):
-            if out_of_scope is not None and out_of_scope(class_name, source_id):
+            oos = out_of_scope(class_name, source_id) if out_of_scope is not None else None
+            if oos:
+                # R7: OUT is LISTED, never compared, never silently dropped.
+                # ``oos`` is True or a string naming WHY (the floor list); the
+                # presence clause is measured here because only this walk holds
+                # the target identifiers.
+                why = oos if isinstance(oos, str) else "explicitly out of scope"
+                where = ("present in the target by identity"
+                         if source_id in target_ids else "absent from the target")
                 acc.assign(class_name, source_id, BUCKET_OUT_OF_SCOPE,
-                           detail="explicitly out of scope")
+                           detail="listed, not compared (%s); %s" % (why, where),
+                           target_id=source_id if source_id in target_ids else None)
                 continue
 
             match = identity_mod.resolve_match(

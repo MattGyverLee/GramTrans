@@ -500,6 +500,41 @@ def artifact_self_record(artifact, *, exclusion_decision_recorded: bool,
     return record
 
 
+def out_of_scope_predicate(floor) -> Callable:
+    """R7 / issue #308: the ``out_of_scope(class_name, source_id)`` hook, built
+    from the coverage floor's roster.
+
+    The in-scope set is ``floor.in_scope_classes`` -- exactly what
+    ``FieldPlaneComparator._require_in_scope`` checks, so the two cannot
+    disagree. Returns the NAME of the floor list that holds an OUT class (so
+    the bucket detail says why it is listed), or None for an in-scope class.
+
+    A class on NO floor list is refused loudly. ``coverage.classify_coverage``
+    does record it as ``CONTRADICTION_CLASS_NOT_ON_FLOOR``, but nothing reads
+    that contradiction into a verdict on the project path (it lowers only the
+    coverage block's ``reports_clean``), so bucketing the class as out of scope
+    would let an unrostered class pass silently. It must fail instead.
+    """
+    in_scope = frozenset(floor.in_scope_classes)
+    lists = (("excluded_present_unmeasured", floor.excluded_present_unmeasured),
+             ("excluded_not_measurable", floor.excluded_not_measurable))
+
+    def _out_of_scope(class_name: str, source_id: str):
+        if class_name in in_scope:
+            return None
+        for list_name, members in lists:
+            if class_name in members:
+                return "floor list: %s" % list_name
+        raise HarnessError(
+            "[R7] class %r (object %s) is on no coverage floor list: not in "
+            "in_scope_classes, excluded_present_unmeasured or "
+            "excluded_not_measurable. It is not on the coverage floor, so it "
+            "can be neither compared nor honestly listed as out of scope. Add "
+            "it to contracts/%s." % (class_name, source_id, COVERAGE_FLOOR_NAME))
+
+    return _out_of_scope
+
+
 def reconcile_project_objects(
     source_inventory: dict,
     target_before: dict,
@@ -511,17 +546,23 @@ def reconcile_project_objects(
     roster=None,
     remap=None,
     payload_equal: Callable = payload_never_compared,
+    out_of_scope: Optional[Callable] = None,
 ):
     """Plane 1 for one project: ``(ObjectAccounting, findings)``.
 
     Thin on purpose. Every rule lives in ``fullsweep.compare.reconcile_objects``
     and ``fullsweep.identity``; this function only supplies the project's
     measurements and shapes the findings list the artifact carries.
+
+    ``out_of_scope`` is ``reconcile_objects``' own hook, forwarded unchanged.
+    Without it an identity-matched OUT-class object reaches the field-plane
+    comparator, whose R7 guard refuses it (issue #308).
     """
     accounting = reconcile_objects(
         source_inventory, target_before, target_after,
         project=project, payload_equal=payload_equal,
         roster=roster, remap=remap, matcher=matcher, drops=drops,
+        out_of_scope=out_of_scope,
     )
     return accounting, findings_from_accounting(accounting)
 
@@ -1077,8 +1118,9 @@ def run_one_project(
     # FR-133..FR-137: allowlisting a structurally absent class is refused, and
     # refused HERE -- at load time, before a run can report a reduced-coverage
     # pass as a pass (T044).
+    coverage_floor = load_coverage_floor(Path(contracts_dir) / COVERAGE_FLOOR_NAME)
     assert_allowlist_respects_floor(
-        load_coverage_floor(Path(contracts_dir) / COVERAGE_FLOOR_NAME),
+        coverage_floor,
         {e.class_name for e in allowlist_matcher.entries if getattr(e, "class_name", None)},
     )
 
@@ -1225,6 +1267,7 @@ def run_one_project(
             drops=drop_records,
             matcher=allowlist_matcher, roster=natural_key_roster,
             payload_equal=payload_equal,
+            out_of_scope=out_of_scope_predicate(coverage_floor),
         )
         measured["accounting"] = accounting
         artifact.accounting = accounting.as_dict()
