@@ -1088,7 +1088,7 @@ points, then the corrections to claims already written in this file.
   > `contracts/expected-divergent.json`, `tests/unit/test_035_compare.py`,
   > `debug/run_fullcopy_sweep.py` (comments at :28, :353)
 
-- [ ] **T045g** [US2] **NEW 2026-09-24 (cycle 6).** The engine-gap ledger (FR-194):
+- [x] **T045g** [US2] **NEW 2026-09-24 (cycle 6).** The engine-gap ledger (FR-194):
       new tracked contract `contracts/engine-gap-ledger.json`, loader, exact
       (class, field) match with no patterns, evidence + open-issue checks (FR-119
       terms), stale entry (zero matches in a run) invalidates the run, engine-bug
@@ -1343,6 +1343,35 @@ points, then the corrections to claims already written in this file.
         CmRow/CmCell/CmFilter ownership marked unverified; known_absent projects_scanned
         90 -> 197. Aborted (merge 0f31696 as-is) if any test/hash/negative control pins
         that text. Code P2s go to T074.
+
+      **MERGED 2026-12-08 (cycle 21; cycle21-programmer-merge.md, report commit 987c9fd).**
+      - Fold-in applied (nothing pinned the text); branch head **46fbd05** merged --no-ff
+        as **366e6b8** ("Closes #308", "Refs #309-#312"). #308 is CLOSED. Live evidence
+        stays at 0f31696 (46fbd05 is a text-only delta). `git diff BASE HEAD -- src/` empty.
+      - Local gate held: full suite 3 failed / 7231 passed / 304 skipped / 13 xfailed, the
+        3 failures exactly #304. CI proxy steps all exit 0.
+      - **First CI run on main, 48148379523: FAILURE.** 10 tests in
+        `tests/unit/test_035_c19_reconcile_out_of_scope.py` raised `WriteSafetyError
+        [FR-017] projects root does not exist` because the GitHub runner has no
+        `C:\ProgramData\SIL\FieldWorks\Projects`. Those tests drive `run_one_project` ->
+        `resolve_projects_root`; they passed locally only because this machine has the
+        real root. Hermeticity defect in branch tests, not #304, not waived.
+      - **Hotfix 43d6901** (main session, fast path: one test file, test scaffolding
+        only, no src/ or safety change): an autouse fixture points
+        `GRAMTRANS_PROJECTS_ROOT` at a tmp dir. Shown red (10 failures) with the root
+        pointed at a nonexistent path before the fix, green after. **CI run 48150578103
+        on main: SUCCESS** (head 43d6901). origin/035-engine-gap-ledger fast-forwarded
+        to 43d6901; user checkout fast-forwarded.
+      - **Process lesson (binding on every later 035 merge gate):** run the unit suite
+        a second time with `GRAMTRANS_PROJECTS_ROOT` pointed at a NONEXISTENT tmp path,
+        to mimic the CI runner's missing FieldWorks projects root. This machine always
+        has the real root, so the ordinary local gate cannot catch a test that reaches
+        `resolve_projects_root`. Scope of the check: the missing projects root only, not
+        every other runner difference.
+      - The ledger ships **UNSEEDED** (`contracts/engine-gap-ledger.json` empty, the
+        "unseeded, no loss data" marker). Seeding is still gated on the first pilot's
+        measured lost-field list after human review; this tick does not mean the ledger
+        is seeded.
 
 - [x] **T045h** [US2] **NEW 2026-09-24 (cycle 6).** Owned-class coverage. Classes owned
       by in-scope objects but outside the 69 are GUID-recorded and never field-read

@@ -186,7 +186,11 @@ To fix it:
    reason must say what the class is and that it is not transferred or not
    compared. A class the engine creates, or that should transfer, gets an
    "UNMEASURED CANDIDATE for in_scope ... Listed, not compared; never reported
-   clean." reason plus a follow-up id. Never write "lossless" or "clean".
+   clean." reason that cites the GitHub issue tracking it by number (file one
+   first, with the user's approval, if none exists). The current examples are
+   #309 FsOpenFeature, #310 VirtualOrdering, #311 StStyle and #312
+   CmBaseAnnotation. A bare "follow-up" label is not traceable and is not
+   acceptable. Never write "lossless" or "clean".
 3. Do not move a class into `in_scope_classes` as part of this fix: that changes
    `census.REQUIRED_CLASS_COUNT`, which is shared with feature 038.
 4. `tests/unit/test_035_t045h_floor_and_class_list.py` checks that every class

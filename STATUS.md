@@ -1,5 +1,56 @@
 # GramTrans — Session Handoff
 
+## Session log — 2026-12-08 (035 cycles 19-21 -- T045g MERGED to main; reconcile crash on main FIXED; next pickup T072)
+
+**Landed:** T045g (engine-gap ledger, FR-194, plus the coverage-floor roster of every
+corpus class) merged to main as **`366e6b8`** (--no-ff, branch head `46fbd05`), "Closes
+#308", "Refs #309-#312". **The cycle-18 P0 is FIXED on main:** the CLI
+`run_fullcopy_sweep.py project` path no longer crashes in reconcile (`out_of_scope` hook
+forwarded; #308 CLOSED). Ignore the "stays broken until the T045g merge" line in the
+cycles 17-18 entry below. The ledger ships **unseeded** (empty `entries`, explicit
+"unseeded" status); seeding still waits for the first pilot plus human review.
+
+- **Cycle 19:** branch fix round (P0 reconcile wiring with its own test, QC P1
+  `lost_ledger_eligible_by_field`, driver-level tests through `run_one_project`, P2
+  rulings). Offline PASS, QC 92, but the live CLI run FAILED on unrostered classes
+  (CmCell etc.).
+- **Cycle 20:** lex-domain dispositions for all 45 unlisted corpus classes; floor
+  roster made complete, with a read-only byte-scan check before the first Target write
+  (unlisted class -> HarnessError naming every class). Offline 8/8 PASS, QC 90
+  APPROVE-MERGE, live CLI `project` run Ejagham Mini -> Target reached a REAL verdict
+  (UNEXPLAINED_LOSS, exit 1, 7/7 phases, idempotency 34/34). User decisions: StStyle and
+  CmBaseAnnotation must eventually transfer; discourse charts stay out of scope;
+  follow-ups filed as **#309** FsOpenFeature, **#310** VirtualOrdering, **#311** StStyle,
+  **#312** CmBaseAnnotation.
+- **Cycle 21:** text fold-in (floor reasons cite #309-#312, etc.), then the safe merge.
+  Local gate held: 3 failed / 7231 passed / 304 skipped / 13 xfailed (the 3 = #304); CI
+  proxy steps exit 0. Report: `specs/035-fullsweep-fidelity/reviews/cycle21-programmer-merge.md`
+  (`987c9fd`).
+- **CI went red, then green.** First main run **48148379523 FAILED**: 10 tests in
+  `tests/unit/test_035_c19_reconcile_out_of_scope.py` raised `WriteSafetyError` because
+  the runner has no `C:\ProgramData\SIL\FieldWorks\Projects`. Main-session hotfix
+  **`43d6901`** (test scaffolding only: autouse fixture sets `GRAMTRANS_PROJECTS_ROOT` to
+  a tmp dir; shown red before, green after). CI run **48150578103 SUCCESS**.
+- **Process lesson (applies to every later merge gate):** this machine always has the
+  real FieldWorks projects root, so the local gate cannot catch a test that silently
+  depends on it. Run the unit suite a second time with `GRAMTRANS_PROJECTS_ROOT`
+  pointed at a nonexistent tmp path. This covers the missing projects root only, not
+  every other difference between this machine and the CI runner.
+
+**Post-merge baseline (Ejagham Mini -> Target):** UNEXPLAINED_LOSS; failing guards
+CATEGORY-COVERAGE (12 categories), TOTAL-ACCOUNTING (13,054 of 15,142 unaccounted),
+PLAN-CONSERVATION (7), NO-EXTRA (206). Expected while #305/#306/T072/T073 are open; T075
+attributes the residue that does not obviously map.
+
+**Next pickup: T072** (identity-aware `OwnerPlacement` owner rule; tasks.md). Start a
+FRESH branch and worktree from origin/main `43d6901` (suggested
+`035-t072-ownerplacement` at `D:/Github/_Projects/_LEX/GramTrans-035-t072-ownerplacement`).
+The old `035-engine-gap-ledger` worktree is clean but local-stale at `46fbd05` (origin is
+`43d6901`, fully contained in main); leave it, removal is the user's call. T072 and T074
+both touch `compare.py`/`fieldplane.py`, so run them in sequence, not in parallel. T073 is
+its own atomic branch (census.py is shared with 038). **T035 waits on T072, T073, T074,
+T075, #305 and #306.** Machine state: `specs/035-fullsweep-fidelity/.crew-handoff.json`.
+
 ## Session log — 2026-12-08 (035 cycles 17-18 -- T045g built on branch, NOT merged; P0 reconcile crash found on main; cycle 19 fix round)
 
 **State:** T045g (engine-gap ledger, FR-194) is built on `035-engine-gap-ledger` at `f1c02d6`

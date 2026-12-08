@@ -2,7 +2,7 @@
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
   "last_cycle": 21,
-  "spurts_completed": 12,
+  "spurts_completed": 13,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
   "tasks_done": [
@@ -45,10 +45,11 @@
     "cycle17-MoAffixProcess-remeasured-0-on-Mini-not-measurable-moved-to-corpus-sweep",
     "cycle17-CmDomainQ-CmPerson-RULED-template-furniture-implementation-is-T073",
     "cycle18-synthesis-T045g-NOT-MERGED-fix-round-cycle19-P0-reconcile-R7-crash-on-main-confirmed",
-    "cycle19-T045g-fix-round-b1e6545-offline-PASS-QC-92-live-FAIL-unrostered-CmCell"
+    "cycle19-T045g-fix-round-b1e6545-offline-PASS-QC-92-live-FAIL-unrostered-CmCell",
+    "T045g-MERGED-to-main-366e6b8-branch-46fbd05-closes-308-suite-3f-7231p-#304-set-CI-48148379523-RED-hermeticity-hotfix-43d6901-CI-48150578103-SUCCESS"
   ],
-  "next_checkpoint": "T045g MERGED to main via the safe procedure (cycle 21), then post-merge bookkeeping by the lead",
-  "next_entry": "Cycle 21 dispatched: lex-programmer pre-merge text fold-in on the branch (optional, aborts if pinned) + safe merge of 035-engine-gap-ledger to main (Closes #308; Refs #309-#312), report specs/035-fullsweep-fidelity/reviews/cycle21-programmer-merge.md. On return the lead ticks T045g, updates STATUS.md/merged_to_main, quickstart step 2 issue citations, and hands off to T072.",
+  "next_checkpoint": "T072 built on a fresh branch, offline-verified + QC'd, merged to main via the safe procedure (including the nonexistent-projects-root suite run)",
+  "next_entry": "Cycle 22: plan T072 (identity-aware OwnerPlacement owner rule, tasks.md T072 block) on a fresh branch 035-t072-ownerplacement from origin/main 43d6901; lex-programmer TDD with hermetic tests for the four identity paths + re-parented + unresolvable owner; merge gate MUST include the process_lessons nonexistent-projects-root run. T035 waits on T072, T073, T074, T075, #305, #306.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -242,9 +243,24 @@
       "report_commit": "1081b5b",
       "ci_run": "48101638591 success",
       "suite": "python -m pytest tests/ -q -p no:cacheprovider -> 3 failed / 7082 passed / 304 skipped / 13 xfailed; the 3 failures = main's known set (#304)"
+    },
+    {
+      "task": "T045g",
+      "cycle": 21,
+      "sha": "366e6b8",
+      "branch_head_merged": "46fbd05",
+      "live_evidence_head": "0f31696 (46fbd05 is a text-only delta)",
+      "report": "specs/035-fullsweep-fidelity/reviews/cycle21-programmer-merge.md",
+      "report_commit": "987c9fd",
+      "suite": "python -m pytest tests/ -q -p no:cacheprovider -> 3 failed / 7231 passed / 304 skipped / 13 xfailed; the 3 failures = #304",
+      "ci_run_first": "48148379523 FAILURE -- 10 tests in tests/unit/test_035_c19_reconcile_out_of_scope.py raised WriteSafetyError [FR-017] projects root does not exist (runner has no C:\\ProgramData\\SIL\\FieldWorks\\Projects); hermeticity defect in branch tests, not #304",
+      "hotfix": "43d6901 (main session, fast path, test scaffolding only: autouse fixture sets GRAMTRANS_PROJECTS_ROOT to a tmp dir; red before with nonexistent root, green after)",
+      "ci_run": "48150578103 success (head 43d6901)",
+      "issues": "Closes #308 (CLOSED, verified); Refs #309-#312",
+      "ledger_state": "unseeded (entries empty) -- seeding still gated on first pilot + human review"
     }
   ],
-  "branch_disposition": "035-engine-gap-ledger at 6f11f93 is fully contained in main (0 commits ahead); worktree D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger clean. REUSE it for T045g (name matches the task): `git merge --ff-only origin/main` in the worktree at T045g start. Do not delete; removal is the user's call. stash@{0} lives in the shared refs/stash, unaffected.",
+  "branch_disposition": "035-engine-gap-ledger: origin at 43d6901 (== main), fully contained in main; the local worktree D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger is clean but local-stale at 46fbd05. RECOMMENDATION for T072: start a FRESH branch + worktree from origin/main 43d6901 (suggested branch 035-t072-ownerplacement, worktree D:/Github/_Projects/_LEX/GramTrans-035-t072-ownerplacement) -- the old name does not describe T072, and T073 is barred from that branch. Leave the old worktree as-is (do not delete or ff it unasked; removal is the user's call). T072 and T074 both touch compare.py/fieldplane.py: run them in sequence. stash@{0} lives in the shared refs/stash, unaffected.",
   "open_user_decisions": [],
   "decided_user_decisions": [
     {
@@ -303,10 +319,19 @@
     "#306": "custom-field values never copied (UD-2; child of #135)",
     "#307": "MsEnvFeatures: Move returns with no drop record when create/assign fails while Preview shows LINK (owned.py:1962-1976)",
     "deepen_relabels": "#283/#286/#287/#289 -> ready-for-human (P2; #283 from P1); #288 -> P3, still needs-triage",
-    "#308": "reconcile R7 crash on main's CLI project path; fixed on 035-engine-gap-ledger d7ff5c0; closes with the T045g merge",
+    "#308": "reconcile R7 crash on main's CLI project path; fixed on 035-engine-gap-ledger d7ff5c0; CLOSED by the T045g merge 366e6b8 (2026-12-08)",
     "#309": "FsOpenFeature transfer/comparator (relates to #29)",
     "#310": "VirtualOrdering",
     "#311": "StStyle (UD-4)",
     "#312": "CmBaseAnnotation (UD-4)"
-  }
+  },
+  "process_lessons": [
+    {
+      "date": "2026-12-08",
+      "cycle": 21,
+      "binding_on": "every later 035 safe-merge gate (lead must put it in the merge dispatch prompt)",
+      "lesson": "Run the unit suite a SECOND time with GRAMTRANS_PROJECTS_ROOT pointed at a NONEXISTENT tmp path to mimic the CI runner's missing FieldWorks projects root. This machine always has C:\\ProgramData\\SIL\\FieldWorks\\Projects, so the ordinary local gate cannot catch a test that reaches resolve_projects_root. Scope: the missing projects root only, not every other runner difference.",
+      "evidence": "CI 48148379523 red (10 WriteSafetyError), hotfix 43d6901, CI 48150578103 green"
+    }
+  ]
 }
