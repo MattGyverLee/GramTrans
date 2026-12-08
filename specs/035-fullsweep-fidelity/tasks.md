@@ -1706,6 +1706,20 @@ Four were ruled; three remain open and are marked as such.
       ever return `VACUOUS` where it sits; batch 1 must be re-run once US2 lands.
       (c) FR-149: batch 1's artifacts are in gitignored `scratchpad/` (`.gitignore:117`) and
       `assert_evidence_base_tracked()` does not cover the artifact dir -- fix before T049/T050.
+      **PREREQUISITE (QC cycle 13 P1-1, added 2026-12-08): an identity-aware owner rule must
+      land before T035 counts `OwnerPlacement` findings as loss.** The derived
+      `OwnerPlacement` key's owner GUID is compared verbatim as `KIND_STRUCTURE`, bypassing
+      the link rule and the remap/accounting record, so it false-positives whenever the owner
+      was matched by singleton, atomic-owning chain or natural key (LangProject, LexDb,
+      CmPossibilityList-owned items, ReversalIndexEntry). Until that rule lands, EACH
+      owner-GUID finding must be triaged as a possible false positive, never counted as loss
+      on sight. Caveat is also in `debug/fullsweep/field_reader.py` (module docstring,
+      "OWNERPLACEMENT CAVEAT").
+
+      **Follow-up (QC cycle 13 P2):** remove or relocate `debug/fullsweep/field_dispatch.py`.
+      It is retired by T045i and kept only as the record of the flexicon defects it found,
+      but is still imported by `fieldplane.py`, `distortion.py`, `__init__.py` and
+      `tests/unit/test_035_field_dispatch.py`. Not removed in cycle 14.
 
   > **GATED 2026-08-22 (the 038 cut).** Text unchanged. Blocked on 038 T085 and on an
   > explicit go/no-go for the full corpus run; see the amendment's GATED bucket.
