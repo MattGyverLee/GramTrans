@@ -1225,6 +1225,32 @@ points, then the corrections to claims already written in this file.
         TOTAL-ACCOUNTING; invalid allowlist exits 8 not 1. Update "unseeded" pins at
         test_035_t045i_field_reader.py:425-444 and test_035_artifact_field_plane.py:270.
 
+      **CYCLE 18 LEAD RULINGS (2026-12-08).** Source: reviews/cycle17-programmer-t045g.md,
+      cycle17-verification-probe.md, cycle17-domain.md. Built on branch
+      `035-engine-gap-ledger` at f1c02d6 (not merged); offline verification, QC and a
+      live empty-ledger regression pass run in cycle 18.
+      - MoAffixProcess re-measure: DONE, NOT MEASURABLE on Ejagham Mini (0 source / 0
+        target; R2's "13" came from another project). Stays IN under R1. If a later
+        corpus run shows it lost, that is an OBJECT-plane loss, never a ledger entry.
+        The re-measure moves to the corpus sweep (T049/T050 selection); it does not
+        block T045g.
+      - Drop-name join: the live probe shows the reader's `GetFieldName` names are the
+        suffix-stripped engine names (MsaRA -> Msa, MorphRA -> Morph, SenseRA -> Sense on
+        WfiMorphBundle, plus CategoryRA, MorphTypeRA, AnalysesRS, InflTypeRA,
+        VariantEntryTypesRS, TypeRA; `Form` exact; `verdict` synthetic, joins on owner
+        only). The programmer's "possible MsaRA alias correction" residual risk is
+        ANSWERED by that evidence: no normalizer change; cycle 18 verification checks the
+        test table against the probe's 11 live forms.
+      - CmDomainQ / CmPerson census scope: RULED (lex-domain, cycle 17) template
+        furniture, not transfer loss (details in T073). IMPLEMENTATION IS NOT T045g WORK
+        and does NOT live on the T045g branch: it is task **T073**. T045g does NOT edit
+        coverage-floor.json (read at run time by `src/gramtrans/Lib/census.py` on main,
+        which asserts REQUIRED_CLASS_COUNT == 80, so a contract-only edit turns main red;
+        Option A) and keeps its branch free of `src/` changes.
+      - The "close FR-178's remaining hole" paragraph (fifth Section E control, delete
+        `guards.FIELD_PLANE_DETECTOR_WITHOUT_A_CONTROL`) is T071's, not T045g's: it needs
+        T071's depth-verdict route. Not a T045g acceptance item.
+
 - [x] **T045h** [US2] **NEW 2026-09-24 (cycle 6).** Owned-class coverage. Classes owned
       by in-scope objects but outside the 69 are GUID-recorded and never field-read
       (cycle6-domain.md). Ruling: **add at minimum `PhCode` (phoneme graphemes) and
@@ -1836,7 +1862,8 @@ Four were ruled; three remain open and are marked as such.
       (non-active-WS alternatives) and #306 (custom-field values) to land before running
       T035**, so the pilot can pass on its own drop-reason acceptance (FR-160/FR-161/SC-005).
       Do NOT plan a red, attributed baseline run. T035 prerequisites are therefore: T045g
-      merged, T072 landed, #305 and #306 closed on main.
+      merged, T072 landed, #305 and #306 closed on main. (Added cycle 18, 2026-12-08:
+      T073 landed, or the pilot census reports 7,938 CmDomainQ as lost.)
 
       **Follow-up (QC cycle 13 P2):** remove or relocate `debug/fullsweep/field_dispatch.py`.
       It is retired by T045i and kept only as the record of the flexicon defects it found,
@@ -2326,6 +2353,41 @@ reachable, bounded, disclosed, and self-retiring.
       Sequenced after T045g (both touch `fieldplane.py`/`compare.py`); must land before
       T035 · `debug/fullsweep/field_reader.py`, `debug/fullsweep/fieldplane.py`,
       `debug/fullsweep/identity.py`, `debug/fullsweep/compare.py`, tests
+
+- [ ] **T073** **NEW 2026-12-08 (cycle 18; cycle 9 QC P2, cycle17-domain.md). T035
+      PREREQUISITE.** Census scope for CmDomainQ and CmPerson. Both are currently in
+      `contracts/coverage-floor.json` `in_scope_classes` (census-required) with
+      `engine_can_create` True but no create site; the cycle-15 pilot reads CmDomainQ
+      7,938 -> 0 GUID overlap. Ruling (lex-domain, cycle 17): both are template
+      furniture. CmDomainQ question GUIDs are minted per project at list import, so the
+      measure is a natural key per owning CmSemanticDomain (count, ORDER, question text),
+      with a count or text divergence reported as user-authored content, not loss.
+      CmPerson is GUID-identical stock furniture; the measure is source GUID set a subset
+      of target GUID set, surplus reported as authored.
+      **CONTRACT CONFLICT the task must resolve deliberately:** in this repo
+      `excluded_present_unmeasured` means LISTED AND NOT COMPARED (R7, cycle-13 ruling),
+      but the ruling attaches comparison guards (natural key + order; GUID subset). Those
+      cannot both hold. Choose either (a) a new disposition (e.g. a "template furniture,
+      natural-key measured" category, with the coverage.py/census.py readers and the
+      FR-136 validator taught it), or (b) keep the classes OUT and implement the guards
+      as a separate check outside the OUT category. Record the choice and why. Do not
+      label the classes "excluded_present_unmeasured with guard".
+      Atomic, Option A: `coverage-floor.json`, `src/gramtrans/Lib/census.py`
+      (REQUIRED_CLASS_COUNT 80 -> 78 and/or NEVER_CREATED_CLASSES -- note lex-domain says
+      NEVER_CREATED is the wrong label, these are not uncreatable by design; census.py is
+      shared with 038), and object-inventory.md land TOGETHER on a feature worktree
+      branch and merge as one unit; main never goes red. Not on the T045g branch.
+      Evidence to measure live first (cycle 18 live pass, if it returns them): stock
+      CmPerson GUID/name in a freshly restored Target; whether Ejagham Mini's CmDomainQ
+      count/order/text equal the pristine Target template; whether Target's question text
+      carries fr/es/zh-CN alternatives. The guard must check ORDER so the exclusion
+      cannot hide #305's Questions order defect.
+      Acceptance: census and coverage tests pinned to the new counts; a hermetic test
+      where an authored extra question / changed text / reordered questions is reported
+      (not silently equal), and one where an extra CmPerson is reported as authored; the
+      038 census tests on main still pass · `specs/035-fullsweep-fidelity/contracts/coverage-floor.json`,
+      `specs/035-fullsweep-fidelity/object-inventory.md`, `src/gramtrans/Lib/census.py`,
+      `debug/fullsweep/coverage.py`, `debug/fullsweep/census.py`, tests
 
 - [ ] **T064** [P] Crash-resume evidence: a simulated mid-project kill leaves a partial artifact
       naming the last completed phase, in place of no evidence at all (FR-150, SC-009) ·

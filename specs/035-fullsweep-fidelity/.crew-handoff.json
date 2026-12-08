@@ -1,7 +1,7 @@
 {
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
-  "last_cycle": 17,
+  "last_cycle": 18,
   "spurts_completed": 12,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
@@ -40,10 +40,13 @@
     "cycle9-T045h-landed-83a030f-on-branch-verification-PASS-QC-79-FIX-ISSUES",
     "cycle10-fix-round-0c0f56c-verification-PASS-QC-approve",
     "T045h-T069-MERGED-to-main-3f16525-suite-6833-0-CI-47919095134-SUCCESS",
-    "T045i-MERGED-to-main-bea4c259-suite-3f-7082p-main-known-set-CI-48101638591-SUCCESS"
+    "T045i-MERGED-to-main-bea4c259-suite-3f-7082p-main-known-set-CI-48101638591-SUCCESS",
+    "cycle17-T045g-BUILT-on-branch-f1c02d6-unseeded-7029p-0f-unit-subset-NOT-MERGED",
+    "cycle17-MoAffixProcess-remeasured-0-on-Mini-not-measurable-moved-to-corpus-sweep",
+    "cycle17-CmDomainQ-CmPerson-RULED-template-furniture-implementation-is-T073"
   ],
-  "next_checkpoint": "T045g (engine-gap ledger, FR-194) built EMPTY on branch 035-engine-gap-ledger, verified offline end-to-end with fixture entries, lead-approved for merge",
-  "next_entry": "Cycle 17 dispatched (parallel): lex-programmer builds T045g on worktree D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger (report reviews/cycle17-programmer-t045g.md); lex-verification live probe Ejagham Mini (read-only) -> Target (restore+write): MoAffixProcess re-measure + engine drop field_name vs reader GetFieldName join premise (report reviews/cycle17-verification-probe.md, saved by main session); lex-domain CmDomainQ/CmPerson census-scope ruling (reviews/cycle17-domain.md, saved by main session). Next: lead synthesis, then cycle 18 offline verification + QC of the branch.",
+  "next_checkpoint": "T045g (engine-gap ledger, FR-194) on branch 035-engine-gap-ledger at f1c02d6: cycle 18 offline verification + QC + live empty-ledger regression pass, then lead merge decision (cycle 19 merge via safe procedure)",
+  "next_entry": "Cycle 18 dispatched (parallel): lex-verification offline (reviews/cycle18-verification.md), lex-qc (reviews/cycle18-qc.md), lex-verification live empty-ledger regression + CmDomainQ/CmPerson pristine readings (reviews/cycle18-verification-live.md); all three saved verbatim by the main session. Next: lead synthesis; if green, cycle 19 merge gate (subset-of-main, safe procedure, CI watched).",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -155,6 +158,19 @@
         "Cycle 17 runs three independent tasks in parallel (user asked for a swarm): lex-programmer builds T045g offline; lex-verification runs the single live probe (only writer of Target this cycle); lex-domain rules CmDomainQ/CmPerson census scope from existing evidence. The programmer must not run integration/live tests this cycle because the probe holds Target.",
         "Any change to NEVER_CREATED_CLASSES in src/gramtrans/Lib/census.py (shared with 038 on main) is NOT cycle-17 work, whatever lex-domain rules."
       ]
+    },
+    {
+      "date": "2026-12-08",
+      "cycle": 18,
+      "decided_by": "lex-lead",
+      "question": "Synthesis of cycle 17 (T045g build, live probe, CmDomainQ/CmPerson domain ruling). Merge now, fix the normalizer, or review?",
+      "decision": "REVIEW, NOT MERGE. QC has not seen the branch and the integrated run_one_project path is tested only at the exit-8 early gate. Cycle 18 = offline verification + QC + live empty-ledger regression pass in parallel.",
+      "rulings": [
+        "No normalizer change: the cycle-17 probe already shows the reader names are Msa/Morph/Sense on WfiMorphBundle (suffix-strip); the programmer residual risk is answered. Verification checks the branch test table against the probe's 11 live forms.",
+        "MoAffixProcess: 0 -> 0 on Ejagham Mini, not measurable there; stays IN; re-measure moves to the corpus sweep; if lost elsewhere it is object-plane, never a ledger entry. Does not block T045g.",
+        "CmDomainQ/CmPerson: lex-domain ruling recorded in tasks.md (T045g cycle-18 block); implementation is NEW task T073 (T035 prerequisite) on its own worktree branch, atomic per Option A (coverage-floor.json + src/gramtrans/Lib/census.py + object-inventory.md). coverage-floor.json is NOT edited on main (runtime-read, REQUIRED_CLASS_COUNT == 80 assertion would turn main red) and NOT on the T045g branch (keeps that branch src-free). T073 must resolve the contract conflict: excluded_present_unmeasured means listed-not-compared, but the ruling attaches comparison guards.",
+        "The FR-178 fifth-control paragraph is T071's (needs T071's depth-verdict route); not a T045g acceptance item."
+      ]
     }
   ],
   "merged_to_main": [
@@ -211,7 +227,8 @@
   "t035_open_items": [
     "Identity-aware OwnerPlacement owner rule: now task T072 (created cycle 17), must land before T035.",
     "WAIT for #305 and #306 to land before running T035 (user decision 2026-12-08, cycle 17).",
-    "Retire/relocate debug/fullsweep/field_dispatch.py (QC cycle 13 P2 follow-up)."
+    "Retire/relocate debug/fullsweep/field_dispatch.py (QC cycle 13 P2 follow-up).",
+    "T073 (CmDomainQ/CmPerson census scope, created cycle 18) must land before T035, or the pilot census reports 7,938 CmDomainQ as lost."
   ],
   "related_issues_not_035": {
     "#304": "3 pre-existing integration failures on main (test_038_no_silent_skips bucket vocabulary; two test_phase3c 171 slot tests)",
