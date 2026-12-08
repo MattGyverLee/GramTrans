@@ -518,6 +518,7 @@ def out_of_scope_predicate(floor) -> Callable:
     in_scope = frozenset(floor.in_scope_classes)
     lists = (("excluded_present_unmeasured", floor.excluded_present_unmeasured),
              ("excluded_not_measurable", floor.excluded_not_measurable))
+    unlisted: dict = {}
 
     def _out_of_scope(class_name: str, source_id: str):
         if class_name in in_scope:
@@ -525,14 +526,42 @@ def out_of_scope_predicate(floor) -> Callable:
         for list_name, members in lists:
             if class_name in members:
                 return "floor list: %s" % list_name
-        raise HarnessError(
-            "[R7] class %r (object %s) is on no coverage floor list: not in "
-            "in_scope_classes, excluded_present_unmeasured or "
-            "excluded_not_measurable. It is not on the coverage floor, so it "
-            "can be neither compared nor honestly listed as out of scope. Add "
-            "it to contracts/%s." % (class_name, source_id, COVERAGE_FLOOR_NAME))
+        # Collect, do not raise on the first: the reconcile walk continues so
+        # EVERY unlisted class is named at once. The label below is never a
+        # verdict -- ``check()`` raises before the accounting is used. An
+        # unlisted class is never silently bucketed.
+        unlisted[class_name] = unlisted.get(class_name, 0) + 1
+        return "UNLISTED (run fails: class is on no floor list)"
 
+    def check() -> None:
+        """Raise ONE HarnessError naming every unlisted class seen."""
+        if unlisted:
+            raise HarnessError(unlisted_classes_message(unlisted))
+
+    _out_of_scope.unlisted = unlisted
+    _out_of_scope.check = check
     return _out_of_scope
+
+
+def unlisted_classes_message(counts: dict) -> str:
+    """The one error text for classes on no coverage floor list."""
+    named = ", ".join("%s (%d)" % (c, counts[c]) for c in sorted(counts))
+    return (
+        "[R7] %d class(es) are on no coverage floor list: not in "
+        "in_scope_classes, excluded_present_unmeasured or "
+        "excluded_not_measurable: %s. They are not on the coverage floor, so "
+        "each can be neither compared nor honestly listed as out of scope. "
+        "Add every one to contracts/%s with a reason (see quickstart.md, "
+        "'Unlisted-class HarnessError')." % (len(counts), named, COVERAGE_FLOOR_NAME))
+
+
+def unlisted_source_classes(floor, source_presence: dict) -> dict:
+    """Classes present in the SOURCE (``instances`` > 0) that are on no floor
+    list, as ``{class: count}``. Pure; takes ``scan_class_presence``'s
+    ``instances`` mapping."""
+    known = (set(floor.in_scope_classes) | set(floor.excluded_present_unmeasured)
+             | set(floor.excluded_not_measurable))
+    return {c: n for c, n in source_presence.items() if n > 0 and c not in known}
 
 
 def reconcile_project_objects(
@@ -1131,6 +1160,30 @@ def run_one_project(
     artifact.source_fingerprint_before = asdict(src_fp_before)
     flush_artifact(artifact, artifacts_dir)
 
+    # ---- up-front: every SOURCE class must be on a floor list -------------
+    # A byte scan of the source (read-only, LCM-free; adequate because Ejagham
+    # Mini's scan agrees with the LCM classes=None gather, 65 = 65). Done
+    # BEFORE the first Target write so a roster gap fails in seconds, not after
+    # two transfers. Reports ALL unlisted classes at once; lands in the artifact.
+    try:
+        presence = scan_class_presence(root, classes=None, projects=[source_name])
+        if presence.get("missing"):
+            raise HarnessError(
+                "[R7] source project %r was not found under %s; the up-front "
+                "class check cannot read an absent project as an empty one."
+                % (source_name, root))
+        unlisted_src = unlisted_source_classes(coverage_floor, presence["instances"])
+        if unlisted_src:
+            raise HarnessError(unlisted_classes_message(unlisted_src))
+    except HarnessError as exc:
+        artifact.status = "failed"
+        artifact.reason = "%s: %s" % (type(exc).__name__, exc)
+        artifact.errors.append({"phase": "setup", "error": artifact.reason,
+                                "traceback": traceback.format_exc()})
+        artifact.finished_at = time.time()
+        flush_artifact(artifact, artifacts_dir)
+        raise
+
     try:
         # ---- boundary (a): pinned, contained restore --------------------
         # assert_restore_boundary fires INSIDE restore_from_pinned_baseline,
@@ -1261,14 +1314,16 @@ def run_one_project(
             # plane 1 alone) still wins: substituting ours over the top would
             # make the parameter a lie.
             payload_equal = comparator.payload_equal
+        out_of_scope = out_of_scope_predicate(coverage_floor)
         accounting, findings = reconciler(
             source_inventory, census_before, census_after_2,
             project=source_name,
             drops=drop_records,
             matcher=allowlist_matcher, roster=natural_key_roster,
             payload_equal=payload_equal,
-            out_of_scope=out_of_scope_predicate(coverage_floor),
+            out_of_scope=out_of_scope,
         )
+        out_of_scope.check()    # backstop: one error naming every unlisted class
         measured["accounting"] = accounting
         artifact.accounting = accounting.as_dict()
         assert_object_plane_only(artifact.accounting)   # FR-093: planes stay apart

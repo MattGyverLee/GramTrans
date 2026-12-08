@@ -104,17 +104,24 @@ def load_driver():
 _REAL_GUARDS = frozenset({"TOTAL-ACCOUNTING"})
 
 
+_drive_driver = [None]    # the driver of the latest drive(), for failure-path asserts
+
+
 def drive(monkeypatch, tmp_path, *, source, before, after, drops=(),
           gather=None, contracts=None, force_other_guards=False,
-          real_guards=_REAL_GUARDS, **kw):
+          real_guards=_REAL_GUARDS, presence=None, **kw):
     """Run the REAL ``run_one_project`` with the I/O edges faked."""
     from harness import full_run
 
     driver = load_driver()
     fp = SourceFingerprint(1, 1, "h", 1, "s", False)
     monkeypatch.setattr(driver, "capture_fingerprint", lambda *a, **k: fp)
-    monkeypatch.setattr(driver, "restore_from_pinned_baseline",
-                        lambda *a, **k: SimpleNamespace(as_dict=lambda: {"fake": True}))
+    driver.writes = writes = []   # every Target-touching edge appends here
+
+    def fake_restore(*a, **k):
+        writes.append("restore")
+        return SimpleNamespace(as_dict=lambda: {"fake": True})
+    monkeypatch.setattr(driver, "restore_from_pinned_baseline", fake_restore)
     monkeypatch.setattr(driver, "assert_first_write_boundary", lambda *a, **k: None)
     monkeypatch.setattr(driver, "assert_both_boundaries_evaluated", lambda *a, **k: None)
     monkeypatch.setattr(driver, "survey_for_coverage",
@@ -128,10 +135,22 @@ def drive(monkeypatch, tmp_path, *, source, before, after, drops=(),
             return {c: set(v) for c, v in source.items()}
         return {c: set(v) for c, v in after.items()}
     monkeypatch.setattr(driver, "census_project", census)
+    # Cycle 20: the up-front source byte scan is faked (hermetic): by default
+    # the source inventory's own classes, one count per object.
+    scanned = {c: len(v) for c, v in source.items()} if presence is None else presence
+    scan_calls = []
+
+    def fake_scan(root, **k):
+        scan_calls.append(k)
+        return {"projects_scanned": 1, "skipped": [], "missing": [],
+                "instances": dict(scanned), "projects_with": {}}
+    monkeypatch.setattr(driver, "scan_class_presence", fake_scan)
 
     report = SimpleNamespace(dropped_items=tuple(drops), per_category={}, skips=())
-    monkeypatch.setattr(full_run, "run_full_transfer",
-                        lambda *a, **k: (SimpleNamespace(actions=()), report))
+    def fake_transfer(*a, **k):
+        writes.append("transfer")
+        return SimpleNamespace(actions=()), report
+    monkeypatch.setattr(full_run, "run_full_transfer", fake_transfer)
 
     if force_other_guards:
         # A fake run cannot satisfy every guard (preflight, corpus index, ...),
@@ -151,6 +170,8 @@ def drive(monkeypatch, tmp_path, *, source, before, after, drops=(),
 
     pinned = types.SimpleNamespace(as_dict=lambda: {"fake": True})
     gather = gather or fake_gather(monkeypatch)
+    driver.scan_calls = scan_calls
+    _drive_driver[0] = driver
     art = driver.run_one_project(
         PROJ, target_name="Target", frozen_sources=(PROJ,),
         allowlist=driver.DEFAULT_ALLOWLIST, run_intent="gate",
@@ -412,3 +433,77 @@ def test_invalidations_label_unit():
         "stale: not evaluated (field plane did not run)")
     assert "field_plane_ran" not in m.as_dict()
     assert m.as_dict(field_plane_ran=False)["field_plane_ran"] is False
+
+
+# ===========================================================================
+# CYCLE 20: unlisted classes -- up-front check and the reconcile backstop
+# ===========================================================================
+
+import json                                                  # noqa: E402
+
+CORPUS = CONTRACTS / "class-presence-corpus.json"
+
+
+def _mini_classes():
+    doc = json.loads(CORPUS.read_text(encoding="utf-8"))
+    return {c: n for c, n in doc["per_project"][PROJ]["instances"].items() if n > 0}
+
+
+def test_mini_real_65_class_source_runs_with_every_out_class_listed(
+        monkeypatch, tmp_path):
+    mini = _mini_classes()
+    assert len(mini) == 65
+    floor = C.load_coverage_floor(CONTRACTS / sweep.COVERAGE_FLOOR_NAME)
+    out_classes = sorted(c for c in mini if c not in floor.in_scope_classes)
+    assert out_classes and "CmCell" in out_classes
+    # one object per class; in-scope classes get an identity too but are fed
+    # to a fake gather that only enumerates PartOfSpeech, so reconcile them
+    # as absent-from-target is not wanted: keep only OUT classes + one in-scope.
+    source = {IN_CLASS: {G_IN}}
+    for i, c in enumerate(out_classes):
+        source[c] = {"00000000-0000-4000-8000-%012d" % i}
+    art, driver = drive(
+        monkeypatch, tmp_path, source=source, before={}, after=dict(source),
+        presence=mini)
+    assert not any("HarnessError" in e.get("error", "") for e in art.errors)
+    assert art.accounting["counts"][compare.BUCKET_OUT_OF_SCOPE] == len(out_classes)
+    assert driver.scan_calls and driver.scan_calls[0]["projects"] == [PROJ]
+    assert driver.scan_calls[0]["classes"] is None
+
+
+def test_upfront_check_names_every_unlisted_class_before_any_write(
+        monkeypatch, tmp_path):
+    with pytest.raises(HarnessError) as ei:
+        drive(monkeypatch, tmp_path,
+              source={IN_CLASS: {G_IN}}, before={}, after={IN_CLASS: {G_IN}},
+              presence={IN_CLASS: 1, "ZzUnlistedOne": 7, "ZzUnlistedTwo": 3})
+    msg = str(ei.value)
+    assert "ZzUnlistedOne (7)" in msg and "ZzUnlistedTwo (3)" in msg
+    assert msg.count("[R7]") == 1
+    # no restore and no transfer ran: nothing touched the target
+    assert _drive_driver[0].writes == []
+    # the error landed in an artifact rather than escaping with none
+    arts = list((tmp_path / "artifacts").rglob("*.json"))
+    assert arts, "the error must land in an artifact"
+    doc = json.loads(arts[0].read_text(encoding="utf-8"))
+    assert doc["status"] == "failed"
+    assert "ZzUnlistedOne (7)" in doc["reason"] and "ZzUnlistedTwo (3)" in doc["reason"]
+    assert doc["errors"] and doc["errors"][0]["phase"] == "setup"
+
+
+def test_reconcile_backstop_collects_all_unlisted_then_raises_once():
+    floor = C.load_coverage_floor(CONTRACTS / sweep.COVERAGE_FLOOR_NAME)
+    pred = sweep.out_of_scope_predicate(floor)
+    assert pred("ZzA", "1") and pred("ZzB", "2") and pred("ZzA", "3")  # no raise yet
+    assert pred.unlisted == {"ZzA": 2, "ZzB": 1}
+    with pytest.raises(HarnessError) as ei:
+        pred.check()
+    assert "ZzA (2)" in str(ei.value) and "ZzB (1)" in str(ei.value)
+    sweep.out_of_scope_predicate(floor).check()          # clean predicate: no raise
+
+
+def test_unlisted_source_classes_pure():
+    floor = C.load_coverage_floor(CONTRACTS / sweep.COVERAGE_FLOOR_NAME)
+    got = sweep.unlisted_source_classes(
+        floor, {IN_CLASS: 5, OUT_CLASS: 2, "ZzX": 4, "ZzAbsent": 0})
+    assert got == {"ZzX": 4}
