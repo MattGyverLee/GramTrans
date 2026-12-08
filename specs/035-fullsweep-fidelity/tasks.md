@@ -1295,10 +1295,28 @@ points, then the corrections to claims already written in this file.
         Note: the R7 "no field reader -> unmeasured" marker is met for the classes the dispatch table cannot reach TODAY; whether it still holds once T045i's class-agnostic reader lands is T045i's to re-check.
         Carried forward, NOT part of T045h acceptance: CmDomainQ/CmPerson census-required vs owned-only-never-created disagreement (QC P2, decide in T045g plan); R2 re-measure of MoAffixProcess before T045g seeds.
 
-- [ ] **T045i** [US2] **NEW 2026-12-07 (cycle 8).** Class-agnostic field reader and
+- [x] **T045i** [US2] **NEW 2026-12-07 (cycle 8).** Class-agnostic field reader and
       census rework: scope as recorded under T045d's RE-SCOPED 2026-09-24 block, items
       (a)-(f). Runs after T045h so its roster (c) and live checks (f) cover the final
       in-scope set.
+      - **MERGED TO MAIN 2026-12-08 (cycle 16): `bea4c259`** (--no-ff of
+        `origin/035-engine-gap-ledger` at `6f11f93`, built cycles 12-15). Merge gate
+        (cycle-15 ruling) HELD on run 1 of max 2: `python -m pytest tests/ -q -p
+        no:cacheprovider` in a clean merge worktree beside the repo -> 3 failed / 7082
+        passed / 304 skipped / 13 xfailed; the 3 failures are exactly main's known
+        pre-existing set (test_038_no_silent_skips bucket vocabulary; two
+        test_phase3c_affixes_stems_e2e 171 slot tests), filed as GitHub #304, not 035
+        debt. Local regression.yml proxy steps all exit 0; CI regression run
+        `48101638591` SUCCESS; user checkout fast-forwarded (ff-only). Evidence:
+        `reviews/cycle15-verification.md`, `cycle15-qc.md`, `cycle15-verification-pilot.md`
+        (live re-pilot PASS on 6f11f93), `cycle16-programmer-merge.md`.
+      - Carried forward, NOT T045i acceptance: identity-aware OwnerPlacement owner rule
+        (T035 prerequisite, see T035); retire/relocate `field_dispatch.py` (T035
+        follow-up); non-active-WS alternative loss -> GitHub #305 and custom-field value
+        loss ("Target Equivalent") -> GitHub #306, both decided by the user 2026-12-08 as
+        transfer fixes, NOT engine-gap-ledger entries.
+      - NOTE: the blockquotes immediately below (`DONE 2026-09-19`, `00627d6`, "49 of
+        the 66") are T045d's historical record, not T045i's.
 
   > **DONE 2026-09-19** (`00627d6`, branch `035-fullsweep-fidelity`).
   > `debug/fullsweep/field_dispatch.py` (526 lines) implements the real

@@ -1,5 +1,56 @@
 # GramTrans — Session Handoff
 
+## Session log — 2026-12-08 (035 cycles 12-16 -- T045i MERGED to main; UD-1/UD-2 decided as transfer fixes; next pickup T045g)
+
+**Landed:** T045i (class-agnostic field reader + census rework), built on
+`035-engine-gap-ledger` over cycles 12-15 (cycle-14 fix round after the cycle-13 NO-MERGE;
+cycle-15 verification MERGE-READY, QC 93, live re-pilot PASS on `6f11f93`), merged to main
+as **`bea4c259`** (--no-ff) in cycle 16. Merge gate held on run 1 of max 2:
+`python -m pytest tests/ -q -p no:cacheprovider` -> 3 failed / 7082 passed / 304 skipped /
+13 xfailed, the 3 failures exactly main's known pre-existing set (now **#304**). Local
+regression.yml proxy steps exit 0; CI regression run **48101638591 SUCCESS**; user checkout
+fast-forwarded (ff-only). Report: `specs/035-fullsweep-fidelity/reviews/cycle16-programmer-merge.md`
+(`1081b5b`). T045i ticked in tasks.md. NOT merge evidence: the cycle-12 "6882 passed / 148
+skipped" figure (likely a unit-subset run mislabeled; see the cycle-15 decision_log entry).
+
+**User decisions (supersede the lead's cycle-15 recommendations):**
+- **UD-1, non-active-WS alternatives -> transfer fix, #305.** The transfer must bring these
+  writing systems across, remapped as configured in the WS dialog, and WSs not listed there
+  must be shown in the dialog for management. Not template furniture, not a ledger entry.
+  Correct count: **10,558 alternatives (4,595 findings)** on Ejagham Mini. Three layers
+  (flexicon active-only `GetSyncableProperties`; GramTrans WS page / ws_mapping / harness
+  active-only; silent drop, `SkipReason.UNMAPPED_WS*` never emitted); needs upstream flexicon
+  work too. **Trap:** do not broaden `build_ws_mapping_for_mode` in 035 to make these
+  findings vanish -- that ships with #305.
+- **UD-2, "Target Equivalent" 27/250 -> transfer bug, #306** (child of #135). Custom-field
+  VALUES are never copied (`custom_fields_execute_action` categories.py:2682-2701 returns
+  None; flexicon emits no custom fields; 016 SC-004 never asserted). No ledger entry.
+  "Allomorph Comment" very likely also 100% lost (unverified).
+- Also filed: **#304** (the 3 pre-existing integration failures), **#307** (MsEnvFeatures:
+  Move returns with no drop record when create/assign fails while Preview shows LINK,
+  owned.py:1962-1976). Deepen issues #283/#286/#287/#289 relabelled ready-for-human (P2;
+  #283 from P1), #288 to P3 (still needs-triage) -- not 035 work.
+
+**Ledger implications.** T045g has **no confirmed seed candidate today**: UD-1/UD-2 are fixes,
+OwnerPlacement residue is never seeded, CmDomainQ/CmPerson are census-scope rulings, and
+MoAffixProcess must be re-measured (if still lost it is object-plane, not a ledger entry).
+T045g's scope is unchanged -- it was always "built empty" -- so it proceeds; the ledger ships
+with the "unseeded, no loss data" marker and its acceptance is proven with FIXTURE entries in
+unit tests. The per-entry `projects` scope question no longer blocks (minimal optional list).
+**T035 consequence:** with an empty ledger and the stopgap refused for #306, the Ejagham
+Mini pilot reads UNEXPLAINED_LOSS until #305/#306 land. "Red, attributed baseline" vs "wait
+for the fixes" is an open choice gating T035 (not T045g), to decide at T045g's close. T035
+is also blocked on an UNOWNED prerequisite: the identity-aware OwnerPlacement owner rule has
+no task ID.
+
+**Next pickup: T045g** (engine-gap ledger, FR-194). First refresh T045g's REVISED-block
+evidence dispositions (they still call the WS loss an open question and "Target Equivalent"
+the only candidate). Reuse branch `035-engine-gap-ledger` / worktree
+`D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger` (at `6f11f93`, 0 ahead of main,
+clean): `git merge --ff-only origin/main` there first. Keep T045g in `debug/` and
+`contracts/` -- gramtrans is installed editable from the main checkout's `src/`. Machine
+state: `specs/035-fullsweep-fidelity/.crew-handoff.json`.
+
 ## Session log — 2026-12-07 (035 cycle 11 -- T045h(+T069) MERGED to main; next pickup T045i)
 
 **Landed:** `035-engine-gap-ledger` (`83a030f` T045h+T069 + `0c0f56c` cycle-10 fixes) merged

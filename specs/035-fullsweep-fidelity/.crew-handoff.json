@@ -1,8 +1,8 @@
 {
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
-  "last_cycle": 15,
-  "spurts_completed": 11,
+  "last_cycle": 16,
+  "spurts_completed": 12,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
   "tasks_done": [
@@ -39,10 +39,11 @@
     "cycle9-landing-order-decided-OPTION-A-by-user",
     "cycle9-T045h-landed-83a030f-on-branch-verification-PASS-QC-79-FIX-ISSUES",
     "cycle10-fix-round-0c0f56c-verification-PASS-QC-approve",
-    "T045h-T069-MERGED-to-main-3f16525-suite-6833-0-CI-47919095134-SUCCESS"
+    "T045h-T069-MERGED-to-main-3f16525-suite-6833-0-CI-47919095134-SUCCESS",
+    "T045i-MERGED-to-main-bea4c259-suite-3f-7082p-main-known-set-CI-48101638591-SUCCESS"
   ],
-  "next_checkpoint": "T045i merged to main by the safe worktree procedure (cycle 16), then lead bookkeeping (tick T045i, STATUS.md, this file) and handoff to T045g",
-  "next_entry": "Cycle 16 dispatched: lex-programmer merges origin/035-engine-gap-ledger (6f11f93) into origin/main in a clean worktree beside the repo, full suite incl. integration under the subset-of-main gate (max 2 full runs, only test_object_census counts as a known flake), every regression.yml run: step as a pre-push CI proxy, push HEAD:main only if all hold, ff-only the user's checkout, watch CI. Preconditions: lex-doc's T045g tasks.md rewrite committed+pushed to main; no agent using FLExToolsMCP/live LCM. Report: specs/035-fullsweep-fidelity/reviews/cycle16-programmer-merge.md. Then lead re-invocation does the bookkeeping and hands off to T045g.",
+  "next_checkpoint": "T045g (engine-gap ledger, FR-194) built EMPTY on branch 035-engine-gap-ledger, verified offline end-to-end with fixture entries, lead-approved for merge",
+  "next_entry": "T045g start: (1) lex-doc refreshes T045g's REVISED-block evidence dispositions per the cycle-16 user decisions (non-active-WS loss is #305 and 'Target Equivalent' is #306 -- both transfer fixes, NEITHER a ledger candidate; the ledger ships with the 'unseeded, no loss data' marker); (2) in worktree D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger run `git merge --ff-only origin/main` (branch 6f11f93 is 0 ahead of main); (3) lex-programmer builds T045g per the REVISED block (ledger.py, issue_state.py, in-comparator consumption, normalized (owner_guid, field) drop join, ALLOWLIST_INVALID exit 8, negative-controls re-record), acceptance proven with FIXTURE ledger entries in unit tests; keep the change in debug/ and contracts/ -- gramtrans is installed editable from the MAIN checkout's src/, so worktree test runs import main's src/gramtrans.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -123,38 +124,80 @@
         "Cycle-12 '6882 passed / 148 skipped' claim: LEAD RULING, user may override. Do NOT edit cycle12-programmer-t045i.md (verbatim historical record). The 148-skipped count matches the unit-subset selection `-m \"not integration and not requires_live_project\"` exactly (cycle 15: 6901 passed / 148 skipped on that selection), so the LIKELY explanation is that the number was a unit-subset run mislabeled as a suite result -- likely, not proven. Recorded here and in STATUS.md as NOT merge-gate evidence; no further correction note.",
         "Draft issue for the 3 pre-existing integration failures (cycle14-programmer-fix.md section 7) is still unfiled as far as the lead knows; the main session/user files it. Not 035's debt."
       ]
+    },
+    {
+      "date": "2026-12-08",
+      "cycle": 16,
+      "decided_by": "user (UD-1, UD-2, issue filings) + lex-lead (sequencing)",
+      "question": "Post-merge bookkeeping for T045i; record the user's UD-1/UD-2 decisions and their effect on T045g/T035.",
+      "decision": "T045i ticked (merge bea4c259, CI 48101638591). UD-1 -> #305 and UD-2 -> #306 are transfer fixes, not ledger entries. T045g scope UNCHANGED (it was always 'built empty'); T035 gains an open sequencing question.",
+      "supersedes": [
+        "cycle 13 ruling 'Unmapped-ws PROVISIONAL ... primarily a measurement-config defect in build_ws_mapping_for_mode(full)': the user has ruled the loss REAL transfer loss, owed to #305.",
+        "cycle 13 ruling routing 'Target Equivalent' LOST 27/250 to T045g/T035: now #306, no ledger entry.",
+        "cycle 15 ruling 'Draft issue for the 3 pre-existing integration failures is still unfiled': FILED as #304."
+      ],
+      "rulings": [
+        "T045g: NO CONFIRMED SEED CANDIDATE TODAY. UD-1/UD-2 are transfer fixes; OwnerPlacement residue is never seeded (false positives pending the owner rule); CmDomainQ/CmPerson are census-scope rulings; MoAffixProcess must be re-measured and, if still lost, is object-plane (a ledger category error). The ledger ships EMPTY with the R7 'unseeded, no loss data' marker. T045g's end-to-end acceptance (consumed -> PASS_WITH_ALLOWLIST through TOTAL-ACCOUNTING; stale -> ALLOWLIST_INVALID exit 8; signature refusal incl. EBS-001) is proven with FIXTURE ledger entries in unit tests. The undecided per-entry `projects` scope question was driven by the per-project custom field and no longer blocks: implement a minimal optional `projects` list (absent = all projects) and defer anything richer. MoAffixProcess re-measure and the CmDomainQ/CmPerson census-scope rulings stay on T045g.",
+        "TRAP: #305's diagnosis includes the harness WS mapping. Neither T045g nor T035 may broaden build_ws_mapping_for_mode to make unmapped-ws findings disappear; that change ships with the #305 fix.",
+        "T035 consequence: with an empty ledger and the ledger stopgap refused for #306, the Ejagham Mini pilot cannot reach PASS_WITH_ALLOWLIST until #305 and #306 land; it will read UNEXPLAINED_LOSS. T035's stated acceptance is drop-reason based (FR-160/FR-161/SC-005), so 'run as a red, attributed baseline' vs 'wait for #305/#306' is a REAL choice -- recorded as an open item gating T035, NOT T045g. Decide it at T045g's close.",
+        "T035 is also blocked on an UNOWNED prerequisite: the identity-aware OwnerPlacement owner rule (QC cycle 13 P1-1) has no task ID in tasks.md. A task must be created (or the rule assigned) before T035."
+      ]
     }
   ],
-  "merged_to_main": {
-    "sha": "3f16525",
-    "report": "specs/035-fullsweep-fidelity/reviews/cycle11-programmer-merge.md",
-    "report_commit": "c5f64ba",
-    "ci_run": "47919095134 success",
-    "suite": "6833 passed / 0 failed"
-  },
-  "branch_disposition": "035-engine-gap-ledger at 0c0f56c is fully contained in main (0 commits ahead); worktree clean. Keep/remove is the USER's call. Lead recommends keep and ff-only to origin/main at T045i start. stash@{0} is in shared refs/stash, unaffected either way.",
-  "open_user_decisions": [
+  "merged_to_main": [
+    {
+      "sha": "3f16525",
+      "report": "specs/035-fullsweep-fidelity/reviews/cycle11-programmer-merge.md",
+      "report_commit": "c5f64ba",
+      "ci_run": "47919095134 success",
+      "suite": "6833 passed / 0 failed",
+      "task": "T045h+T069",
+      "cycle": 11
+    },
+    {
+      "task": "T045i",
+      "cycle": 16,
+      "sha": "bea4c259",
+      "branch_head_merged": "6f11f93",
+      "report": "specs/035-fullsweep-fidelity/reviews/cycle16-programmer-merge.md",
+      "report_commit": "1081b5b",
+      "ci_run": "48101638591 success",
+      "suite": "python -m pytest tests/ -q -p no:cacheprovider -> 3 failed / 7082 passed / 304 skipped / 13 xfailed; the 3 failures = main's known set (#304)"
+    }
+  ],
+  "branch_disposition": "035-engine-gap-ledger at 6f11f93 is fully contained in main (0 commits ahead); worktree D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger clean. REUSE it for T045g (name matches the task): `git merge --ff-only origin/main` in the worktree at T045g start. Do not delete; removal is the user's call. stash@{0} lives in the shared refs/stash, unaffected.",
+  "open_user_decisions": [],
+  "decided_user_decisions": [
     {
       "id": "UD-1-nonactive-ws-alternatives",
-      "surfaced": "cycle 15 live re-pilot (cycle15-verification-pilot.md step 5)",
-      "facts": "4,595 findings are REAL loss: alternatives in fr, es, zh-CN, etu-fonipa, etu-x-Eastern are absent from Target, and none of those tags exist in Target's WS store (Exists False, ExistsInStore False). Top fields: CmSemanticDomain.Name/Description/Abbreviation, MoMorphType.Name/Abbreviation/Description, LexEntryType.Name (fr/es/zh-CN -- stock list furniture), and LexPronunciation.Form, MoStemAllomorph.Form, LexEntry.CitationForm (etu-fonipa/etu-x-Eastern -- vernacular-variant linguistic data).",
-      "options": [
-        "(a) Engine bug: the transfer should create/activate the source's writing systems (ws_create_state path) and carry the alternatives.",
-        "(b) Out of transfer policy: record as an engine-gap ledger entry (T045g) keyed by 'WS absent from target store', published but not failing.",
-        "(c) CmAgent precedent: treat stock-template translations (semantic domains, morph types, entry types in analysis-language translations) as template furniture excluded from transfer accounting, and decide (a)/(b) separately for the etu-* vernacular-variant content."
-      ],
-      "lead_recommendation": "Split it: (c) for the stock-template fr/es/zh-CN alternatives, (a) for etu-fonipa/etu-x-Eastern (that is the project's own linguistic data). User decides.",
-      "gates": "T045g ledger SEEDING and the T035 baseline only; does not gate T045g infrastructure (ledger consumption in payload_equal, R5 drop join, ALLOWLIST_INVALID emission, issue checker)."
+      "decided": "2026-12-08",
+      "decided_by": "user",
+      "decision": "TRANSFER FIX. The transfer must bring the source's non-active writing systems across, remapped as configured in the WS dialog; WSs not listed in the WS dialog must be shown there for management. NOT template furniture (lead option (c) rejected), NOT a ledger entry (option (b) rejected).",
+      "issue": "#305",
+      "count_correction": "10,558 alternatives (4,595 findings) on the Ejagham Mini pilot; earlier '4,595' / '~4.6k' figures counted findings, not alternatives.",
+      "diagnosis": "Three layers: flexicon GetSyncableProperties reads only active WSs via WritingSystems.GetAll(); GramTrans WS page / ws_mapping / harness enumerate active WSs only; unmapped alternatives are dropped silently and SkipReason.UNMAPPED_WS* is never emitted. Needs an upstream flexicon change too.",
+      "supersedes": "lead_recommendation (split (c)/(a)) and the cycle-13 PROVISIONAL 'measurement-config defect' ruling"
     },
     {
       "id": "UD-2-target-equivalent",
-      "surfaced": "cycle 13 pilot, re-observed cycle 15 (27 shape findings on LexSense.'Target Equivalent'); cycle15-explore-t045g.md names it the only per-field ledger candidate",
-      "options": [
-        "(a) Engine bug: file a GitHub issue, fix custom-field transfer; no ledger entry.",
-        "(b) Ledger: FR-194 engine-gap entry referencing a filed issue until fixed."
-      ],
-      "lead_recommendation": "Both, in sequence: it is a real engine loss (cycle-13 ruling), so file the bug; seed a ledger entry carrying that issue number so T035 can run green-with-allowlist until the fix lands. User decides whether the ledger stopgap is acceptable.",
-      "gates": "T045g seeding only."
+      "decided": "2026-12-08",
+      "decided_by": "user",
+      "decision": "TRANSFER BUG, fix owed. Do NOT seed an engine-gap-ledger entry (lead ledger-stopgap recommendation rejected).",
+      "issue": "#306 (child of #135)",
+      "diagnosis": "Read-only diagnosis, high confidence: custom-field VALUES are never copied at all -- custom_fields_execute_action (categories.py:2682-2701) returns None; flexicon GetSyncableProperties emits no custom fields; spec 016 SC-004 'populated' never asserted. 'Allomorph Comment' very likely also 100% lost (9 non-empty source values; count unverified).",
+      "supersedes": "cycle-13 ruling routing 'Target Equivalent' to T045g/T035"
     }
-  ]
+  ],
+  "t035_open_items": [
+    "Red-attributed baseline vs wait for #305/#306 (decide at T045g close).",
+    "Identity-aware OwnerPlacement owner rule: prerequisite with NO task ID -- create one.",
+    "Retire/relocate debug/fullsweep/field_dispatch.py (QC cycle 13 P2 follow-up)."
+  ],
+  "related_issues_not_035": {
+    "#304": "3 pre-existing integration failures on main (test_038_no_silent_skips bucket vocabulary; two test_phase3c 171 slot tests)",
+    "#305": "non-active-WS alternatives not transferred (UD-1)",
+    "#306": "custom-field values never copied (UD-2; child of #135)",
+    "#307": "MsEnvFeatures: Move returns with no drop record when create/assign fails while Preview shows LINK (owned.py:1962-1976)",
+    "deepen_relabels": "#283/#286/#287/#289 -> ready-for-human (P2; #283 from P1); #288 -> P3, still needs-triage"
+  }
 }
