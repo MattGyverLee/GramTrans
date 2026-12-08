@@ -76,25 +76,24 @@ in one phase is never reported as an undifferentiated whole-project failure.
   },
 
   "census": {                            // THE FIELD census -- this feature's own
-    "omitted_properties_per_class": { "ClassName": ["prop", "..."] },  // FR-066
+    "roster_excluded_per_class": { "ClassName": ["field", "..."] },  // FR-052/FR-066 (T045i; replaces omitted_properties_per_class)
+    "field_loss": {                      // census.field_loss_block (T045i)
+      "lost_by_field": { "ClassName": ["field"] },   // "not measured" if the field plane was not read
+      "ledger_covered_by_field": "unseeded",         // STRING until T045g seeds a ledger; never 0
+      "lost_growth_since_previous_run": { "coverage_reduced": false },   // census.omitted_growth
+      "ledger_growth_since_previous_run": "unseeded"                     // census.omitted_growth once seeded
+    },
     "omitted_growth_since_previous_run": { "ClassName": ["prop"] },     // => COVERAGE_REDUCED
-    "cost": { "field_reads": 2500, "seconds": 0.11 },                   // Open Question 2
+    "cost": { "field_reads": 2500, "objects_read": 140, "seconds": 0.11 },  // field_reads = stored-field reads, NOT objects
     "field_census": { "...": "..." },    // census.FieldCensus.as_dict()
     "field_census_measured": true,       // false => not measured, NOT "measured empty"
 
-    // Per class, inside `field_census.coverage`, two keys added in T045a(c)
-    // when the census was first run against live projects:
-    //   unmapped_syncable_fields -- syncable keys with no model field of that
-    //     name. MEASURED causes: a SYNTHESIZED name (PhNCSegments' syncable
-    //     surface calls the model's SegmentsRC "PhonemeGuids") and a PHANTOM
-    //     key (LexSense.DoNotShowMainEntryInRC, backed by no MDC field). They
-    //     stay in `compared` -- they carry real values -- and stay OUT of
-    //     `engine_omitted`, which remains exactly `model - syncable`.
-    //   surface_variance -- keys some objects of the class carried and others
-    //     did not. flexicon emits a key on PRESENCE, not truthiness, so a
-    //     NULL owning property omits its key entirely and a sparse object
-    //     legitimately exposes a smaller surface. The class's surface is the
-    //     UNION over its objects; what varied is published here.
+    // Per class, inside `field_census.coverage` (T045i): model_field_count,
+    // roster_excluded, compared (= every stored model field - roster_excluded),
+    // custom_fields (keyed by NAME, never flid). `syncable_fields`,
+    // `engine_omitted`, `unmapped_syncable_fields` and `surface_variance`
+    // (added in T045a(c)) are GONE: the census reads the LCM metadata directly
+    // (research.md D-02a) and no longer consults GetSyncableProperties.
 
     // The 038 cut: plane 1 (object counts) is 038's census, and this document
     // REFERENCES it rather than carrying a copy. Two censuses of one run that

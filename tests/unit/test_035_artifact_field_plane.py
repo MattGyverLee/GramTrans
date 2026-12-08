@@ -260,4 +260,11 @@ def test_census_block_with_no_reference_says_so_rather_than_looking_clean():
     block = A.census_block()
     assert block["plane1_reference"]["present"] is False
     assert block["field_census_measured"] is False
-    assert block["omitted_properties_per_class"] == {}
+    # REWRITTEN (T045i): was ``omitted_properties_per_class == {}``, the engine's
+    # GetSyncableProperties omission. It is replaced by the roster exclusions and
+    # the per-field loss block; unmeasured says "not measured" / "unseeded",
+    # never an empty set that reads as a measured zero.
+    assert "omitted_properties_per_class" not in block
+    assert block["roster_excluded_per_class"] == {}
+    assert block["field_loss"]["lost_by_field"] == "not measured"
+    assert block["field_loss"]["ledger_covered_by_field"] == "unseeded"

@@ -591,7 +591,8 @@ def plane1_census_reference(path) -> dict:
 
 
 def census_block(
-    field_census=None, *, omitted_growth=None, cost=None, plane1_reference=None,
+    field_census=None, *, field_loss=None, omitted_growth=None, cost=None,
+    plane1_reference=None,
 ) -> dict:
     """The artifact's ``census`` block: FR-052/FR-066's FIELD census, which is
     this feature's own, plus a reference to 038's OBJECT census.
@@ -602,16 +603,24 @@ def census_block(
     That question is what ``field_census`` answers and what nothing else in
     either feature measures.
 
-    ``omitted_properties_per_class`` is the recorded decision made concrete:
-    the per-class set of properties the engine's own ``GetSyncableProperties``
-    surface does not carry, published on EVERY artifact rather than derived on
-    demand -- because a coverage gap nobody prints is indistinguishable from
-    no gap.
+    T045i replaced ``omitted_properties_per_class`` (the engine's
+    ``GetSyncableProperties`` omission, which hid exactly the fields the engine
+    fails to carry) with two things published on EVERY artifact:
+    ``roster_excluded_per_class`` -- what the roster removes, each entry carrying
+    its rationale in the contract -- and ``field_loss``, the per-field lost /
+    ledger-covered block (``census.field_loss_block``). ``field_loss`` None means
+    the field plane was not measured and the block says so; its ledger half reads
+    ``"unseeded"`` until T045g, never 0 (cycle7-domain.md R7).
+    ``omitted_growth`` is the growth of those sets since the previous run.
     """
+    from .census import field_loss_block  # noqa: PLC0415 -- keeps the import graph flat
+
     block: dict = {
-        "omitted_properties_per_class": (
-            field_census.omitted_by_class() if field_census is not None else {}
+        "roster_excluded_per_class": (
+            field_census.excluded_by_class() if field_census is not None else {}
         ),
+        "field_loss": dict(field_loss) if field_loss is not None
+        else field_loss_block(None),
         "omitted_growth_since_previous_run": dict(omitted_growth or {}),
         "cost": dict(cost or {}),
         "field_census": field_census.as_dict() if field_census is not None else {},

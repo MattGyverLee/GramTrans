@@ -54,6 +54,14 @@ CONTRACT_EXCLUDED_FIELDS = {
     "ImportResidue": "FR-062",
     "LiftResidue": "FR-062",
     "Checksum": "FR-064",
+    # T045i: base fields the class-agnostic reader now reads, and the recomputed
+    # parser flag. Guid is the plane-1 join key (FR-058's carve-out), ClassID a
+    # raw schema integer (FR-060).
+    "Guid": "FR-058",
+    "ClassID": "FR-060",
+    # No dedicated FR: a roster-enumerated (FR-053) recomputed parser flag. It is
+    # the FR-061 ANALOGUE only; FR-061 itself governs HomographNumber.
+    "ParseIsCurrent": "FR-053",
 }
 
 #: FR-067: the discriminating case for FR-053. This field is excluded from the
@@ -88,9 +96,12 @@ CONTRACT_MEASURED_PRESENCE = {
                     "MoInflAffMsa", "MoStemMsa"},
 }
 
-#: The class universe the roster was built over: the classes actually measured
-#: in batch 1's censuses across the three FR-160 pilots.
-CONTRACT_CLASS_COUNT = 66
+#: The class universe the roster covers. REPINNED (T045i): was 66 (the classes
+#: measured in batch 1's censuses). The roster now covers the 80 in-scope classes
+#: of coverage-floor.json PLUS the original-measurement classes that are not
+#: among the 80 (their entries are retained). Measured: 97 classes carry
+#: entries. Exact, never "at least".
+CONTRACT_CLASS_COUNT = 97
 
 
 @pytest.fixture(scope="module")
@@ -199,8 +210,9 @@ class TestEnumeratedExclusions:
             )
 
     def test_position_and_schema_id_excluded_on_every_class(self, roster):
-        """FR-059 (OwnOrd) and FR-060 (OwningFlid) were measured present on all
-        66 classes, so both must be excluded on all 66."""
+        """FR-059 (OwnOrd) and FR-060 (OwningFlid) are present on every class
+        (base flids 105/104), so both must be excluded on all 97 roster classes
+        (REPINNED from 66 -- see CONTRACT_CLASS_COUNT)."""
         for field in ("OwnOrd", "OwningFlid"):
             n = sum(1 for c in roster.excluded if field in roster.excluded_for(c))
             assert n == CONTRACT_CLASS_COUNT, "%s excluded on %d/%d classes" % (
@@ -259,9 +271,21 @@ class TestProvenanceTagStripping:
         v = "  spaced content  "
         assert census.strip_provenance_tag(v, roster) is v
 
-    @pytest.mark.parametrize("v", [None, 3, 4.5, True, {"en": "x"}, ["a"]])
+    @pytest.mark.parametrize("v", [None, 3, 4.5, True, ["a"]])
     def test_non_strings_pass_through(self, roster, v):
+        """REWRITTEN (T045i): ``{"en": "x"}`` is no longer in this list. A dict
+        is a multistring under the class-agnostic reader and is stripped per
+        alternative (see the next two tests), so it is not passed through as
+        the same object."""
         assert census.strip_provenance_tag(v, roster) is v
+
+    def test_a_multistring_is_stripped_per_alternative(self, roster):
+        v = {"en": "prose\n%sGT|a|b|c" % CONTRACT_TAG_MARKER, "etu": "plain"}
+        assert census.strip_provenance_tag(v, roster) == {"en": "prose", "etu": "plain"}
+
+    def test_a_tag_only_alternative_is_dropped_like_an_empty_one(self, roster):
+        v = {"en": "%sGT|a|b|c" % CONTRACT_TAG_MARKER}
+        assert census.strip_provenance_tag(v, roster) == {}
 
 
 # ===========================================================================
@@ -270,49 +294,47 @@ class TestProvenanceTagStripping:
 
 class TestClassFieldCoverage:
 
-    def test_effective_exclusion_is_roster_union_engine_omitted(self, tmp_path):
-        """FR-066: the complete roster for a class is this document's entries
-        PLUS whatever the engine's syncable surface omits."""
+    def test_effective_exclusion_is_the_roster_alone(self, tmp_path):
+        """REWRITTEN (T045i). Was ``..._roster_union_engine_omitted``: FR-066's
+        old composition subtracted the engine's GetSyncableProperties omission,
+        which hid exactly the fields the engine fails to carry (D-02a). The
+        effective exclusion is now the roster's entries alone:
+        compared = model - roster_excluded."""
         r = _roster(tmp_path, _minimal(entries=[
             {"class": "C", "field": "DateCreated", "rationale": "FR-055"}]))
         cov = census.class_field_coverage(
-            "C", model_fields=["DateCreated", "Form", "Gloss", "Secret"],
-            syncable_fields=["DateCreated", "Form", "Gloss"], roster=r)
-        assert cov.engine_omitted == ("Secret",)
+            "C", model_fields=["DateCreated", "Form", "Gloss", "Secret"], roster=r)
         assert cov.roster_excluded == ("DateCreated",)
-        assert cov.compared == ("Form", "Gloss")
+        assert cov.compared == ("Form", "Gloss", "Secret")   # Secret is COMPARED
 
     def test_unenumerable_class_raises_rather_than_reporting_full_coverage(self, roster):
         """FR-051: an empty model enumeration is a broken measurement, not an
         empty class. Reporting coverage over nothing is the failure mode."""
         with pytest.raises(census.CensusContractError, match="no model fields"):
-            census.class_field_coverage("C", [], [], roster)
+            census.class_field_coverage("C", [], roster)
 
-    def test_syncable_field_absent_from_model_is_recorded_not_refused(self, roster):
-        """CORRECTED in T045a(c) from live measurement. The old rule raised
-        here, on the premise that the two surfaces name the same fields.
-        Measured against ``Ejagham Mini`` (read-only, pyflexicon 4.8.0) the
-        premise is false twice over -- ``PhNCSegments``'s syncable surface
-        SYNTHESIZES the name ``PhonemeGuids`` for the model's ``SegmentsRC``,
-        and ``LexSense.DoNotShowMainEntryInRC`` is a PHANTOM key no MDC field
-        backs -- and refusing cost each class its whole measurement to report
-        a naming difference.
+    def test_roster_entry_for_a_non_model_field_raises(self, tmp_path):
+        """REPLACES ``test_syncable_field_absent_from_model_is_recorded_not_refused``
+        (T045a(c)), which pinned unmapped syncable keys. There is no syncable
+        surface any more; the live equivalent hazard is a roster exclusion that
+        names a field the class lacks, which excludes nothing while reading as a
+        decision, so it raises."""
+        r = _roster(tmp_path, _minimal(entries=[
+            {"class": "C", "field": "Ghost", "rationale": "FR-055"}]))
+        with pytest.raises(census.CensusContractError, match="Ghost"):
+            census.class_field_coverage("C", ["Form"], r)
 
-        The key is published instead, and still compared: it carries a real
-        value, which is the thing this feature exists to check."""
-        cov = census.class_field_coverage("C", ["Form"], ["Form", "Ghost"], roster)
-        assert cov.unmapped_syncable_fields == ("Ghost",)
-        assert "Ghost" in cov.compared
-        assert cov.engine_omitted == ()          # model - syncable, still exact
-        assert cov.as_dict()["unmapped_syncable_fields"] == ["Ghost"]
-
-    def test_omitted_set_is_enumerated_on_the_artifact_block(self, tmp_path):
-        """FR-052: the omitted set must be ENUMERATED in every artifact, not
+    def test_the_excluded_set_is_enumerated_on_the_artifact_block(self, tmp_path):
+        """FR-052: the exclusion set must be ENUMERATED in every artifact, not
         merely counted -- a count cannot tell a reader what stopped being
-        measured."""
-        r = _roster(tmp_path, _minimal())
-        cov = census.class_field_coverage("C", ["A", "B", "C"], ["A"], roster=r)
-        assert cov.as_dict()["engine_omitted"] == ["B", "C"]
+        measured. (REWRITTEN from the engine_omitted enumeration.)"""
+        r = _roster(tmp_path, _minimal(entries=[
+            {"class": "C", "field": "B", "rationale": "FR-055"},
+            {"class": "C", "field": "C", "rationale": "FR-055"}]))
+        cov = census.class_field_coverage("C", ["A", "B", "C"], roster=r)
+        d = cov.as_dict()
+        assert d["roster_excluded"] == ["B", "C"] and d["compared"] == ["A"]
+        assert "engine_omitted" not in d and "syncable_fields" not in d
 
 
 # ===========================================================================
@@ -322,16 +344,19 @@ class TestClassFieldCoverage:
 class TestCensusFields:
 
     def test_records_only_compared_fields(self, tmp_path):
+        """REWRITTEN (T045i): the object now returns EVERY model field; the
+        roster-excluded one is simply not recorded. ``Hidden`` is COMPARED (it
+        used to be silently omitted as engine_omitted)."""
         r = _roster(tmp_path, _minimal(entries=[
             {"class": "LexEntry", "field": "DateCreated", "rationale": "FR-055"}]))
 
         def src(cls, guid):
             return (["DateCreated", "Form", "Hidden"],
-                    {"DateCreated": "2020-01-01", "Form": "abc"})
+                    {"DateCreated": "2020-01-01", "Form": "abc", "Hidden": None})
 
         c = census.census_fields({"LexEntry": ["g1"]}, field_source=src, roster=r)
-        assert c.values["LexEntry"]["g1"] == {"Form": "abc"}
-        assert c.coverage["LexEntry"].engine_omitted == ("Hidden",)
+        assert c.values["LexEntry"]["g1"] == {"Form": "abc", "Hidden": None}
+        assert c.coverage["LexEntry"].compared == ("Form", "Hidden")
 
     def test_carrier_b_tag_stripped_as_values_are_recorded(self, tmp_path):
         """FR-063: downstream comparison must never see the tool's own tag."""
@@ -345,31 +370,23 @@ class TestCensusFields:
         c = census.census_fields({"Text": ["g1"]}, field_source=src, roster=r)
         assert c.values["Text"]["g1"]["Description"] == "prose"
 
-    def test_a_varying_syncable_surface_is_unioned_and_recorded(self, tmp_path):
-        """CORRECTED in T045a(c) from live measurement. The old rule raised on
-        any disagreement between two objects of one class, on the premise that
-        the surface is fixed per class. flexicon emits a key on PRESENCE, not
-        truthiness -- POSOperations' own contract says a NULL owning property
-        "omits both keys entirely" -- so a sparse object legitimately exposes
-        a smaller surface. Measured on ``Ejagham Mini``, the raise cost SEVEN
-        classes their entire measurement, ``PartOfSpeech`` among them.
-
-        The union is the honest surface; what varied is published."""
+    def test_a_sparse_object_does_not_raise_but_a_missing_key_does(self, tmp_path):
+        """REWRITTEN (T045i). Replaces ``test_a_varying_syncable_surface_is_unioned
+        _and_recorded``: the union rule existed because GetSyncableProperties
+        emits a key on PRESENCE. The model-field reader returns every key for
+        every object (absent = None/empty), so a SPARSE object is fine and a
+        MISSING KEY is a reader bug that raises."""
         r = _roster(tmp_path, _minimal())
-        surfaces = {"g1": {"A": 1}, "g2": {"A": 1, "B": 2}}
-
-        def src(cls, guid):
-            return (["A", "B"], surfaces[guid])
-
-        c = census.census_fields({"C": ["g1", "g2"]}, field_source=src, roster=r)
-        cov = c.coverage["C"]
-        assert cov.syncable_fields == ("A", "B")
-        assert cov.surface_variance == ("B",)
-        assert cov.engine_omitted == ()
-        # The object that did not carry B simply has no value for it -- which
-        # the comparison rules read as null on that side, never as agreement.
-        assert c.values["C"]["g1"] == {"A": 1}
+        values = {"g1": {"A": 1, "B": None}, "g2": {"A": 1, "B": 2}}
+        c = census.census_fields(
+            {"C": ["g1", "g2"]}, roster=r,
+            field_source=lambda cls, g: (["A", "B"], values[g]))
+        assert c.values["C"]["g1"] == {"A": 1, "B": None}
         assert c.values["C"]["g2"] == {"A": 1, "B": 2}
+        with pytest.raises(census.CensusContractError, match="reader bug"):
+            census.census_fields(
+                {"C": ["g1"]}, roster=r,
+                field_source=lambda cls, g: (["A", "B"], {"A": 1}))
 
     def test_non_mapping_props_raises(self, tmp_path):
         r = _roster(tmp_path, _minimal())
@@ -393,6 +410,9 @@ class TestCensusFields:
 # ===========================================================================
 
 class TestOmittedGrowth:
+    """``omitted_growth`` is unchanged and now serves both halves of
+    ``field_loss_block`` (the lost set and the ledger-covered set)."""
+
 
     def test_growth_is_reported_as_reduced_coverage(self):
         g = census.omitted_growth({"C": ["A"]}, {"C": ["A", "B"]})

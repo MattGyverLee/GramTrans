@@ -175,14 +175,18 @@ def test_unlisted_present_class_is_still_an_add_or_record_contradiction():
 
 
 def test_r7_claim_wording_and_unreadable_classes_are_not_clean():
+    """RE-PINNED (T045i), the wording asserts EXACTLY as before. They still hold
+    because this survey measured nothing (``survey=None``) and no comparison was
+    performed: the claim is now per class and 'compared' needs comparisons
+    PERFORMED this run (see test_035_t045i_field_reader.py for the positive
+    side). The dispatch half was dropped: ``field_dispatch`` is retired from the
+    census path and the class-agnostic reader has no 'unreachable' class, so
+    'every IN class is dispatchable or unreachable' no longer says anything."""
     floor = C.load_coverage_floor()
     d = C.classify_coverage(floor, survey=None).as_dict()
     assert d["coverage_claim"] == "listed, not compared"
     assert d["field_loss"] == "not measured"
-    from debug.fullsweep.field_dispatch import partition_dispatchable
-    dispatchable, unreachable = partition_dispatchable(sorted(IN_SET))
-    # Every IN class is either readable or explicitly unreachable (never dropped).
-    assert set(dispatchable) | set(unreachable) == IN_SET
+    assert {r["coverage_claim"] for r in d["per_class"]} == {"listed, not compared"}
     rpt = C.classify_coverage(
         floor, survey={c: 1 for c in floor.in_scope_classes},
         comparisons={c: 0 for c in floor.in_scope_classes})
@@ -191,20 +195,16 @@ def test_r7_claim_wording_and_unreadable_classes_are_not_clean():
         assert row.status == C.STATUS_NOT_EVALUATED
 
 
-def test_r7_specific_no_reader_classes_are_unreachable_and_unmeasured():
-    """Cycle 10 (P1.2): name classes with no field reader, not a tautology.
-
-    PhCode and CmTranslation have no dispatch entry today, so they must be
-    ``unreachable`` and read "not evaluated"/"unmeasured" with NO comparisons
-    forced to 0 (an empty ``comparisons`` mapping means "measured, none
-    performed"). When T045i lands a reader this test SHOULD be revisited, which
-    is the point: the claim constants are temporary.
+def test_r7_classes_with_no_comparisons_this_run_are_unmeasured():
+    """RE-PINNED (T045i). Was ``..._no_reader_classes_are_unreachable_and_
+    unmeasured`` and asserted PhCode/CmTranslation were unreachable through the
+    old accessor table. That premise is retired: the class-agnostic reader
+    reaches them. What stays true, and is what this now pins, is that a class
+    with ZERO comparisons performed this run (an empty ``comparisons`` mapping
+    means "measured, none performed") reads "not evaluated" and "listed, not
+    compared" -- measurement performed, not reader capability, earns
+    "compared". The exact-equality asserts below are unchanged.
     """
-    from debug.fullsweep.field_dispatch import partition_dispatchable
-    dispatchable, unreachable = partition_dispatchable(sorted(IN_SET))
-    for name in ("PhCode", "CmTranslation"):
-        assert name in unreachable
-        assert name not in dispatchable
     floor = C.load_coverage_floor()
     rpt = C.classify_coverage(
         floor, survey={c: 1 for c in floor.in_scope_classes

@@ -1,5 +1,5 @@
 """Feature 035 -- Group E, plane 2: THE GENERIC PER-OBJECT FIELD CENSUS
-(T037 of specs/035-fullsweep-fidelity/tasks.md Phase 5 / US2).
+(T037 of specs/035-fullsweep-fidelity/tasks.md Phase 5 / US2; reworked by T045i).
 
 This is the *field*-level accounting plane. Plane 1 (object presence/absence,
 ``compare.py``) answers "is this source object in the target at all". Plane 2
@@ -11,37 +11,45 @@ obtainable from an in-scope object's own class**, never a hand-listed set of
 fields chosen per class. A hand-list cannot grow when the model grows, so it
 silently stops measuring; an enumeration can, and MUST report the growth.
 
-Two field sets, and the difference between them is the whole point:
+THE FIELD SET (research.md D-02a, ratified 2026-09-24, implemented T045i). The
+census reads every stored, non-virtual model field of the class -- what the LCM
+metadata cache says the class HAS -- through ``field_reader.FieldReader``. It no
+longer consults the transfer engine's ``GetSyncableProperties`` surface at all:
+that surface is what the engine already CLAIMS to carry, so subtracting it
+hid exactly the fields the engine silently fails to carry (FR-066's old
+``engine_omitted`` set). The effective exclusion for a class is now exactly
 
-  * ``model_fields``    -- every field the class exposes (the LCM metadata
-                          enumeration). What COULD be measured.
-  * ``syncable_fields`` -- what the transfer engine's own
-                          ``GetSyncableProperties`` surface returns for that
-                          class. What the engine claims to carry.
+    roster entries for that class   (contracts/expected-divergent.json)
 
-``engine_omitted = model_fields - syncable_fields`` is therefore the set of
-fields the engine deliberately does not carry. FR-052 and FR-066 require that
-set to be **enumerated per class on every artifact**, and any growth of it
-between runs to be reported as reduced coverage -- never silently absorbed.
-That is ``omitted_growth`` below, and it is why this module records the omitted
-set rather than merely subtracting it.
+and so
 
-EFFECTIVE exclusion for a class (FR-066) is exactly:
+    compared = model_fields - roster_excluded.
 
-    roster entries for that class   (contracts/expected-divergent.json, T038)
-  U engine_omitted for that class   (measured, not assumed)
+Two refusals keep that honest. A roster entry that names a field the class does
+not have RAISES (it would otherwise be an exclusion that excludes nothing and
+looks like one). An object whose key set differs from the class field set
+RAISES: the reader returns every field for every object (an absent value is
+``None``/empty, never a missing key), so a difference is a reader bug and must
+reach the caller as a harness error, not as a sparse object.
 
-and so the compared set is ``syncable_fields - roster_excluded``.
+WHAT IS PUBLISHED INSTEAD OF ``engine_omitted``. Per field, per class: whether
+the field was LOST this run, and whether an engine-gap ledger entry covers it.
+The ledger (T045g, ``contracts/engine-gap-ledger.json``) does not exist yet, so
+the ledger-covered half is the string ``"unseeded"`` -- NEVER 0 and never an
+empty list, because "no ledger" read as "no covered gaps" is the silence this
+feature exists to remove (cycle7-domain.md R7). ``omitted_growth`` is reused on
+both halves: growth of the lost set between runs is reduced fidelity and is
+reported, not absorbed.
 
 LCM ACCESS IS INJECTED. ``census_fields`` takes a ``field_source`` callable, the
 same pattern ``moves.run_double_move`` uses for ``census``: the live
-implementation reaches the database, and a test supplies a fake. Nothing in this
-module imports LCM.
+implementation (``field_reader.FieldReader.field_source``) reaches the database,
+and a test supplies a fake. Nothing in this module imports LCM.
 """
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional
 
@@ -82,9 +90,9 @@ class ExpectedDivergentRoster:
     source_path: str
 
     def excluded_for(self, cls: str) -> frozenset:
-        """The roster's OWN entries for a class. NOT the effective exclusion --
-        that additionally includes the engine's omitted set (FR-066), which is
-        measured per run and so lives on ``ClassFieldCoverage``."""
+        """The roster's entries for a class. Since T045i this IS the effective
+        exclusion: ``compared = model - excluded_for(cls)``; the engine's
+        syncable surface no longer subtracts anything."""
         return self.excluded.get(cls, frozenset())
 
     def is_roster_excluded(self, cls: str, field: str) -> bool:
@@ -169,8 +177,20 @@ def strip_provenance_tag(value, roster: ExpectedDivergentRoster):
     mismatch. Only whole marker-led lines are removed; a line that merely
     mentions the marker mid-sentence is prose and is kept.
 
-    Non-strings pass through untouched -- this is a text rule, not a coercion.
+    A multistring (``{language-tag: text}``, which is what a Carrier-B
+    ``Description`` is under the class-agnostic reader) is stripped per
+    alternative. An alternative that is nothing BUT the tag becomes empty and is
+    dropped, matching how the reader treats an empty alternative as absent.
+    Anything else passes through untouched -- this is a text rule, not a
+    coercion.
     """
+    if isinstance(value, Mapping):
+        out = {}
+        for k, v in value.items():
+            stripped = strip_provenance_tag(v, roster)
+            if stripped:
+                out[k] = stripped
+        return out
     if not isinstance(value, str):
         return value
     marker = roster.tag_line_marker
@@ -182,84 +202,55 @@ def strip_provenance_tag(value, roster: ExpectedDivergentRoster):
 
 
 # ===========================================================================
-# PER-CLASS COVERAGE: what could be measured vs what the engine carries
+# PER-CLASS COVERAGE: what could be measured vs what the roster excludes
 # ===========================================================================
 
 @dataclass(frozen=True)
 class ClassFieldCoverage:
     """One class's field accounting, as it appears on every artifact (FR-052).
 
-    ``unmapped_syncable_fields`` and ``surface_variance`` are the two things
-    the live surface does that the designed one was not expected to. Both are
-    PUBLISHED rather than refused -- see ``class_field_coverage`` and
-    ``census_fields`` for the measurements behind each.
+    ``model_fields`` is everything the class stores; ``roster_excluded`` is what
+    the roster removes, each with a recorded rationale; ``compared`` is the
+    difference. There is no third set: nothing is excluded for being
+    "unsupported by the engine" any more (see the module docstring).
+    ``field_types`` maps field name -> CellarPropertyType name, and is what the
+    comparison layer chooses its rule from. ``custom_fields`` are keyed by
+    NAME, never flid (flids differ per project).
     """
 
     cls: str
     model_fields: tuple
-    syncable_fields: tuple
-    engine_omitted: tuple
     roster_excluded: tuple
     compared: tuple
-    #: Syncable keys with no field of that name in the class's model
-    #: enumeration. Live causes measured: a SYNTHESIZED name
-    #: (``PhNCSegments.PhonemeGuids`` is the model's ``SegmentsRC``) and a
-    #: PHANTOM key (``LexSense.DoNotShowMainEntryInRC``, which flexicon emits
-    #: unconditionally and no MDC field backs).
-    unmapped_syncable_fields: tuple = ()
-    #: Syncable keys that some objects of this class carried and others did
-    #: not. Presence, not truthiness: a NULL owning property omits its key
-    #: entirely.
-    surface_variance: tuple = ()
+    field_types: Mapping = field(default_factory=dict)
+    custom_fields: tuple = ()
 
     def as_dict(self) -> dict:
         return {
             "model_field_count": len(self.model_fields),
-            "syncable_fields": list(self.syncable_fields),
-            "engine_omitted": list(self.engine_omitted),
             "roster_excluded": list(self.roster_excluded),
             "compared": list(self.compared),
-            "unmapped_syncable_fields": list(self.unmapped_syncable_fields),
-            "surface_variance": list(self.surface_variance),
+            "custom_fields": list(self.custom_fields),
         }
 
 
 def class_field_coverage(
     cls: str,
     model_fields: Iterable[str],
-    syncable_fields: Iterable[str],
     roster: ExpectedDivergentRoster,
     *,
-    surface_variance: Iterable[str] = (),
+    field_types: Optional[Mapping] = None,
+    custom_fields: Iterable[str] = (),
 ) -> ClassFieldCoverage:
-    """FR-051/FR-052/FR-066. ``compared`` is ``syncable - roster_excluded``: the
-    engine's own surface bounds what CAN be compared, and the roster removes
-    from that what is legitimately expected to differ.
+    """FR-051/FR-052. ``compared = model - roster_excluded``.
 
-    An empty ``model_fields`` is a measurement defect, not an empty class: it
-    means the field source could not enumerate the class, and proceeding would
-    report full coverage over nothing. That refusal stands.
+    Two refusals, both harness errors rather than measurements:
 
-    **A syncable key with no model field of that name does NOT refuse the
-    class any more (corrected in T045a(c), from live measurement).** The rule
-    was written on the premise that the two surfaces name the same fields, so
-    a disagreement meant neither could be trusted. Measured against
-    ``Ejagham Mini`` (read-only, pyflexicon 4.8.0), the premise is false for
-    two DIFFERENT and harmless reasons:
-
-    * a SYNTHESIZED name -- ``PhNCSegments``'s syncable surface calls the
-      model's ``SegmentsRC`` field ``PhonemeGuids``;
-    * a PHANTOM key -- ``LexSense.DoNotShowMainEntryInRC``, which flexicon
-      emits unconditionally and which ``field_dispatch``'s module docstring
-      already records as backed by no MDC field at all.
-
-    Refusing on either one cost the whole class its measurement -- including
-    ``LexSense``, the single most-transferred class in the corpus -- to report
-    a naming difference. The keys are now recorded in
-    ``unmapped_syncable_fields``, published on every artifact, and kept OUT of
-    ``engine_omitted`` (which stays ``model - syncable``, still well defined).
-    They remain in ``compared``: they carry real values, and a value the
-    engine claims to sync is exactly what this feature exists to check.
+    * an EMPTY ``model_fields``: the field source could not enumerate the
+      class, and proceeding would report full coverage over nothing;
+    * a roster entry for this class that names a field the class does NOT have:
+      an exclusion that excludes nothing, which reads as a deliberate decision
+      and is in fact a typo or a stale row (the model changed under it).
     """
     model = frozenset(model_fields)
     if not model:
@@ -267,18 +258,23 @@ def class_field_coverage(
             "[FR-051] no model fields could be enumerated for class %r; the "
             "census refuses to report coverage it did not measure" % (cls,)
         )
-    syncable = frozenset(syncable_fields)
-    unmapped = syncable - model
     excluded = roster.excluded_for(cls)
+    stray = excluded - model
+    if stray:
+        raise CensusContractError(
+            "[FR-052] the EXPECTED_DIVERGENT roster excludes %s for class %r, "
+            "but %r has no such field (%d model fields enumerated). An "
+            "exclusion naming a non-model field excludes nothing and would "
+            "pass for a deliberate decision; correct or remove the entry"
+            % (", ".join(sorted(stray)), cls, cls, len(model))
+        )
     return ClassFieldCoverage(
         cls=cls,
         model_fields=tuple(sorted(model)),
-        syncable_fields=tuple(sorted(syncable)),
-        engine_omitted=tuple(sorted(model - syncable)),
         roster_excluded=tuple(sorted(excluded)),
-        compared=tuple(sorted(syncable - excluded)),
-        unmapped_syncable_fields=tuple(sorted(unmapped)),
-        surface_variance=tuple(sorted(frozenset(surface_variance))),
+        compared=tuple(sorted(model - excluded)),
+        field_types=dict(field_types or {}),
+        custom_fields=tuple(sorted(frozenset(custom_fields))),
     )
 
 
@@ -294,16 +290,16 @@ class FieldCensus:
     values: dict           # class -> guid -> {field: value}
     coverage: dict         # class -> ClassFieldCoverage
 
-    def omitted_by_class(self) -> dict:
-        """The artifact's enumerated omitted set (FR-052/FR-066)."""
-        return {c: list(cov.engine_omitted) for c, cov in sorted(self.coverage.items())}
+    def excluded_by_class(self) -> dict:
+        """The artifact's enumerated roster exclusions (FR-052)."""
+        return {c: list(cov.roster_excluded) for c, cov in sorted(self.coverage.items())}
 
     def as_dict(self) -> dict:
         return {
             "classes_measured": sorted(self.coverage),
             "object_count": sum(len(v) for v in self.values.values()),
             "coverage": {c: cov.as_dict() for c, cov in sorted(self.coverage.items())},
-            "engine_omitted_by_class": self.omitted_by_class(),
+            "roster_excluded_by_class": self.excluded_by_class(),
         }
 
 
@@ -312,31 +308,23 @@ def census_fields(
     *,
     field_source: Callable[[str, str], tuple],
     roster: ExpectedDivergentRoster,
+    schema_source: Optional[Callable[[str], object]] = None,
 ) -> FieldCensus:
     """Walk every in-scope object and record every COMPARED field's value.
 
-    ``field_source(cls, guid)`` returns ``(model_fields, syncable_props)`` where
-    ``syncable_props`` is the ``GetSyncableProperties`` dict for that object.
-    Its keys establish the class's syncable surface; its values are the payload.
+    ``field_source(cls, guid)`` returns ``(model_fields, values)``: the class's
+    full stored-field set and ``{field: value}`` for this object. The key set
+    of ``values`` MUST equal ``model_fields`` exactly -- the reader supplies
+    every field for every object, an absent value being ``None``/empty -- and a
+    difference raises ``CensusContractError`` naming the missing and extra keys.
+    (This replaces the T045a(c) "union of whatever each object exposed" rule,
+    which existed only because ``GetSyncableProperties`` emits a key on
+    presence; the model-field reader has no such sparseness.)
 
-    Per-class coverage is the UNION of the surfaces its objects exposed, and
-    the fields that varied are recorded in ``surface_variance``.
+    ``model_fields`` must also agree across the objects of one class.
 
-    **This replaces a first-object-wins rule that RAISED on any disagreement
-    (corrected in T045a(c), from live measurement).** That rule assumed the
-    syncable surface is a fixed property of the class. It is not: flexicon's
-    overrides emit a key on PRESENCE, not truthiness -- POSOperations' own
-    contract says a NULL owning property "omits both keys entirely" -- so an
-    object with no ``CatalogSourceId`` legitimately exposes a smaller surface
-    than its sibling. Measured on ``Ejagham Mini``, the raise cost SEVEN
-    classes their entire measurement, ``PartOfSpeech`` and ``MoStemMsa`` among
-    them, for data that is merely sparse.
-
-    The union is the honest surface: it is every field this class was ever
-    seen to carry, ``engine_omitted`` (``model - union``) is the smallest
-    defensible omitted set, and an object that did not carry one of them
-    simply has no value recorded for it -- which the comparison rules already
-    read as "null on this side" rather than as agreement.
+    ``schema_source(cls)`` is optional and supplies ``field_types()`` (name ->
+    CellarPropertyType name) and ``custom_fields()`` for the coverage block.
 
     FR-063 tag-stripping is applied to Carrier-B fields as values are recorded,
     so downstream comparison never sees the tool's own tag.
@@ -348,30 +336,47 @@ def census_fields(
         if not guids:
             continue
         raw: dict = {}
-        model_union: set = set()
-        surfaces: list = []
+        model: Optional[frozenset] = None
         for guid in guids:
             model_fields, props = field_source(cls, guid)
             if not isinstance(props, Mapping):
                 raise CensusContractError(
                     "[FR-051] field source for %s/%s returned a non-mapping "
-                    "syncable-properties value (%r)"
-                    % (cls, guid, type(props).__name__)
+                    "value (%r)" % (cls, guid, type(props).__name__)
                 )
-            model_union.update(model_fields or ())
-            surfaces.append(frozenset(props.keys()))
+            this_model = frozenset(model_fields or ())
+            if model is None:
+                model = this_model
+            elif this_model != model:
+                raise CensusContractError(
+                    "[FR-051] field source disagrees with itself about the "
+                    "field set of class %r (object %s): %s" % (
+                        cls, guid, ", ".join(sorted(this_model ^ model)))
+                )
+            keys = frozenset(props.keys())
+            if keys != model:
+                raise CensusContractError(
+                    "[FR-051] object %s/%s returned a key set that differs from "
+                    "the class field set -- missing: %s; extra: %s. The reader "
+                    "returns EVERY field for EVERY object, so this is a reader "
+                    "bug, not a sparse object"
+                    % (cls, guid, sorted(model - keys) or "none",
+                       sorted(keys - model) or "none")
+                )
             raw[guid] = dict(props)
-        union = frozenset().union(*surfaces) if surfaces else frozenset()
-        intersection = frozenset.intersection(*surfaces) if surfaces else frozenset()
-        cov = class_field_coverage(cls, model_union, union, roster,
-                                   surface_variance=union - intersection)
+        schema = schema_source(cls) if schema_source is not None else None
+        cov = class_field_coverage(
+            cls, model, roster,
+            field_types=(schema.field_types() if schema is not None else None),
+            custom_fields=(schema.custom_fields() if schema is not None else ()),
+        )
         coverage[cls] = cov
         compared = cov.compared
         values[cls] = {
             guid: {
                 f: (strip_provenance_tag(props[f], roster)
                     if f in roster.carrier_b_fields else props[f])
-                for f in compared if f in props
+                for f in compared
             }
             for guid, props in raw.items()
         }
@@ -384,11 +389,13 @@ def census_fields(
 
 def omitted_growth(previous: Mapping[str, Iterable[str]],
                    current: Mapping[str, Iterable[str]]) -> dict:
-    """FR-052/FR-066: any GROWTH of the engine-omitted set between runs is
-    reduced coverage and MUST be reported, never silently absorbed.
+    """FR-052/FR-066: any GROWTH of a per-class field set between runs is
+    reduced coverage (or, for the lost-field set, reduced fidelity) and MUST be
+    reported, never silently absorbed. Used on BOTH halves of
+    ``field_loss_block`` -- the lost set and the ledger-covered set.
 
     Shrinkage is not a failure -- the engine started carrying something it used
-    to skip -- but it is recorded, because a reader comparing two artifacts
+    to lose -- but it is recorded, because a reader comparing two artifacts
     should not have to diff them by hand.
 
     A class present now and absent before is NOT growth: it was never measured,
@@ -413,3 +420,63 @@ def omitted_growth(previous: Mapping[str, Iterable[str]],
         "classes_new": sorted(set(cur) - set(prev)),
         "classes_absent_now": sorted(set(prev) - set(cur)),
     }
+
+
+# ===========================================================================
+# THE PER-FIELD LOSS BLOCK (replaces engine_omitted on the artifact)
+# ===========================================================================
+
+#: The ledger-covered half's value while ``contracts/engine-gap-ledger.json``
+#: (T045g) does not exist. A STRING, deliberately: 0, ``{}`` or ``[]`` would read
+#: as "the ledger covers nothing", which is a measurement; "unseeded" says no
+#: ledger was consulted at all (cycle7-domain.md R7).
+LEDGER_UNSEEDED = "unseeded"
+
+
+def lost_fields_by_class(field_counters: Mapping[str, Mapping]) -> dict:
+    """``{class: [field, ...]}`` for every field with at least one finding this
+    run. ``field_counters`` is ``{class: {field: {"performed", "findings",
+    "refused"}}}`` -- the comparator's per-class ``fields`` block. A field that
+    was compared and clean, or refused, is NOT lost; refusals are published
+    separately by the comparator, never folded into either number."""
+    return {
+        cls: sorted(f for f, row in fields.items() if (row or {}).get("findings"))
+        for cls, fields in sorted((field_counters or {}).items())
+        if any((row or {}).get("findings") for row in fields.values())
+    }
+
+
+def field_loss_block(
+    field_counters: Optional[Mapping[str, Mapping]],
+    *,
+    ledger_covered: Optional[Mapping[str, Iterable[str]]] = None,
+    previous_lost: Optional[Mapping[str, Iterable[str]]] = None,
+    previous_ledger_covered: Optional[Mapping[str, Iterable[str]]] = None,
+) -> dict:
+    """The artifact's per-field lost / ledger-covered block.
+
+    ``field_counters`` None means the field plane was NOT measured: the block
+    says so (``"not measured"``) rather than reporting an empty lost set.
+
+    ``ledger_covered`` None means no ledger exists to consult -> the string
+    ``LEDGER_UNSEEDED``, and its growth is likewise ``LEDGER_UNSEEDED``
+    (growth of nothing is not "no growth"). Pass a mapping once T045g seeds one.
+    """
+    if field_counters is None:
+        return {"lost_by_field": "not measured",
+                "ledger_covered_by_field": LEDGER_UNSEEDED,
+                "lost_growth_since_previous_run": "not measured",
+                "ledger_growth_since_previous_run": LEDGER_UNSEEDED}
+    lost = lost_fields_by_class(field_counters)
+    block = {"lost_by_field": lost}
+    if ledger_covered is None:
+        block["ledger_covered_by_field"] = LEDGER_UNSEEDED
+        block["ledger_growth_since_previous_run"] = LEDGER_UNSEEDED
+    else:
+        covered = {c: sorted(f) for c, f in ledger_covered.items()}
+        block["ledger_covered_by_field"] = covered
+        block["ledger_growth_since_previous_run"] = omitted_growth(
+            previous_ledger_covered or {}, covered)
+    block["lost_growth_since_previous_run"] = omitted_growth(
+        previous_lost or {}, lost)
+    return block

@@ -487,3 +487,40 @@ def test_the_tracked_artifact_is_valid_json_with_the_contract_top_level():
     assert isinstance(payload["controls"], list)
     guards_seen = [c["guard"] for c in payload["controls"]]
     assert len(guards_seen) == len(set(guards_seen)), "one record per detector"
+
+
+# ===========================================================================
+# Cycle 14 item 2 -- the controls must take the TYPED path
+# ===========================================================================
+
+
+def test_field_plane_controls_never_reach_compare_field_untyped(monkeypatch):
+    """Cycle 13 verification P1: the controls' census had no
+    ``coverage.field_types``, so every ``compare_field`` call got
+    ``field_type=None`` and only the legacy shape inference ran -- the
+    production ``kind_for_cellar_type`` dispatch had no behavioural control.
+    A spy pins that every call carries a declared type."""
+    from debug.fullsweep import fieldplane as fp
+
+    seen = []
+    real = fp.compare_field
+
+    def spy(*a, **kw):
+        seen.append((a[0], a[1], kw.get("field_type")))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(fp, "compare_field", spy)
+    outcomes = guards.run_field_plane_controls()
+    assert len(outcomes) == len(guards.FIELD_PLANE_CONTROL_NAMES)
+    assert len(seen) >= len(guards.FIELD_PLANE_CONTROL_NAMES)
+    assert all(t is not None for _c, _f, t in seen), seen
+    assert all(not o.unfalsifiable for o in outcomes)
+
+
+def test_recorded_verdict_is_the_observed_one_and_expected_is_kept_alongside():
+    for o in guards.run_negative_controls():
+        rec = o.as_record("t")
+        assert rec["verdict_produced"] == o.verdict_produced
+        assert rec["verdict_expected"]
+        if not o.unfalsifiable:
+            assert o.verdict_produced == rec["verdict_expected"]

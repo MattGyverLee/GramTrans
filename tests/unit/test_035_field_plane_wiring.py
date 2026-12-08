@@ -595,7 +595,7 @@ class _FakeWritingSystems:
 
 class _FakeProject:
     """Just enough surface for ``gather_field_plane_side`` -- the live pieces
-    (``_enumerate_objects``, ``build_field_source``) are monkeypatched, so
+    (``_enumerate_objects``, the reader) are injected, so
     this stands in for the FLExProject handle only."""
 
     def __init__(self):
@@ -610,6 +610,37 @@ class _FakeProject:
         return ("en", "English")
 
 
+class _FakeSchema:
+    def field_types(self):
+        return {"Name": "MultiUnicode"}
+
+    def custom_fields(self):
+        return ()
+
+
+class _FakeReader:
+    """Stands in for ``field_reader.FieldReader``: same ``field_source`` /
+    ``schema`` / ``reads`` surface, injected through ``reader_factory``."""
+
+    def __init__(self, raising_classes=()):
+        self.raising = set(raising_classes)
+        self.reads = 0
+
+    def schema(self, cls):
+        return _FakeSchema()
+
+    def field_source(self, cls, guid):
+        if cls in self.raising:
+            raise RuntimeError("[T045i] reading %s.Name raised boom" % cls)
+        self.reads += 1
+        # The model must contain every roster-excluded field of the class (a
+        # roster entry naming a non-model field raises, T045i), each with a
+        # value, so ``Name`` is the one COMPARED field.
+        model = {"Name"} | set(_divergent_roster().excluded_for(cls))
+        return (frozenset(model),
+                {f: ({"en": "x"} if f == "Name" else None) for f in model})
+
+
 def _install_fake_gather(monkeypatch, objects, raising_classes=()):
     proj = _FakeProject()
 
@@ -620,51 +651,99 @@ def _install_fake_gather(monkeypatch, objects, raising_classes=()):
 
     monkeypatch.setattr(FP, "_enumerate_objects",
                         lambda _p, _n: (objects, {}))
-
-    def _field_source(cls, guid):
-        if cls in raising_classes:
-            raise RuntimeError("'FLExProject' object has no attribute "
-                               "'GetMultiStringDict'")
-        return (["Name"], {"Name": {"en": "x"}})
-
-    monkeypatch.setattr("fullsweep.field_dispatch.build_field_source",
-                        lambda _p: _field_source)
-    monkeypatch.setattr("fullsweep.field_dispatch.partition_dispatchable",
-                        lambda classes: (tuple(classes), {}))
+    reader = _FakeReader(raising_classes)
+    proj.reader_factory = lambda _p: reader
+    proj.reader = reader
     return proj, _open
 
 
-def test_a_class_whose_accessor_raises_costs_that_class_not_the_run(monkeypatch):
-    """Ten classes' accessors raise live (field_dispatch's "OTHER LIVE
-    DEFECTS"). Aborting the sweep for one of them would trade a partial
-    measurement for none; skipping it silently would report a hole as clean."""
+def _gather(proj, opener, **kw):
+    return FP.gather_field_plane_side(
+        "Ejagham Mini", roster=_divergent_roster(), open_project=opener,
+        reader_factory=proj.reader_factory, **kw)
+
+
+def test_a_class_the_reader_cannot_read_costs_that_class_not_the_run(monkeypatch):
+    """REWRITTEN (T045i). Was ``test_a_class_whose_accessor_raises...``: it
+    drove the retired ``build_field_source`` and its ten GetSyncableProperties
+    defects. The discipline it pinned is unchanged -- a reader failure costs
+    that class, not the sweep, and is recorded with its text, never skipped
+    silently -- so it now drives the class-agnostic reader's failure."""
     objects = {"PartOfSpeech": [GUID_A], "WfiWordform": [GUID_B]}
     proj, opener = _install_fake_gather(monkeypatch, objects,
                                         raising_classes={"WfiWordform"})
-    side = FP.gather_field_plane_side(
-        "Ejagham Mini", roster=_divergent_roster(), open_project=opener)
+    side = _gather(proj, opener)
     assert "WfiWordform" in side.unreadable_classes
-    assert "GetMultiStringDict" in side.unreadable_classes["WfiWordform"]
+    assert "boom" in side.unreadable_classes["WfiWordform"]
     assert "PartOfSpeech" in side.census.values
     assert side.cost["classes_measured"] == 1
     assert side.cost["classes_unreadable"] == 1
     assert proj.closed is True
 
 
+def test_no_class_is_undispatchable_under_the_class_agnostic_reader(monkeypatch):
+    """NEW (T045i). ``undispatchable_classes`` is kept as an explicit empty
+    dict (``distortion.unhandled_subtypes`` reads it); TextTag, ReversalIndex
+    and the adhoc-prohibition classes are enumerable by metadata."""
+    objects = {"TextTag": [GUID_A], "ReversalIndex": [GUID_B]}
+    proj, opener = _install_fake_gather(monkeypatch, objects)
+    side = _gather(proj, opener)
+    assert side.undispatchable_classes == {}
+    assert side.cost["classes_undispatchable"] == 0
+    assert set(side.census.values) == {"TextTag", "ReversalIndex"}
+
+
 def test_the_gather_records_the_handle_map_it_will_be_compared_through(monkeypatch):
-    _proj, opener = _install_fake_gather(monkeypatch, {"PartOfSpeech": [GUID_A]})
-    side = FP.gather_field_plane_side(
-        "Ejagham Mini", roster=_divergent_roster(), open_project=opener)
+    proj, opener = _install_fake_gather(monkeypatch, {"PartOfSpeech": [GUID_A]})
+    side = _gather(proj, opener)
     assert side.handle_to_tag == {"999000001": "en", "999000003": "etu"}
     assert side.ws_keys == {"en", "etu", "999000001", "999000003"}
     assert side.default_vernacular == "etu"
 
 
 def test_a_cap_is_recorded_because_a_cap_is_an_exclusion(monkeypatch):
-    _proj, opener = _install_fake_gather(
+    proj, opener = _install_fake_gather(
         monkeypatch, {"PartOfSpeech": [GUID_A, GUID_B, GUID_C]})
-    side = FP.gather_field_plane_side(
-        "Ejagham Mini", roster=_divergent_roster(),
-        max_objects_per_class=1, open_project=opener)
+    side = _gather(proj, opener, max_objects_per_class=1)
     assert side.cost["max_objects_per_class"] == 1
-    assert side.cost["field_reads"] == 1
+    # REWRITTEN: ``field_reads`` used to be the object count. It is now
+    # individual field reads (one stored field here); ``objects_read`` is the
+    # object count.
+    assert side.cost["objects_read"] == 1
+    assert side.cost["field_reads"] == proj.reader.reads == 1   # one object read
+
+
+def test_an_in_class_absent_from_the_enumeration_is_not_measured_never_compared(
+        monkeypatch, tmp_path):
+    """QC cycle 15 P2-1: ``wanted = present & set(classes)`` silently drops an
+    IN class the project does not enumerate. Prove that drop is REPORTED as
+    not-evaluated (class-missing-from-corpus-survey), never as compared/clean."""
+    import json
+    from debug.fullsweep import coverage as cov
+
+    in_scope = ["PartOfSpeech", "WfiWordform"]
+    proj, opener = _install_fake_gather(monkeypatch, {"PartOfSpeech": [GUID_A]})
+    side = _gather(proj, opener, classes=in_scope)
+
+    # the gather never read, censused or covered the absent class
+    assert "WfiWordform" not in side.census.values
+    assert "WfiWordform" not in side.census.coverage
+    assert "WfiWordform" not in side.unreadable_classes
+    assert side.cost["classes_measured"] == 1
+
+    floor_path = tmp_path / "floor.json"
+    floor_path.write_text(json.dumps({
+        "schema_version": 1, "in_scope_classes": in_scope,
+        "excluded_not_measurable": [], "known_absent_corpus_wide": []}),
+        encoding="utf-8")
+    report = cov.classify_coverage(
+        cov.load_coverage_floor(floor_path),
+        survey={c: len(g) for c, g in side.objects_by_class.items()},
+        comparisons={c: len(v) for c, v in side.census.values.items()})
+    absent = next(r for r in report.bucket(cov.BUCKET_NEVER_ATTEMPTED)
+                  if r.class_name == "WfiWordform")
+    assert absent.bucket == cov.BUCKET_NEVER_ATTEMPTED
+    assert absent.status == cov.STATUS_NOT_EVALUATED
+    assert absent.reason == cov.REASON_NOT_IN_SURVEY
+    assert absent.status != cov.STATUS_CLEAN
+

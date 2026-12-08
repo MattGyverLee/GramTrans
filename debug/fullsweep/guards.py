@@ -1405,16 +1405,38 @@ _FIELD_PLANE_CASES: dict = {
 }
 
 
-class _ControlCensus:
-    """The ``.values`` surface ``FieldPlaneComparator`` reads.
+#: The declared CellarPropertyType each control's field is compared under, so
+#: the controls run through ``kind_for_cellar_type`` -- the production typed
+#: dispatch -- and not through the legacy shape-inference fallback that a
+#: census with no ``field_types`` selects. Chosen to match each control's value
+#: shape and the rule it must fire (the text control uses a plain Unicode
+#: value, the others the real type of the named field).
+_FIELD_PLANE_TYPES: dict = {
+    FIELD_PLANE_TEXT: "Unicode",
+    FIELD_PLANE_WS: "MultiUnicode",
+    FIELD_PLANE_ORDER: "OwningSequence",
+    FIELD_PLANE_LINK: "ReferenceAtom",
+}
 
-    A real ``census.FieldCensus`` also carries a coverage block these controls
-    have no use for, and building one would make the demonstration depend on
-    the census module's shape as well as the comparator's.
+
+class _ControlCensus:
+    """The ``.values`` and ``.coverage`` surface ``FieldPlaneComparator`` reads.
+
+    ``coverage`` carries ``field_types`` per class (the one attribute the
+    comparator reads from it, ``fieldplane._field_type``), so the controls take
+    the typed path. A real ``census.FieldCensus`` has more in its coverage than
+    these controls need; this stub keeps the demonstration independent of that
+    shape. With ``field_types`` omitted, ``coverage`` is empty and the legacy
+    fallback applies (kept only for the "undistorted pair" control-of-controls).
     """
 
-    def __init__(self, values):
+    def __init__(self, values, field_types=None):
+        from types import SimpleNamespace
         self.values = values
+        self.coverage = {
+            cls: SimpleNamespace(field_types=dict(types))
+            for cls, types in (field_types or {}).items()
+        }
 
 
 def _field_plane_control(name: str):
@@ -1438,10 +1460,11 @@ def _field_plane_control(name: str):
     target_tags = ("en",)
     ws_mapping = compare_mod.build_writing_system_mapping(source_tags, target_tags)
 
+    types = {class_name: {field_name: _FIELD_PLANE_TYPES[name]}}
     source_census = _ControlCensus(
-        {class_name: {_CONTROL_OWNER: {field_name: src_value}}})
+        {class_name: {_CONTROL_OWNER: {field_name: src_value}}}, field_types=types)
     target_census = _ControlCensus(
-        {class_name: {_CONTROL_OWNER: {field_name: tgt_value}}})
+        {class_name: {_CONTROL_OWNER: {field_name: tgt_value}}}, field_types=types)
 
     comparator = fp.FieldPlaneComparator(
         source_census=source_census,
@@ -1474,7 +1497,10 @@ def _field_plane_control(name: str):
 
     result = guard_total_accounting(RunContext(project="negative-control",
                                                accounting=accounting))
+    from .verdict import verdict_for_guard_results
+    observed = verdict_for_guard_results({FIELD_PLANE_VERDICT_VIA: result})
     detail = {
+        "observed_verdict": observed,
         "class": class_name,
         "field": field_name,
         "rule_expected": expected_rule,
@@ -1487,7 +1513,7 @@ def _field_plane_control(name: str):
     }
     if result.result != "fail" or rule != expected_rule:
         return None, rule, detail
-    return GUARD_FAILURE_VERDICT[FIELD_PLANE_VERDICT_VIA], rule, detail
+    return observed, rule, detail
 
 
 def run_field_plane_controls() -> tuple:
@@ -1505,7 +1531,8 @@ def run_field_plane_controls() -> tuple:
             guard=name,
             seeded_defect=_FIELD_PLANE_CASES[name][5],
             result="fail" if not unfalsifiable else detail["guard_result"],
-            verdict_produced=token or GUARD_FAILURE_VERDICT[FIELD_PLANE_VERDICT_VIA],
+            verdict_produced=detail["observed_verdict"],
+            verdict_expected=GUARD_FAILURE_VERDICT[FIELD_PLANE_VERDICT_VIA],
             guard_module_hash=guard_module_hash(name),
             unfalsifiable=unfalsifiable,
             message="rule %r -> %s via %s%s" % (
@@ -1530,6 +1557,11 @@ class NegativeControlOutcome:
     guard_module_hash: str
     unfalsifiable: bool = False
     message: str = ""
+    #: What the static table says this guard's failure SHOULD produce.
+    #: ``verdict_produced`` is the OBSERVED verdict (derived from the guard's
+    #: actual result via ``verdict_for_guard_results``); when the two differ
+    #: the control is unfalsifiable and the record shows it.
+    verdict_expected: str = ""
 
     def as_record(self, recorded_at: str) -> dict:
         """rosters.md section 8 record shape."""
@@ -1537,6 +1569,7 @@ class NegativeControlOutcome:
             "guard": self.guard,
             "seeded_defect": self.seeded_defect,
             "verdict_produced": self.verdict_produced,
+            "verdict_expected": self.verdict_expected or self.verdict_produced,
             "guard_module_hash": self.guard_module_hash,
             "recorded_at": recorded_at,
         }
@@ -1557,11 +1590,13 @@ def run_negative_controls(
         ctx = _seeded_context(guard_name)
         res = fn(ctx)
         unfalsifiable = res.result != "fail"
+        from .verdict import verdict_for_guard_results
         out.append(NegativeControlOutcome(
             guard=guard_name,
             seeded_defect=SEEDED_DEFECT_DESCRIPTIONS[guard_name],
             result=res.result,
-            verdict_produced=GUARD_FAILURE_VERDICT[guard_name],
+            verdict_produced=verdict_for_guard_results({guard_name: res}),
+            verdict_expected=GUARD_FAILURE_VERDICT[guard_name],
             guard_module_hash=guard_module_hash(guard_name),
             unfalsifiable=unfalsifiable,
             message=res.message,
