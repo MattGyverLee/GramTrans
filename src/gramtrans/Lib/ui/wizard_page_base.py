@@ -248,7 +248,10 @@ class _PickDerivedMixin:
     """
 
     def _get_affix_picks(self) -> frozenset:
-        """Retrieve affix_picks from the item-picker page (index 1)."""
+        """Retrieve the affix picks from the item-picker page (index 1).
+
+        Reads the `Selection.affix_picks` view of
+        `leaf_item_picks[GrammarCategory.AFFIXES]` (issue #288)."""
         try:
             w = self.wizard()
             if w is None:

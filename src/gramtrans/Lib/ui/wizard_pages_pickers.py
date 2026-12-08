@@ -606,7 +606,7 @@ class _PageItemPicker(_ProjectHandlesMixin, _FlowPage):
 
         Produces-role rows (_IS_PRODUCES=True) are excluded from header-driven
         collection (FR-008): a POS-header check must not pull produces-only GUIDs
-        into affix_picks.  Only attaches-role leaf rows contribute.
+        into the affix picks.  Only attaches-role leaf rows contribute.
         """
         for i in range(node.childCount()):
             child = node.child(i)
@@ -626,8 +626,11 @@ class _PageItemPicker(_ProjectHandlesMixin, _FlowPage):
     def collect_selection(self) -> Selection:
         """Build a Selection from the current picker state (T011, FR-009).
 
-        Affix-only: stems are collected on the separate ``_PageStemPicker``
-        page and folded into the final plan by ``_compute_wizard_plan``.
+        Affix-only: the checked GUIDs land in
+        ``leaf_item_picks[GrammarCategory.AFFIXES]`` (issue #288 -- the one
+        pick map). Stems are collected on the separate ``_PageStemPicker``
+        page and folded into ``leaf_item_picks[STEMS]`` by
+        ``_compute_wizard_plan``.
         Folds the page's resolution store into the returned Selection via
         dataclasses.replace.  Returns a shallow copy of the store so callers
         cannot mutate the live store.

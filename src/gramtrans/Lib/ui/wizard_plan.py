@@ -243,6 +243,10 @@ def _compute_wizard_plan(wizard) -> tuple:
     affix_selection = page_items.collect_selection()
 
     # Step 3: build selection + apply Layer-1 conflict-mode defaults.
+    # build_selection puts the affix picks into
+    # leaf_item_picks[GrammarCategory.AFFIXES] -- the same one pick map Step 5f
+    # fills for STEMS and the enumerators read via leaf_picks_for (issue #288).
+    # `affix_selection.affix_picks` below is the read-only view of that key.
     selection = build_selection(
         PickerState(
             checked_affixes=affix_selection.affix_picks,
@@ -367,7 +371,8 @@ def _compute_wizard_plan(wizard) -> tuple:
 
     # Step 5f: stems -- fold the dedicated Stems page picks into the selection.
     # The leaf dispatch enumerates STEMS via selection.leaf_picks_for(STEMS)
-    # (i.e. leaf_item_picks[GrammarCategory.STEMS]); mirror that contract here.
+    # (i.e. leaf_item_picks[GrammarCategory.STEMS]); mirror that contract here,
+    # exactly as Step 3 does for AFFIXES -- there is no separate stem channel.
     # GUIDs are lower-cased to match categories._guid_str_from() on the source
     # side.  Empty picks leave STEMS off (nothing to transfer).
     stem_page = wizard.page_stems() if hasattr(wizard, "page_stems") else None

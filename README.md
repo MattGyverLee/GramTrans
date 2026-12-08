@@ -81,7 +81,6 @@ src/gramtrans/
     ├── transfer.py           # Plan executor (Move Mode)
     ├── report.py             # Run-report aggregation
     ├── categories.py         # Leaf-category transfer functions
-    ├── categories_affixes.py
     ├── categories_templates.py
     ├── categories_msas.py
     └── ui/                   # PyQt widgets

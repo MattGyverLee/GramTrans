@@ -1211,7 +1211,8 @@ def expand_lexicon_categories(selection: Selection):
 def lexicon_pick_notes(selection: Selection) -> tuple:
     """Issue #117: say, in Preview, whether AFFIXES / STEMS are narrowed.
 
-    Per-item picks (`affix_picks` / `stem_picks` / `leaf_item_picks`) filter
+    Per-item picks (`leaf_item_picks[AFFIXES]` / `leaf_item_picks[STEMS]` --
+    the one pick map, issue #288) filter
     `affixes_enumerate_source` / `stems_enumerate_source`. A selected lexicon
     carrier with NO picks transfers every entry; that is stated, so an empty
     pick set is never mistaken for "nothing picked, nothing transferred" or

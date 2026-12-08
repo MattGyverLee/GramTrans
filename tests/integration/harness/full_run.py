@@ -62,8 +62,8 @@ LEGACY_STEMLESS_EXCLUSION: frozenset = frozenset({GrammarCategory.STEMS})
 def build_full_selection(exclude: frozenset) -> Selection:
     """Build a Selection with EVERY GrammarCategory True except ``exclude``.
 
-    Pick-sets (pos_picks / affix_picks / stem_picks / leaf_item_picks) are left
-    empty so the engine walks all POSes and transfers all leaf items.
+    Pick-sets (pos_picks / leaf_item_picks -- which also holds the AFFIXES /
+    STEMS picks, issue #288) are left empty so the engine walks all POSes and transfers all leaf items.
     Custom Fields is included (it is a normal GrammarCategory member), which is
     what exercises the PATH-CLOSE-REBIND persist branch in execute_move.
 
