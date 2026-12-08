@@ -1098,11 +1098,13 @@ points, then the corrections to claims already written in this file.
       first pilot's measured lost-field list after human review. Distinct from
       `loss-allowlist.json` (FR-122's caps would be exceeded on the first run).
       · `contracts/engine-gap-ledger.json` (new), `debug/fullsweep/allowlist.py` or a new
-      module, `debug/fullsweep/verdict.py`, `debug/run_fullcopy_sweep.py`
+      module (superseded 2026-12-08, see REVISED block: new `ledger.py`),
+      `debug/fullsweep/verdict.py`, `debug/run_fullcopy_sweep.py`
 
       **Cycle 8 additions (2026-12-07; cycle7-domain.md R5-R7 + Explore facts). Runs
       after T045i.**
-      - R5 matching: join per-loss drop records on (class, field_name, guid), carrying
+      - R5 matching (superseded 2026-12-08, see REVISED block: the join fails open as
+        written): join per-loss drop records on (class, field_name, guid), carrying
         the reason string, against the signature set with compiled patterns. A ledger
         entry is refused if any measured loss for its exact (class, field) has a joined
         drop record whose reason `re.search`-matches any signature (IGNORECASE, as
@@ -1117,15 +1119,104 @@ points, then the corrections to claims already written in this file.
         network call. No GitHub issue-open checker exists, so it must be built
         fail-closed.
       - R7 markers: empty ledger labeled "unseeded, no loss data", not "no gaps"; the
-        stale-entry rule stays dormant until T045i; seeding is blocked until T045i; the
+        stale-entry rule stays dormant until T045i; seeding is blocked until T045i
+        (superseded 2026-12-08: "until T045d" wording, if seen elsewhere, means T045i); the
         per-field loss section says "not measured", never "0 lost / 0 unexplained".
       - The only prod caller, `run_fullcopy_sweep.py:1277`, passes no
-        `allowlist_consumed`.
+        `allowlist_consumed`. (superseded 2026-12-08: line is now :1354; passing
+        `allowlist_consumed` alone is insufficient, see REVISED block)
       - ALLOWLIST_INVALID (exit 8) is assigned outside `verdict_for_guard_results`;
         adding a verdict token or a guard breaks the totality pins.
       - Signatures match reason strings only; their precedence over the ledger is not
         implemented.
       - The matcher input is `value_findings` grouped by (class, field).
+
+      **REVISED 2026-12-08 (cycle 15).** Source: reviews/cycle15-explore-t045g.md,
+      cycle15-verification-pilot.md, cycle7-domain.md R5-R7. Paths relative to the
+      engine-gap-ledger worktree.
+      - BLOCKER (a), consumption: a ledger-covered field finding still fails
+        TOTAL-ACCOUNTING. Any field finding makes `payload_equal` return False
+        (fieldplane.py:1008-1010); the object lands in `unaccounted` as
+        `present-but-payload-compared-unequal` (compare.py:291-294), which fails
+        guards.py:465 (see comment guards.py:1359-1366). Passing `allowlist_consumed` at
+        the verdict call can never yield PASS_WITH_ALLOWLIST. Consumption must happen
+        inside the comparator (`_record`/`payload_equal`) with the finding STILL
+        published (FR-194), via a new explaining detail or bucket in
+        `ACCOUNTING_BUCKETS` (compare.py:62) or a ledger-aware three-valued result.
+        "Consumed" = `allowlist_matcher.counts` non-empty OR any ledger entry consumed.
+      - BLOCKER (b), R5 join fails open: `DropRecord` (moves.py:143-158) carries no
+        class; `drop_records_from_artifact` (run_fullcopy_sweep.py:279-304) discards
+        `owner_kind` and skips item-less drops; engine drop field names are LCM accessor
+        names ("TypeRA", "FeaturesRS", ~108 sites in src/gramtrans/Lib) while the reader
+        uses `GetFieldName` names (field_reader.py:543). As built every loss reads "no
+        drop record, ledger-eligible" and signature refusal never fires. Required: a
+        normalized (owner_guid, field) join from the raw `artifact.drops[first|second]
+        .records` (artifact.py:233-241), keeping the reason (suffix map at
+        field_dispatch.py:390 is reusable but that module is slated for removal). NOT yet
+        verified live: compare a real engine drop's `field_name` with the reader's name
+        for the same field before trusting the join.
+      - ALLOWLIST_INVALID (exit 8) is emitted nowhere today: `LossAllowlistInvalid` is
+        raised at run_fullcopy_sweep.py:1039-1040, before the try at :1059; the worker
+        catches only safety errors (:1502); `main()` (:1750) has no catch, so an invalid
+        allowlist exits 1 (same as UNEXPLAINED_LOSS). Wire it for ledger load,
+        issue-check and invalid-entry failures near :1036-1050 (write an
+        ALLOWLIST_INVALID artifact), and for stale entries (known only after matching)
+        by `verdict = most_severe([v, "ALLOWLIST_INVALID"])` after :1354. No new verdict
+        token, no new guard. Pins that must stay intact: verdict.py:52 and :72;
+        test_035_verdict_order.py:88, :119, :152, :162; test_035_verdict_assignment.py
+        :129, :133, :225-272.
+      - Issue-state seam: new `debug/fullsweep/issue_state.py`,
+        `check_issue(ref) -> IssueState(state: open|closed|unverifiable, checked_at,
+        detail)`, wrapping `gh issue view N --json state` with a timeout; every failure
+        maps to `unverifiable` (fail-closed per R6; message distinguishes unverifiable
+        from closed). Injected into `run_one_project` like `allowlist_matcher` (:905). An
+        empty ledger makes no call (spy test).
+      - Evidence dispositions (cycle-15 pilot + readiness map):
+        * CmDomainQ (7,938, disjoint GUIDs) and CmPerson (identical GUIDs): census-scope
+          rulings, NOT ledger entries.
+        * MoAffixProcess (13 -> 0): re-measure first (create path exists,
+          categories.py:11487/:11527); if still lost it is object-plane, and R2's "belongs
+          on the FR-194 ledger" is a category error.
+        * "Target Equivalent" 27/250 LOST: the only per-field ledger candidate, but
+          possibly a transfer bug (016 value-fill never asserted, STATUS.md:3288-3291).
+          Needs a `projects` scope decision and a tracked-artifact measurement; the
+          scratch cmp.py pilot is not evidence.
+        * OwnerPlacement (42 residue in the pilot): never seed; false positives that go
+          stale once the owner rule lands; T035 prerequisite (tasks.md:1709-1717).
+        * OPEN QUESTION (user/lead, not decided here): non-active-WS alternative loss
+          (unmapped-ws: fr, es, zh-CN, etu-fonipa, etu-x-Eastern; ~4.6k on Ejagham Mini).
+          Real loss of alternatives absent from Target's store, not a comparator
+          artifact. Decide: ledger entry vs transfer fix vs writing-system-scope ruling.
+        * 1 deferred_link_failure in the pilot is a live fact, not a ledger candidate by
+          itself.
+      - `projects` scope for ledger entries: UNDECIDED. A per-project custom field with
+        no scope goes stale (invalidating the run) in every other project.
+      - Stale references corrected: `:1277` -> :1354; cycle-7 item 6 `:963-965`/`:1115`
+        -> :1038-1040 / :1186-1191; item 10's `engine_omitted` is gone (its fieldplane
+        line refs are stale); "seeding blocked until T045d" -> T045i. Recommend a NEW
+        `ledger.py` over extending `allowlist.py`; reusable from allowlist.py:
+        `pattern_offenders` :82 (risk: custom-field labels containing "(" or "?"),
+        from_json checks :108-187, duplicate-id/missing-file :204-238, `counts`;
+        `hits()` :305-323 omits zero-match entries, so stale detection needs entries
+        minus `counts`.
+      - Census: `lost_fields_by_class` (census.py:436-446) counts any field with findings
+        > 0; "unseeded" arises because run_fullcopy_sweep.py:761 calls
+        `field_loss_block()` with no kwargs. Add a kind/subtype ledger-eligibility
+        filter, pass `ledger_covered=`/previous sets at :761; keep "unseeded" only when
+        the ledger has no entries.
+      - Files (rough size): `contracts/engine-gap-ledger.json` new, empty (~10 lines);
+        `debug/fullsweep/ledger.py` new (~250); `debug/fullsweep/issue_state.py` new
+        (~60); fieldplane.py (~40); compare.py (~15); census.py (~10);
+        run_fullcopy_sweep.py (~60: load, drop join, :761, :1354, ALLOWLIST_INVALID);
+        `contracts/negative-controls.json` MUST be re-recorded (touching guards.py,
+        compare.py or fieldplane.py changes control hashes, guards.py:206-229,
+        :1350-1356; otherwise guards go not-evaluated and the run is VACUOUS).
+      - Tests: new `tests/unit/test_035_t045g_ledger.py` (~350 lines): loader refusals;
+        exact match, no patterns; stale -> ALLOWLIST_INVALID; signature refusal via the
+        join incl. EBS-001 `#\d+`; no-reason flag; empty-ledger spy; unverifiable vs
+        closed messages; consumed -> PASS_WITH_ALLOWLIST end to end through
+        TOTAL-ACCOUNTING; invalid allowlist exits 8 not 1. Update "unseeded" pins at
+        test_035_t045i_field_reader.py:425-444 and test_035_artifact_field_plane.py:270.
 
 - [x] **T045h** [US2] **NEW 2026-09-24 (cycle 6).** Owned-class coverage. Classes owned
       by in-scope objects but outside the 69 are GUID-recorded and never field-read
