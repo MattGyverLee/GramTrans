@@ -34,21 +34,6 @@ import argparse
 import sys
 
 
-def _open_readonly(name: str):
-    import flexicon
-    flexicon.FLExInitialize()
-    try:
-        from SIL.WritingSystems import Sldr  # noqa: PLC0415
-        if not Sldr.IsInitialized:
-            Sldr.Initialize(True)
-    except Exception:  # noqa: BLE001 -- SLDR init is best-effort
-        pass
-    from flexicon import FLExProject  # noqa: PLC0415
-    proj = FLExProject()
-    proj.OpenProject(projectName=name, writeEnabled=False)
-    return proj
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", default="Ejagham Mini")
