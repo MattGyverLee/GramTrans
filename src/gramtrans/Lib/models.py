@@ -493,9 +493,6 @@ class Selection:
     """
     categories: dict = field(default_factory=dict)  # dict[GrammarCategory, bool]
     include_closure: bool = True
-    affix_picks: frozenset = field(default_factory=frozenset)  # frozenset[str]
-    # 019-stems-item-picker: picked stem-entry GUIDs, sibling to affix_picks.
-    stem_picks: frozenset = field(default_factory=frozenset)  # frozenset[str]
     template_picks: frozenset = field(default_factory=frozenset)  # frozenset[str]
     pos_picks: frozenset = field(default_factory=frozenset)  # frozenset[str] — POS GUIDs
     # Feature 026 (texts-wordforms): Model-A per-text picks — source IText GUIDs
@@ -527,8 +524,15 @@ class Selection:
     # empty frozenset => transfer none of that category.  Consulted by the
     # phonology `enumerate_source` helpers via `leaf_picks_for`.
     #
-    # DELIBERATE no-coupling exemption: unlike affix_picks/template_picks/
-    # pos_picks (which __post_init__ guards against a disabled category), a
+    # Issue #288: this is the ONE pick map for lexicon entries too. Affix
+    # picks live under `leaf_item_picks[AFFIXES]` and stem picks under
+    # `leaf_item_picks[STEMS]`; there are no separate affix/stem pick fields.
+    # `affix_picks` / `stem_picks` are read-only views of those two keys,
+    # and every enumerator reads the map through `leaf_picks_for`. GUIDs
+    # under AFFIXES/STEMS are lower-cased in __post_init__.
+    #
+    # DELIBERATE no-coupling exemption: unlike template_picks/pos_picks
+    # (which __post_init__ guards against a disabled category), a
     # leaf_item_picks entry for an off category is simply inert -- the
     # leaf-dispatch `is_on(cat)` gate fires first, so a stale key is harmless.
     # No __post_init__ validation is added for it by design.
@@ -549,14 +553,15 @@ class Selection:
                 self, "category_conflict_modes",
                 _coerce_conflict_modes(self.category_conflict_modes),
             )
-        if self.affix_picks and self.categories.get(GrammarCategory.AFFIXES) is not True:
-            raise ValueError(
-                "affix_picks non-empty requires categories[AFFIXES] to be True"
-            )
-        if self.stem_picks and self.categories.get(GrammarCategory.STEMS) is not True:
-            raise ValueError(
-                "stem_picks non-empty requires categories[STEMS] to be True"
-            )
+        # Issue #288: lexicon-entry picks share the one pick map; normalise
+        # their GUIDs once so every reader compares lower-case strings.
+        lexicon_keys = (GrammarCategory.AFFIXES, GrammarCategory.STEMS)
+        if any(self.leaf_item_picks.get(k) is not None for k in lexicon_keys):
+            picks = dict(self.leaf_item_picks)
+            for k in lexicon_keys:
+                if picks.get(k) is not None:
+                    picks[k] = frozenset(str(g).lower() for g in picks[k])
+            object.__setattr__(self, "leaf_item_picks", picks)
         if self.template_picks and self.categories.get(GrammarCategory.AFFIX_TEMPLATES) is not True:
             raise ValueError(
                 "template_picks non-empty requires categories[AFFIX_TEMPLATES] to be True"
@@ -605,23 +610,26 @@ class Selection:
 
         None (key absent) ⇒ transfer ALL items in the category (default,
         back-compatible). A frozenset ⇒ transfer only those GUIDs; an empty
-        frozenset ⇒ transfer none. See `leaf_item_picks`.
+        frozenset ⇒ transfer none. See `leaf_item_picks` -- the one pick map
+        every enumerator reads, AFFIXES and STEMS included (issue #288).
         """
-        explicit = self.leaf_item_picks.get(category)
-        if explicit is not None:
-            return explicit
-        # Issue #117: the dedicated pick sets are honoured by the same
-        # enumeration filter. A non-empty `stem_picks` / `affix_picks` narrows
-        # STEMS / AFFIXES to those entries; empty means "no picks set" and
-        # keeps the transfer-all default. (An explicit `leaf_item_picks`
-        # entry, e.g. the wizard's STEMS fold, wins.)
-        dedicated = {
-            GrammarCategory.STEMS: self.stem_picks,
-            GrammarCategory.AFFIXES: self.affix_picks,
-        }.get(category)
-        if dedicated:
-            return frozenset(str(g).lower() for g in dedicated)
-        return None
+        return self.leaf_item_picks.get(category)
+
+    @property
+    def affix_picks(self) -> frozenset:
+        """Read-only view: picked affix-entry GUIDs (issue #288).
+
+        The picks live in `leaf_item_picks[AFFIXES]`; empty means no affix
+        picks are set (AFFIXES, if on, transfers all). Set them through
+        `leaf_item_picks`, never here.
+        """
+        return self.leaf_item_picks.get(GrammarCategory.AFFIXES) or frozenset()
+
+    @property
+    def stem_picks(self) -> frozenset:
+        """Read-only view: picked stem-entry GUIDs (issue #288). See
+        `affix_picks`; the picks live in `leaf_item_picks[STEMS]`."""
+        return self.leaf_item_picks.get(GrammarCategory.STEMS) or frozenset()
 
     def similar_resolution_for(self, guid: str) -> "Optional[SimilarResolution]":
         """FR-008 — return the SimilarResolution for source `guid`, or None.
