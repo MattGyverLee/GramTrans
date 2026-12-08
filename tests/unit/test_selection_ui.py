@@ -473,10 +473,13 @@ class TestBackCompatRegressionSelectionConstruction:
         for cat in GrammarCategory:
             assert sel.scope_for(cat) == CategoryScope.NONE
 
-    def test_affix_picks_still_validates_category(self):
-        """affix_picks still raises if AFFIXES not in categories."""
-        with pytest.raises(ValueError):
+    def test_affix_picks_kwarg_is_removed(self):
+        """Issue #288: affix picks live only in leaf_item_picks."""
+        with pytest.raises(TypeError):
             Selection(affix_picks=frozenset({"guid-1"}))
+        # A pick map for an absent category is inert, not an error.
+        sel = Selection(leaf_item_picks={GrammarCategory.AFFIXES: frozenset({"guid-1"})})
+        assert sel.affix_picks == frozenset({"guid-1"})
 
 
 # ===========================================================================
@@ -643,9 +646,9 @@ class TestStemsPaneNoConflictUINoWrite:
 def test_stem_picks_flow_into_compute_plan_owned_children():
     sel = Selection(
         categories={GrammarCategory.STEMS: True},
-        stem_picks=frozenset({"stem-guid-1"}),
+        leaf_item_picks={GrammarCategory.STEMS: frozenset({"stem-guid-1"})},
     )
-    # Issue #117 decided: honour the picks. leaf_picks_for falls back to
-    # stem_picks and stems_enumerate_source filters on it (see
+    # Issue #117 decided: honour the picks. Issue #288: they live only in
+    # leaf_item_picks, which stems_enumerate_source filters on (see
     # tests/unit/test_117_honour_picks.py).
     assert sel.leaf_picks_for(GrammarCategory.STEMS) == frozenset({"stem-guid-1"})
