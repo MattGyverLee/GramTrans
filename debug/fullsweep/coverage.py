@@ -116,17 +116,20 @@ REASON_PRESENT_BUT_NEVER_COMPARED = "present-corpus-wide-but-zero-comparisons-pe
 CONTRADICTION_ABSENT_CLASS_NOW_PRESENT = "floor-says-absent-but-survey-found-instances"
 CONTRADICTION_CLASS_NOT_ON_FLOOR = "survey-found-a-class-the-floor-does-not-enumerate"
 
-#: T045h / cycle7-domain.md R7: until a class-agnostic field reader covers a
-#: class, the floor LISTS it; it does not claim the class was COMPARED, and the
-#: per-field loss section says "not measured" rather than "0 lost".
+#: T045h / cycle7-domain.md R7, made conditional PER CLASS by T045i.
 #:
-#: TEMPORARY (cycle 10): these two constants are unconditional, which is true
-#: ONLY until a class-agnostic field reader lands (T045i). After that they
-#: would be stale and misleading for every class the reader covers, so they
-#: MUST become conditional (per class, driven by whether a reader exists)
-#: in the same change that lands T045i.
+#: The floor LISTS a class; it claims the class was COMPARED only when THIS RUN
+#: performed at least one field comparison on it. ``COVERAGE_CLAIM`` and
+#: ``FIELD_LOSS_CLAIM`` are the DEFAULT (unmeasured) wording and the only wording
+#: an IN class with zero comparisons this run may carry, as may every
+#: ``excluded_present_unmeasured`` OUT class -- the class-agnostic reader COULD
+#: read most of those, but they are out of scope by ruling, so reader capability
+#: is never the test: measurement performed this run is. A ``comparisons``
+#: mapping of None (the caller said nothing) likewise earns no "compared".
 COVERAGE_CLAIM = "listed, not compared"
 FIELD_LOSS_CLAIM = "not measured"
+COVERAGE_CLAIM_COMPARED = "compared"
+FIELD_LOSS_MEASURED = "measured"
 
 #: T045h (cycle 9): the status an owned-but-OUT class reports when a run's
 #: source holds instances. It is NEVER clean and NEVER "not on the floor": the
@@ -484,9 +487,28 @@ class ClassCoverage:
     def evaluated(self) -> bool:
         return self.bucket not in UNMEASURED_BUCKETS
 
+    @property
+    def compared(self) -> bool:
+        """True only if this run PERFORMED at least one comparison on the class.
+        Evidence, not capability: an attempted bucket with
+        ``comparisons_performed`` None (nothing was said about comparisons) is
+        not compared."""
+        return (self.evaluated and self.comparisons_performed is not None
+                and self.comparisons_performed >= 1)
+
+    @property
+    def coverage_claim(self) -> str:
+        return COVERAGE_CLAIM_COMPARED if self.compared else COVERAGE_CLAIM
+
+    @property
+    def field_loss(self) -> str:
+        return FIELD_LOSS_MEASURED if self.compared else FIELD_LOSS_CLAIM
+
     def as_dict(self) -> dict:
         return {
             "class": self.class_name,
+            "coverage_claim": self.coverage_claim,
+            "field_loss": self.field_loss,
             "bucket": self.bucket,
             "status": self.status,
             "guards": self.guards,
@@ -578,13 +600,24 @@ class CoverageReport:
     def as_dict(self) -> dict:
         """The artifact ``coverage`` block of contracts/artifact-schema.md."""
         self.assert_no_unmeasured_class_reports_clean()
+        n_compared = sum(1 for c in self.classes if c.compared)
+        # The report-level wording is the WEAKEST claim any listed class carries:
+        # "compared" only if every in-scope class was compared AND the floor
+        # lists no OUT class (which is, by ruling, never compared).
+        all_compared = (bool(self.classes) and n_compared == len(self.classes)
+                        and not self.excluded_present_unmeasured_names)
         return {
             "project": self.project,
             "floor": self.floor_path,
             "survey_measured": self.survey_measured,
             "counts": self.counts(),
-            "coverage_claim": COVERAGE_CLAIM,
-            "field_loss": FIELD_LOSS_CLAIM,
+            "coverage_claim": COVERAGE_CLAIM_COMPARED if all_compared else COVERAGE_CLAIM,
+            "field_loss": FIELD_LOSS_MEASURED if all_compared else FIELD_LOSS_CLAIM,
+            "claim_counts": {
+                COVERAGE_CLAIM_COMPARED: n_compared,
+                COVERAGE_CLAIM: (len(self.classes) - n_compared
+                                 + len(self.excluded_present_unmeasured_names)),
+            },
             "reports_clean": self.reports_clean,
             BUCKET_ATTEMPTED_AND_CLEAN: [c.class_name for c in self.bucket(BUCKET_ATTEMPTED_AND_CLEAN)],
             BUCKET_ATTEMPTED_WITH_FINDINGS: [
@@ -727,6 +760,8 @@ def classify_coverage(
                 present_unmeasured.append({
                     "class": cls,
                     "status": STATUS_PRESENT_UNMEASURED,
+                    "coverage_claim": COVERAGE_CLAIM,
+                    "field_loss": FIELD_LOSS_CLAIM,
                     "source_instances": n_out,
                     "reason": floor.excluded_present_unmeasured[cls],
                 })

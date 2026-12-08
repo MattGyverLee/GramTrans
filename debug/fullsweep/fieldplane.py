@@ -16,12 +16,27 @@ rules, and accumulates exactly the four things the artifact and the guards
 need -- the per-class comparison counters, the value findings, the link
 findings, and the per-class nesting measurements.
 
-WHAT DECIDES WHICH RULE APPLIES (and why it is measured, not assumed)
-----------------------------------------------------------------------
-``GetSyncableProperties`` returns a plain dict whose VALUES carry no type
-tag. The rule is therefore chosen from the value's SHAPE, against a closed
-vocabulary (``VALUE_KINDS``), with two measured discriminators rather than
-two guesses:
+WHAT DECIDES WHICH RULE APPLIES (T045i: the field's TYPE, not its shape)
+--------------------------------------------------------------------------
+The census now reads every stored model field through
+``field_reader.FieldReader`` and the census coverage carries each field's
+``CellarPropertyType`` name. The rule for a field is chosen from THAT
+(``KIND_BY_CELLAR_TYPE``): a MultiString is compared as a multistring because
+LCM says it is one, not because its dict happens to be keyed by language tags.
+The value's shape is then only VERIFIED against the declared type; a mismatch
+is ``KIND_UNKNOWN`` -> an UNCLASSIFIED-SHAPE finding, never a pass.
+
+Order significance follows the type too: an OwningSequence/ReferenceSequence is
+ordered and an OwningCollection/ReferenceCollection is unordered, passed to
+``compare.order_significance`` as the ``OS``/``RS``/``OC``/``RC``-suffixed name
+its rosters (FR-081..FR-083) are keyed on -- the bare metadata names the reader
+emits carry no suffix, so without that the order rule would raise on every
+sequence and collection field.
+
+LEGACY SHAPE INFERENCE (kept as the fallback, used only when a caller supplies
+no field type -- the unit tests of the individual rules do not). It chose the
+rule from the value's SHAPE, against a closed vocabulary (``VALUE_KINDS``), with
+two measured discriminators rather than two guesses:
 
 1. A ``dict`` is a MULTISTRING only when every one of its keys names a
    writing system OF THE PROJECT IT CAME FROM. Measured live 2026-09-19:
@@ -54,10 +69,11 @@ WHAT IS REFUSED RATHER THAN GUESSED
 * A value shape outside ``VALUE_KINDS`` produces a finding, not a pass. An
   unknown shape means the comparator did not establish equality, and
   "we could not tell" must never read as "they matched".
-* A class whose ``GetSyncableProperties`` raises live (ten of them do -- see
-  ``field_dispatch``'s "OTHER LIVE DEFECTS") is recorded per class as
-  unreadable and lands in the coverage report's unmeasured bucket. It never
-  aborts the sweep and never reports clean.
+* A class the reader cannot read (a metadata or read failure; the ten
+  ``GetSyncableProperties`` defects recorded in ``field_dispatch`` no longer
+  apply, since that surface is not called) is recorded per class as unreadable
+  and lands in the coverage report's unmeasured bucket. It never aborts the
+  sweep and never reports clean.
 """
 from __future__ import annotations
 
@@ -81,6 +97,7 @@ __all__ = [
     "KIND_NULL", "KIND_SCALAR", "KIND_TEXT_VALUE", "KIND_REFERENCE",
     "KIND_MULTISTRING", "KIND_REFERENCE_SEQUENCE", "KIND_SCALAR_SET",
     "KIND_STRUCTURE", "KIND_STRUCTURE_SEQUENCE", "KIND_UNKNOWN", "VALUE_KINDS",
+    "KIND_BY_CELLAR_TYPE", "ORDER_SUFFIX_BY_CELLAR_TYPE", "kind_for_cellar_type",
     "NUMERIC_INT_FIELDS", "VERDICT_TARGET_ONLY", "VERDICT_SHAPE_MISMATCH",
     "VERDICT_UNCLASSIFIED",
     "NOT_COMPARED_UNDECLARED_INT", "NOT_COMPARED_NO_REMAP_RECORD",
@@ -149,6 +166,61 @@ VALUE_KINDS: tuple = (
 #: reader can see it, because an addition nobody prints is indistinguishable
 #: from no addition; deciding whether any of them are tool-owned duplicates
 #: is FR-102/FR-183's reverse walk, which is T045b's object-plane work.
+#: T045i: the comparison kind a CellarPropertyType (``field_reader``'s
+#: ``SCHEMA_TYPE_NAMES`` value) selects. A type outside this table is
+#: ``KIND_UNKNOWN`` -> UNCLASSIFIED-SHAPE finding.
+KIND_BY_CELLAR_TYPE: Mapping = {
+    "Boolean": KIND_SCALAR,
+    "Integer": KIND_SCALAR,
+    "Time": KIND_SCALAR,                # raw local ms; roster-excluded, and
+                                        # refused as an undeclared int if not
+    "Guid": KIND_TEXT_VALUE,
+    "GenDate": KIND_STRUCTURE,
+    "Binary": KIND_TEXT_VALUE,          # rendered text properties
+    "String": KIND_MULTISTRING,         # one-alternative {tag: text}
+    "MultiString": KIND_MULTISTRING,
+    "Unicode": KIND_TEXT_VALUE,
+    "MultiUnicode": KIND_MULTISTRING,
+    "OwningAtom": KIND_REFERENCE,
+    "ReferenceAtom": KIND_REFERENCE,
+    "OwningCollection": KIND_REFERENCE_SEQUENCE,
+    "ReferenceCollection": KIND_REFERENCE_SEQUENCE,
+    "OwningSequence": KIND_REFERENCE_SEQUENCE,
+    "ReferenceSequence": KIND_REFERENCE_SEQUENCE,
+    "DerivedPlacement": KIND_STRUCTURE,
+}
+
+#: The accessor suffix ``compare.order_significance`` classifies on, by type.
+ORDER_SUFFIX_BY_CELLAR_TYPE: Mapping = {
+    "OwningSequence": "OS", "ReferenceSequence": "RS",
+    "OwningCollection": "OC", "ReferenceCollection": "RC",
+}
+
+_SHAPE_OK_FOR_KIND: Mapping = {
+    KIND_SCALAR: lambda v: isinstance(v, (bool, int)),
+    KIND_TEXT_VALUE: lambda v: isinstance(v, str),
+    KIND_REFERENCE: lambda v: isinstance(v, str),
+    KIND_MULTISTRING: lambda v: isinstance(v, Mapping),
+    KIND_STRUCTURE: lambda v: isinstance(v, Mapping),
+    KIND_REFERENCE_SEQUENCE: lambda v: isinstance(v, (list, tuple, set, frozenset)),
+}
+
+
+def kind_for_cellar_type(field_type: str, value) -> str:
+    """The kind ONE value is compared under, chosen from its field's declared
+    CellarPropertyType. ``None`` is ``KIND_NULL`` whatever the type. A value
+    whose shape the declared type cannot produce, or a type outside
+    ``KIND_BY_CELLAR_TYPE``, is ``KIND_UNKNOWN``: an unknown shape is a
+    finding, never a pass."""
+    if value is None:
+        return KIND_NULL
+    kind = KIND_BY_CELLAR_TYPE.get(field_type)
+    if kind is None:
+        return KIND_UNKNOWN
+    ok = _SHAPE_OK_FOR_KIND.get(kind)
+    return kind if ok is not None and ok(value) else KIND_UNKNOWN
+
+
 VERDICT_TARGET_ONLY = "TARGET-ONLY"
 
 #: The two sides are not the same kind of thing at all (e.g. the source
@@ -449,16 +521,26 @@ def _compare_field(
     natural_key_roster=None,
     remap_record=None,
     has_accounting_record: bool = False,
+    field_type: Optional[str] = None,
 ) -> FieldComparison:
     """Judge ONE field of one matched object pair, by exactly one rule.
+
+    ``field_type`` (a CellarPropertyType name) selects the rule when given
+    (T045i); None falls back to the legacy shape inference.
 
     The unit of "a comparison performed" is a FIELD of an object, not an
     alternative or a list element: the sub-rows live in ``detail`` so nothing
     is lost, but the count that ``COMPARISONS-PERFORMED`` reads stays a count
     of things a reader can point at.
     """
-    src_kind = classify_value_kind(source_value, ws_keys=source_ws_keys)
-    tgt_kind = classify_value_kind(target_value, ws_keys=target_ws_keys)
+    if field_type is not None:
+        src_kind = kind_for_cellar_type(field_type, source_value)
+        tgt_kind = kind_for_cellar_type(field_type, target_value)
+        order_name = field_name + ORDER_SUFFIX_BY_CELLAR_TYPE.get(field_type, "")
+    else:
+        src_kind = classify_value_kind(source_value, ws_keys=source_ws_keys)
+        tgt_kind = classify_value_kind(target_value, ws_keys=target_ws_keys)
+        order_name = field_name
     kind = _reconcile_kinds(src_kind, tgt_kind, source_value, target_value)
 
     def _mk(rule, verdict, **kw):
@@ -581,7 +663,7 @@ def _compare_field(
             # the whole of what this value can support (FR-080/FR-081).
             src_seq, tgt_seq = sorted(src_seq), sorted(tgt_seq)
             significance = ORDER_NOT_ASSERTED
-        result = compare_order(class_name, field_name, src_seq, tgt_seq,
+        result = compare_order(class_name, order_name, src_seq, tgt_seq,
                                significance=significance)
         return _mk(RULE_ORDER, EQUAL if result.passed else DISTORTED,
                    subtype="" if result.passed else SUB_CONTENT,
@@ -784,6 +866,17 @@ class FieldPlaneComparator:
             "detail": jsonable(comparison.detail),
         }
 
+    def _field_type(self, class_name: str, field_name: str) -> Optional[str]:
+        """The field's CellarPropertyType name, from whichever side's census
+        coverage recorded it (both read the same metadata). None when neither
+        did -- the legacy shape inference then applies."""
+        for census in (self.source_census, self.target_census):
+            cov = (getattr(census, "coverage", {}) or {}).get(class_name)
+            types = getattr(cov, "field_types", None) or {}
+            if field_name in types:
+                return types[field_name]
+        return None
+
     # -- the reconcile_objects callback ----------------------------------
 
     def payload_equal(self, class_name: str, source_id: str, target_id: str):
@@ -819,6 +912,7 @@ class FieldPlaneComparator:
                 remap_record=self.remap_record,
                 has_accounting_record=self._has_accounting_record(
                     source_id, field_name, source_value),
+                field_type=self._field_type(class_name, field_name),
             )
             self._record(comparison, source_id)
             if comparison.performed:
@@ -853,6 +947,19 @@ class FieldPlaneComparator:
 
     def findings_by_class(self) -> dict:
         return {c: v["findings"] for c, v in self._per_class.items() if v["findings"]}
+
+    def field_counters(self) -> dict:
+        """``{class: {field: {"performed", "findings", "refused"}}}`` -- what
+        ``census.field_loss_block`` reads."""
+        return {c: {f: dict(row) for f, row in v["fields"].items()}
+                for c, v in sorted(self._per_class.items())}
+
+    def field_loss_block(self, **kw) -> dict:
+        """The artifact's per-field lost / ledger-covered block
+        (``census.field_loss_block``). ``ledger_covered`` is left unset until
+        T045g seeds a ledger, which makes that half read ``"unseeded"``."""
+        from .census import field_loss_block  # noqa: PLC0415
+        return field_loss_block(self.field_counters(), **kw)
 
     def value_findings(self) -> list:
         return list(self._value_findings)
@@ -916,13 +1023,12 @@ class FieldPlaneSide:
     """One project's plane-2 measurement, and an explicit record of what it
     could NOT measure.
 
-    ``unreadable_classes`` is the load-bearing half. Ten classes' flexicon
-    accessors raise on ``GetSyncableProperties`` against a live project (see
-    ``field_dispatch``'s "OTHER LIVE DEFECTS"); three more have no dispatch at
-    all. A gather that let any of those abort the sweep would trade a partial
-    measurement for none, and one that skipped them silently would report a
-    coverage hole as a clean pass. They are recorded, per class, with the
-    exception text, and the caller feeds them to the coverage report.
+    ``unreadable_classes`` is the load-bearing half. A class the reader cannot
+    read (a metadata or read failure, or a roster entry that names a field the
+    class lacks) must not abort the sweep -- that would trade a partial
+    measurement for none -- and must not be skipped silently, which would
+    report a coverage hole as a clean pass. They are recorded, per class, with
+    the exception text, and the caller feeds them to the coverage report.
     """
     project: str = ""
     objects_by_class: dict = _dc_field(default_factory=dict)
@@ -1055,22 +1161,31 @@ def gather_field_plane_side(
     max_objects_per_class: Optional[int] = None,
     nesting_classes=None,
     open_project: Optional[Callable] = None,
+    reader_factory: Optional[Callable] = None,
 ) -> FieldPlaneSide:
     """Read ONE project's field plane, read-only, in a single open.
 
-    ``classes`` (default: every class present) is intersected with what
-    ``field_dispatch.partition_dispatchable`` can reach; the rest is recorded
-    in ``undispatchable_classes`` rather than dropped.
+    Every class present is read through ``field_reader.FieldReader`` (T045i):
+    the metadata-driven, class-agnostic reader, so there is no per-class
+    dispatch table and no class is "undispatchable". ``classes`` (default:
+    every class present) narrows what is read. A class the reader cannot read
+    -- a metadata or read failure -- is recorded in ``unreadable_classes`` with
+    the exception text, never dropped and never reported clean.
+    ``undispatchable_classes`` is kept as an explicit EMPTY dict because
+    ``distortion.unhandled_subtypes`` consumes it; an empty dict there is a
+    measurement (nothing is unreachable by construction), not an omission.
 
     ``max_objects_per_class`` is a DELIBERATE cap, recorded in ``cost`` and
     carried onto the artifact. FR-135 forbids an exclusion expressed as an
     invisible default, and a sampled census is an exclusion of everything it
     did not read, so the default is ``None`` -- read every object -- and a cap
     is only ever something a caller asked for in writing.
+
+    ``reader_factory(proj)`` overrides ``FieldReader.from_project`` (tests).
     """
-    from .census import census_fields  # noqa: PLC0415 -- keeps the import graph flat
+    from .census import census_fields, FieldCensus  # noqa: PLC0415 -- keeps the import graph flat
     from .compare import SAME_CLASS_NESTING_CLASSES  # noqa: PLC0415
-    from .field_dispatch import build_field_source, partition_dispatchable  # noqa: PLC0415
+    from .field_reader import FieldReader  # noqa: PLC0415
 
     started = time.time()
     opener = open_project or open_project_readonly
@@ -1091,45 +1206,46 @@ def gather_field_plane_side(
 
         present = set(objects_by_class)
         wanted = present if classes is None else (present & set(classes))
-        dispatchable, undispatchable = partition_dispatchable(sorted(wanted))
-        side.undispatchable_classes = dict(undispatchable or {})
+        side.undispatchable_classes = {}
 
-        field_source = build_field_source(proj)
+        reader = (reader_factory or FieldReader.from_project)(proj)
         values: dict = {}
         coverage: dict = {}
-        field_reads = 0
-        for cls in sorted(dispatchable):
+        objects_read = 0
+        for cls in sorted(wanted):
             guids = objects_by_class.get(cls) or []
             if max_objects_per_class is not None:
                 guids = guids[:max_objects_per_class]
             if not guids:
                 continue
             try:
-                one = census_fields({cls: guids}, field_source=field_source,
-                                    roster=roster)
+                one = census_fields({cls: guids}, field_source=reader.field_source,
+                                    roster=roster, schema_source=reader.schema)
             except Exception as exc:  # noqa: BLE001 -- per CLASS, never per run
-                # A live accessor defect (ten are known and recorded in
-                # field_dispatch) must cost this class's measurement, not the
-                # sweep's. The reason is kept verbatim: "unreadable" without
-                # the exception text is not actionable.
+                # A reader or roster defect must cost this class's measurement,
+                # not the sweep's. The reason is kept verbatim: "unreadable"
+                # without the exception text is not actionable.
                 side.unreadable_classes[cls] = "%s: %s" % (
                     type(exc).__name__, str(exc)[:400])
                 continue
-            field_reads += len(guids)
+            objects_read += len(guids)
             if cls in one.values:
                 values[cls] = one.values[cls]
             if cls in one.coverage:
                 coverage[cls] = one.coverage[cls]
 
-        from .census import FieldCensus  # noqa: PLC0415
         side.census = FieldCensus(values=values, coverage=coverage)
         side.cost = {
-            "field_reads": field_reads,
+            # ``field_reads`` is individual stored-field reads (one per field
+            # per object), NOT objects: it was the object count before T045i
+            # and the name outgrew it. ``objects_read`` is the object count.
+            "field_reads": int(getattr(reader, "reads", 0)),
+            "objects_read": objects_read,
             "objects_enumerated": sum(len(v) for v in objects_by_class.values()),
             "classes_enumerated": len(objects_by_class),
             "classes_measured": len(coverage),
             "classes_unreadable": len(side.unreadable_classes),
-            "classes_undispatchable": len(side.undispatchable_classes),
+            "classes_undispatchable": 0,
             "max_objects_per_class": max_objects_per_class,
             "seconds": round(time.time() - started, 3),
         }

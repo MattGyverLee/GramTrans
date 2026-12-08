@@ -25,10 +25,13 @@ carries real pass/fail logic for all fifteen guards (T033). The
 one ``NOT_YET_CLASSIFIED_MISSING_FROM_TARGET`` row per absent GUID and populated
 no accounting block, so TOTAL-ACCOUNTING could only report ``not-evaluated``.
 
-The one thing still missing is plane 2's LIVE FIELD READ: ``census.census_fields``
-needs a ``field_source(cls, guid)`` over live LCM objects before ``comparisons``
-and ``measured_categories`` can be measured. Until that lands, this driver's
-payload comparator is ``payload_never_compared``, which returns None for every
+(Historical, T045a: plane 2's live field read was the missing piece. It has
+since landed -- ``field_reader.FieldReader`` via ``fieldplane.gather_field_plane_side``
+-- so ``comparisons`` and ``measured_categories`` are measured. What follows is
+the original note, kept for the reasoning.) ``census.census_fields``
+needed a ``field_source(cls, guid)`` over live LCM objects before ``comparisons``
+and ``measured_categories`` could be measured. Until that landed, this driver's
+payload comparator was ``payload_never_compared``, which returns None for every
 object -- and FR-097 makes "present under a matching identity with no payload
 comparison performed" unexplained loss, so those objects are REPORTED as
 unverified rather than assumed equal. See ``UNMEASURED_RUN_CONTEXT_FIELDS`` for
@@ -366,8 +369,9 @@ MEASURABLE_RUN_CONTEXT_FIELDS: tuple = (
 
 #: WAS "named measurable but not yet deposited". T045a(c) deposits both: the
 #: live field read (``fieldplane.gather_field_plane_side`` ->
-#: ``census.census_fields`` with ``field_dispatch.build_field_source``) now
-#: runs inside ``run_one_project``, and its per-class counters are projected
+#: ``census.census_fields`` with ``field_reader.FieldReader.field_source``,
+#: the class-agnostic metadata reader that replaced ``field_dispatch`` in
+#: T045i) now runs inside ``run_one_project``, and its per-class counters are projected
 #: onto categories through ``coverage.project_comparisons_to_categories``.
 #:
 #: The tuple is KEPT, and kept EMPTY, deliberately: it is the place a future
@@ -747,6 +751,7 @@ def record_plane_2_measurements(
 
     census = census_block(
         field_census=comparator.source_side.census,
+        field_loss=comparator.field_loss_block(),
         cost={"source": comparator.source_side.cost,
               "target": comparator.target_side.cost},
         plane1_reference=(plane1_census_reference(plane1_census_path)

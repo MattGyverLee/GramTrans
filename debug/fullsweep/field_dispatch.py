@@ -1,5 +1,26 @@
-"""Feature 035 -- Group E, plane 2: THE LIVE field_source(cls, guid) READER
-(T045d of specs/035-fullsweep-fidelity/tasks.md).
+"""RETIRED FROM THE CENSUS PATH BY T045i (2026-12-07, research.md D-02a).
+
+``fieldplane.gather_field_plane_side`` now reads through
+``field_reader.FieldReader`` -- metadata-driven, typed by CellarPropertyType, no
+accessor table -- and nothing on the census path imports this module any more.
+``census.census_fields`` also refuses this module's ``field_source`` output (its
+keys are syncable names, not the class field set). What is KEPT, deliberately and
+not deleted on assumption, is the record below of what flexicon's
+``GetSyncableProperties`` route could NOT do, because those are real flexicon
+facts other work (T045g's engine-gap ledger) may cite.
+
+RE-MEASURED under the new reader (read-only, Ejagham Mini and Mbugwe LizzieHC
+practice, cycle 12): the "unreachable" classes are all enumerable by metadata --
+ReversalIndex (13 fields), ReversalIndexEntry (8), TextTag (9), MoMorphAdhocProhib
+(9), MoAlloAdhocProhib (9); the instances that exist read with 0 errors. TextTag and
+MoAlloAdhocProhib have no instance in either project, so they stay UNMEASURED
+(unreadable is no longer the reason; absence is). The "ten live defects" below are
+failures INSIDE ``GetSyncableProperties``, a surface the new reader never calls, so
+they no longer cost any class its measurement: Text, CmFile, Segment, WfiWordform,
+WfiGloss, WfiMorphBundle, CmSemanticDomain and the rest are read with 0 errors.
+
+Feature 035 -- Group E, plane 2: THE LIVE field_source(cls, guid) READER
+(T045d of specs/035-fullsweep-fidelity/tasks.md) -- ORIGINAL TEXT FOLLOWS.
 
 ``census.census_fields`` (``debug/fullsweep/census.py:274-326``) is injected
 with a ``field_source(cls, guid) -> (model_fields, syncable_props)`` callable.
