@@ -1,7 +1,7 @@
 {
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
-  "last_cycle": 19,
+  "last_cycle": 20,
   "spurts_completed": 12,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
@@ -44,10 +44,11 @@
     "cycle17-T045g-BUILT-on-branch-f1c02d6-unseeded-7029p-0f-unit-subset-NOT-MERGED",
     "cycle17-MoAffixProcess-remeasured-0-on-Mini-not-measurable-moved-to-corpus-sweep",
     "cycle17-CmDomainQ-CmPerson-RULED-template-furniture-implementation-is-T073",
-    "cycle18-synthesis-T045g-NOT-MERGED-fix-round-cycle19-P0-reconcile-R7-crash-on-main-confirmed"
+    "cycle18-synthesis-T045g-NOT-MERGED-fix-round-cycle19-P0-reconcile-R7-crash-on-main-confirmed",
+    "cycle19-T045g-fix-round-b1e6545-offline-PASS-QC-92-live-FAIL-unrostered-CmCell"
   ],
-  "next_checkpoint": "T045g cycle 19 fix round on 035-engine-gap-ledger (P0 reconcile OUT-class routing + QC P1(b) + P1 driver tests + P2(c)(d)(e)), docs on main, then offline verification + QC delta + LIVE CLI project run reaching a real verdict; cycle 20 = merge via safe procedure if green",
-  "next_entry": "Cycle 19 dispatched. Group 1 (parallel): lex-programmer on the worktree (reviews/cycle19-programmer-fix.md), lex-programmer on main for verdict-exit-model.md + quickstart.md (reviews/cycle19-programmer-docs.md). Group 2 (parallel, after): lex-verification offline (cycle19-verification.md), lex-qc delta (cycle19-qc.md), lex-verification live CLI (cycle19-verification-live.md). Then lead synthesis; if green, cycle 20 merge.",
+  "next_checkpoint": "T045g cycle 20: roster every corpus-present class on the coverage floor (45 unrostered classes, 16 in Ejagham Mini), on branch 035-engine-gap-ledger; live CLI project run reaches a REAL verdict; cycle 21 = merge via safe procedure if green",
+  "next_entry": "Cycle 20 dispatched. Group 1: lex-domain dispositions for 45 unrostered classes (main session saves reviews/cycle20-domain.md). Group 2: lex-programmer on the worktree (tracked corpus scan, floor edit, all-at-once unrostered check, tests; reviews/cycle20-programmer.md). Group 3 (parallel): lex-verification offline (cycle20-verification.md), lex-qc delta (cycle20-qc.md), lex-verification live CLI (cycle20-verification-live.md). Then lead synthesis; if a real verdict is reached, cycle 21 merge.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -180,6 +181,21 @@
       "question": "Cycle-18 synthesis: merge T045g? And the main-session finding that the R7 reconcile crash is on main too.",
       "decision": "NO MERGE; cycle-19 fix round. P0 CONFIRMED ON MAIN by code reading at 5d08985: run_one_project (run_fullcopy_sweep.py:1186) -> reconcile_project_objects (:499-522) never forwards reconcile_objects' out_of_scope hook (compare.py:224/260), so identity-matched OUT classes (CmAgentEvaluation) reach FieldPlaneComparator.payload_equal -> _require_in_scope raises. Broken since bea4c259 (T045i). Harness-only. Fixed on the T045g branch as its own first commit + test (cherry-pickable), merged with T045g, NOT a separate main hotfix: the branch already edits compare.py/run_fullcopy_sweep.py/fieldplane.py at the same sites (a hotfix forces a main-into-branch merge, a second CI cycle and a second negative-controls re-record), and the live CLI run that proves it needs the branch anyway. Main's CLI project path stays broken until the T045g merge. Fix = driver wiring; never relax _require_in_scope; payload_equal never returns None/True for OUT. QC P1(b) and P1 accepted. P2(c) keep+document. P2(d) yes ('stale: not evaluated'). Docstrings on branch; verdict-exit-model.md + quickstart.md on main. Deferred: evidence-field check, previous_lost plumbing, consumed-on-unaccounted.",
       "also_recorded": "T073 evidence: CmPerson identical (5d543e4f... Default User); CmDomainQ 7938 both, per-domain counts identical, GUIDs differ in all 1785 owning domains, Target template en-only vs Mini fr/es/zh-CN."
+    },
+    {
+      "date": "2026-12-08",
+      "cycle": 19,
+      "decided_by": "lex-lead",
+      "question": "Cycle-19 synthesis: offline PASS (9/9), QC 92 APPROVE-MERGE, live CLI FAIL (HarnessError [R7] CmCell on no coverage floor list). Merge T045g now, or roster first?",
+      "decision": "NO MERGE YET. Roster first, merge once (cycle 21). Merging b1e6545 alone would not restore main's project path (it would crash on CmCell instead of CmAgentEvaluation). The fail-loud HarnessError for an unrostered class STAYS (QC item (i) upheld).",
+      "evidence": "Lead read-only byte scan (coverage.scan_class_presence, classes=None, no LCM, Target refused) over C:/ProgramData/SIL/FieldWorks/Projects at 2026-12-08: 197 projects scanned, 137 classes present corpus-wide, 45 on no floor list. Ejagham Mini: 65 classes (matches the cycle-14 LCM classes=None gather of 65), 16 unrostered (CmCell, CmFilter, CmOverlay, CmResource, CmRow, DsConstChart, DsDiscourseData, FsFeatureSystem, LangProject, LexDb, MoMorphData, PhPhonData, PhPhonemeSet, RnResearchNbk, StStyle, VirtualOrdering). Mbugwe 23 unrostered, Esperanto 34. known_absent_corpus_wide (LexAppendix, MoStratum, PhSegmentRule) still 0 across 197. None of Mini's 16 is in the cycle-19 artifact's written_classes (34 classes, all in scope). Scan output is in the gitignored scratchpad (FR-149: inadmissible until the programmer regenerates and commits it).",
+      "rulings": [
+        "Roster ALL 45 corpus-unrostered classes now, not only Mini's 16 -- otherwise the corpus sweep crashes one class per live write.",
+        "Cycle 20 adds classes to excluded_present_unmeasured ONLY (listed, not compared, never clean). No in_scope promotion this cycle: that changes census.py REQUIRED_CLASS_COUNT (shared with 038) and must go on its own T073-style branch.",
+        "VirtualOrdering (user custom ordering of virtual lists -- lexical data) and FsOpenFeature (sibling of in-scope FsClosedFeature/FsComplexFeature) must NOT be given template-furniture reasons; lex-domain rules whether each is an IN candidate; if so a follow-up task is opened and they stay OUT meanwhile.",
+        "The corpus scan becomes tracked evidence on the branch beside coverage-floor.json (Option A: the floor test reads it).",
+        "Expected live verdict is declared BEFORE the run: a real non-pass verdict (empty ledger, #305/#306 open) is CORRECT. This is T045g acceptance, NOT a T035 baseline (UD-3). Never widen build_ws_mapping_for_mode."
+      ]
     }
   ],
   "merged_to_main": [
