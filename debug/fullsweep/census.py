@@ -34,10 +34,13 @@ reach the caller as a harness error, not as a sparse object.
 
 WHAT IS PUBLISHED INSTEAD OF ``engine_omitted``. Per field, per class: whether
 the field was LOST this run, and whether an engine-gap ledger entry covers it.
-The ledger (T045g, ``contracts/engine-gap-ledger.json``) does not exist yet, so
-the ledger-covered half is the string ``"unseeded"`` -- NEVER 0 and never an
-empty list, because "no ledger" read as "no covered gaps" is the silence this
-feature exists to remove (cycle7-domain.md R7). ``omitted_growth`` is reused on
+The ledger (T045g, ``contracts/engine-gap-ledger.json``) ships EMPTY (unseeded).
+While no ledger entry is consulted the ledger-covered half is the string
+``"unseeded"`` -- NEVER 0 and never an empty list, because "no ledger" read as
+"no covered gaps" is the silence this feature exists to remove
+(cycle7-domain.md R7). Once the comparator holds a ledger with entries,
+``lost_by_field`` is STILL the full, unfiltered lost set; the subset a ledger
+could excuse is published alongside it as ``lost_ledger_eligible_by_field``. ``omitted_growth`` is reused on
 both halves: growth of the lost set between runs is reduced fidelity and is
 reported, not absorbed.
 
@@ -441,9 +444,12 @@ def lost_fields_by_class(field_counters: Mapping[str, Mapping], *,
     was compared and clean, or refused, is NOT lost; refusals are published
     separately by the comparator, never folded into either number.
 
-    ``eligible`` (T045g): when given, only fields with at least one
-    ledger-ELIGIBLE finding (``ledger.is_ledger_eligible``) count as lost;
-    ``None`` (the default) keeps the unfiltered behaviour."""
+    ``eligible`` (T045g): when given, restricts the result to fields with at
+    least one ledger-ELIGIBLE finding (``ledger.is_ledger_eligible``); ``None``
+    (the default) is unfiltered. ``field_loss_block`` uses this ONLY for the
+    separate ``lost_ledger_eligible_by_field`` key. ``lost_by_field`` is never
+    filtered: an order, writing-system or wrong-value loss is a loss whether or
+    not a ledger exists (R7)."""
     out: dict = {}
     for cls, fields in sorted((field_counters or {}).items()):
         names = sorted(f for f, row in fields.items() if (row or {}).get("findings"))
@@ -477,8 +483,12 @@ def field_loss_block(
                 "ledger_covered_by_field": LEDGER_UNSEEDED,
                 "lost_growth_since_previous_run": "not measured",
                 "ledger_growth_since_previous_run": LEDGER_UNSEEDED}
-    lost = lost_fields_by_class(field_counters, eligible=eligible)
+    # R7: ``lost_by_field`` is NEVER filtered by ledger eligibility.
+    lost = lost_fields_by_class(field_counters)
     block = {"lost_by_field": lost}
+    if eligible is not None:
+        block["lost_ledger_eligible_by_field"] = lost_fields_by_class(
+            field_counters, eligible=eligible)
     if ledger_covered is None:
         block["ledger_covered_by_field"] = LEDGER_UNSEEDED
         block["ledger_growth_since_previous_run"] = LEDGER_UNSEEDED

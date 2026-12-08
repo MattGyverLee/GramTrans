@@ -1068,8 +1068,9 @@ class FieldPlaneComparator:
         """The artifact's per-field lost / ledger-covered block
         (``census.field_loss_block``). ``ledger_covered`` stays unset (the half
         reads ``"unseeded"``) unless a ledger WITH entries is attached (T045g).
-        ``lost_by_field`` is restricted to ledger-ELIGIBLE findings once such a
-        ledger is attached; the other findings stay published as findings."""
+        ``lost_by_field`` is NEVER filtered (R7); once such a ledger is attached
+        the ledger-ELIGIBLE subset is published separately as
+        ``lost_ledger_eligible_by_field``."""
         from .census import field_loss_block  # noqa: PLC0415
         if self.ledger is not None and self.ledger.entries:
             from .ledger import is_ledger_eligible  # noqa: PLC0415

@@ -547,7 +547,10 @@ def test_empty_ledger_keeps_the_unseeded_marker():
     assert blk["lost_by_field"] == {"LexEntry": ["ImportResidue"]}
 
 
-def test_seeded_ledger_reports_covered_fields_and_filters_ineligible_loss():
+def test_seeded_ledger_never_filters_lost_by_field_and_publishes_the_eligible_subset():
+    """R7 (cycle 19, P1(b)): ``lost_by_field`` is the FULL lost set. A value
+    difference is not ledger-eligible, but it is still a loss and must stay
+    visible; the eligible subset is a SEPARATE key."""
     m = _matcher(_entry())
     comp = _comparator(
         {"LexEntry": {G1: {"ImportResidue": "x", "Gloss": "a"}}},
@@ -555,8 +558,33 @@ def test_seeded_ledger_reports_covered_fields_and_filters_ineligible_loss():
     _run(comp)
     blk = comp.field_loss_block()
     assert blk["ledger_covered_by_field"] == {"LexEntry": ["ImportResidue"]}
-    # Gloss differs in VALUE (not an engine gap): not a ledger-eligible loss
-    assert blk["lost_by_field"] == {"LexEntry": ["ImportResidue"]}
+    assert blk["lost_by_field"] == {"LexEntry": ["Gloss", "ImportResidue"]}
+    assert blk["lost_ledger_eligible_by_field"] == {"LexEntry": ["ImportResidue"]}
+
+
+def test_ineligible_losses_stay_visible_when_a_ledger_has_entries():
+    """Wrong-value, order and writing-system losses are never masked, and the
+    loss section never reads '0 lost' while value_findings exist."""
+    m = _matcher(_entry())
+    comp = _comparator(
+        {"LexEntry": {G1: {"Gloss": "a", "Name": {"en": "x"}}}},
+        {"LexEntry": {G1: {"Gloss": "b", "Name": {"fr": "x"}}}}, ledger=m)
+    _run(comp)
+    findings = comp.value_findings()
+    assert findings, "the fixture must produce findings"
+    blk = comp.field_loss_block()
+    assert blk["lost_by_field"], "loss section must not read '0 lost'"
+    lost = {(c, f) for c, fs in blk["lost_by_field"].items() for f in fs}
+    assert {(r["class"], r["field"]) for r in findings} <= lost
+    assert blk["lost_ledger_eligible_by_field"] == {}      # none eligible, still published
+
+
+def test_entries_all_out_of_scope_for_the_project_do_not_hide_losses():
+    m = _matcher(_entry(projects=["Some Other Project"]))
+    comp = _comparator({"LexEntry": {G1: {"Gloss": "a"}}},
+                       {"LexEntry": {G1: {"Gloss": "b"}}}, ledger=m)
+    _run(comp)
+    assert comp.field_loss_block()["lost_by_field"] == {"LexEntry": ["Gloss"]}
 
 
 def test_lost_fields_by_class_default_is_unfiltered():

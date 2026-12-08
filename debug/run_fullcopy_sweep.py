@@ -1435,12 +1435,14 @@ def run_one_project(
             guard_results, allowlist_consumed=_consumed)
         # T045g: stale / signature-refused ledger entries invalidate the run
         # (known only after matching). No new token, no new guard.
+        _field_plane_ran = "comparisons" in measured
         artifact.verdict = finalize_verdict(
-            artifact.verdict, ledger_matcher,
-            field_plane_ran=("comparisons" in measured))
+            artifact.verdict, ledger_matcher, field_plane_ran=_field_plane_ran)
         artifact.engine_gap_ledger = dict(
-            ledger_matcher.as_dict(), issue_checks=ledger_issue_records,
-            invalidations=ledger_matcher.invalidations())
+            ledger_matcher.as_dict(field_plane_ran=_field_plane_ran),
+            issue_checks=ledger_issue_records,
+            invalidations=ledger_matcher.invalidations(
+                field_plane_ran=_field_plane_ran))
         artifact.exit_code = exit_code_for(artifact.verdict)
         assert_guard_block_complete(artifact.guards)
 

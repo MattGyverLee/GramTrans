@@ -351,8 +351,17 @@ class LedgerMatcher:
         counts as a match (the refusal is its own invalidation)."""
         return tuple(e.id for e in self._by_key.values() if not self.matched.get(e.id))
 
-    def invalidations(self) -> list:
-        out = [{"entry_id": i, "why": "stale: matched zero measured losses"}
+    #: P2(d): while the field plane did not run, every entry is trivially
+    #: unmatched. That is an instrument failure, not a ledger fault, so the
+    #: label must not read as plain "stale".
+    STALE_LABEL = "stale: matched zero measured losses"
+    STALE_NOT_EVALUATED_LABEL = "stale: not evaluated (field plane did not run)"
+
+    def stale_label(self, field_plane_ran: bool = True) -> str:
+        return self.STALE_LABEL if field_plane_ran else self.STALE_NOT_EVALUATED_LABEL
+
+    def invalidations(self, field_plane_ran: bool = True) -> list:
+        out = [{"entry_id": i, "why": self.stale_label(field_plane_ran)}
                for i in self.stale_ids()]
         out += [{"entry_id": r["entry_id"],
                  "why": "refused: drop reason matches engine-bug signature %s (FR-121)"
@@ -360,8 +369,10 @@ class LedgerMatcher:
         return out
 
     def covered_by_class(self) -> Optional[dict]:
-        """``{class: [field...]}`` of consumed entries; None when the ledger has
-        no in-scope entries (census then keeps its 'unseeded' marker, R7)."""
+        """``{class: [field...]}`` of consumed entries; None only when the ledger
+        has NO entries at all (census then keeps its 'unseeded' marker, R7). A
+        ledger whose entries are all out of scope for this project, or none of
+        them consumed, returns ``{}`` -- a measured empty, not "unseeded"."""
         if not self.entries:
             return None
         out: dict = {}
@@ -370,14 +381,20 @@ class LedgerMatcher:
                 out.setdefault(e.class_name, []).append(e.field_name)
         return {c: sorted(f) for c, f in sorted(out.items())}
 
-    def as_dict(self) -> dict:
-        return {
+    def as_dict(self, field_plane_ran: bool = True) -> dict:
+        out = {
             "entries": len(self.entries),
             "in_scope": sorted(e.id for e in self._by_key.values()),
             "matched": dict(self.matched), "consumed": dict(self.consumed),
             "no_drop_reason": dict(self.no_reason_flags),
             "refusals": list(self.refusals), "stale": list(self.stale_ids()),
         }
+        if not field_plane_ran:
+            # Only added when the plane did not run, so a normal run's block is
+            # byte-identical to before.
+            out["field_plane_ran"] = False
+            out["stale_label"] = self.stale_label(False)
+        return out
 
 
 def finalize_verdict(verdict: str, ledger: Optional[LedgerMatcher], *,

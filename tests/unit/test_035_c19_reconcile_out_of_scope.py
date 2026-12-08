@@ -69,7 +69,14 @@ class _Reader:
 
     def field_source(self, cls, guid):
         self.read_classes.append(cls)
-        return frozenset({"Name"}), {"Name": {"en": "x"}}
+        model = {"Name"} | set(_roster().excluded_for(cls))
+        return frozenset(model), {
+            f: ({"en": "x"} if f == "Name" else None) for f in model}
+
+
+def _roster():
+    from debug.fullsweep.census import load_expected_divergent
+    return load_expected_divergent(CONTRACTS / "expected-divergent.json")
 
 
 def fake_gather(monkeypatch, reader=None):
@@ -94,8 +101,12 @@ def load_driver():
     return mod
 
 
+_REAL_GUARDS = frozenset({"TOTAL-ACCOUNTING"})
+
+
 def drive(monkeypatch, tmp_path, *, source, before, after, drops=(),
-          gather=None, contracts=None, **kw):
+          gather=None, contracts=None, force_other_guards=False,
+          real_guards=_REAL_GUARDS, **kw):
     """Run the REAL ``run_one_project`` with the I/O edges faked."""
     from harness import full_run
 
@@ -121,6 +132,22 @@ def drive(monkeypatch, tmp_path, *, source, before, after, drops=(),
     report = SimpleNamespace(dropped_items=tuple(drops), per_category={}, skips=())
     monkeypatch.setattr(full_run, "run_full_transfer",
                         lambda *a, **k: (SimpleNamespace(actions=()), report))
+
+    if force_other_guards:
+        # A fake run cannot satisfy every guard (preflight, corpus index, ...),
+        # and one not-evaluated guard sinks the verdict to VACUOUS. Force every
+        # guard EXCEPT the ones under test to pass; TOTAL-ACCOUNTING, the
+        # allowlist/ledger consumption and ``finalize_verdict`` stay real.
+        real_all = driver.run_all_guards
+
+        def _forced(name, real):
+            return real if name in real_guards else type(real)(
+                guard=name, result="pass", message="forced by test", evidence={})
+        monkeypatch.setattr(driver, "run_all_guards", lambda ctx: {
+            k: _forced(k, v) for k, v in real_all(ctx).items()})
+        real_ai = driver.guard_artifact_integrity
+        monkeypatch.setattr(driver, "guard_artifact_integrity",
+                            lambda ctx: _forced("ARTIFACT-INTEGRITY", real_ai(ctx)))
 
     pinned = types.SimpleNamespace(as_dict=lambda: {"fake": True})
     gather = gather or fake_gather(monkeypatch)
@@ -226,3 +253,162 @@ def test_field_plane_guard_is_not_relaxed():
     comp.in_scope_classes = frozenset({IN_CLASS})
     with pytest.raises(FP.OutOfScopeClassError):
         comp.payload_equal(OUT_CLASS, G_OUT, G_OUT)
+
+
+# ===========================================================================
+# COMMIT 2: driver-level ledger tests (same run_one_project harness)
+# ===========================================================================
+
+from debug.fullsweep import ledger as L                      # noqa: E402
+from debug.fullsweep import issue_state as IS                # noqa: E402
+
+LOSS_FIELD = "Name"
+
+
+def _entry(**kw):
+    raw = {"id": "EG-1", "class": IN_CLASS, "field": LOSS_FIELD,
+           "issue": "#999", "evidence": "artifacts/fixture.json"}
+    raw.update(kw)
+    return L.LedgerEntry.from_json(raw)
+
+
+def _open_issue(ref):
+    return IS.IssueState("open", 1.0, "fake open", ref)
+
+
+class _SidedReader(_Reader):
+    """Source has Name; the target lost it. The side is set by the factory."""
+
+    def __init__(self, source_value, target_value):
+        super().__init__()
+        self._vals = {"S": source_value, "T": target_value}
+        self._side = "S"
+
+    def field_source(self, cls, guid):
+        self.read_classes.append(cls)
+        model = {"Name"} | set(_roster().excluded_for(cls))
+        return frozenset(model), {
+            f: (self._vals[self._side] if f == "Name" else None) for f in model}
+
+
+def lossy_gather(monkeypatch, *, source_value=None, target_value=None, dead=False):
+    """The real gather over a fake project where TARGET lost ``Name``."""
+    monkeypatch.setattr(FP, "_enumerate_objects",
+                        lambda _p, _n: ({IN_CLASS: [G_IN]}, {}))
+    reader = _SidedReader(source_value or {"en": "x"}, target_value)
+
+    def gather(name, **kw):
+        if dead:
+            raise RuntimeError("the gather is dead")
+
+        def factory(_p, _side="S" if name == PROJ else "T"):
+            reader._side = _side
+            return reader
+        return FP.gather_field_plane_side(
+            name, open_project=lambda _n: (_Proj(), lambda: None),
+            reader_factory=factory, **kw)
+    gather.reader = reader
+    return gather
+
+
+def _lossy_drive(monkeypatch, tmp_path, entries, **gkw):
+    return drive(
+        monkeypatch, tmp_path, gather=lossy_gather(monkeypatch, **gkw),
+        source={IN_CLASS: {G_IN}}, before={}, after={IN_CLASS: {G_IN}},
+        ledger_entries=entries, issue_checker=_open_issue,
+        force_other_guards=True)
+
+
+def test_loss_without_a_ledger_entry_is_unexplained(monkeypatch, tmp_path):
+    art, _d = _lossy_drive(monkeypatch, tmp_path, ())
+    assert art.verdict == "UNEXPLAINED_LOSS"
+    assert art.accounting["counts"][compare.BUCKET_UNACCOUNTED] == 1
+
+
+def test_consumed_ledger_entry_through_the_driver_is_pass_with_allowlist(
+        monkeypatch, tmp_path):
+    """Exercises ``_consumed``, ``finalize_verdict(field_plane_ran=...)`` and the
+    artifact ``engine_gap_ledger`` block, none of which a hand-built verdict
+    helper reaches."""
+    art, _d = _lossy_drive(monkeypatch, tmp_path, (_entry(),))
+    assert art.verdict == "PASS_WITH_ALLOWLIST" and art.exit_code == 0
+    assert art.accounting["counts"][compare.BUCKET_LEDGER_EXPLAINED] == 1
+    block = art.engine_gap_ledger
+    assert block["entries"] == 1 and block["consumed"] == {"EG-1": 1}
+    assert block["stale"] == [] and block["invalidations"] == []
+    assert block["issue_checks"], "FR-119: the issue was checked"
+    # the finding itself stays published (R7), and the loss section lists it
+    assert any(f.get("class") == IN_CLASS and f.get("field") == LOSS_FIELD
+               for f in art.findings)
+    assert art.census["field_loss"]["lost_by_field"] == {
+        IN_CLASS: [LOSS_FIELD]}
+    assert art.census["field_loss"]["lost_ledger_eligible_by_field"] == {
+        IN_CLASS: [LOSS_FIELD]}
+
+
+def test_dead_field_plane_with_an_entry_is_vacuous_and_labels_stale_not_evaluated(
+        monkeypatch, tmp_path):
+    """The gather is dead, so no comparisons are measured. The only source object
+    is OUT-class (listed, never compared), so plane 1 is clean and the verdict is
+    decided by the not-evaluated field-plane guards."""
+    art, _d = drive(
+        monkeypatch, tmp_path, gather=lossy_gather(monkeypatch, dead=True),
+        source={OUT_CLASS: {G_OUT}}, before={}, after={OUT_CLASS: {G_OUT}},
+        ledger_entries=(_entry(),), issue_checker=_open_issue,
+        force_other_guards=True,
+        real_guards=frozenset({"TOTAL-ACCOUNTING", "COMPARISONS-PERFORMED"}))
+    assert art.verdict == "VACUOUS", (art.verdict, art.reason)
+    assert art.guards["COMPARISONS-PERFORMED"]["result"] == "not-evaluated"
+    block = art.engine_gap_ledger
+    assert block["stale"] == ["EG-1"]
+    assert block["field_plane_ran"] is False
+    assert block["stale_label"] == "stale: not evaluated (field plane did not run)"
+    assert [i["why"] for i in block["invalidations"]] == [
+        "stale: not evaluated (field plane did not run)"]
+
+
+def test_stale_entry_on_a_live_plane_is_labelled_plain_stale(monkeypatch, tmp_path):
+    art, _d = drive(
+        monkeypatch, tmp_path, gather=lossy_gather(
+            monkeypatch, source_value={"en": "x"}, target_value={"en": "x"}),
+        source={IN_CLASS: {G_IN}}, before={}, after={IN_CLASS: {G_IN}},
+        ledger_entries=(_entry(),), issue_checker=_open_issue,
+        force_other_guards=True)
+    assert art.verdict == "ALLOWLIST_INVALID" and art.exit_code == 8
+    assert [i["why"] for i in art.engine_gap_ledger["invalidations"]] == [
+        "stale: matched zero measured losses"]
+    assert "field_plane_ran" not in art.engine_gap_ledger
+
+
+def test_signature_refused_entry_is_whole_run_invalid_but_every_guard_is_published(
+        monkeypatch, tmp_path):
+    """P2(c), KEPT and DOCUMENTED: a signature-refused entry (R5 'entry is
+    refused', R6 fail-closed) makes the whole run ALLOWLIST_INVALID. The artifact
+    must still carry every guard's result so the underlying loss stays visible."""
+    drop = SimpleNamespace(owner_kind="PartOfSpeech", owner_guid=G_IN, owner_label="o",
+                           field_name="Name", item_name=None, item_guid=None,
+                           reason="skipped, see issue #123 for the TODO")
+    art, _d = drive(
+        monkeypatch, tmp_path, gather=lossy_gather(monkeypatch), drops=(drop,),
+        source={IN_CLASS: {G_IN}}, before={}, after={IN_CLASS: {G_IN}},
+        ledger_entries=(_entry(),), issue_checker=_open_issue,
+        force_other_guards=True)
+    assert art.verdict == "ALLOWLIST_INVALID" and art.exit_code == 8
+    block = art.engine_gap_ledger
+    assert block["refusals"] and block["consumed"] == {}
+    assert any(i["why"].startswith("refused") for i in block["invalidations"])
+    # the underlying loss is NOT hidden: TOTAL-ACCOUNTING fails and every guard
+    # ran and is on the artifact
+    assert art.guards["TOTAL-ACCOUNTING"]["result"] == "fail"
+    assert len(art.guards) == 15
+    assert art.accounting["counts"][compare.BUCKET_UNACCOUNTED] == 1
+    assert any(f.get("field") == LOSS_FIELD for f in art.findings)
+
+
+def test_invalidations_label_unit():
+    m = L.LedgerMatcher(entries=(_entry(),), project=PROJ)
+    assert m.invalidations()[0]["why"] == "stale: matched zero measured losses"
+    assert m.invalidations(field_plane_ran=False)[0]["why"] == (
+        "stale: not evaluated (field plane did not run)")
+    assert "field_plane_ran" not in m.as_dict()
+    assert m.as_dict(field_plane_ran=False)["field_plane_ran"] is False
