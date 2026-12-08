@@ -101,8 +101,9 @@ Ten verdicts, exactly two of which are success. See
 you will meet most:
 
 - **`CLEAN_PASS` (0)** — zero loss, zero extras, all fifteen guards `pass`, no
-  allowlist entry consumed. This is the only unqualified green.
-- **`PASS_WITH_ALLOWLIST` (0)** — green, but it forgave something. The artifact
+  allowlist entry and no engine-gap-ledger entry consumed. This is the only unqualified green.
+- **`PASS_WITH_ALLOWLIST` (0)** — green, but it forgave something: a valid
+  allowlist entry or a valid engine-gap-ledger entry (FR-194). The artifact
   names every entry it consumed, the count it matched, and its remaining headroom.
   A passing result always discloses exactly what it forgave.
 - **`VACUOUS` (4)** — the run proved nothing. Either the first transfer produced
@@ -130,7 +131,8 @@ would send you chasing that figure.
 
 1. **Zero mismatches is not a pass.** The artifact keeps
    `attempted_and_clean` and `never_attempted` as separate, separately counted
-   buckets. A class in `never_attempted` reports `NOT-EVALUATED`.
+   buckets; `out_of_scope` is "listed, not compared" (identity-matched OUT-class
+   objects are never sent to the field comparator). A class in `never_attempted` reports `NOT-EVALUATED`.
 2. **Appendix, stratum, and one phonological-rule subclass exist in NO project on
    this machine.** They will always report `NOT-EVALUATED` until a project
    carrying them appears. Any run reporting them clean is a defect in the sweep.
@@ -156,7 +158,7 @@ the sweep stamps its own revision and dirty-tree flag onto every artifact.
 | Verdict | First thing to look at |
 |---|---|
 | `PREFLIGHT_MISMATCH` | The diff block. flexicon's surface moved; the fingerprint is a fact, not a preference. |
-| `ALLOWLIST_INVALID` | An entry expired, its issue closed, it went stale over two runs, or a cap was breached. Fix the entry or the defect — not the cap. |
+| `ALLOWLIST_INVALID` | An entry expired, its issue is CLOSED or UNVERIFIABLE (fail-closed; distinct messages), it went stale (only judged when the field plane ran), a ledger entry was refused by an engine-bug signature, or a cap was breached. This verdict outranks `UNEXPLAINED_LOSS`, but the artifact still records every guard's result, so the underlying loss stays visible. Fix the entry or the defect — not the cap. |
 | `VACUOUS` | Which guard returned `not-evaluated`. If it is a guard you just edited, its negative control is stale: re-run the control in the same change. |
 | `HARNESS_ERROR` | The `phase` field. A failure in one phase is never reported as a whole-project failure. |
 | `UNEXPLAINED_LOSS` | The `findings` list. Every finding carries the concrete source value, the concrete target value, and the real class/category/field. |

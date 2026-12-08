@@ -30,16 +30,16 @@ DISTINCT non-success status; collapsing them onto one non-zero code is forbidden
 
 | Verdict | Assigned when |
 |---|---|
-| `CLEAN_PASS` | Zero loss, zero extras, all fifteen guards `pass`, no allowlist entry consumed. |
-| `PASS_WITH_ALLOWLIST` | As clean pass, but one or more losses each matched to a VALID allowlist entry within its cap. |
+| `CLEAN_PASS` | Zero loss, zero extras, all fifteen guards `pass`, no allowlist entry AND no engine-gap-ledger entry consumed. |
+| `PASS_WITH_ALLOWLIST` | As clean pass, but one or more losses each matched to a VALID allowlist entry within its cap, OR to a valid engine-gap-ledger entry (FR-194). |
 | `UNEXPLAINED_LOSS` | `TOTAL-ACCOUNTING`, `PLAN-CONSERVATION`, `NO-EXTRA`, or `NO-ENGINE-BUG-AS-LOSS` failed; or a loss with no matching allowlist entry; or a count over an entry's cap. |
 | `NON_IDEMPOTENT` | `IDEMPOTENCY-IN-WRITTEN-CLASSES` failed. |
 | `COVERAGE_REDUCED` | `CATEGORY-COVERAGE` failed - any excluded category, any unmeasured enabled category. |
-| `VACUOUS` | `BASELINE-DELTA` or `COMPARISONS-PERFORMED` failed, OR any guard is `not-evaluated`. |
+| `VACUOUS` | `BASELINE-DELTA` or `COMPARISONS-PERFORMED` failed, OR any guard is `not-evaluated`. When the field plane did not run, stale-entry evaluation is skipped and listed ledger entries read "stale: not evaluated (field plane did not run)"; this is an instrument failure, not a ledger fault. |
 | `HARNESS_ERROR` | `ACCESSOR-INTEGRITY`, `NO-TRUNCATION`, or `CLEAN-CLOSE` failed; or any accessor/restore/close/artifact-write failure; or an unhandled exception. |
 | `PREFLIGHT_MISMATCH` | The capability preflight found a difference from the pinned expectation. |
 | `INCOMPLETE` | `ARTIFACT-INTEGRITY` failed - any corpus project not run, skipped, or without an artifact. |
-| `ALLOWLIST_INVALID` | An allowlist entry is malformed, expired, unowned, capless, over-broad, or stale. |
+| `ALLOWLIST_INVALID` | An allowlist or engine-gap-ledger entry is malformed, expired, unowned, capless, or over-broad; or stale (evaluated only when the field plane ran); or a ledger entry's issue is CLOSED or UNVERIFIABLE (R6 fail-closed; two distinct messages; an empty ledger makes no network call); or a ledger entry is refused by an engine-bug signature (R5: "the entry is refused"). `ALLOWLIST_INVALID` outranks `UNEXPLAINED_LOSS`; the artifact still records every guard's result so the underlying loss stays visible. |
 
 The verdict formerly used to mean "loss occurred but is not itself a failure"
 (`DROPS_REPORTED`) is RETIRED. There MUST be no verdict meaning "loss reported,
