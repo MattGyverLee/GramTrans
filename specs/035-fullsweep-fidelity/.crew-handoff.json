@@ -1,7 +1,7 @@
 {
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
-  "last_cycle": 13,
+  "last_cycle": 15,
   "spurts_completed": 11,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
@@ -41,8 +41,8 @@
     "cycle10-fix-round-0c0f56c-verification-PASS-QC-approve",
     "T045h-T069-MERGED-to-main-3f16525-suite-6833-0-CI-47919095134-SUCCESS"
   ],
-  "next_checkpoint": "T045i fix round (cycle 14) on 035-engine-gap-ledger, re-verified offline + live re-pilot and QC'd (cycle 15), then merged to main by the safe worktree procedure",
-  "next_entry": "Cycle 14 dispatched: lex-programmer fix round on branch 035-engine-gap-ledger (361b8bb) -- scope production gather to in-scope classes + early OUT-class guard, negative controls on the typed path (mutation-B proof), CmCell.Contents hard-crash root cause + fix, QC P1 caveats, cheap P2s, suite reconciliation vs origin/main. Report: specs/035-fullsweep-fidelity/reviews/cycle14-programmer-fix.md. Then cycle 15 = lex-verification (offline + live re-pilot) + lex-qc in parallel.",
+  "next_checkpoint": "T045i merged to main by the safe worktree procedure (cycle 16), then lead bookkeeping (tick T045i, STATUS.md, this file) and handoff to T045g",
+  "next_entry": "Cycle 16 dispatched: lex-programmer merges origin/035-engine-gap-ledger (6f11f93) into origin/main in a clean worktree beside the repo, full suite incl. integration under the subset-of-main gate (max 2 full runs, only test_object_census counts as a known flake), every regression.yml run: step as a pre-push CI proxy, push HEAD:main only if all hold, ff-only the user's checkout, watch CI. Preconditions: lex-doc's T045g tasks.md rewrite committed+pushed to main; no agent using FLExToolsMCP/live LCM. Report: specs/035-fullsweep-fidelity/reviews/cycle16-programmer-merge.md. Then lead re-invocation does the bookkeeping and hands off to T045g.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -70,7 +70,7 @@
     "CHECK_SHARED_EXCEPTIONS EXIT 1 AT CYCLE 11, EXPLAINED (not a defect): the script diffs three-dot origin/main...HEAD; the programmer ran it in the merge worktree BEFORE pushing, so origin/main was still a336a74 and the diff held census.py. Post-push on main: exit 0. --base a336a74: exit 1, reproduced. The cycle-10 ruling's point (4) holds: a three-dot diff carries only a branch's own commits, so no 034-/039- branch inherits census.py. Side note: the script parses 18 rows (distinct allowed paths) from 034 plan.md's table, versus the 22 numbered rows the cycle-10 log counts.",
     "MERGE-WORKTREE PATH TRAP: test_object_census snapshot tests assert no 'temp'/'tmp' in the repo path, so a merge worktree under %TEMP% fails 2 tests spuriously. Put merge worktrees beside the repo."
   ],
-  "updated": "2026-12-07",
+  "updated": "2026-12-08",
   "agent_tooling_constraint": "STRUCTURAL, not transient -- three cycles running, work was assigned that the agent's own tool declaration made impossible. Declared tools: lex-domain = Read/Grep/Glob/WebFetch (CANNOT reach live LCM or FLExToolsMCP, and cannot Write its own report -- never schedule it for live verification); lex-qc, lex-author, lex-synthesis = Read/Grep/Glob (read-only, no report file); lex-doc, lex-simplify = no Bash (CANNOT COMMIT -- the main session must commit on their behalf); lex-verification = Read/Grep/Glob/Bash (no Write/Edit -- can measure and report to stdout, cannot author files); lex-programmer, lex-logscan, lex-archivist = have Bash (can commit). Route live verification to lex-verification, never lex-domain.",
   "decision_log": [
     {
@@ -110,6 +110,19 @@
         "Identity-aware OwnerPlacement owner rule (owner matched by singleton/atomic-owning chain or natural key) is a T035 PREREQUISITE, not part of T045i; T045i records the caveat durably and cycle 15 measures the in-scope residue.",
         "'Target Equivalent' custom LexSense field LOST 27/250 is a real engine loss correctly detected by the reader -- route to T045g/T035, not a T045i fix."
       ]
+    },
+    {
+      "date": "2026-12-08",
+      "cycle": 15,
+      "decided_by": "lex-lead",
+      "question": "Synthesis of cycle 14 fix round, cycle 15 offline verification (MERGE-READY yes), QC (93 APPROVE, 0 P0/P1), P2 closeout (6f11f93) and live re-pilot (PASS on 6f11f93). Merge T045i now?",
+      "decision": "APPROVED, CONDITIONAL ON THE CYCLE-16 MERGE GATE. The two unmeasured items (integration subset never run on 6f11f93; CI never run on this code) are exactly what the merge gate measures: full suite incl. integration on the MERGED tree against main at the true merge base, plus every regression.yml run: step locally before push, plus CI watched after push. Approval rests on the gate, not on past runs.",
+      "rulings": [
+        "Flake rule, declared before the run: only tests/integration/test_object_census.py failures may be treated as a candidate environmental flake (two prior transients attributed to concurrent FieldWorks use). Any other failure outside main's set is a real failure. At most 2 complete full-suite runs; if neither meets the subset gate, stop, report, do not push. No 'rerun until green'.",
+        "If CI goes red after the push: stop and report; no force-push, no revert. A revert commit is the lead's decision on re-invocation.",
+        "Cycle-12 '6882 passed / 148 skipped' claim: LEAD RULING, user may override. Do NOT edit cycle12-programmer-t045i.md (verbatim historical record). The 148-skipped count matches the unit-subset selection `-m \"not integration and not requires_live_project\"` exactly (cycle 15: 6901 passed / 148 skipped on that selection), so the LIKELY explanation is that the number was a unit-subset run mislabeled as a suite result -- likely, not proven. Recorded here and in STATUS.md as NOT merge-gate evidence; no further correction note.",
+        "Draft issue for the 3 pre-existing integration failures (cycle14-programmer-fix.md section 7) is still unfiled as far as the lead knows; the main session/user files it. Not 035's debt."
+      ]
     }
   ],
   "merged_to_main": {
@@ -119,5 +132,29 @@
     "ci_run": "47919095134 success",
     "suite": "6833 passed / 0 failed"
   },
-  "branch_disposition": "035-engine-gap-ledger at 0c0f56c is fully contained in main (0 commits ahead); worktree clean. Keep/remove is the USER's call. Lead recommends keep and ff-only to origin/main at T045i start. stash@{0} is in shared refs/stash, unaffected either way."
+  "branch_disposition": "035-engine-gap-ledger at 0c0f56c is fully contained in main (0 commits ahead); worktree clean. Keep/remove is the USER's call. Lead recommends keep and ff-only to origin/main at T045i start. stash@{0} is in shared refs/stash, unaffected either way.",
+  "open_user_decisions": [
+    {
+      "id": "UD-1-nonactive-ws-alternatives",
+      "surfaced": "cycle 15 live re-pilot (cycle15-verification-pilot.md step 5)",
+      "facts": "4,595 findings are REAL loss: alternatives in fr, es, zh-CN, etu-fonipa, etu-x-Eastern are absent from Target, and none of those tags exist in Target's WS store (Exists False, ExistsInStore False). Top fields: CmSemanticDomain.Name/Description/Abbreviation, MoMorphType.Name/Abbreviation/Description, LexEntryType.Name (fr/es/zh-CN -- stock list furniture), and LexPronunciation.Form, MoStemAllomorph.Form, LexEntry.CitationForm (etu-fonipa/etu-x-Eastern -- vernacular-variant linguistic data).",
+      "options": [
+        "(a) Engine bug: the transfer should create/activate the source's writing systems (ws_create_state path) and carry the alternatives.",
+        "(b) Out of transfer policy: record as an engine-gap ledger entry (T045g) keyed by 'WS absent from target store', published but not failing.",
+        "(c) CmAgent precedent: treat stock-template translations (semantic domains, morph types, entry types in analysis-language translations) as template furniture excluded from transfer accounting, and decide (a)/(b) separately for the etu-* vernacular-variant content."
+      ],
+      "lead_recommendation": "Split it: (c) for the stock-template fr/es/zh-CN alternatives, (a) for etu-fonipa/etu-x-Eastern (that is the project's own linguistic data). User decides.",
+      "gates": "T045g ledger SEEDING and the T035 baseline only; does not gate T045g infrastructure (ledger consumption in payload_equal, R5 drop join, ALLOWLIST_INVALID emission, issue checker)."
+    },
+    {
+      "id": "UD-2-target-equivalent",
+      "surfaced": "cycle 13 pilot, re-observed cycle 15 (27 shape findings on LexSense.'Target Equivalent'); cycle15-explore-t045g.md names it the only per-field ledger candidate",
+      "options": [
+        "(a) Engine bug: file a GitHub issue, fix custom-field transfer; no ledger entry.",
+        "(b) Ledger: FR-194 engine-gap entry referencing a filed issue until fixed."
+      ],
+      "lead_recommendation": "Both, in sequence: it is a real engine loss (cycle-13 ruling), so file the bug; seed a ledger entry carrying that issue number so T035 can run green-with-allowlist until the fix lands. User decides whether the ledger stopgap is acceptable.",
+      "gates": "T045g seeding only."
+    }
+  ]
 }
