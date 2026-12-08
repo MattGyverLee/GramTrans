@@ -59,7 +59,9 @@ CONTRACT_EXCLUDED_FIELDS = {
     # raw schema integer (FR-060).
     "Guid": "FR-058",
     "ClassID": "FR-060",
-    "ParseIsCurrent": "FR-061",
+    # No dedicated FR: a roster-enumerated (FR-053) recomputed parser flag. It is
+    # the FR-061 ANALOGUE only; FR-061 itself governs HomographNumber.
+    "ParseIsCurrent": "FR-053",
 }
 
 #: FR-067: the discriminating case for FR-053. This field is excluded from the

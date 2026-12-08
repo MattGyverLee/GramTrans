@@ -160,3 +160,83 @@ def test_out_of_scope_class_in_a_census_is_refused_at_construction():
         FP.FieldPlaneComparator(
             source_census=census, target_census=SimpleNamespace(values={}, coverage={}),
             ws_mapping=None, in_scope_classes=[IN_CLASS])
+
+
+# ===========================================================================
+# Cycle 14 item 5 -- inline ws=/baseWs= annotations bypass the ws mapping
+# ===========================================================================
+
+from debug.fullsweep.compare import build_writing_system_mapping  # noqa: E402
+
+_MARK = "\ufdd0"
+_ANNOTATED_SRC = "text " + _MARK + "[ws=etu]"
+_ANNOTATED_TGT = "text " + _MARK + "[ws=etu]"
+
+
+def _cmp_text(mode, mapping, src=_ANNOTATED_SRC, tgt=_ANNOTATED_TGT, ftype="MultiUnicode",
+              wrap=True):
+    comparator = FP.FieldPlaneComparator(
+        source_census=SimpleNamespace(
+            values={IN_CLASS: {G1: {"Name": {"en": src} if wrap else src}}},
+            coverage={IN_CLASS: SimpleNamespace(field_types={"Name": ftype})}),
+        target_census=SimpleNamespace(
+            values={IN_CLASS: {G2: {"Name": {"en": tgt} if wrap else tgt}}},
+            coverage={IN_CLASS: SimpleNamespace(field_types={"Name": ftype})}),
+        ws_mapping=mapping, source_ws_keys=("en",), target_ws_keys=("en",),
+        target_ws_tags=("en", "etu"), ws_mapping_mode=mode)
+    verdict = comparator.payload_equal(IN_CLASS, G1, G2)
+    return comparator, verdict
+
+
+def _identity():
+    return build_writing_system_mapping(("en", "etu"), ("en", "etu"))
+
+
+def test_full_mode_identity_mapping_still_compares_inline_ws_annotations():
+    comparator, verdict = _cmp_text(FP.WS_MODE_FULL, _identity())
+    assert verdict is True
+    assert comparator.field_counters()[IN_CLASS]["Name"]["performed"] == 1
+
+
+def test_default_vernacular_mode_refuses_an_inline_ws_annotation():
+    mapping = FP.build_ws_mapping_for_mode(
+        FP.WS_MODE_DEFAULT_VERNACULAR, source_tags=("en", "etu"),
+        target_tags=("en", "etu"), source_default_vernacular="etu",
+        target_default_vernacular="etu")
+    comparator, verdict = _cmp_text(FP.WS_MODE_DEFAULT_VERNACULAR, mapping)
+    assert verdict is None                      # unverified, not "equal"
+    row = comparator.field_counters()[IN_CLASS]["Name"]
+    assert row["refused"] == 1 and row["performed"] == 0
+    assert FP.NOT_COMPARED_INLINE_WS in comparator._per_class[IN_CLASS]["refusal_reasons"]
+
+
+def test_a_non_identity_mapping_refuses_even_in_full_mode():
+    mapping = build_writing_system_mapping(("en", "etu"), ("en", "etu"))
+    mapping = type(mapping)(mapped={"en": "en", "etu": "xyz"},
+                            to_create=frozenset(), skip_records=frozenset())
+    comparator, verdict = _cmp_text(FP.WS_MODE_FULL, mapping)
+    assert verdict is None
+    assert comparator.field_counters()[IN_CLASS]["Name"]["refused"] == 1
+
+
+def test_a_value_without_an_inline_ws_annotation_is_unaffected_by_the_refusal():
+    mapping = FP.build_ws_mapping_for_mode(
+        FP.WS_MODE_DEFAULT_VERNACULAR, source_tags=("en", "etu"),
+        target_tags=("en", "etu"), source_default_vernacular="etu",
+        target_default_vernacular="etu")
+    # a non-ws run property is not an inline ws annotation: not refused.
+    c2, _v2 = _cmp_text(FP.WS_MODE_DEFAULT_VERNACULAR, mapping,
+                       src="x " + _MARK + "[i5=10]", tgt="x " + _MARK + "[i5=10]")
+    assert c2.field_counters()[IN_CLASS]["Name"]["refused"] == 0
+
+
+def test_a_text_value_field_is_refused_too():
+    mapping = FP.build_ws_mapping_for_mode(
+        FP.WS_MODE_DEFAULT_VERNACULAR, source_tags=("en", "etu"),
+        target_tags=("en", "etu"), source_default_vernacular="etu",
+        target_default_vernacular="etu")
+    comparator, verdict = _cmp_text(
+        FP.WS_MODE_DEFAULT_VERNACULAR, mapping, ftype="Binary", wrap=False,
+        src=_MARK + "[ws=etu]", tgt=_MARK + "[ws=etu]")
+    assert verdict is None
+    assert comparator.field_counters()[IN_CLASS]["Name"]["refused"] == 1

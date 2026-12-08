@@ -81,6 +81,16 @@ census's "an object's keys equal the class field set" check stays one rule, and
 so the roster can name it. The raw OwningFlid integer is excluded; this is what
 replaces it.
 
+OWNERPLACEMENT CAVEAT (QC cycle 13 P1-1). The owner GUID is compared VERBATIM
+as ``KIND_STRUCTURE`` (``fieldplane.KIND_BY_CELLAR_TYPE["DerivedPlacement"]``),
+bypassing the link rule and the identity-remap / accounting record. It
+therefore FALSE-POSITIVES whenever the owner was matched by singleton,
+atomic-owning chain or natural key rather than by GUID -- e.g. LangProject,
+LexDb, CmPossibilityList-owned items, ReversalIndexEntry. An OwnerPlacement
+finding is NOT a loss until it has been triaged as a possible identity false
+positive; an identity-aware owner rule must land before T035 counts these
+(tasks.md T035 PREREQUISITE).
+
 TEXT WITH RUN PROPERTIES. An ITsString whose runs carry nothing beyond the
 alternative's own writing system reads as its plain text. Any other run
 property -- a character style, bold, a hyperlink / object-data string
@@ -342,6 +352,8 @@ def _props_items(props, handle_to_tag: Mapping, where: str, str_prop=None) -> di
         val, tpt, var = props.GetIntProp(i)
         tpt, val, var = int(tpt), int(val), int(var)
         if tpt in _WS_INT_PROPS:
+            # Handle -> the project's OWN tag only; NOT mapped source -> target.
+            # See ``ts_to_value``'s WS-MAPPING CAVEAT.
             out[_WS_INT_PROPS[tpt]] = _resolve_ws(val, handle_to_tag, where)
         else:
             # The variation is part of the value: 10 millipoints and 10
@@ -378,6 +390,17 @@ def ts_to_value(ts, handle_to_tag: Mapping, *, alt_tag: Optional[str] = None,
     for a plain String field it is None and the string's own first-run writing
     system plays that role. A run whose only property is that writing system
     is plain text. ``None`` and a Length-0 string both mean ABSENT.
+
+    WS-MAPPING CAVEAT (QC cycle 13 P1-2). Only the ALTERNATIVE-level tag
+    (``alt_tag``) goes through the writing-system mapping. A run whose own
+    ``ws=`` / ``baseWs=`` differs from that tag is annotated inline with the
+    SOURCE project's tag, verbatim, bypassing the mapping (``_props_items``
+    translates handles to tags per project, never source -> target). Harmless
+    under ``WS_MODE_FULL`` (tag identity); under any other mode or a
+    non-identity mapping it would compare the source's inline tag to the
+    target's unmapped one. ``fieldplane.compare_field`` therefore REFUSES (a
+    counted, published ``NOT_COMPARED_INLINE_WS`` refusal) such a value when
+    the mapping is not full + identity.
     """
     if ts is None or int(ts.Length) == 0:
         return None

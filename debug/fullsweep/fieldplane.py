@@ -104,6 +104,7 @@ __all__ = [
     "NOT_COMPARED_UNRESOLVED_HANDLE", "NOT_COMPARED_RULE_REFUSED",
     "FieldComparison", "jsonable", "looks_like_guid", "normalize_multistring",
     "classify_value_kind", "compare_field", "FieldPlaneComparator",
+    "NOT_COMPARED_INLINE_WS", "ws_mapping_is_identity",
     "SUB_ABSENT", "WS_MODE_FULL", "WS_MODE_DEFAULT_VERNACULAR", "WS_MODES",
     "FieldPlaneSide", "open_project_readonly", "gather_field_plane_side",
     "build_ws_mapping_for_mode", "depth_results",
@@ -258,6 +259,35 @@ NOT_COMPARED_NO_REMAP_RECORD = (
     "-- and this run produced none. Identifier comparison is explicitly "
     "forbidden here, so the link is left unclassified rather than guessed"
 )
+NOT_COMPARED_INLINE_WS = (
+    "[R5/QC P1-2] the text value carries an INLINE writing-system annotation "
+    "(a run's ws= or baseWs= property). Those are rendered verbatim and BYPASS "
+    "the writing-system mapping, which only translates the alternative-level "
+    "tag. Under a non-full or non-identity mapping the source's inline tag "
+    "would be compared against the target's unmapped one and report a phantom "
+    "loss, so the comparison is refused rather than guessed"
+)
+#: ``RUN_PROP_MARK [ ... ws= / baseWs= ... ]`` -- the reader's inline form.
+_INLINE_WS_RE = re.compile(r"﷐\[(?:[^\];]*;)*(?:ws|baseWs)=")
+
+
+def _carries_inline_ws(value) -> bool:
+    """True if a text value (a str, or a multistring dict of str) holds an
+    inline run-level ws=/baseWs= annotation."""
+    if isinstance(value, str):
+        return bool(_INLINE_WS_RE.search(value))
+    if isinstance(value, Mapping):
+        return any(isinstance(v, str) and _INLINE_WS_RE.search(v)
+                   for v in value.values())
+    return False
+
+
+def ws_mapping_is_identity(ws_mapping) -> bool:
+    """Every mapped source tag maps to itself (what ``WS_MODE_FULL`` builds)."""
+    mapped = getattr(ws_mapping, "mapped", None) or {}
+    return all(str(k) == str(v) for k, v in mapped.items())
+
+
 NOT_COMPARED_UNRESOLVED_HANDLE = (
     "[FR-068] a writing-system HANDLE in this multistring could not be "
     "resolved to a language tag in its own project. A handle is per-project "
@@ -522,8 +552,14 @@ def _compare_field(
     remap_record=None,
     has_accounting_record: bool = False,
     field_type: Optional[str] = None,
+    inline_ws_ok: bool = True,
 ) -> FieldComparison:
     """Judge ONE field of one matched object pair, by exactly one rule.
+
+    ``inline_ws_ok`` is False under any non-full / non-identity writing-system
+    mapping: a text value with an inline ``ws=``/``baseWs=`` annotation is then
+    REFUSED (``NOT_COMPARED_INLINE_WS``), because the annotation bypasses the
+    mapping (see ``field_reader.ts_to_value``).
 
     ``field_type`` (a CellarPropertyType name) selects the rule when given
     (T045i); None falls back to the legacy shape inference.
@@ -591,6 +627,11 @@ def _compare_field(
                        reason=NOT_COMPARED_UNDECLARED_INT)
         return _mk(RULE_SCALAR, EQUAL if equal else DISTORTED,
                    subtype="" if equal else SUB_CONTENT)
+
+    if (not inline_ws_ok and kind in (KIND_TEXT_VALUE, KIND_MULTISTRING)
+            and (_carries_inline_ws(source_value) or _carries_inline_ws(target_value))):
+        return _mk(RULE_TEXT if kind == KIND_TEXT_VALUE else RULE_WS, "",
+                   performed=False, reason=NOT_COMPARED_INLINE_WS)
 
     # ---- KIND_TEXT_VALUE: the T040 distortion rules --------------------
     if kind == KIND_TEXT_VALUE:
@@ -769,7 +810,14 @@ class FieldPlaneComparator:
         target_side=None,
         class_category_map=None,
         in_scope_classes=None,
+        ws_mapping_mode=None,
     ) -> None:
+        # Inline ws=/baseWs= run annotations bypass the mapping, so they may be
+        # compared only when the mapping is the identity AND the mode is full
+        # (or unstated by a unit caller). See ``NOT_COMPARED_INLINE_WS``.
+        self.ws_mapping_mode = ws_mapping_mode
+        self.inline_ws_ok = ((ws_mapping_mode in (None, WS_MODE_FULL))
+                             and ws_mapping_is_identity(ws_mapping))
         # R7 guard. ``None`` = no scope declared (legacy / unit callers); a
         # collection = the floor's in-scope roster, enforced below.
         self.in_scope_classes = (None if in_scope_classes is None
@@ -942,6 +990,7 @@ class FieldPlaneComparator:
                 has_accounting_record=self._has_accounting_record(
                     source_id, field_name, source_value),
                 field_type=self._field_type(class_name, field_name),
+                inline_ws_ok=self.inline_ws_ok,
             )
             self._record(comparison, source_id)
             if comparison.performed:

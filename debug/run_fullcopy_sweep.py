@@ -606,6 +606,7 @@ def build_field_plane(
             target_side=target_side,
             class_category_map=cmap,
             in_scope_classes=in_scope,
+            ws_mapping_mode=ws_mapping_mode,
         )
         record.update({
             "measured": True,
