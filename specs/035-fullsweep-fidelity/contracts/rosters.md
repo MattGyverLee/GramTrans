@@ -264,3 +264,43 @@ under `FIELD-PLANE:`-prefixed names and the identical record shape - see
 `guard_module_hash` covers BOTH `compare.py` (the rule) and `fieldplane.py`
 (the dispatch that chooses it), because a defect in either is a defect in the
 demonstration.
+
+---
+
+## 9. `contracts/engine-gap-ledger.json` - the engine-gap ledger (FR-194, T045g)
+
+Git-tracked, distinct from section 2 (`loss-allowlist.json`) and from
+EXPECTED_DIVERGENT. It dispositions a measured per-field loss as a *known
+engine gap*. It NEVER removes a field from comparison: a covered finding is
+still published (marked with its entry id) and is merely explained, in its own
+accounting bucket `ledger_explained_engine_gap`, instead of landing in
+`unaccounted`.
+
+Shipped **unseeded** (`"entries": []`). Seeding needs human review of a
+measured, tracked artifact. An empty ledger makes no network call and the
+census prints `unseeded` (R7), never "no gaps".
+
+Entry fields:
+
+| field | required | meaning |
+|-------|----------|---------|
+| `id` | yes | stable, unique, never reused |
+| `class` | yes | EXACT LCM class name. No pattern, prefix or wildcard (`*`, `.*`, `.+`, `.?`, `%` are refused). |
+| `field` | yes | EXACT field name as the field reader emits it (`GetFieldName`; custom fields by label). No pattern. |
+| `issue` | yes | the open tracking issue: `#N`, `N` or `owner/repo#N`. Verified OPEN at run time via `gh`; closed OR unverifiable invalidates the run (`ALLOWLIST_INVALID`, exit 8). |
+| `evidence` | yes | the tracked run artifact in which the loss was first measured |
+| `projects` | no | non-empty list of exact project names. Absent = all projects. An entry is matched, issue-checked and stale-checked only in runs whose project is in scope. |
+
+Behaviour:
+
+- A finding is ledger-eligible only if the field is ABSENT from the target
+  (`subtype == absent-from-target`, or a link whose target is empty). Order,
+  writing-system and wrong-value findings are never covered.
+- Engine-bug signatures (section 3) take precedence: if a drop record joined on
+  `(owner_guid, normalized field)` has a reason that `re.search`-matches any
+  signature (IGNORECASE) the entry is refused (`ALLOWLIST_INVALID`) and the
+  finding stays unaccounted. A drop whose field name cannot be normalized is
+  joined on the owner guid alone (over-refusal is loud, under-refusal silent).
+- A finding with no joined drop record is covered with `no_drop_reason: true`.
+- Stale: an in-scope entry with zero matches invalidates the run.
+- Any consumed entry caps the verdict at `PASS_WITH_ALLOWLIST`.

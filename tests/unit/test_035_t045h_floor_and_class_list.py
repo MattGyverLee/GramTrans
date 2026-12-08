@@ -30,6 +30,25 @@ IN_SET = {
     "MoCopyFromInput", "MoInsertPhones", "PhVariable",
 }
 
+# Cycle 20: the 45 present classes that were on no floor list (byte scan of 197
+# projects). All are excluded_present_unmeasured; none is in_scope.
+CYCLE20_UNLISTED = frozenset({
+    "ChkRef", "ChkRendering", "CmBaseAnnotation", "CmCell", "CmFilter",
+    "CmIndirectAnnotation", "CmMediaURI", "CmOverlay", "CmResource", "CmRow",
+    "ConstChartClauseMarker", "ConstChartMovedTextMarker", "ConstChartRow",
+    "ConstChartTag", "ConstChartWordGroup", "DsConstChart", "DsDiscourseData",
+    "FsFeatureSystem", "FsOpenFeature", "LangProject", "LexDb", "MoMorphData",
+    "PhPhonData", "PhPhonemeSet", "PubDivision", "PubHeader", "PubPageLayout",
+    "RnGenericRec", "RnResearchNbk", "RnRoledPartic", "ScrBook",
+    "ScrBookAnnotations", "ScrBookRef", "ScrCheckRun", "ScrDraft",
+    "ScrImportP6Project", "ScrImportSFFiles", "ScrImportSet", "ScrMarkerMapping",
+    "ScrRefSystem", "ScrScriptureNote", "ScrSection", "Scripture", "StStyle",
+    "VirtualOrdering",
+})
+assert len(CYCLE20_UNLISTED) == 45
+
+CORPUS_JSON = FLOOR_JSON.parent / "class-presence-corpus.json"
+
 
 @pytest.fixture
 def doc():
@@ -97,7 +116,9 @@ def test_shipped_floor_in_set_and_out_set():
     assert len(floor.in_scope_classes) == 80
     assert "CmDomainQ" in floor.in_scope_classes       # RULED block overrides R1
     out = floor.excluded_present_unmeasured
-    assert len(out) == 34
+    assert len(out) == 34 + len(CYCLE20_UNLISTED) == 79
+    assert CYCLE20_UNLISTED <= set(out)                 # pinned to the class set
+    assert not (CYCLE20_UNLISTED & set(floor.in_scope_classes))
     assert all(reason.strip() for reason in out.values())
     for name in ("CmAgentEvaluation", "CmPossibilityList", "Note", "MoInsertNC",
                  "FsAbstractStructure", "PhContextOrVar", "Publication"):
@@ -237,3 +258,26 @@ def test_out_reasons_for_moinsertnc_and_momodifyfrominput_state_the_measurement(
         reason = floor.excluded_present_unmeasured[cls]
         assert "rarely used" not in reason
         assert "_PROCESS_UNEXERCISED_CLASSES" in reason
+
+
+# ---- cycle 20: every present class is on exactly one floor list ------------
+
+
+def test_every_present_class_in_the_committed_corpus_is_on_exactly_one_floor_list():
+    corpus = json.loads(CORPUS_JSON.read_text(encoding="utf-8"))
+    floor = C.load_coverage_floor()
+    lists = (set(floor.in_scope_classes), set(floor.excluded_present_unmeasured),
+             set(floor.excluded_not_measurable))
+    present = {c for c, n in corpus["corpus"]["instances"].items() if n > 0}
+    assert len(present) > 100
+    bad = {c: [i for i, l in enumerate(lists) if c in l] for c in sorted(present)
+           if sum(c in l for l in lists) != 1}
+    assert not bad, "classes on zero or several floor lists: %r" % bad
+
+
+def test_unmeasured_candidates_are_never_worded_as_furniture():
+    floor = C.load_coverage_floor()
+    for name in ("FsOpenFeature", "VirtualOrdering", "StStyle", "CmBaseAnnotation"):
+        reason = floor.excluded_present_unmeasured[name]
+        assert reason.startswith("UNMEASURED CANDIDATE"), name
+        assert "never reported clean" in reason

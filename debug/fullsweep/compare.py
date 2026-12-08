@@ -55,6 +55,13 @@ BUCKET_IDENTITY_SUBSTITUTION = "identity_substitution"
 BUCKET_DROPPED_ALLOWLISTED = "dropped_allowlisted_within_cap"
 BUCKET_OUT_OF_SCOPE = "out_of_scope"
 
+#: T045g / FR-194: an object present under a matching identity whose EVERY
+#: field finding is covered by an engine-gap ledger entry. Its own bucket, not
+#: ``transferred_equal_payload`` (the payloads are NOT equal) and not
+#: ``dropped_allowlisted_within_cap`` (the ledger is distinct from the loss
+#: allowlist). The findings themselves stay published.
+BUCKET_LEDGER_EXPLAINED = "ledger_explained_engine_gap"
+
 #: FR-093: "zero unaccounted objects". Named as a bucket so the residual is
 #: reported rather than being an absence nobody prints.
 BUCKET_UNACCOUNTED = "unaccounted"
@@ -65,6 +72,7 @@ ACCOUNTING_BUCKETS: tuple[str, ...] = (
     BUCKET_IDENTITY_SUBSTITUTION,
     BUCKET_DROPPED_ALLOWLISTED,
     BUCKET_OUT_OF_SCOPE,
+    BUCKET_LEDGER_EXPLAINED,
     BUCKET_UNACCOUNTED,
 )
 
@@ -75,6 +83,21 @@ UNACCOUNTED_NO_PAYLOAD_COMPARISON = "present-under-matching-identity-but-never-c
 UNACCOUNTED_ABSENT_NO_EXPLANATION = "absent-from-target-with-no-explanation"
 UNACCOUNTED_OVER_ALLOWLIST_CAP = "dropped-and-allowlisted-but-over-cap"
 UNACCOUNTED_PAYLOAD_DIVERGED = "present-but-payload-compared-unequal"
+
+
+class LedgerExplained:
+    """A ledger-aware third outcome of ``payload_equal``: unequal, but every
+    finding is covered by ``entry_ids``. FALSY on purpose, so any caller that
+    does not know about it reads it as "unequal" (fail-safe: unaccounted)."""
+
+    def __init__(self, entry_ids=()):
+        self.entry_ids = tuple(sorted(set(entry_ids)))
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return "LedgerExplained(%r)" % (self.entry_ids,)
 
 
 @dataclass
@@ -221,7 +244,7 @@ def reconcile_objects(
     remap: Optional[object] = None,
     matcher: Optional[object] = None,
     drops: Sequence[DropRecord] = (),
-    out_of_scope: Optional[Callable[[str, str], bool]] = None,
+    out_of_scope: Optional[Callable[[str, str], object]] = None,
     natural_key_lookup: Optional[Callable[[str, str], Optional[list]]] = None,
 ) -> ObjectAccounting:
     """FR-097: walk EVERY in-scope source identifier and put it in exactly one
@@ -257,9 +280,18 @@ def reconcile_objects(
             return natural_key_lookup(_c, source_id)
 
         for source_id in sorted(source_census[class_name]):
-            if out_of_scope is not None and out_of_scope(class_name, source_id):
+            oos = out_of_scope(class_name, source_id) if out_of_scope is not None else None
+            if oos:
+                # R7: OUT is LISTED, never compared, never silently dropped.
+                # ``oos`` is True or a string naming WHY (the floor list); the
+                # presence clause is measured here because only this walk holds
+                # the target identifiers.
+                why = oos if isinstance(oos, str) else "explicitly out of scope"
+                where = ("present in the target by identity"
+                         if source_id in target_ids else "absent from the target")
                 acc.assign(class_name, source_id, BUCKET_OUT_OF_SCOPE,
-                           detail="explicitly out of scope")
+                           detail="listed, not compared (%s); %s" % (why, where),
+                           target_id=source_id if source_id in target_ids else None)
                 continue
 
             match = identity_mod.resolve_match(
@@ -284,7 +316,12 @@ def reconcile_objects(
             # -- matched by identity: transferred, or already present ---------
             if match.basis == "identity" and match.target_guid is not None:
                 equal = payload_equal(class_name, source_id, match.target_guid)
-                if equal is None:
+                if isinstance(equal, LedgerExplained):
+                    acc.assign(class_name, source_id, BUCKET_LEDGER_EXPLAINED,
+                               detail="engine-gap ledger: %s"
+                                      % ", ".join(equal.entry_ids),
+                               target_id=match.target_guid)
+                elif equal is None:
                     acc.assign(class_name, source_id, BUCKET_UNACCOUNTED,
                                detail=UNACCOUNTED_NO_PAYLOAD_COMPARISON,
                                target_id=match.target_guid)

@@ -34,10 +34,13 @@ reach the caller as a harness error, not as a sparse object.
 
 WHAT IS PUBLISHED INSTEAD OF ``engine_omitted``. Per field, per class: whether
 the field was LOST this run, and whether an engine-gap ledger entry covers it.
-The ledger (T045g, ``contracts/engine-gap-ledger.json``) does not exist yet, so
-the ledger-covered half is the string ``"unseeded"`` -- NEVER 0 and never an
-empty list, because "no ledger" read as "no covered gaps" is the silence this
-feature exists to remove (cycle7-domain.md R7). ``omitted_growth`` is reused on
+The ledger (T045g, ``contracts/engine-gap-ledger.json``) ships EMPTY (unseeded).
+While no ledger entry is consulted the ledger-covered half is the string
+``"unseeded"`` -- NEVER 0 and never an empty list, because "no ledger" read as
+"no covered gaps" is the silence this feature exists to remove
+(cycle7-domain.md R7). Once the comparator holds a ledger with entries,
+``lost_by_field`` is STILL the full, unfiltered lost set; the subset a ledger
+could excuse is published alongside it as ``lost_ledger_eligible_by_field``. ``omitted_growth`` is reused on
 both halves: growth of the lost set between runs is reduced fidelity and is
 reported, not absorbed.
 
@@ -433,17 +436,29 @@ def omitted_growth(previous: Mapping[str, Iterable[str]],
 LEDGER_UNSEEDED = "unseeded"
 
 
-def lost_fields_by_class(field_counters: Mapping[str, Mapping]) -> dict:
+def lost_fields_by_class(field_counters: Mapping[str, Mapping], *,
+                         eligible: Optional[Mapping[str, Iterable[str]]] = None) -> dict:
     """``{class: [field, ...]}`` for every field with at least one finding this
     run. ``field_counters`` is ``{class: {field: {"performed", "findings",
     "refused"}}}`` -- the comparator's per-class ``fields`` block. A field that
     was compared and clean, or refused, is NOT lost; refusals are published
-    separately by the comparator, never folded into either number."""
-    return {
-        cls: sorted(f for f, row in fields.items() if (row or {}).get("findings"))
-        for cls, fields in sorted((field_counters or {}).items())
-        if any((row or {}).get("findings") for row in fields.values())
-    }
+    separately by the comparator, never folded into either number.
+
+    ``eligible`` (T045g): when given, restricts the result to fields with at
+    least one ledger-ELIGIBLE finding (``ledger.is_ledger_eligible``); ``None``
+    (the default) is unfiltered. ``field_loss_block`` uses this ONLY for the
+    separate ``lost_ledger_eligible_by_field`` key. ``lost_by_field`` is never
+    filtered: an order, writing-system or wrong-value loss is a loss whether or
+    not a ledger exists (R7)."""
+    out: dict = {}
+    for cls, fields in sorted((field_counters or {}).items()):
+        names = sorted(f for f, row in fields.items() if (row or {}).get("findings"))
+        if eligible is not None:
+            allowed = set(eligible.get(cls, ()))
+            names = [f for f in names if f in allowed]
+        if names:
+            out[cls] = names
+    return out
 
 
 def field_loss_block(
@@ -452,6 +467,7 @@ def field_loss_block(
     ledger_covered: Optional[Mapping[str, Iterable[str]]] = None,
     previous_lost: Optional[Mapping[str, Iterable[str]]] = None,
     previous_ledger_covered: Optional[Mapping[str, Iterable[str]]] = None,
+    eligible: Optional[Mapping[str, Iterable[str]]] = None,
 ) -> dict:
     """The artifact's per-field lost / ledger-covered block.
 
@@ -467,8 +483,12 @@ def field_loss_block(
                 "ledger_covered_by_field": LEDGER_UNSEEDED,
                 "lost_growth_since_previous_run": "not measured",
                 "ledger_growth_since_previous_run": LEDGER_UNSEEDED}
+    # R7: ``lost_by_field`` is NEVER filtered by ledger eligibility.
     lost = lost_fields_by_class(field_counters)
     block = {"lost_by_field": lost}
+    if eligible is not None:
+        block["lost_ledger_eligible_by_field"] = lost_fields_by_class(
+            field_counters, eligible=eligible)
     if ledger_covered is None:
         block["ledger_covered_by_field"] = LEDGER_UNSEEDED
         block["ledger_growth_since_previous_run"] = LEDGER_UNSEEDED

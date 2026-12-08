@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "contract": "engine-gap-ledger (FR-194, T045g); schema in rosters.md section 9",
+  "status": "unseeded -- no entry has been reviewed and accepted yet; an empty list means 'no loss data', never 'no gaps'",
+  "entries": []
+}

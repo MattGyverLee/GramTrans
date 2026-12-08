@@ -168,14 +168,14 @@ def verdict_for_guard_results(results: dict, *, allowlist_consumed: Optional[boo
     * **"no allowlist entry consumed"** (the one fact separating ``CLEAN_PASS``
       from ``PASS_WITH_ALLOWLIST`` when no guard failed). Closed via the
       optional ``allowlist_consumed`` keyword: ``True`` -> ``PASS_WITH_ALLOWLIST``,
-      ``False`` -> ``CLEAN_PASS``, ``None`` (the default, and what today's only
-      call site at ``debug/run_fullcopy_sweep.py`` supplies) -> this function
-      refuses to guess ``CLEAN_PASS`` -- guessing wrong there is exactly the
-      false assurance this feature exists to prevent -- and instead returns
-      the more cautious of the two success tokens, ``PASS_WITH_ALLOWLIST``.
-      Both are exit-code 0 (FR-111), so this default cannot turn a real pass
-      into a reported failure; it can only under-claim confidence in a pass
-      until the caller is wired to pass ``allowlist_consumed`` explicitly.
+      ``False`` -> ``CLEAN_PASS``, ``None`` (the default, kept for callers that
+      cannot say) -> this function refuses to guess ``CLEAN_PASS`` -- guessing
+      wrong there is exactly the false assurance this feature exists to
+      prevent -- and instead returns the more cautious of the two success
+      tokens, ``PASS_WITH_ALLOWLIST``. Both are exit-code 0 (FR-111), so the
+      default cannot turn a real pass into a reported failure. The production
+      call site (``run_one_project``) passes an explicit bool: ``True`` when a
+      loss-allowlist entry OR an engine-gap ledger entry was consumed.
     * **"an unhandled exception" (one of ``HARNESS_ERROR``'s triggers)**. Not
       representable in a guard-results mapping at all -- an unhandled
       exception means the run never finished producing fifteen results to
