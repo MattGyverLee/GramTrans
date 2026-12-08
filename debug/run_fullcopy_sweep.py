@@ -558,9 +558,14 @@ def build_field_plane(
             Path(contracts_dir) / "expected-divergent.json")
         cmap = load_class_category_map(
             Path(contracts_dir) / CLASS_CATEGORY_MAP_NAME)
-        source_side = gather_side(source_name, roster=divergent,
+        # R7: OUT classes are "listed, not compared". Narrow BOTH gathers to the
+        # floor's in-scope roster so no OUT class's fields are read or compared
+        # (presence enumeration stays whole-project, inside the gather).
+        floor = load_coverage_floor(Path(contracts_dir) / COVERAGE_FLOOR_NAME)
+        in_scope = tuple(floor.in_scope_classes)
+        source_side = gather_side(source_name, roster=divergent, classes=in_scope,
                                   max_objects_per_class=max_objects_per_class)
-        target_side = gather_side(target_name, roster=divergent,
+        target_side = gather_side(target_name, roster=divergent, classes=in_scope,
                                   max_objects_per_class=max_objects_per_class)
         ws_mapping = build_ws_mapping_for_mode(
             ws_mapping_mode,
@@ -600,6 +605,7 @@ def build_field_plane(
             source_side=source_side,
             target_side=target_side,
             class_category_map=cmap,
+            in_scope_classes=in_scope,
         )
         record.update({
             "measured": True,

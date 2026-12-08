@@ -719,6 +719,16 @@ def _empty_class_counters() -> dict:
     }
 
 
+class OutOfScopeClassError(HarnessError):
+    """An OUT-of-scope class reached the field-plane comparator.
+
+    R7: an OUT class is "listed, not compared". Its fields are never read for
+    comparison and it has no row in the class -> category map, so letting it
+    through would fail later and obscurely inside ``category_for``. This is the
+    early, explicit refusal that names the class and the rule.
+    """
+
+
 class FieldPlaneComparator:
     """The payload comparator ``reconcile_objects`` has been waiting for, and
     the accumulator the artifact's plane-2 block is written from.
@@ -758,7 +768,12 @@ class FieldPlaneComparator:
         source_side=None,
         target_side=None,
         class_category_map=None,
+        in_scope_classes=None,
     ) -> None:
+        # R7 guard. ``None`` = no scope declared (legacy / unit callers); a
+        # collection = the floor's in-scope roster, enforced below.
+        self.in_scope_classes = (None if in_scope_classes is None
+                                 else frozenset(in_scope_classes))
         self.source_census = source_census
         self.target_census = target_census
         self.ws_mapping = ws_mapping
@@ -795,12 +810,25 @@ class FieldPlaneComparator:
         self.target_side = target_side
         self.class_category_map = class_category_map
 
+        for _label, _census in (("source", source_census), ("target", target_census)):
+            for _cls in (getattr(_census, "values", {}) or {}):
+                self._require_in_scope(_cls, "%s census" % _label)
+
         self._per_class: dict = {}
         self._value_findings: list = []
         self._link_findings: list = []
         self._pairs_seen = 0
 
     # -- internals --------------------------------------------------------
+
+    def _require_in_scope(self, class_name: str, where: str = "payload_equal") -> None:
+        if self.in_scope_classes is not None and class_name not in self.in_scope_classes:
+            raise OutOfScopeClassError(
+                "[R7] class %r reached the field-plane comparator (%s) but is "
+                "not in the coverage floor's in-scope roster. R7: an OUT class "
+                "is 'listed, not compared' -- its fields must not be read for "
+                "comparison (pass classes=floor.in_scope_classes to the "
+                "gather)." % (class_name, where))
 
     def _counters(self, class_name: str) -> dict:
         return self._per_class.setdefault(class_name, _empty_class_counters())
@@ -882,6 +910,7 @@ class FieldPlaneComparator:
     def payload_equal(self, class_name: str, source_id: str, target_id: str):
         """FR-097's payload comparator. See the class docstring for the
         three-valued contract."""
+        self._require_in_scope(class_name)
         self._pairs_seen += 1
         counters = self._counters(class_name)
         src_obj = (getattr(self.source_census, "values", {}) or {}).get(
