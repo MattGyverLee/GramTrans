@@ -629,3 +629,109 @@ def test_a_class_with_only_roster_excluded_fields_never_reads_compared():
                               comparisons={"PhCode": 0})
     assert _rows(rpt)["PhCode"]["coverage_claim"] == "listed, not compared"
     assert _rows(rpt)["PhCode"]["bucket"] == C.BUCKET_NEVER_ATTEMPTED
+
+
+# ===========================================================================
+# Cycle 14 item 3 -- CmCell.Contents hard crash (ORC object data)
+# ===========================================================================
+
+class _HardCrash(BaseException):
+    """Stands in for the uncatchable System.NullReferenceException that kills
+    the process: BaseException, so no ``except Exception`` can swallow it."""
+
+
+class _CrashingProps(FakeProps):
+    def GetStrProp(self, i):
+        raise _HardCrash("direct GetStrProp(%d) on an undecodable ORC payload" % i)
+
+
+def test_the_live_reader_never_calls_the_direct_getstrprop():
+    """The reader must route every run str property through its injected
+    ``str_prop`` (``lcm_str_prop`` live). A reader that fell back to the plain
+    ``props.GetStrProp`` would take the process down on CmCell.Contents."""
+    orc = FakeTs([("Matches ", FakeProps([(999000001, 1, 0)])),
+                  ("\ufffc", _CrashingProps([(999000001, 1, 0)], [("raw", 6)]))])
+    reader = make_reader({(1, 1006): orc, (1, 1009): FakeMulti([(orc, 999000001)])})
+    with pytest.raises(_HardCrash):                   # control: the direct call crashes
+        reader.read_object("Thing", G1)
+    reader._str_prop = lambda props, i: ("odt3:" + G2, 6)   # what lcm_str_prop yields
+    out = reader.read_object("Thing", G1)
+    assert "s6=odt3:" + G2 in out["Note"]["en"]
+    assert "s6=odt3:" + G2 in out["Name"]["en"]
+
+
+@pytest.fixture
+def fake_clr(monkeypatch):
+    """Just enough of System / SIL.LCModel.Core.Text for ``lcm_str_prop``."""
+    import types
+
+    class _Arr:
+        def __class_getitem__(cls, _t):
+            return lambda items: list(items)
+
+    system = types.ModuleType("System")
+    system.Array, system.Int32, system.Object = _Arr, int, object
+    text = types.ModuleType("SIL.LCModel.Core.Text")
+    state = {"guid": G2, "odt": 3, "fail": False}
+
+    class _Utils:
+        @staticmethod
+        def GetGuidFromProps(props, _types):
+            if state["fail"]:
+                raise ValueError("no guid")
+            return state["guid"], state["odt"]
+
+    text.TsStringUtils = _Utils
+    for name, mod in (("System", system), ("SIL", types.ModuleType("SIL")),
+                      ("SIL.LCModel", types.ModuleType("SIL.LCModel")),
+                      ("SIL.LCModel.Core", types.ModuleType("SIL.LCModel.Core")),
+                      ("SIL.LCModel.Core.Text", text)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    return state
+
+
+class _ReflectedProps:
+    """``props.GetType().GetMethod('GetStrProp').Invoke(props, args)`` with the
+    ``out`` tpt written into ``args[1]``, raising like pythonnet does."""
+
+    def __init__(self, value, tpt, undecodable):
+        self._v, self._t, self._u = value, tpt, undecodable
+
+    def GetType(self):
+        outer = self
+
+        class _M:
+            def Invoke(self, _props, args):
+                args[1] = outer._t
+                if outer._u:
+                    raise UnicodeDecodeError("utf-16-le", b"\x00", 0, 1, "unexpected end of data")
+                return outer._v
+        return type("T", (), {"GetMethod": staticmethod(lambda _n: _M())})
+
+
+def test_undecodable_object_data_renders_from_the_typed_guid(fake_clr):
+    props = _ReflectedProps(None, FR.KTPT_OBJECT_DATA, undecodable=True)
+    assert FR.lcm_str_prop(props, 0) == ("odt3:" + G2, 6)
+
+
+def test_decodable_object_data_renders_the_same_way(fake_clr):
+    props = _ReflectedProps("\x01garbled", FR.KTPT_OBJECT_DATA, undecodable=False)
+    assert FR.lcm_str_prop(props, 0) == ("odt3:" + G2, 6)
+
+
+def test_undecodable_object_data_with_no_typed_guid_raises_not_skips(fake_clr):
+    fake_clr["fail"] = True
+    props = _ReflectedProps(None, FR.KTPT_OBJECT_DATA, undecodable=True)
+    with pytest.raises(FR.FieldReaderError):
+        FR.lcm_str_prop(props, 0)
+
+
+def test_any_other_undecodable_str_property_raises_not_skips(fake_clr):
+    props = _ReflectedProps(None, 99, undecodable=True)
+    with pytest.raises(FR.FieldReaderError, match="Refusing to skip"):
+        FR.lcm_str_prop(props, 0)
+
+
+def test_an_ordinary_str_property_passes_through(fake_clr):
+    props = _ReflectedProps("Heading 1", 21, undecodable=False)
+    assert FR.lcm_str_prop(props, 0) == ("Heading 1", 21)

@@ -262,9 +262,81 @@ def _resolve_ws(handle: int, handle_to_tag: Mapping, where: str) -> str:
     return tag
 
 
-def _props_items(props, handle_to_tag: Mapping, where: str) -> dict:
+#: ``FwTextPropType.ktptObjectData`` -- the str property an ORC run carries (a
+#: link / embedded-object reference). Measured live (Ejagham Mini, CmCell
+#: cc15dfa6-...): its payload is ONE kodt type char plus the target GUID as raw
+#: bytes packed into UTF-16 code units, so it can contain a lone surrogate.
+KTPT_OBJECT_DATA = 6
+
+
+def _direct_str_prop(props, i: int) -> tuple:
+    """``(value, tpt)`` by the plain call. ONLY for duck-typed fakes: on a real
+    ``TsTextProps`` this call HARD-CRASHES the process (an uncatchable
+    ``System.NullReferenceException`` inside ``Python.Runtime.MethodBinder``)
+    whenever the value is not marshalable to a Python str (see
+    ``lcm_str_prop``). The live reader never uses it."""
+    val, tpt = props.GetStrProp(i)
+    return val, int(tpt)
+
+
+def lcm_str_prop(props, i: int) -> tuple:
+    """``(value, tpt)`` for str property *i* of a REAL ``TsTextProps``, without
+    the crashing call.
+
+    ROOT CAUSE (cycle 14, read-only on Ejagham Mini). ``CmCell.Contents`` is a
+    plain String whose second run is an ORC (``Matches <U+FFFC>``). The run's
+    ``ktptObjectData`` value holds binary GUID bytes as UTF-16 units and
+    contains an unpaired surrogate, which pythonnet cannot decode. Called
+    directly, ``props.GetStrProp(i)`` (``string GetStrProp(int, out int)``)
+    dies with an uncatchable NullReferenceException; ``GetStrPropValue(tpt)``
+    raises a catchable ``UnicodeDecodeError``. ``sda.get_StringProp`` is fine
+    (the cycle-13 attribution to it was loose).
+
+    FIX. Invoke ``GetStrProp`` through reflection, where the same failure is a
+    catchable ``UnicodeDecodeError`` and the ``out`` tpt is still filled in.
+    For ``ktptObjectData`` the value is rendered from the typed GUID API
+    (``TsStringUtils.GetGuidFromProps``) as ``"odt<N>:<guid>"`` whether or not
+    it was decodable, so one logical link never renders two ways. Any OTHER
+    undecodable property raises: never skipped.
+    """
+    from System import Array, Int32, Object  # noqa: PLC0415 -- lazy CLR
+    method = props.GetType().GetMethod("GetStrProp")
+    args = Array[Object]([Int32(i), Int32(0)])
+    value, failure = None, None
+    try:
+        value = method.Invoke(props, args)
+    except UnicodeDecodeError as exc:
+        failure = exc
+    tpt = int(args[1])
+    plain = "" if value is None else str(value)
+    if tpt == KTPT_OBJECT_DATA:
+        from SIL.LCModel.Core.Text import TsStringUtils  # noqa: PLC0415
+        try:
+            guid, odt = TsStringUtils.GetGuidFromProps(props, None)
+            text = str(guid).lower()
+        except Exception as exc:  # noqa: BLE001 -- explicit paths below
+            if failure is None:
+                return plain, tpt
+            raise FieldReaderError(
+                "[T045i] str property %d (ktptObjectData) is undecodable and "
+                "carries no typed GUID: %s" % (i, exc)) from exc
+        if text and text != "00000000-0000-0000-0000-000000000000":
+            return "odt%d:%s" % (int(odt), text), tpt
+    if failure is not None:
+        raise FieldReaderError(
+            "[T045i] text property %d of a run could not be decoded to a "
+            "string and has no typed rendering (tpt %d): %s. Refusing to "
+            "skip it." % (i, tpt, failure)) from failure
+    return plain, tpt
+
+
+def _props_items(props, handle_to_tag: Mapping, where: str, str_prop=None) -> dict:
     """``{key: value-string}`` for every int and str property of a
-    ITsTextProps. Writing-system handles are translated to tags."""
+    ITsTextProps. Writing-system handles are translated to tags.
+
+    ``str_prop(props, i) -> (value, tpt)`` reads one str property; the default
+    is the plain call (fakes). The live reader passes ``lcm_str_prop``."""
+    read_str = str_prop or _direct_str_prop
     out: dict = {}
     for i in range(int(props.IntPropCount)):
         val, tpt, var = props.GetIntProp(i)
@@ -276,7 +348,7 @@ def _props_items(props, handle_to_tag: Mapping, where: str) -> dict:
             # relative units are different properties.
             out["i%d" % tpt] = str(val) if var == 0 else "%d@%d" % (val, var)
     for i in range(int(props.StrPropCount)):
-        val, tpt = props.GetStrProp(i)
+        val, tpt = read_str(props, i)
         out["s%d" % int(tpt)] = "" if val is None else str(val)
     return out
 
@@ -286,18 +358,19 @@ def _format_props(items: Mapping) -> str:
         "%s=%s" % (k, items[k]) for k in sorted(items)) + "]"
 
 
-def render_text_props(props, handle_to_tag: Mapping, where: str = "binary") -> Optional[str]:
+def render_text_props(props, handle_to_tag: Mapping, where: str = "binary",
+                      str_prop=None) -> Optional[str]:
     """A Binary field that holds ITsTextProps (``StTxtPara.StyleRules``), as the
     same inline form text runs use. ``None`` in, ``None`` out; an empty
     property set is also ``None`` (nothing stored)."""
     if props is None:
         return None
-    items = _props_items(props, handle_to_tag, where)
+    items = _props_items(props, handle_to_tag, where, str_prop)
     return _format_props(items) if items else None
 
 
 def ts_to_value(ts, handle_to_tag: Mapping, *, alt_tag: Optional[str] = None,
-                where: str = "string") -> Optional[str]:
+                where: str = "string", str_prop=None) -> Optional[str]:
     """An ITsString as the plain text the comparison rules read, with every
     non-trivial run property rendered inline (see the module docstring).
 
@@ -311,7 +384,7 @@ def ts_to_value(ts, handle_to_tag: Mapping, *, alt_tag: Optional[str] = None,
     runs = []
     for i in range(int(ts.RunCount)):
         text = str(ts.get_RunText(i))
-        items = _props_items(ts.get_Properties(i), handle_to_tag, where)
+        items = _props_items(ts.get_Properties(i), handle_to_tag, where, str_prop)
         runs.append((text, items))
     home = alt_tag
     if home is None:
@@ -325,14 +398,17 @@ def ts_to_value(ts, handle_to_tag: Mapping, *, alt_tag: Optional[str] = None,
     return "".join(parts)
 
 
-def string_to_value(ts, handle_to_tag: Mapping, *, where: str = "string") -> Optional[dict]:
+def string_to_value(ts, handle_to_tag: Mapping, *, where: str = "string",
+                    str_prop=None) -> Optional[dict]:
     """A String-typed field as a ONE-alternative multistring ``{tag: text}``,
     keyed by the language tag of the string's first run. ``None`` when absent.
     A string with no ws property on its first run is keyed ``""``."""
     if ts is None or int(ts.Length) == 0:
         return None
-    first = _props_items(ts.get_Properties(0), handle_to_tag, where).get("ws", "")
-    return {first: ts_to_value(ts, handle_to_tag, alt_tag=first, where=where)}
+    first = _props_items(ts.get_Properties(0), handle_to_tag, where,
+                         str_prop).get("ws", "")
+    return {first: ts_to_value(ts, handle_to_tag, alt_tag=first, where=where,
+                               str_prop=str_prop)}
 
 
 # ===========================================================================
@@ -360,6 +436,7 @@ class FieldReader:
                  hvo_of_guid: Callable[[str], int],
                  read_gendate: Callable[[int, str], Optional[dict]],
                  resolve_handle: Optional[Callable[[int], Optional[str]]] = None,
+                 str_prop: Optional[Callable] = None,
                  ) -> None:
         self._mdc = mdc
         self._sda = sda
@@ -368,6 +445,9 @@ class FieldReader:
         self._guid_of_hvo = guid_of_hvo
         self._hvo_of_guid = hvo_of_guid
         self._read_gendate = read_gendate
+        #: reads one run str property -- ``lcm_str_prop`` live (never the
+        #: crashing direct call), the plain call only for injected fakes.
+        self._str_prop = str_prop
         self._schemas: dict = {}
         self._guid_memo: dict = {}
         self.reads = 0
@@ -412,7 +492,7 @@ class FieldReader:
         return cls(mdc, sda, type_filter_all=int(CellarPropertyTypeFilter.All),
                    handle_to_tag=handle_to_tag, guid_of_hvo=guid_of_hvo,
                    hvo_of_guid=hvo_of_guid, read_gendate=read_gendate,
-                   resolve_handle=resolve_handle)
+                   resolve_handle=resolve_handle, str_prop=lcm_str_prop)
 
     # -- schema --------------------------------------------------------------
 
@@ -505,10 +585,12 @@ class FieldReader:
                     "ITsTextProps, the only binary content measured on the "
                     "roster; refusing to guess a decoding"
                     % (where, type(raw).__name__))
-            return render_text_props(raw, self._handle_to_tag, where)
+            return render_text_props(raw, self._handle_to_tag, where,
+                                     self._str_prop)
         if code == CPT_STRING:
             return string_to_value(sda.get_StringProp(hvo, f.flid),
-                                   self._handle_to_tag, where=where)
+                                   self._handle_to_tag, where=where,
+                                   str_prop=self._str_prop)
         if code == CPT_UNICODE:
             val = sda.get_UnicodeProp(hvo, f.flid)
             return None if val is None or str(val) == "" else str(val)
@@ -518,7 +600,8 @@ class FieldReader:
             for i in range(int(ms.StringCount)):
                 ts, handle = ms.GetStringFromIndex(i)
                 tag = _resolve_ws(int(handle), self._handle_to_tag, where)
-                text = ts_to_value(ts, self._handle_to_tag, alt_tag=tag, where=where)
+                text = ts_to_value(ts, self._handle_to_tag, alt_tag=tag, where=where,
+                                   str_prop=self._str_prop)
                 if text is not None:
                     out[tag] = text
             return out
