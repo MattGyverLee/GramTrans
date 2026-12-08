@@ -1,7 +1,7 @@
 {
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
-  "last_cycle": 11,
+  "last_cycle": 13,
   "spurts_completed": 11,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
@@ -41,8 +41,8 @@
     "cycle10-fix-round-0c0f56c-verification-PASS-QC-approve",
     "T045h-T069-MERGED-to-main-3f16525-suite-6833-0-CI-47919095134-SUCCESS"
   ],
-  "next_checkpoint": "T045i landed on a 035 branch, verified (unit + live read-only roster/field checks per T045d RE-SCOPED (f)) and QC'd, merged to main by the safe worktree procedure",
-  "next_entry": "Cycle 12: plan T045i (class-agnostic field reader + census rework, T045d RE-SCOPED items (a)-(f)) over the final 80-class roster. Branch: reuse 035-engine-gap-ledger after git merge --ff-only origin/main in its own worktree (if user keeps it) or cut a fresh branch off origin/main. Then T045g, then T035.",
+  "next_checkpoint": "T045i fix round (cycle 14) on 035-engine-gap-ledger, re-verified offline + live re-pilot and QC'd (cycle 15), then merged to main by the safe worktree procedure",
+  "next_entry": "Cycle 14 dispatched: lex-programmer fix round on branch 035-engine-gap-ledger (361b8bb) -- scope production gather to in-scope classes + early OUT-class guard, negative controls on the typed path (mutation-B proof), CmCell.Contents hard-crash root cause + fix, QC P1 caveats, cheap P2s, suite reconciliation vs origin/main. Report: specs/035-fullsweep-fidelity/reviews/cycle14-programmer-fix.md. Then cycle 15 = lex-verification (offline + live re-pilot) + lex-qc in parallel.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -96,6 +96,20 @@
       "question": "The lead's cycle-11 merge plan rolled back with git reset --hard ORIG_HEAD in the user's main checkout, which would wipe the user's uncommitted tracked changes. Proceed?",
       "decision": "SAFE PROCEDURE instead: merge + full suite in a temporary clean worktree off origin/main; push HEAD:main only if green; then git merge --ff-only origin/main in the user's checkout. Executed; 3f16525 pushed.",
       "standing_rule": "No crew plan may reset, stash, or clean the user's main checkout. Stage by explicit path only there."
+    },
+    {
+      "date": "2026-12-07",
+      "cycle": 13,
+      "decided_by": "lex-lead",
+      "question": "Synthesis of cycle-13 verification (NOT MERGE-READY), QC (88 CONDITIONAL) and live pilot (PASS with 2 defects). Merge T045i now?",
+      "decision": "NO MERGE. Cycle-14 fix round. ROOT CAUSE: debug/run_fullcopy_sweep.py:561-564 calls gather_side with no classes=, so the 34 OUT classes are field-read and compared in production -- this produced the ClassCategoryMapError abort (all 11 classes are OUT), the CmCell crash exposure, and most of the 108 LangProject-owned OwnerPlacement findings, and contradicts R7 (OUT = listed, not compared). The pilot's 7,927 findings and 145 OwnerPlacement count are polluted and MUST NOT be used as a T035 baseline.",
+      "rulings": [
+        "MERGE GATE (suite): the branch's failing node IDs under `python -m pytest tests/ -q -p no:cacheprovider` must be a SUBSET of origin/main's under the same command and environment. The 3 currently failing tests (test_038_no_silent_skips deferred_link* vocabulary; two test_phase3c_affixes_stems_e2e 171 slot tests) are pre-existing on main and are NOT 035's debt: do not add them to known-failures.txt from a 035 branch; draft issue text, the main session/user files it.",
+        "Every suite claim in a crew report must state the exact command and selection.",
+        "Unmapped-ws (4,625): PROVISIONAL ruling -- primarily a measurement-config defect in build_ws_mapping_for_mode('full'), which is built from active writing systems only (flexicon 4.8.0 Exists/GetAll are active-only) while stored alternatives span fr/es/zh-CN/etu-fonipa/etu-x-Eastern; a real-loss subset (e.g. etu-x-Eastern CitationForm absent in Target) belongs to T035/T045g. Cycle 15 verification measures the split read-only before any code change to the mapping.",
+        "Identity-aware OwnerPlacement owner rule (owner matched by singleton/atomic-owning chain or natural key) is a T035 PREREQUISITE, not part of T045i; T045i records the caveat durably and cycle 15 measures the in-scope residue.",
+        "'Target Equivalent' custom LexSense field LOST 27/250 is a real engine loss correctly detected by the reader -- route to T045g/T035, not a T045i fix."
+      ]
     }
   ],
   "merged_to_main": {
