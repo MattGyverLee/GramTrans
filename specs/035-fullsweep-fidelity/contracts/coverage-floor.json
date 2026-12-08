@@ -116,11 +116,11 @@
     },
     {
       "class": "CmBaseAnnotation",
-      "reason": "UNMEASURED CANDIDATE for in_scope: annotations, some possibly interlinear annotations on texts; the user has ruled text annotations must transfer (follow-up D4: classify owners, then comparator). Listed, not compared; never reported clean."
+      "reason": "UNMEASURED CANDIDATE for in_scope: annotations, some possibly interlinear annotations on texts; the user has ruled text annotations must transfer (issue #312: classify owners, then comparator). Listed, not compared; never reported clean."
     },
     {
       "class": "CmCell",
-      "reason": "UI/view furniture: filter-criteria cells owned by CmRow (29 in Ejagham Mini). Not transferred; follows CmFilter."
+      "reason": "UI/view furniture: filter-criteria cells owned by CmRow (29 in Ejagham Mini; ownership by CmFilter not verified live). Not transferred; follows CmFilter."
     },
     {
       "class": "CmCustomItem",
@@ -148,7 +148,7 @@
     },
     {
       "class": "CmMediaURI",
-      "reason": "Media-file link records. Media is not transferred by GramTrans. Confirm whether the CmFile and media spec covers them (see Unsure)."
+      "reason": "Media-file link records. Media is not transferred by GramTrans; unmeasured pending the media spec."
     },
     {
       "class": "CmOverlay",
@@ -164,7 +164,7 @@
     },
     {
       "class": "CmRow",
-      "reason": "UI/view furniture: filter-criteria rows owned by CmFilter (30 in Ejagham Mini). Not transferred; follows CmFilter."
+      "reason": "UI/view furniture: filter-criteria rows owned by CmFilter (30 in Ejagham Mini; ownership by CmFilter not verified live). Not transferred; follows CmFilter."
     },
     {
       "class": "ConstChartClauseMarker",
@@ -220,7 +220,7 @@
     },
     {
       "class": "FsOpenFeature",
-      "reason": "UNMEASURED CANDIDATE for in_scope: the engine CREATES open features (IFsOpenFeatureFactory, issue #29) but no field comparator exists yet; sibling of in-scope FsClosedFeature and FsComplexFeature. Listed, not compared, never reported clean. Follow-up D1."
+      "reason": "UNMEASURED CANDIDATE for in_scope: the engine CREATES open features (IFsOpenFeatureFactory, issue #29) but no field comparator exists yet; sibling of in-scope FsClosedFeature and FsComplexFeature. Listed, not compared, never reported clean. Tracked in issue #309."
     },
     {
       "class": "FsOpenValue",
@@ -404,11 +404,11 @@
     },
     {
       "class": "StStyle",
-      "reason": "UNMEASURED CANDIDATE for in_scope: stock styles plus user-created styles; the user has ruled that user-created styles must transfer (follow-up D3: name+property comparator). Listed, not compared; never reported clean."
+      "reason": "UNMEASURED CANDIDATE for in_scope: stock styles plus user-created styles; the user has ruled that user-created styles must transfer (issue #311: name+property comparator). Listed, not compared; never reported clean."
     },
     {
       "class": "VirtualOrdering",
-      "reason": "UNMEASURED CANDIDATE for in_scope: lexical data (the user's custom order of an entry's or sense's virtual lists). Not created by GramTrans today, so a transferred entry loses its custom order. Listed, not compared; never reported clean. Follow-up D2."
+      "reason": "UNMEASURED CANDIDATE for in_scope: lexical data (the user's custom order of an entry's or sense's virtual lists). Not created by GramTrans today, so a transferred entry loses its custom order. Listed, not compared; never reported clean. Tracked in issue #310."
     }
   ],
   "known_absent_corpus_wide": [
@@ -418,7 +418,7 @@
       "detail": "research D-07's \"appendix\". Referenced by LexSense.AppendixesRC and never created by any engine path; no project on this machine owns one.",
       "measured": {
         "instances_corpus_wide": 0,
-        "projects_scanned": 90,
+        "projects_scanned": 197,
         "survey": "class-presence-survey.md"
       }
     },
@@ -428,7 +428,7 @@
       "detail": "research D-07's \"stratum\". Created by the STRATA category and referenced by the deferred phon-rule wiring drain; no project on this machine owns one.",
       "measured": {
         "instances_corpus_wide": 0,
-        "projects_scanned": 90,
+        "projects_scanned": 197,
         "survey": "class-presence-survey.md"
       }
     },
@@ -438,7 +438,7 @@
       "detail": "research D-07's \"one phonological-rule subclass\". Concrete (IPhSegmentRuleFactory exists) and dispatched by Lib/categories.py:8544, but no project on this machine owns one. Its siblings ARE present: PhRegularRule 398/33, PhMetathesisRule 4/4 (instances/projects).",
       "measured": {
         "instances_corpus_wide": 0,
-        "projects_scanned": 90,
+        "projects_scanned": 197,
         "survey": "class-presence-survey.md"
       }
     }
