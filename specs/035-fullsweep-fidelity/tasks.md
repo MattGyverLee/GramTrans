@@ -1177,20 +1177,27 @@ points, then the corrections to claims already written in this file.
         * MoAffixProcess (13 -> 0): re-measure first (create path exists,
           categories.py:11487/:11527); if still lost it is object-plane, and R2's "belongs
           on the FR-194 ledger" is a category error.
-        * "Target Equivalent" 27/250 LOST: the only per-field ledger candidate, but
-          possibly a transfer bug (016 value-fill never asserted, STATUS.md:3288-3291).
-          Needs a `projects` scope decision and a tracked-artifact measurement; the
-          scratch cmp.py pilot is not evidence.
+        * "Target Equivalent" 27/250 LOST: (superseded 2026-12-08, cycle 16, USER UD-2)
+          a TRANSFER BUG, GitHub #306 (custom-field values are never copied), NOT a
+          ledger candidate. No ledger entry may be seeded for it.
         * OwnerPlacement (42 residue in the pilot): never seed; false positives that go
-          stale once the owner rule lands; T035 prerequisite (tasks.md:1709-1717).
-        * OPEN QUESTION (user/lead, not decided here): non-active-WS alternative loss
-          (unmapped-ws: fr, es, zh-CN, etu-fonipa, etu-x-Eastern; ~4.6k on Ejagham Mini).
-          Real loss of alternatives absent from Target's store, not a comparator
-          artifact. Decide: ledger entry vs transfer fix vs writing-system-scope ruling.
+          stale once the owner rule lands; T035 prerequisite, now task **T072**.
+        * Non-active-WS alternative loss (unmapped-ws: fr, es, zh-CN, etu-fonipa,
+          etu-x-Eastern; 10,558 alternatives / 4,595 findings on Ejagham Mini):
+          (superseded 2026-12-08, cycle 16, USER UD-1) a TRANSFER FIX, GitHub #305, NOT
+          a ledger entry and NOT a writing-system-scope ruling. T045g must NOT broaden
+          `build_ws_mapping_for_mode` to make these findings vanish; that ships with
+          #305.
         * 1 deferred_link_failure in the pilot is a live fact, not a ledger candidate by
           itself.
-      - `projects` scope for ledger entries: UNDECIDED. A per-project custom field with
-        no scope goes stale (invalidating the run) in every other project.
+        * RESULT (cycle 16): NO CONFIRMED SEED CANDIDATE. The ledger ships EMPTY with
+          the R7 "unseeded, no loss data" marker; acceptance is proven with FIXTURE
+          ledger entries in unit tests. MoAffixProcess re-measure and the
+          CmDomainQ/CmPerson census-scope rulings remain T045g work (cycle 17).
+      - `projects` scope for ledger entries: (decided 2026-12-08, cycle 16) a minimal
+        OPTIONAL `projects` list per entry; absent = all projects. An entry is matched,
+        and checked for staleness, only in runs whose project is in scope. Anything
+        richer is deferred.
       - Stale references corrected: `:1277` -> :1354; cycle-7 item 6 `:963-965`/`:1115`
         -> :1038-1040 / :1186-1191; item 10's `engine_omitted` is gone (its fieldplane
         line refs are stale); "seeding blocked until T045d" -> T045i. Recommend a NEW
@@ -1311,7 +1318,7 @@ points, then the corrections to claims already written in this file.
         `reviews/cycle15-verification.md`, `cycle15-qc.md`, `cycle15-verification-pilot.md`
         (live re-pilot PASS on 6f11f93), `cycle16-programmer-merge.md`.
       - Carried forward, NOT T045i acceptance: identity-aware OwnerPlacement owner rule
-        (T035 prerequisite, see T035); retire/relocate `field_dispatch.py` (T035
+        (T035 prerequisite, now task **T072**); retire/relocate `field_dispatch.py` (T035
         follow-up); non-active-WS alternative loss -> GitHub #305 and custom-field value
         loss ("Target Equivalent") -> GitHub #306, both decided by the user 2026-12-08 as
         transfer fixes, NOT engine-gap-ledger entries.
@@ -1823,7 +1830,13 @@ Four were ruled; three remain open and are marked as such.
       CmPossibilityList-owned items, ReversalIndexEntry). Until that rule lands, EACH
       owner-GUID finding must be triaged as a possible false positive, never counted as loss
       on sight. Caveat is also in `debug/fullsweep/field_reader.py` (module docstring,
-      "OWNERPLACEMENT CAVEAT").
+      "OWNERPLACEMENT CAVEAT"). **Owned by task T072** (created 2026-12-08, cycle 17).
+
+      **SEQUENCING DECIDED BY THE USER 2026-12-08 (cycle 17): WAIT for GitHub #305
+      (non-active-WS alternatives) and #306 (custom-field values) to land before running
+      T035**, so the pilot can pass on its own drop-reason acceptance (FR-160/FR-161/SC-005).
+      Do NOT plan a red, attributed baseline run. T035 prerequisites are therefore: T045g
+      merged, T072 landed, #305 and #306 closed on main.
 
       **Follow-up (QC cycle 13 P2):** remove or relocate `debug/fullsweep/field_dispatch.py`.
       It is retired by T045i and kept only as the record of the flexicon defects it found,
@@ -2293,6 +2306,26 @@ reachable, bounded, disclosed, and self-retiring.
       `debug/run_fullcopy_sweep.py`,
       `specs/035-fullsweep-fidelity/contracts/guards.md`,
       `specs/035-fullsweep-fidelity/contracts/negative-controls.json`
+
+- [ ] **T072** **NEW 2026-12-08 (cycle 17; QC cycle 13 P1-1). T035 PREREQUISITE.**
+      Identity-aware `OwnerPlacement` owner rule. Today the derived `OwnerPlacement`
+      key's owner GUID is compared verbatim as `KIND_STRUCTURE`, bypassing the link rule
+      and the remap/accounting record, so it false-positives whenever the owner was
+      matched by singleton, atomic-owning chain or natural key (LangProject, LexDb,
+      CmPossibilityList-owned items, ReversalIndexEntry; 42 residue findings on the
+      cycle-15 Ejagham Mini pilot). Required: compare the owner through the same identity
+      resolution the link rule uses (GUID-equal, else the recorded singleton /
+      atomic-owning-chain / natural-key match), so an owner that is the SAME object by
+      identity compares equal and only a genuinely different owner is a finding. Keep
+      the finding published when the owner is truly different or unresolvable (an
+      unresolvable owner is a finding, never silently equal). Acceptance: hermetic unit
+      tests for each of the four identity paths (equal), a genuinely re-parented object
+      (finding), and an unresolvable owner (finding); the "OWNERPLACEMENT CAVEAT" in
+      `debug/fullsweep/field_reader.py`'s docstring is removed or narrowed to what
+      remains; negative controls re-recorded if guards/compare/fieldplane hashes move.
+      Sequenced after T045g (both touch `fieldplane.py`/`compare.py`); must land before
+      T035 · `debug/fullsweep/field_reader.py`, `debug/fullsweep/fieldplane.py`,
+      `debug/fullsweep/identity.py`, `debug/fullsweep/compare.py`, tests
 
 - [ ] **T064** [P] Crash-resume evidence: a simulated mid-project kill leaves a partial artifact
       naming the last completed phase, in place of no evidence at all (FR-150, SC-009) ·

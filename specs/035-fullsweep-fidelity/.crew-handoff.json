@@ -1,7 +1,7 @@
 {
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
-  "last_cycle": 16,
+  "last_cycle": 17,
   "spurts_completed": 12,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
@@ -43,7 +43,7 @@
     "T045i-MERGED-to-main-bea4c259-suite-3f-7082p-main-known-set-CI-48101638591-SUCCESS"
   ],
   "next_checkpoint": "T045g (engine-gap ledger, FR-194) built EMPTY on branch 035-engine-gap-ledger, verified offline end-to-end with fixture entries, lead-approved for merge",
-  "next_entry": "T045g start: (1) lex-doc refreshes T045g's REVISED-block evidence dispositions per the cycle-16 user decisions (non-active-WS loss is #305 and 'Target Equivalent' is #306 -- both transfer fixes, NEITHER a ledger candidate; the ledger ships with the 'unseeded, no loss data' marker); (2) in worktree D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger run `git merge --ff-only origin/main` (branch 6f11f93 is 0 ahead of main); (3) lex-programmer builds T045g per the REVISED block (ledger.py, issue_state.py, in-comparator consumption, normalized (owner_guid, field) drop join, ALLOWLIST_INVALID exit 8, negative-controls re-record), acceptance proven with FIXTURE ledger entries in unit tests; keep the change in debug/ and contracts/ -- gramtrans is installed editable from the MAIN checkout's src/, so worktree test runs import main's src/gramtrans.",
+  "next_entry": "Cycle 17 dispatched (parallel): lex-programmer builds T045g on worktree D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger (report reviews/cycle17-programmer-t045g.md); lex-verification live probe Ejagham Mini (read-only) -> Target (restore+write): MoAffixProcess re-measure + engine drop field_name vs reader GetFieldName join premise (report reviews/cycle17-verification-probe.md, saved by main session); lex-domain CmDomainQ/CmPerson census-scope ruling (reviews/cycle17-domain.md, saved by main session). Next: lead synthesis, then cycle 18 offline verification + QC of the branch.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -142,6 +142,19 @@
         "T035 consequence: with an empty ledger and the ledger stopgap refused for #306, the Ejagham Mini pilot cannot reach PASS_WITH_ALLOWLIST until #305 and #306 land; it will read UNEXPLAINED_LOSS. T035's stated acceptance is drop-reason based (FR-160/FR-161/SC-005), so 'run as a red, attributed baseline' vs 'wait for #305/#306' is a REAL choice -- recorded as an open item gating T035, NOT T045g. Decide it at T045g's close.",
         "T035 is also blocked on an UNOWNED prerequisite: the identity-aware OwnerPlacement owner rule (QC cycle 13 P1-1) has no task ID in tasks.md. A task must be created (or the rule assigned) before T035."
       ]
+    },
+    {
+      "date": "2026-12-08",
+      "cycle": 17,
+      "decided_by": "user (UD-3, T045g start) + lex-lead (cycle plan)",
+      "question": "Start T045g now? And T035: red attributed baseline or wait for #305/#306?",
+      "decision": "T045g STARTED (user). T035 WAITS for #305 and #306 (user, UD-3); no red-baseline run is to be planned.",
+      "rulings": [
+        "T045g REVISED block evidence dispositions refreshed in tasks.md (cycle 17, by lex-lead): #305/#306 are transfer fixes, not ledger candidates; ledger ships EMPTY/'unseeded'; optional per-entry `projects` list (absent = all projects).",
+        "Identity-aware OwnerPlacement owner rule created as task T072 (T035 prerequisite, sequenced after T045g). T035's prerequisites: T045g merged, T072 landed, #305 and #306 closed on main.",
+        "Cycle 17 runs three independent tasks in parallel (user asked for a swarm): lex-programmer builds T045g offline; lex-verification runs the single live probe (only writer of Target this cycle); lex-domain rules CmDomainQ/CmPerson census scope from existing evidence. The programmer must not run integration/live tests this cycle because the probe holds Target.",
+        "Any change to NEVER_CREATED_CLASSES in src/gramtrans/Lib/census.py (shared with 038 on main) is NOT cycle-17 work, whatever lex-domain rules."
+      ]
     }
   ],
   "merged_to_main": [
@@ -186,11 +199,18 @@
       "issue": "#306 (child of #135)",
       "diagnosis": "Read-only diagnosis, high confidence: custom-field VALUES are never copied at all -- custom_fields_execute_action (categories.py:2682-2701) returns None; flexicon GetSyncableProperties emits no custom fields; spec 016 SC-004 'populated' never asserted. 'Allomorph Comment' very likely also 100% lost (9 non-empty source values; count unverified).",
       "supersedes": "cycle-13 ruling routing 'Target Equivalent' to T045g/T035"
+    },
+    {
+      "id": "UD-3-t035-sequencing",
+      "decided": "2026-12-08",
+      "decided_by": "user",
+      "decision": "WAIT for #305 and #306 to land before running T035, so the pilot can pass on its own drop-reason acceptance (FR-160/FR-161/SC-005). Do NOT plan a red, attributed baseline T035 run.",
+      "supersedes": "cycle-16 ruling 'red attributed baseline vs wait for #305/#306 is a REAL choice ... decide it at T045g's close'"
     }
   ],
   "t035_open_items": [
-    "Red-attributed baseline vs wait for #305/#306 (decide at T045g close).",
-    "Identity-aware OwnerPlacement owner rule: prerequisite with NO task ID -- create one.",
+    "Identity-aware OwnerPlacement owner rule: now task T072 (created cycle 17), must land before T035.",
+    "WAIT for #305 and #306 to land before running T035 (user decision 2026-12-08, cycle 17).",
     "Retire/relocate debug/fullsweep/field_dispatch.py (QC cycle 13 P2 follow-up)."
   ],
   "related_issues_not_035": {
