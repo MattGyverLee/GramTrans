@@ -171,3 +171,29 @@ The scan is O(bytes) over ~4.6 GB of `.fwdata` and takes a few minutes. It is
 line-oriented on purpose: a chunked read can split `<rt class="...` across a
 buffer boundary and undercount, and an undercount here would manufacture a
 corpus-wide absence out of nothing.
+
+---
+
+## Addendum (2026-12-08, cycle 20): 197 projects, classes=None
+
+**Run**: `python debug/survey_class_presence.py` (read-only, LCM-free; `Target`
+skipped). Output, with the FULL `instances` and `projects_with` for every class,
+is committed at [contracts/class-presence-corpus.json](./contracts/class-presence-corpus.json)
+(FR-149 tracked evidence; a unit test reads it). The same file holds per-project
+scans for `Ejagham Mini`, `Mbugwe LizzieHC practice` and `Esperanto`.
+
+- **Scope**: 197 projects scanned (the section above scanned 90), 137 distinct
+  classes with a row.
+- **Still absent corpus-wide**: `LexAppendix`, `MoStratum`, `PhSegmentRule` are
+  still 0 across all 197 projects. The three known-absent entries stand.
+- **Unlisted classes**: 45 present classes were on no floor list (they surfaced
+  as `HarnessError [R7] class 'CmCell' ...`). All 45 are now on
+  `excluded_present_unmeasured` with reasons from
+  [reviews/cycle20-domain.md](./reviews/cycle20-domain.md). None moved to
+  `in_scope_classes`. `FsOpenFeature`, `VirtualOrdering`, `StStyle` and
+  `CmBaseAnnotation` are UNMEASURED CANDIDATEs: listed, not compared.
+- **Adequacy of the byte scan as a proxy**: `Ejagham Mini` scans to 65 classes,
+  which agrees with the cycle-14 LCM `classes=None` gather of 65. That agreement
+  is why a byte scan of the source is an adequate stand-in for the class set
+  `census_project` will see, and is what the up-front check in
+  `run_one_project` uses.
