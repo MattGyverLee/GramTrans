@@ -1,5 +1,28 @@
 # GramTrans — Session Handoff
 
+## Session log — 2026-12-08 (035 cycles 17-18 -- T045g built on branch, NOT merged; P0 reconcile crash found on main; cycle 19 fix round)
+
+**State:** T045g (engine-gap ledger, FR-194) is built on `035-engine-gap-ledger` at `f1c02d6`
+(worktree `D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger`), unseeded. Cycle 18:
+offline verification PASS, QC 82 FIX-ISSUES (0 P0), live A/B main vs branch IDENTICAL (7785
+findings). Reports: `specs/035-fullsweep-fidelity/reviews/cycle18-*.md` (`5d08985`).
+
+**P0 on main (harness only):** the real CLI `project` run crashes in reconcile with
+`OutOfScopeClassError [R7] CmAgentEvaluation`. `reconcile_project_objects` never forwards
+`reconcile_objects`' `out_of_scope` hook, so identity-matched OUT classes reach
+`FieldPlaneComparator.payload_equal`. On main since the T045i merge (`bea4c259`); every earlier
+live pilot bypassed `reconcile_objects`. **Main's `run_fullcopy_sweep.py project` path stays
+broken until the T045g merge**, which carries the fix (own commit, own test). No transfer or
+product impact.
+
+**Cycle 19 (dispatched):** branch fix round (P0 + QC P1 loss-section filter + P1 driver-level
+tests + P2 rulings) in parallel with spec-doc drift on main (verdict-exit-model.md,
+quickstart.md); then offline verification, QC delta, and a live CLI `project` run on Target
+that must reach a REAL verdict (expected UNEXPLAINED_LOSS while #305/#306/T073 are open). Cycle
+20 = merge via the safe procedure if green. Rulings: tasks.md T045g block "CYCLE 18
+SYNTHESIS". T073 live evidence (CmPerson identical; CmDomainQ GUIDs differ in all 1,785
+domains, Target template en-only) recorded in the T073 block.
+
 ## Session log — 2026-12-08 (035 cycles 12-16 -- T045i MERGED to main; UD-1/UD-2 decided as transfer fixes; next pickup T045g)
 
 **Landed:** T045i (class-agnostic field reader + census rework), built on

@@ -1251,6 +1251,46 @@ points, then the corrections to claims already written in this file.
         `guards.FIELD_PLANE_DETECTOR_WITHOUT_A_CONTROL`) is T071's, not T045g's: it needs
         T071's depth-verdict route. Not a T045g acceptance item.
 
+      **CYCLE 18 SYNTHESIS (lead, 2026-12-08) -> CYCLE 19 FIX ROUND. NOT MERGED.**
+      Offline verification PASS (cycle18-verification.md); QC 82 FIX-ISSUES, 0 P0
+      (cycle18-qc.md); live A/B main vs branch IDENTICAL, but the real CLI `project` run
+      CRASHED in reconcile (cycle18-verification-live.md).
+      - **P0, ON MAIN TOO (confirmed by code reading at 5d08985).** `run_one_project`
+        (run_fullcopy_sweep.py:1186) -> `reconcile_project_objects` (:499-522) never
+        forwards `reconcile_objects`' existing `out_of_scope` hook (compare.py:224/260),
+        so every identity-matched OUT-class object (CmAgentEvaluation, present in every
+        stock project) reaches `FieldPlaneComparator.payload_equal` and the R7 guard
+        `_require_in_scope` raises `OutOfScopeClassError`. Broken since the T045i merge
+        (bea4c259); never caught because every live pilot drove `payload_equal` directly
+        and every reconcile test used a lambda or `payload_never_compared`. Harness-only
+        (debug/), no transfer/product impact. **Fixed on THIS branch** as its own first
+        commit with its own test (cherry-pickable), merged with T045g; main's CLI
+        `project` path stays broken until that merge. Fix = driver wiring (forward an
+        `out_of_scope` predicate built from the floor). Do NOT relax `_require_in_scope`;
+        `payload_equal` must never return None or True for an OUT class. OUT objects land
+        in `out_of_scope` labelled "listed, not compared", with the floor list and
+        present-in-target vs absent-in-target kept distinct. A class on NO floor list
+        must not slip quietly into `out_of_scope`.
+      - **QC P1(b) ACCEPTED.** `lost_by_field` is never filtered; add a separate
+        `lost_ledger_eligible_by_field`. R7 outranks the original "add an eligibility
+        filter" wording in this block.
+      - **QC P1 ACCEPTED.** Driver-level tests through `run_one_project` with a REAL
+        `FieldPlaneComparator`: OUT class in the census (the P0 regression), fixture
+        ledger consumed -> PASS_WITH_ALLOWLIST, dead plane -> VACUOUS.
+      - **P2(c) RULED: KEEP and DOCUMENT** signature-refused entry -> whole-run
+        ALLOWLIST_INVALID (R5 "entry is refused", R6 fail-closed); the artifact must
+        still carry every guard's result so the underlying loss stays visible.
+      - **P2(d) RULED: YES.** Stale entries while the field plane did not run read
+        "stale: not evaluated (field plane did not run)" in `invalidations()` and the
+        artifact block.
+      - **P2(e)** docstrings (verdict.py:170-178, debug/fullsweep/census.py:37,
+        ledger.py:363) fixed on this branch; contracts/verdict-exit-model.md and
+        quickstart.md fixed on MAIN (spec docs; nothing parses them at run time).
+      - **DEFERRED (not merge-blocking):** FR-194 evidence-field check beyond non-empty;
+        `previous_lost`/`previous_ledger_covered` never passed in production (needs
+        prior-artifact plumbing); `consumed` counted on objects still unaccounted
+        through another finding (verdict unaffected).
+
 - [x] **T045h** [US2] **NEW 2026-09-24 (cycle 6).** Owned-class coverage. Classes owned
       by in-scope objects but outside the 69 are GUID-recorded and never field-read
       (cycle6-domain.md). Ruling: **add at minimum `PhCode` (phoneme graphemes) and
@@ -2382,6 +2422,16 @@ reachable, bounded, disclosed, and self-retiring.
       count/order/text equal the pristine Target template; whether Target's question text
       carries fr/es/zh-CN alternatives. The guard must check ORDER so the exclusion
       cannot hide #305's Questions order defect.
+      **EVIDENCE MEASURED (cycle 18 live, cycle18-verification-live.md Step 2):**
+      CmPerson = 1 on both, GUID 5d543e4f-50d7-41fe-93a7-cf851c1d229e "Default User",
+      identical in Ejagham Mini and the freshly restored Target. CmDomainQ = 7,938 on
+      both, the same 1,785 owning domains with an identical per-domain count; ordered
+      question GUIDs DIFFER in all 1,785 (identity pairing can never match); no
+      shared-WS text differs; the restored Target template carries en only, while Mini
+      also has fr 7,933 / es 5,929 / zh-CN 4,384. So the natural-key measure must compare
+      per-domain count + order + text on SHARED writing systems, and must REPORT the
+      source-only fr/es/zh-CN alternatives (never read them as equal). Whether they are
+      a template-version difference or #305-class WS loss is a T073 domain decision.
       Acceptance: census and coverage tests pinned to the new counts; a hermetic test
       where an authored extra question / changed text / reordered questions is reported
       (not silently equal), and one where an extra CmPerson is reported as authored; the

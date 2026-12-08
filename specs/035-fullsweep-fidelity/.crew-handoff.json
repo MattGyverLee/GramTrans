@@ -1,7 +1,7 @@
 {
   "feature": "035-fullsweep-fidelity",
   "status": "in_progress",
-  "last_cycle": 18,
+  "last_cycle": 19,
   "spurts_completed": 12,
   "implementation_branch": "035-engine-gap-ledger",
   "worktree": "D:/Github/_Projects/_LEX/GramTrans-035-engine-gap-ledger",
@@ -43,10 +43,11 @@
     "T045i-MERGED-to-main-bea4c259-suite-3f-7082p-main-known-set-CI-48101638591-SUCCESS",
     "cycle17-T045g-BUILT-on-branch-f1c02d6-unseeded-7029p-0f-unit-subset-NOT-MERGED",
     "cycle17-MoAffixProcess-remeasured-0-on-Mini-not-measurable-moved-to-corpus-sweep",
-    "cycle17-CmDomainQ-CmPerson-RULED-template-furniture-implementation-is-T073"
+    "cycle17-CmDomainQ-CmPerson-RULED-template-furniture-implementation-is-T073",
+    "cycle18-synthesis-T045g-NOT-MERGED-fix-round-cycle19-P0-reconcile-R7-crash-on-main-confirmed"
   ],
-  "next_checkpoint": "T045g (engine-gap ledger, FR-194) on branch 035-engine-gap-ledger at f1c02d6: cycle 18 offline verification + QC + live empty-ledger regression pass, then lead merge decision (cycle 19 merge via safe procedure)",
-  "next_entry": "Cycle 18 dispatched (parallel): lex-verification offline (reviews/cycle18-verification.md), lex-qc (reviews/cycle18-qc.md), lex-verification live empty-ledger regression + CmDomainQ/CmPerson pristine readings (reviews/cycle18-verification-live.md); all three saved verbatim by the main session. Next: lead synthesis; if green, cycle 19 merge gate (subset-of-main, safe procedure, CI watched).",
+  "next_checkpoint": "T045g cycle 19 fix round on 035-engine-gap-ledger (P0 reconcile OUT-class routing + QC P1(b) + P1 driver tests + P2(c)(d)(e)), docs on main, then offline verification + QC delta + LIVE CLI project run reaching a real verdict; cycle 20 = merge via safe procedure if green",
+  "next_entry": "Cycle 19 dispatched. Group 1 (parallel): lex-programmer on the worktree (reviews/cycle19-programmer-fix.md), lex-programmer on main for verdict-exit-model.md + quickstart.md (reviews/cycle19-programmer-docs.md). Group 2 (parallel, after): lex-verification offline (cycle19-verification.md), lex-qc delta (cycle19-qc.md), lex-verification live CLI (cycle19-verification-live.md). Then lead synthesis; if green, cycle 20 merge.",
   "spec_ratified": true,
   "spec_shape": "FR-001..FR-193 contiguous, SC-001..SC-017 contiguous, verified programmatically",
   "open_caveat": "CLOSED 2026-09-19. All three cycle-5 identity points resolved: reversal-index one-container-per-WS and WfiWordform (WS, form) closed BY RULING on repository-API evidence (FindOrCreateIndexForWs / FindOrCreateReversalEntry / GetMatchingWordform(ws, form) are the repository's declared contract, stronger than instance data for an identity claim); CmAgent closed LIVE -- default agent GUIDs/names/Human flags are IDENTICAL across three unrelated projects, so they are stock template furniture and MUST NOT be counted as transferred objects. Yi Sichuan confirmed live at 7 ReversalIndex / 25,116 ReversalIndexEntry.",
@@ -171,6 +172,14 @@
         "CmDomainQ/CmPerson: lex-domain ruling recorded in tasks.md (T045g cycle-18 block); implementation is NEW task T073 (T035 prerequisite) on its own worktree branch, atomic per Option A (coverage-floor.json + src/gramtrans/Lib/census.py + object-inventory.md). coverage-floor.json is NOT edited on main (runtime-read, REQUIRED_CLASS_COUNT == 80 assertion would turn main red) and NOT on the T045g branch (keeps that branch src-free). T073 must resolve the contract conflict: excluded_present_unmeasured means listed-not-compared, but the ruling attaches comparison guards.",
         "The FR-178 fifth-control paragraph is T071's (needs T071's depth-verdict route); not a T045g acceptance item."
       ]
+    },
+    {
+      "date": "2026-12-08",
+      "cycle": 18,
+      "decided_by": "lex-lead",
+      "question": "Cycle-18 synthesis: merge T045g? And the main-session finding that the R7 reconcile crash is on main too.",
+      "decision": "NO MERGE; cycle-19 fix round. P0 CONFIRMED ON MAIN by code reading at 5d08985: run_one_project (run_fullcopy_sweep.py:1186) -> reconcile_project_objects (:499-522) never forwards reconcile_objects' out_of_scope hook (compare.py:224/260), so identity-matched OUT classes (CmAgentEvaluation) reach FieldPlaneComparator.payload_equal -> _require_in_scope raises. Broken since bea4c259 (T045i). Harness-only. Fixed on the T045g branch as its own first commit + test (cherry-pickable), merged with T045g, NOT a separate main hotfix: the branch already edits compare.py/run_fullcopy_sweep.py/fieldplane.py at the same sites (a hotfix forces a main-into-branch merge, a second CI cycle and a second negative-controls re-record), and the live CLI run that proves it needs the branch anyway. Main's CLI project path stays broken until the T045g merge. Fix = driver wiring; never relax _require_in_scope; payload_equal never returns None/True for OUT. QC P1(b) and P1 accepted. P2(c) keep+document. P2(d) yes ('stale: not evaluated'). Docstrings on branch; verdict-exit-model.md + quickstart.md on main. Deferred: evidence-field check, previous_lost plumbing, consumed-on-unaccounted.",
+      "also_recorded": "T073 evidence: CmPerson identical (5d543e4f... Default User); CmDomainQ 7938 both, per-domain counts identical, GUIDs differ in all 1785 owning domains, Target template en-only vs Mini fr/es/zh-CN."
     }
   ],
   "merged_to_main": [
