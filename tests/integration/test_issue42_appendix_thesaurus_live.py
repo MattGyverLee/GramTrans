@@ -35,7 +35,7 @@ Fixture construction ("author-then-fork"):
    - sense s2: AppendixesRC [A-PRESENT], ThesaurusItemsRC [C, C2, E, D]
 
 Scenario (STEMS only, so nothing else moves; STEMS transfers EVERY source
-stem -- `Selection.stem_picks` does not filter it -- which is why entry 2 is
+stem -- the Selection sets no `leaf_item_picks[STEMS]` -- which is why entry 2 is
 authored only after Move 1):
 
 * Preview  -- writes nothing; its 030 drop set equals Move 1's, and (issue
@@ -228,8 +228,8 @@ def _author_source_only_state(present: str) -> dict:
 def _author_second_entry(fx) -> None:
     """Phase 4 (after Move 1): a second source entry whose sense references
     items Move 1 already created in the target.  Authored only now because the
-    STEMS category transfers EVERY source stem (`stem_picks` does not filter
-    `enumerate_source`), so it must not exist before Move 1."""
+    STEMS category transfers EVERY source stem (no `leaf_item_picks[STEMS]`
+    filters `enumerate_source`), so it must not exist before Move 1."""
     from SIL.LCModel import ILangProject, ILexDb, ILexSense
     from System import Guid
     proj = _open(SOURCE_NAME, write=True)

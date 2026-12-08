@@ -1,4 +1,4 @@
-"""Issue #117 live gate: stem_picks / affix_picks narrow a real transfer.
+"""Issue #117 live gate: STEMS / AFFIXES leaf picks narrow a real transfer.
 
 WRITE PATH. Source = private ``GT-Src-117`` (restored from the Target backup,
 then two stems and two affixes are authored in it). Target = the throwaway
@@ -87,18 +87,20 @@ def live():
             proj.CloseProject()
         res = {"fx": fx, "before": _entry_guids(TARGET_NAME)}
 
-        def run(cats, preview_only=False, **picks):
-            sel = Selection(categories={c: True for c in cats}, **picks)
+        def run(cats, preview_only=False, picks=None):
+            # Issue #288: affix/stem picks live in the one leaf_item_picks map.
+            sel = Selection(categories={c: True for c in cats},
+                            leaf_item_picks=dict(picks or {}))
             return full_run.run_full_transfer(
                 SOURCE_NAME, TARGET_NAME, TARGET_PATH, exclude=frozenset(),
                 selection_transform=lambda _f: sel, preview_only=preview_only)
 
         res["pre_stem"] = run([GC.STEMS], preview_only=True,
-                              stem_picks=frozenset({fx["stemA"]}))[0]
+                              picks={GC.STEMS: frozenset({fx["stemA"]})})[0]
         res["pre_none"] = run([GC.STEMS], preview_only=True)[0]
-        run([GC.STEMS], stem_picks=frozenset({fx["stemA"]}))
+        run([GC.STEMS], picks={GC.STEMS: frozenset({fx["stemA"]})})
         res["after_stem"] = _entry_guids(TARGET_NAME)
-        run([GC.AFFIXES], affix_picks=frozenset({fx["affA"]}))
+        run([GC.AFFIXES], picks={GC.AFFIXES: frozenset({fx["affA"]})})
         res["after_aff"] = _entry_guids(TARGET_NAME)
         print("[LIVE] fixture=%s" % fx)
         print("[LIVE] new after stem run=%s" % sorted(res["after_stem"] - res["before"]))

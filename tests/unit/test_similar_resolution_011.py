@@ -107,7 +107,7 @@ class TestSelectionSimilarResolutions:
 
     def test_no_post_init_guard_for_off_category(self):
         """A resolution for an entry with no category enabled must NOT raise
-        (follows leaf_item_picks inert precedent, NOT the guarded affix_picks)."""
+        (follows the leaf_item_picks inert precedent)."""
         r = SimilarResolution(entry_guid="x", action="merge", target_guid="t")
         # categories empty -> no AFFIXES etc.; must construct fine.
         sel = Selection(similar_resolutions={"x": r})

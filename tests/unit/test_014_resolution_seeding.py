@@ -38,7 +38,7 @@ def test_collect_selection_includes_resolutions():
     """Selection.similar_resolutions holds the store contents after replace."""
     base = Selection(
         categories={GrammarCategory.AFFIXES: True},
-        affix_picks=frozenset(["src-001"]),
+        leaf_item_picks={GrammarCategory.AFFIXES: frozenset(["src-001"])},
     )
     store = {
         "src-001": SimilarResolution(
@@ -100,7 +100,9 @@ def test_reconstruction_preserves_similar_resolutions():
     }
     base = Selection(
         categories={GrammarCategory.AFFIXES: True},
-        affix_picks=frozenset(["src-001", "src-002"]),
+        leaf_item_picks={
+            GrammarCategory.AFFIXES: frozenset(["src-001", "src-002"]),
+        },
     )
     # Simulate collect_selection fold
     picker_selection = dataclasses.replace(base, similar_resolutions=dict(original_store))
