@@ -1235,7 +1235,12 @@ class FieldPlaneComparator:
                     eligible.setdefault(row["class"], set()).add(row["field"])
             kw.setdefault("eligible", {c: sorted(f) for c, f in eligible.items()})
             kw.setdefault("ledger_covered", self.ledger.covered_by_class())
-        return field_loss_block(self.field_counters(), **kw)
+        block = field_loss_block(self.field_counters(), **kw)
+        # T074(b): no ledger -> the key reads "unseeded", never silently absent.
+        if "lost_ledger_eligible_by_field" not in block:
+            from .census import LEDGER_UNSEEDED  # noqa: PLC0415
+            block["lost_ledger_eligible_by_field"] = LEDGER_UNSEEDED
+        return block
 
     def value_findings(self) -> list:
         return list(self._value_findings)

@@ -110,6 +110,9 @@ class AccountedObject:
     bucket: str
     detail: str = ""
     target_id: Optional[str] = None
+    #: OUT objects only: the bare floor-list label (``detail`` embeds it in a
+    #: sentence). Not part of ``as_dict`` -- read by ``out_of_scope_split``.
+    why: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -133,7 +136,7 @@ class ObjectAccounting:
 
     def assign(
         self, class_name: str, source_id: str, bucket: str, *,
-        detail: str = "", target_id: Optional[str] = None,
+        detail: str = "", target_id: Optional[str] = None, why: str = "",
     ) -> None:
         if bucket not in ACCOUNTING_BUCKETS:
             raise HarnessError(
@@ -143,7 +146,7 @@ class ObjectAccounting:
         self.assignments.append(
             AccountedObject(
                 class_name=class_name, source_id=source_id, bucket=bucket,
-                detail=detail, target_id=target_id,
+                detail=detail, target_id=target_id, why=why,
             )
         )
 
@@ -185,12 +188,27 @@ class ObjectAccounting:
                 )
             seen[key] = a.bucket
 
+    def out_of_scope_split(self) -> dict:
+        """T074(a): per OUT class ``{count, floor_list, present_in_target,
+        absent_from_target}``. ``reconcile_objects`` measures presence per
+        object (only that walk holds the target identifiers); this is the
+        roll-up the artifact used to drop. Object-plane facts only."""
+        out: dict = {}
+        for a in self.in_bucket(BUCKET_OUT_OF_SCOPE):
+            row = out.setdefault(a.class_name, {
+                "count": 0, "floor_list": a.why,
+                "present_in_target": 0, "absent_from_target": 0})
+            row["count"] += 1
+            row["present_in_target" if a.target_id else "absent_from_target"] += 1
+        return {c: out[c] for c in sorted(out)}
+
     def as_dict(self) -> dict:
         """FR-093: object-plane keys ONLY. Field/link findings belong to the
         other plane and must not be folded in here."""
         return {
             "project": self.project,
             "counts": self.counts(),
+            "out_of_scope": self.out_of_scope_split(),
             "total": self.total,
             "passed": self.passed,
             "unaccounted": [a.as_dict() for a in self.unaccounted],
@@ -291,7 +309,8 @@ def reconcile_objects(
                          if source_id in target_ids else "absent from the target")
                 acc.assign(class_name, source_id, BUCKET_OUT_OF_SCOPE,
                            detail="listed, not compared (%s); %s" % (why, where),
-                           target_id=source_id if source_id in target_ids else None)
+                           target_id=source_id if source_id in target_ids else None,
+                           why=why)
                 continue
 
             match = identity_mod.resolve_match(

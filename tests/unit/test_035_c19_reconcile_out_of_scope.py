@@ -475,6 +475,10 @@ def test_mini_real_65_class_source_runs_with_every_out_class_listed(
         monkeypatch, tmp_path, source=source, before={}, after=dict(source),
         presence=mini)
     assert not any("HarnessError" in e.get("error", "") for e in art.errors)
+    # T074(e): the outcome itself, not only the absence of one error kind.
+    assert art.status in ("passed", "failed") and art.verdict
+    from debug.fullsweep.verdict import exit_code_for as _ec
+    assert art.exit_code == _ec(art.verdict)
     assert art.accounting["counts"][compare.BUCKET_OUT_OF_SCOPE] == len(out_classes)
     assert driver.scan_calls and driver.scan_calls[0]["projects"] == [PROJ]
     assert driver.scan_calls[0]["classes"] is None
@@ -516,3 +520,98 @@ def test_unlisted_source_classes_pure():
     got = sweep.unlisted_source_classes(
         floor, {IN_CLASS: 5, OUT_CLASS: 2, "ZzX": 4, "ZzAbsent": 0})
     assert got == {"ZzX": 4}
+
+
+# ===========================================================================
+# T074: artifact observability + cycle-20 QC P2s
+# ===========================================================================
+
+def test_t074_mini_driver_run_records_verdict_and_out_split(monkeypatch, tmp_path):
+    """(e) + (a): the Mini-65 run asserts the outcome, not only no HarnessError,
+    and the artifact publishes the per-class OUT split."""
+    mini = _mini_classes()
+    floor = C.load_coverage_floor(CONTRACTS / sweep.COVERAGE_FLOOR_NAME)
+    out_classes = sorted(c for c in mini if c not in floor.in_scope_classes)
+    source = {IN_CLASS: {G_IN}}
+    for i, c in enumerate(out_classes):
+        source[c] = {"00000000-0000-4000-8000-%012d" % i}
+    # half the OUT classes present in the target, half absent
+    present = set(out_classes[::2])
+    after = {IN_CLASS: {G_IN}, **{c: source[c] for c in present}}
+    art, _d = drive(monkeypatch, tmp_path, source=source, before={}, after=after,
+                    presence=mini)
+    assert art.status in ("passed", "failed") and art.verdict
+    from debug.fullsweep.verdict import exit_code_for as _ec
+    assert art.exit_code == _ec(art.verdict)
+    split = art.accounting["out_of_scope"]
+    assert sorted(split) == out_classes
+    for c, row in split.items():
+        assert row["count"] == 1
+        assert row["present_in_target"] == (1 if c in present else 0)
+        assert row["absent_from_target"] == (0 if c in present else 1)
+        assert row["floor_list"].startswith("floor list: ")
+        assert row["reason"], "every OUT class carries its floor reason"
+    assert sum(r["count"] for r in split.values()) == len(out_classes)
+
+
+def test_t074_out_split_is_empty_without_out_objects():
+    acc = compare.ObjectAccounting(project="p")
+    acc.assign("A", "1", compare.BUCKET_TRANSFERRED)
+    assert acc.as_dict()["out_of_scope"] == {}
+
+
+def test_t074_unlisted_failure_sets_verdict_and_exit_code(monkeypatch, tmp_path):
+    """(d)"""
+    from debug.fullsweep.verdict import exit_code_for
+    with pytest.raises(HarnessError):
+        drive(monkeypatch, tmp_path, source={IN_CLASS: {G_IN}}, before={},
+              after={IN_CLASS: {G_IN}}, presence={IN_CLASS: 1, "ZzUnlisted": 2})
+    arts = list((tmp_path / "artifacts").rglob("*.json"))
+    doc = json.loads(arts[0].read_text(encoding="utf-8"))
+    assert doc["verdict"] == "HARNESS_ERROR"
+    assert doc["exit_code"] == exit_code_for("HARNESS_ERROR")
+
+
+def test_t074_failure_reason_names_the_actual_cause():
+    """(c)"""
+    ok = SimpleNamespace(passed=True, harness_error="")
+    bad = SimpleNamespace(passed=False, harness_error="")
+    herr = SimpleNamespace(passed=False, harness_error="boom")
+    assert sweep.failure_reason(ok, [1, 2]) == "2 unresolved finding(s) (see .findings)"
+    assert sweep.failure_reason(bad, []) == "idempotency divergence"
+    r = sweep.failure_reason(bad, [1])
+    assert "1 unresolved finding(s)" in r and "idempotency divergence" in r
+    assert sweep.failure_reason(herr, [1]) == "boom"
+    assert "idempotency" not in sweep.failure_reason(ok, [1])
+
+
+def test_t074_unseeded_ledger_key_is_published_not_omitted():
+    """(b) -- through the real comparator's block, with no ledger attached."""
+    from debug.fullsweep.census import LEDGER_UNSEEDED
+    cmp_ = FP.FieldPlaneComparator.__new__(FP.FieldPlaneComparator)
+    cmp_.ledger = None
+    cmp_.field_counters = lambda: {"LexEntry": {"Name": {
+        "performed": 1, "findings": 1, "refused": 0}}}
+    blk = FP.FieldPlaneComparator.field_loss_block(cmp_)
+    assert blk["lost_ledger_eligible_by_field"] == LEDGER_UNSEEDED
+    assert blk["lost_by_field"] == {"LexEntry": ["Name"]}
+
+
+def test_t074_unlisted_path_process_exit_matches_artifact(monkeypatch, tmp_path):
+    """QC P1: the single-project command returns HARNESS_ERROR's exit code
+    when run_one_project raises HarnessError, instead of a traceback (exit 1)."""
+    from debug.fullsweep.verdict import exit_code_for
+    driver = load_driver()
+    def boom(*a, **k):
+        raise HarnessError("[R7] unlisted")
+    monkeypatch.setattr(driver, "run_one_project", boom)
+    monkeypatch.setattr(driver, "enumerate_corpus", lambda root: ["S"])
+    monkeypatch.setattr(driver, "freeze_source_manifest", lambda c: ("S",))
+    monkeypatch.setattr(driver, "_preflight_gate", lambda a: (None, {}))
+    monkeypatch.setattr(driver, "_pinned_baseline_from_args", lambda a: None)
+    args = SimpleNamespace(
+        source="S", target="Target", allowlist=None, intent="gate",
+        exclude_categories=[], diagnostic_level="normal", projects_root=None,
+        artifacts_dir=str(tmp_path), contracts_dir=str(CONTRACTS),
+        ws_mapping_mode=None, plane1_census=None, max_objects_per_class=None)
+    assert driver._cmd_project(args) == exit_code_for("HARNESS_ERROR")

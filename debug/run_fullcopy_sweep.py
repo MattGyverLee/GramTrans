@@ -546,6 +546,20 @@ def out_of_scope_predicate(floor) -> Callable:
     return _out_of_scope
 
 
+def failure_reason(idem, findings) -> str:
+    """T074(c): name what actually failed. A harness error from the idempotency
+    check wins; otherwise findings and/or idempotency divergence are named
+    individually with their counts."""
+    if idem.harness_error:
+        return idem.harness_error
+    parts = []
+    if findings:
+        parts.append("%d unresolved finding(s) (see .findings)" % len(findings))
+    if not idem.passed:
+        parts.append("idempotency divergence")
+    return " + ".join(parts) or "run failed (no finding or divergence recorded)"
+
+
 def unlisted_classes_message(counts: dict) -> str:
     """The one error text for classes on no coverage floor list."""
     named = ", ".join("%s (%d)" % (c, counts[c]) for c in sorted(counts))
@@ -559,10 +573,27 @@ def unlisted_classes_message(counts: dict) -> str:
         "'Unlisted-class HarnessError')." % (len(counts), named, COVERAGE_FLOOR_NAME))
 
 
+def annotate_out_of_scope_reasons(accounting_block: dict, floor) -> dict:
+    """T074(a): add each OUT class's floor ``reason`` to the accounting
+    block's ``out_of_scope`` split (count / floor_list / present / absent come
+    from ``ObjectAccounting.out_of_scope_split``). Mutates and returns the
+    block. A class on neither list (UNLISTED) gets an empty reason; the run
+    fails on it anyway."""
+    reasons = {**dict(floor.excluded_not_measurable),
+               **dict(floor.excluded_present_unmeasured)}
+    for cls, row in (accounting_block.get("out_of_scope") or {}).items():
+        row["reason"] = reasons.get(cls, "")
+    return accounting_block
+
+
 def unlisted_source_classes(floor, source_presence: dict) -> dict:
     """Classes present in the SOURCE (``instances`` > 0) that are on no floor
     list, as ``{class: count}``. Pure; takes ``scan_class_presence``'s
-    ``instances`` mapping."""
+    ``instances`` mapping.
+
+    A ``known_absent_corpus_wide`` class with a count above 0 is treated as
+    UNLISTED on purpose: the floor claims it is absent everywhere, so a live
+    instance contradicts the roster and must fail loudly, not be excused."""
     known = (set(floor.in_scope_classes) | set(floor.excluded_present_unmeasured)
              | set(floor.excluded_not_measurable) | set(floor.template_furniture))
     return {c: n for c, n in source_presence.items() if n > 0 and c not in known}
@@ -1191,6 +1222,10 @@ def run_one_project(
     except HarnessError as exc:
         artifact.status = "failed"
         artifact.reason = "%s: %s" % (type(exc).__name__, exc)
+        # T074(d): same shape as the ALLOWLIST_INVALID path -- verdict and exit
+        # code are set, not left at their defaults.
+        artifact.verdict = "HARNESS_ERROR"
+        artifact.exit_code = exit_code_for("HARNESS_ERROR")
         artifact.errors.append({"phase": "setup", "error": artifact.reason,
                                 "traceback": traceback.format_exc()})
         artifact.finished_at = time.time()
@@ -1338,7 +1373,8 @@ def run_one_project(
         )
         out_of_scope.check()    # backstop: one error naming every unlisted class
         measured["accounting"] = accounting
-        artifact.accounting = accounting.as_dict()
+        artifact.accounting = annotate_out_of_scope_reasons(
+            accounting.as_dict(), coverage_floor)
         assert_object_plane_only(artifact.accounting)   # FR-093: planes stay apart
         artifact.findings = findings
 
@@ -1371,9 +1407,8 @@ def run_one_project(
         )
 
         artifact.status = "passed" if (idem.passed and not artifact.findings) else "failed"
-        artifact.reason = "" if artifact.status == "passed" else (
-            idem.harness_error or "unresolved findings (see .findings) / idempotency divergence"
-        )
+        artifact.reason = "" if artifact.status == "passed" else failure_reason(
+            idem, artifact.findings)
     except Exception as exc:  # noqa: BLE001 -- recorded loudly, never swallowed
         artifact.status = "failed"
         artifact.reason = "%s: %s" % (type(exc).__name__, exc)
@@ -1662,6 +1697,11 @@ def _cmd_project(args) -> int:
         # These MUST abort the whole run -- re-raise after making that loud.
         print("[ABORT-WHOLE-RUN] %s: %s" % (type(exc).__name__, exc))
         raise
+    except HarnessError as exc:
+        # T074(d): the artifact already says HARNESS_ERROR / exit 5; the
+        # process must agree instead of dying with a traceback (exit 1).
+        print("[ERROR] HarnessError: %s" % (exc,))
+        return exit_code_for("HARNESS_ERROR")
     print("[RESULT] %s -> %s (verdict=%s, exit=%d)"
           % (args.source, artifact.status, artifact.verdict, artifact.exit_code))
     return artifact.exit_code

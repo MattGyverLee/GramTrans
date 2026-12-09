@@ -63,6 +63,23 @@ in one phase is never reported as an undifferentiated whole-project failure.
     "CLEAN-CLOSE":                     { "...": "..." }
   },
 
+  "accounting": {                        // plane 1, object-level (compare.ObjectAccounting.as_dict)
+    "counts": { "out_of_scope": 45, "...": 0 },
+    "out_of_scope": {                    // T074(a): per OUT class; {} when none. Never compared, always listed.
+      "CmCell": {
+        "count": 12,
+        "floor_list": "floor list: excluded_present_unmeasured",
+        "reason": "<the coverage-floor.json reason, verbatim>",
+        "present_in_target": 3,          // identity-matched in the target after the run
+        "absent_from_target": 9
+      }
+    }
+  },
+  // On a failed findings run `reason` names what failed (T074(c)): "N unresolved
+  // finding(s) (see .findings)", "idempotency divergence", both joined by " + ",
+  // or the idempotency harness error. A failed up-front unlisted-class check sets
+  // verdict HARNESS_ERROR / exit_code 5 (T074(d)) like ALLOWLIST_INVALID does.
+
   "verdict": "CLEAN_PASS",               // machine token, contracts/verdict-exit-model.md
   "exit_code": 0,
 
@@ -113,6 +130,7 @@ in one phase is never reported as an undifferentiated whole-project failure.
     "roster_excluded_per_class": { "ClassName": ["field", "..."] },  // FR-052/FR-066 (T045i; replaces omitted_properties_per_class)
     "field_loss": {                      // census.field_loss_block (T045i)
       "lost_by_field": { "ClassName": ["field"] },   // "not measured" if the field plane was not read
+      "lost_ledger_eligible_by_field": "unseeded",   // T074(b): STRING when no ledger is seeded (never omitted); else { "ClassName": ["field"] }
       "ledger_covered_by_field": "unseeded",         // STRING until T045g seeds a ledger; never 0
       "lost_growth_since_previous_run": { "coverage_reduced": false },   // census.omitted_growth
       "ledger_growth_since_previous_run": "unseeded"                     // census.omitted_growth once seeded

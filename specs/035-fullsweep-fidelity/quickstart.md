@@ -180,7 +180,9 @@ To fix it:
 1. Regenerate the survey: `python debug/survey_class_presence.py` (read-only,
    LCM-free; refuses `Target`). It rewrites
    `contracts/class-presence-corpus.json` with the whole-corpus counts and the
-   per-project scans.
+   per-project scans. To only verify the committed file is current, run
+   `python debug/survey_class_presence.py --check` (writes nothing; ignores
+   `generated_at`; exit 1 names the differing sections).
 2. Add each named class to `excluded_present_unmeasured` in
    `contracts/coverage-floor.json` as `{"class": "X", "reason": "..."}`. The
    reason must say what the class is and that it is not transferred or not
