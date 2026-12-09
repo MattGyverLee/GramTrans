@@ -960,3 +960,33 @@ def test_the_real_reader_drives_the_gathers_index(monkeypatch):
     }
     assert side.cost["owner_index_unread"] == 0
     assert side.cost["field_reads"] == 0
+
+
+# ===========================================================================
+# QC cycle 23 follow-ups (P2-2, P2-3)
+# ===========================================================================
+def test_an_incomplete_index_never_yields_a_singleton_equal():
+    """An object whose owner could not be read is absent from its index, so a
+    second LangProject could hide there. The singleton basis must not answer."""
+    r = _resolve(S_LP, T_LP, indexes_complete=False)
+    assert r.same is False and r.basis == ID.OWNER_BASIS_UNRESOLVABLE
+    chain = _resolve(S_LIST, T_LIST, indexes_complete=False)
+    assert chain.same is False and chain.basis == ID.OWNER_BASIS_UNRESOLVABLE
+    # a complete index still answers
+    assert _resolve(S_LP, T_LP).same is True
+
+
+def test_an_unstable_cyclic_answer_does_not_poison_a_shared_memo():
+    memo: dict = {}
+    src, tgt = _source_index(), _target_index()
+    a, b = _g(0x7001), _g(0x7002)
+    ta, tb = _g(0x8001), _g(0x8002)
+    src[a] = _e("CmPossibilityList", b, "X", "OwningAtom")
+    src[b] = _e("CmPossibilityList", a, "X", "OwningAtom")
+    tgt[ta] = _e("CmPossibilityList", tb, "X", "OwningAtom")
+    tgt[tb] = _e("CmPossibilityList", ta, "X", "OwningAtom")
+    cyc = _resolve(a, ta, source_index=src, target_index=tgt, memo=memo)
+    assert cyc.same is False and cyc.basis == ID.OWNER_BASIS_UNRESOLVABLE
+    fresh = _resolve(S_LIST, T_LIST, source_index=src, target_index=tgt, memo=memo)
+    alone = _resolve(S_LIST, T_LIST, source_index=src, target_index=tgt)
+    assert (fresh.same, fresh.basis) == (alone.same, alone.basis) == (True, ID.OWNER_BASIS_ATOMIC_CHAIN)

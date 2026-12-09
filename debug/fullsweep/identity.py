@@ -698,6 +698,7 @@ def resolve_owner_identity(
     roster=None,
     remap_record=None,
     memo: Optional[dict] = None,
+    indexes_complete: bool = True,
 ) -> OwnerIdentity:
     """Is the source object's owner the SAME object as the target object's?
 
@@ -727,6 +728,10 @@ def resolve_owner_identity(
        here. A cycle or a chain past ``OWNER_CHAIN_MAX_DEPTH`` is unresolvable.
     7. Anything else -> NOT same: a genuinely different owner.
 
+    ``indexes_complete`` False says an object's owner could not be read and was
+    left out of an index: the singleton count (rule 5) cannot then be trusted,
+    so rule 5 answers ``unresolvable`` rather than risk a false singleton-equal.
+
     ``memo`` is an optional dict the caller keeps across calls MADE WITH THE
     SAME indexes, roster and remap record; it caches every pair on the chain
     (thousands of objects share one owner). Pass none and each call stands
@@ -736,12 +741,14 @@ def resolve_owner_identity(
     result, _stable = _resolve_owner_pair(
         _owner_key(source_owner), _owner_key(target_owner),
         source_index=source_index, target_index=target_index, roster=roster,
-        remap_record=remap_record, cache=cache, active=set(), depth=0)
+        remap_record=remap_record, cache=cache, active=set(), depth=0,
+        indexes_complete=indexes_complete)
     return result
 
 
 def _resolve_owner_pair(src, tgt, *, source_index, target_index, roster,
-                        remap_record, cache, active, depth) -> tuple:
+                        remap_record, cache, active, depth,
+                        indexes_complete=True) -> tuple:
     """``(OwnerIdentity, stable)``. ``stable`` is False when the answer came
     from the cycle guard or the depth cap -- it then depends on where the walk
     STARTED, so it is returned but never cached."""
@@ -812,6 +819,11 @@ def _resolve_owner_pair(src, tgt, *, source_index, target_index, roster,
 
     s_owner, t_owner = _owner_key(s.get("owner")), _owner_key(t.get("owner"))
     if s_cls in SINGLETON_OWNER_CLASSES:                         # rule 5
+        if not indexes_complete:
+            return done(no(OWNER_BASIS_UNRESOLVABLE,
+                           "%s is a singleton class but an owner index is "
+                           "incomplete (an object's owner could not be read), "
+                           "so the instance count cannot be trusted" % s_cls))
         n_src = _instances_of(source_index, s_cls, cache, "source")
         n_tgt = _instances_of(target_index, s_cls, cache, "target")
         if n_src != 1 or n_tgt != 1:
@@ -850,7 +862,7 @@ def _resolve_owner_pair(src, tgt, *, source_index, target_index, roster,
             s_owner, t_owner, source_index=source_index,
             target_index=target_index, roster=roster,
             remap_record=remap_record, cache=cache, active=active,
-            depth=depth + 1)
+            depth=depth + 1, indexes_complete=indexes_complete)
     finally:
         active.discard(key)
     if up.same is True:

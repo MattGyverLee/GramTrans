@@ -909,6 +909,11 @@ class FieldPlaneComparator:
         self.target_owner_index = (
             target_owner_index if target_owner_index is not None
             else getattr(target_side, "owner_index", None))
+        # An object whose owner could not be read is absent from its index, so
+        # the singleton instance count is untrustworthy (QC cycle 23 P2-2).
+        self._owner_indexes_complete = not any(
+            ((getattr(side, "cost", None) or {}).get("owner_index_unread") or 0)
+            for side in (source_side, target_side))
         #: (source owner, target owner) -> identity.OwnerIdentity. Thousands
         #: of children share one owner, so each PAIR is resolved once.
         self._owner_results: dict = {}
@@ -1012,7 +1017,8 @@ class FieldPlaneComparator:
                 target_index=self.target_owner_index,
                 roster=self.natural_key_roster,
                 remap_record=self.remap_record,
-                memo=self._owner_chain_memo)
+                memo=self._owner_chain_memo,
+                indexes_complete=self._owner_indexes_complete)
             self._owner_results[key] = hit
         return hit
 

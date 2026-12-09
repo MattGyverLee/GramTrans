@@ -2456,7 +2456,7 @@ reachable, bounded, disclosed, and self-retiring.
       `specs/035-fullsweep-fidelity/contracts/guards.md`,
       `specs/035-fullsweep-fidelity/contracts/negative-controls.json`
 
-- [ ] **T072** **NEW 2026-12-08 (cycle 17; QC cycle 13 P1-1). T035 PREREQUISITE.**
+- [x] **T072** **NEW 2026-12-08 (cycle 17; QC cycle 13 P1-1). T035 PREREQUISITE.**
       Identity-aware `OwnerPlacement` owner rule. Today the derived `OwnerPlacement`
       key's owner GUID is compared verbatim as `KIND_STRUCTURE`, bypassing the link rule
       and the remap/accounting record, so it false-positives whenever the owner was
