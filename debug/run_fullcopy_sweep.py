@@ -577,10 +577,12 @@ def annotate_out_of_scope_reasons(accounting_block: dict, floor) -> dict:
     """T074(a): add each OUT class's floor ``reason`` to the accounting
     block's ``out_of_scope`` split (count / floor_list / present / absent come
     from ``ObjectAccounting.out_of_scope_split``). Mutates and returns the
-    block. A class on neither list (UNLISTED) gets an empty reason; the run
+    block. A class on no floor list (UNLISTED) gets an empty reason; the run
     fails on it anyway."""
     reasons = {**dict(floor.excluded_not_measurable),
-               **dict(floor.excluded_present_unmeasured)}
+               **dict(floor.excluded_present_unmeasured),
+               # T073's fourth OUT list holds TemplateFurniture rows, not strings.
+               **{c: t.reason for c, t in floor.template_furniture.items()}}
     for cls, row in (accounting_block.get("out_of_scope") or {}).items():
         row["reason"] = reasons.get(cls, "")
     return accounting_block

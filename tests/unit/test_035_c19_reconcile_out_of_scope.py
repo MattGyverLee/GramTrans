@@ -615,3 +615,19 @@ def test_t074_unlisted_path_process_exit_matches_artifact(monkeypatch, tmp_path)
         artifacts_dir=str(tmp_path), contracts_dir=str(CONTRACTS),
         ws_mapping_mode=None, plane1_census=None, max_objects_per_class=None)
     assert driver._cmd_project(args) == exit_code_for("HARNESS_ERROR")
+
+
+def test_t074_out_split_reason_covers_template_furniture_list():
+    """Integration of T073 + T074: a class on the fourth OUT list
+    (``excluded_template_furniture_natural_key``) gets its floor reason in the
+    ``out_of_scope`` split, not an empty string."""
+    floor = C.load_coverage_floor(CONTRACTS / C.COVERAGE_FLOOR_NAME)
+    assert floor.template_furniture, "shipped floor carries the T073 list"
+    block = {"out_of_scope": {c: {"count": 1} for c in floor.template_furniture}}
+    block["out_of_scope"][OUT_CLASS] = {"count": 1}
+    sweep.annotate_out_of_scope_reasons(block, floor)
+    for cls, row in floor.template_furniture.items():
+        assert row.reason
+        assert block["out_of_scope"][cls]["reason"] == row.reason
+    assert block["out_of_scope"][OUT_CLASS]["reason"] == \
+        floor.excluded_present_unmeasured[OUT_CLASS]
