@@ -114,8 +114,11 @@ target -> source over `(after - before)` per class. It traces **by GUID equality
 
 **Domain ruling (lex-domain, this cycle):**
 - **CmTranslation is a real defect.** S/R / FLEx Bridge merge on object GUID.
-  (example, Type) is not a unique key because an example can hold several translations of
-  one type. The parent is preserved while its children are regenerated. So keep it off the
+  The model does not guarantee that (example, Type) is unique, because `TranslationsOC`
+  is a collection. Whether it is unique in practice is unverified; Ejagham Mini has exactly
+  1 per example. (The domain agent's argument that "several translations of one type"
+  exist per WS does not hold, since a CmTranslation is a multistring, so it is not relied
+  on.) The parent is preserved while its children are regenerated. So keep it off the
   roster.
 - The fix belongs where `TranslationsOC` is owned, in flexicon ExampleOperations
   (emit/consume per-translation GUIDs, then a GUID-preserving create, then a floor bump).
@@ -174,7 +177,8 @@ Only one item is a new product defect. The harness gaps are 035-internal and go 
 > Object GUID is LCM identity. Send/Receive (FLEx Bridge) merges on it, so a later merge
 > between source and target sees two different translations of the same example.
 > CmTranslation is in 035's coverage floor (T045h) and is deliberately not on the
-> natural-key roster. (example, type) is not unique.
+> natural-key roster. The model does not guarantee that (example, type) is unique
+> (`TranslationsOC` is a collection; Ejagham Mini happens to have 1 per example).
 >
 > ### Cause (to confirm via FLExToolsMCP)
 > GramTrans does not create these itself. `src/gramtrans/Lib/owned.py:10-26`: flexicon
