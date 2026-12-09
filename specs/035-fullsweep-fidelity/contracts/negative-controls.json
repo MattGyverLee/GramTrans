@@ -62,7 +62,7 @@
       "seeded_defect": "a set source reference arriving unset, with no drop or skip record for it",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:148bfdb461f5b29d21ec585f38c12b0c892b5f43517ad32329923a728c81a36d",
+      "guard_module_hash": "sha256:0b0ff9f63bedacf14508e2febe1b3f1e94bb929a000d9b9d97fc847ed1308f4e",
       "recorded_at": "2026-12-09"
     },
     {
@@ -70,7 +70,7 @@
       "seeded_defect": "an order-critical owned sequence arriving scrambled with identical membership",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:148bfdb461f5b29d21ec585f38c12b0c892b5f43517ad32329923a728c81a36d",
+      "guard_module_hash": "sha256:0b0ff9f63bedacf14508e2febe1b3f1e94bb929a000d9b9d97fc847ed1308f4e",
       "recorded_at": "2026-12-09"
     },
     {
@@ -78,7 +78,7 @@
       "seeded_defect": "a text value arriving with trailing whitespace added",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:148bfdb461f5b29d21ec585f38c12b0c892b5f43517ad32329923a728c81a36d",
+      "guard_module_hash": "sha256:0b0ff9f63bedacf14508e2febe1b3f1e94bb929a000d9b9d97fc847ed1308f4e",
       "recorded_at": "2026-12-09"
     },
     {
@@ -86,7 +86,7 @@
       "seeded_defect": "a source writing system the run declared it would create, resolving to nothing in the target",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:148bfdb461f5b29d21ec585f38c12b0c892b5f43517ad32329923a728c81a36d",
+      "guard_module_hash": "sha256:0b0ff9f63bedacf14508e2febe1b3f1e94bb929a000d9b9d97fc847ed1308f4e",
       "recorded_at": "2026-12-09"
     },
     {

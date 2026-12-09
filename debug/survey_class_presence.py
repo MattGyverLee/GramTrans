@@ -12,6 +12,11 @@ test reads that file, so it travels with the floor.
 
 Usage:
     python debug/survey_class_presence.py [--root DIR] [--out FILE]
+    python debug/survey_class_presence.py --check [--root DIR] [--out FILE]
+
+``--check`` writes nothing: it re-scans and compares against the committed
+file, ignoring ``generated_at`` (only the counts are normative). Exit 0 when
+equal, 1 when they differ (the differing top-level sections are named).
 """
 from __future__ import annotations
 
@@ -62,11 +67,34 @@ def build_survey(root: Path, named=NAMED_PROJECTS) -> dict:
     }
 
 
+def diff_surveys(committed: dict, fresh: dict) -> list:
+    """Names of the top-level sections that differ, ignoring ``generated_at``."""
+    keys = (set(committed) | set(fresh)) - {"generated_at"}
+    return sorted(k for k in keys if committed.get(k) != fresh.get(k))
+
+
+def check(root: Path, out: Path) -> int:
+    if not out.is_file():
+        print("[ERROR] no committed survey at %s" % out)
+        return 1
+    committed = json.loads(out.read_text(encoding="utf-8"))
+    differs = diff_surveys(committed, build_survey(root))
+    if differs:
+        print("[FAIL] survey differs from %s in: %s" % (out, ", ".join(differs)))
+        return 1
+    print("[OK] survey counts match %s (generated_at ignored)" % out)
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    ap.add_argument("--check", action="store_true",
+                    help="compare against the committed file; write nothing")
     args = ap.parse_args(argv)
+    if args.check:
+        return check(args.root, args.out)
     doc = build_survey(args.root)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n",
