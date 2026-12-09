@@ -176,3 +176,15 @@ both gate runs and pass.
   matched it.
 - The live path cannot exercise the natural-key basis until something records an
   identity-remap record.
+
+## Addendum: main-session re-check and read-only live probe (2026-12-09)
+
+Added by the main session after the programmer's report, at `af84a30`.
+
+- Gate re-run by the main session, command `python -m pytest tests/unit -q -p no:cacheprovider -m "not integration and not requires_live_project"`: 1 failed / 6454 passed / 74 skipped / 6 deselected / 13 xfailed, both normally and with `GRAMTRANS_PROJECTS_ROOT=C:\no-such-fieldworks-projects-root`. The one failure in each mode is `test_034_gate_default.py::test_default_gate_constructs_and_confirms_with_no_qapplication`, which fails identically on `e3a8390` (in this worktree and in the main checkout).
+- Read-only live probe (both projects opened `writeEnabled=False`, FieldWorks not running, nothing written): Ejagham Mini vs Target in its current pre-transfer state, through `build_field_plane` with the shipped contracts.
+  - Owner index: source 15,142 of 15,142 objects, target 10,441 of 10,441; `owner_index_unread` 0 on both sides. The flid-104 `OwningFlid` assumption holds on the live metadata cache.
+  - Gather time including the index: 19.5 s source, 8.5 s target.
+  - 2,245 same-GUID pairs compared. OwnerPlacement by basis: identity 2,227, atomic-owning-chain 13, singleton 5. Findings 0, refusals 0.
+  - The 18 non-GUID passes are what the old verbatim rule reported as wrong-owner findings.
+- NOT measured: a post-transfer run. No transfer was executed, so the count of placements that end up refused (natural-key-roster owners) or still found after a real Move is unknown. The cycle-15 figure of 42 was post-transfer and is not directly comparable to 18.
