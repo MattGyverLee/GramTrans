@@ -2543,13 +2543,92 @@ reachable, bounded, disclosed, and self-retiring.
       Acceptance: hermetic tests for (a)-(e); a live CLI `project` run shows the per-class
       OUT split and the "unseeded" key; negative controls re-recorded if hashes move.
 
-- [ ] **T075** **NEW 2026-12-08 (cycle 20 synthesis). T035 PREREQUISITE.** Attribute the
+- [x] **T075** **NEW 2026-12-08 (cycle 20 synthesis). T035 PREREQUISITE.** Attribute the
       post-T045g live baseline (Ejagham Mini -> Target): CATEGORY-COVERAGE's 12 enabled
       categories never measured nor recorded excluded (incl. allomorph, custom_fields) and
       NO-EXTRA's 206 newly-present objects with no source object. Read-only analysis from
       a live artifact; for each, name the owning cause (#305, #306, T072, T073, a coverage
       gap in the harness, or a new defect). Any new GitHub issue needs the user's approval
       before filing.
+
+      **DONE 2026-12-09 (cycle 24; reviews/cycle24-t075-attribution.md).** Evidence: the
+      cycle 23 post-T072 artifact (sha256 75442db9...; both guards are identical to cycle
+      20) plus a direct XML read of Ejagham Mini.fwdata, whose sha256 equals the artifact's
+      source fingerprint. FLExToolsMCP was down. 0 items unattributed.
+      - **CATEGORY-COVERAGE, 12/12 harness coverage gap, no transfer defect.**
+        - (a) entry/sense/msa/allomorph: "enabled" is every GrammarCategory member
+          (full_run.py:62), but a full run never dispatches these four. Their classes are
+          measured under affixes/stems.
+        - (b) custom_fields, pos_inflectable_feats, exception_features and
+          writing_systems_check are declared in class-category-map.json
+          `categories_without_in_scope_class`, and the guard never reads that declaration.
+        - (c) inflection_classes, phonological_rules, stem_names and strata: every mapped
+          class is absent from the source, corroborated by a raw .fwdata scan, and the
+          guard does not consume that outcome either.
+        - Real losses hide under two of the twelve and are already measured on their
+          owning classes: custom_fields -> #306 (27 Target Equivalent + 9 Allomorph
+          Comment DISTORTED); writing_systems_check -> #305 (fr 4,368 / es 3,789 /
+          zh-CN 2,183 ...).
+        - -> T076.
+      - **NO-EXTRA, 206 = 134 ReversalIndexEntry (harness gap) + 72 CmTranslation (new
+        defect).**
+        - RIE: all 135 top-level entries are recreated by natural key, as the roster
+          intends. The 10 sub-entries kept their GUIDs. The harness traces by GUID only
+          and the live run produces no identity-remap record. -> T077.
+        - CmTranslation: all 72 are example translations, recreated with fresh GUIDs while
+          their parent examples keep theirs. lex-domain rules this a real defect (flexicon
+          ExampleOperations owns TranslationsOC). A GitHub issue is DRAFTED in the report
+          and awaits the user's approval.
+        - These 206 are the mirror of 207 absent-from-target findings, which are also in
+          TOTAL-ACCOUNTING's unaccounted list. Do not add the guards together.
+      - **#305 is CLOSED but NOT fixed.** It was auto-closed by the closing-keyword parse
+        of docs-only commit 426c92e ("transfer fixes #305/#306"). No src commit since.
+        Still reproduces post-T072. Reopening it is the user's action.
+
+- [ ] **T076** **NEW 2026-12-09 (cycle 24, from T075). T035 PREREQUISITE.**
+      CATEGORY-COVERAGE distinct counted states (harness only, `debug/`).
+      - The guard reports 12 "never measured" categories that are not never-attempted:
+        - (a) covered-via-parent: entry/sense/msa/allomorph, phase-0 surface categories
+          absent from `_LEAF_DISPATCH_CATEGORIES`.
+        - (b) declared categoryless: the class-category-map.json
+          `categories_without_in_scope_class` rows.
+        - (c) enabled, source-empty, corroborated: every mapped class has an
+          `absent-or-null` empty-measurement record.
+      - Publish each as its own counted state, separate from measured and from
+        never-attempted (FR-136).
+      - **Do NOT record them as excluded.** Under FR-137 that makes every run
+        reduced-coverage permanently, and FR-137 forbids "fixing" the guard into success.
+      - **Ruling needed first (lead/domain):** does the guard pass when the only gaps are
+        (a)/(b)/(c)? lex-domain (cycle 24) recommends that only never-attempted fails. That
+        must be reconciled with FR-137's wording before coding.
+      - (c) must say that the run does NOT demonstrate fidelity for those categories (a
+        corpus carrying rules, strata, stem names and inflection classes is needed).
+      - (b) must name what still goes uncompared: custom-field definitions and WS
+        configuration.
+      - Acceptance: hermetic tests per state, plus one where a dispatched category with
+        source objects and 0 comparisons still fails; the Ejagham Mini artifact shows 0
+        never-attempted categories with 4/4/4 in the new states; negative controls
+        re-recorded if hashes move.
+      · `debug/fullsweep/guards.py`, `debug/run_fullcopy_sweep.py`, tests
+
+- [ ] **T077** **NEW 2026-12-09 (cycle 24, from T075). T035 PREREQUISITE.** Live
+      identity-remap record for natural-key roster classes (harness only, `debug/`).
+      - `build_field_plane` passes `remap_record=None` (field_reader.py:94-104), so a
+        roster class matched by natural key can never be traced. This is one root with
+        three symptoms on Ejagham Mini:
+        - NO-EXTRA reports 134 top-level ReversalIndexEntry as untraceable;
+        - T072's OwnerPlacement refuses 10 (FR-085), plus 3 FR-085 link refusals;
+        - `accounting.counts.identity_substitution` is 0.
+      - Produce the record from the roster keys. For RIE the key is (index, form in the
+        index WS, parent entry), with `on_ambiguous_key` = harness_error. Consume it in
+        `distortion.extras`, the accounting IDENTITY-SUBSTITUTION bucket and
+        `identity.resolve_owner_identity`.
+      - Never fall back to GUID or structural guessing.
+      - Acceptance: hermetic tests (unique match, ambiguous key -> harness error, roster
+        class only); a live CLI run on Ejagham Mini shows RIE extras 0 untraceable,
+        IDENTITY-SUBSTITUTION > 0 and the 10 OwnerPlacement refusals resolved.
+      · `debug/fullsweep/identity.py`, `debug/fullsweep/distortion.py`,
+      `debug/fullsweep/fieldplane.py`, `debug/run_fullcopy_sweep.py`, tests
 
 - [ ] **T064** [P] Crash-resume evidence: a simulated mid-project kill leaves a partial artifact
       naming the last completed phase, in place of no evidence at all (FR-150, SC-009) ·
