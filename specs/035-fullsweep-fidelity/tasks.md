@@ -2534,8 +2534,12 @@ reachable, bounded, disclosed, and self-retiring.
       live PASS. NOT VERIFIED: the end-to-end Mini -> restored Target sweep (needs a
       Target write; command in cycle24-synthesis-t073.md). The cycle-15 1,785
       "both-differ" Questions order finding is NOT resolved here (stays with #305).
+      **Cycle 25 (2026-12-09): the end-to-end sweep ran and matched expectations**
+      (reviews/cycle25-integration-live.md): CmDomainQ NATURAL_KEY_MEASURED, 1,792
+      domains compared, 7,938 = 7,938 questions, only SOURCE_ONLY_WS items (9,817);
+      CmPerson NATURAL_KEY_MEASURED with 0 items; reports_clean False.
 
-- [ ] **T074** **NEW 2026-12-08 (cycle 20 synthesis). T035 PREREQUISITE.** Artifact
+- [x] **T074** **NEW 2026-12-08 (cycle 20 synthesis). T035 PREREQUISITE.** Artifact
       observability and the cycle-20 QC code P2s (harness only, `debug/`). Sequenced after
       the T045g merge.
       (a) Publish the per-class OUT split in the artifact: for each OUT class, count,
@@ -2556,6 +2560,18 @@ reachable, bounded, disclosed, and self-retiring.
       is treated as unlisted on purpose.
       Acceptance: hermetic tests for (a)-(e); a live CLI `project` run shows the per-class
       OUT split and the "unseeded" key; negative controls re-recorded if hashes move.
+      **DONE 2026-12-09 (cycle 25; reviews/cycle25-integration-live.md).** Merged to main
+      as `0bb3c95` with integration fix `5d6bff4` (the OUT split's `reason` now covers
+      T073's template-furniture list). Hermetic tests for (a)-(e) in
+      test_035_c19_reconcile_out_of_scope.py / test_035_t074_survey_check.py. Live CLI
+      `project` run (Ejagham Mini -> restored Target, gramtrans 5d6bff4): artifact
+      `accounting.out_of_scope` lists 21 OUT classes, each with a non-empty reason,
+      CmDomainQ/CmPerson under `excluded_template_furniture_natural_key`;
+      `census.field_loss.lost_ledger_eligible_by_field` == "unseeded"; `reason` ==
+      "12842 unresolved finding(s) (see .findings)". Negative controls re-recorded at the
+      merge (FIELD-PLANE x4). NOT VERIFIED live: (d) exit 5 through the CLI -- a temp
+      contracts copy is refused earlier by FR-149 (untracked contracts); (d) is covered by
+      test_t074_unlisted_path_process_exit_matches_artifact.
 
 - [x] **T075** **NEW 2026-12-08 (cycle 20 synthesis). T035 PREREQUISITE.** Attribute the
       post-T045g live baseline (Ejagham Mini -> Target): CATEGORY-COVERAGE's 12 enabled
