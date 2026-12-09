@@ -68,8 +68,8 @@ def build_survey(root: Path, named=NAMED_PROJECTS) -> dict:
 
 
 def diff_surveys(committed: dict, fresh: dict) -> list:
-    """Names of the top-level sections that differ, ignoring ``generated_at``."""
-    keys = (set(committed) | set(fresh)) - {"generated_at"}
+    """Names of the top-level sections that differ, ignoring ``generated_at`` and ``root`` (counts are normative)."""
+    keys = (set(committed) | set(fresh)) - {"generated_at", "root"}
     return sorted(k for k in keys if committed.get(k) != fresh.get(k))
 
 

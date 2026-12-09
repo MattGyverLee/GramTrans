@@ -477,7 +477,8 @@ def test_mini_real_65_class_source_runs_with_every_out_class_listed(
     assert not any("HarnessError" in e.get("error", "") for e in art.errors)
     # T074(e): the outcome itself, not only the absence of one error kind.
     assert art.status in ("passed", "failed") and art.verdict
-    assert art.exit_code is not None
+    from debug.fullsweep.verdict import exit_code_for as _ec
+    assert art.exit_code == _ec(art.verdict)
     assert art.accounting["counts"][compare.BUCKET_OUT_OF_SCOPE] == len(out_classes)
     assert driver.scan_calls and driver.scan_calls[0]["projects"] == [PROJ]
     assert driver.scan_calls[0]["classes"] is None
@@ -540,7 +541,8 @@ def test_t074_mini_driver_run_records_verdict_and_out_split(monkeypatch, tmp_pat
     art, _d = drive(monkeypatch, tmp_path, source=source, before={}, after=after,
                     presence=mini)
     assert art.status in ("passed", "failed") and art.verdict
-    assert art.exit_code is not None
+    from debug.fullsweep.verdict import exit_code_for as _ec
+    assert art.exit_code == _ec(art.verdict)
     split = art.accounting["out_of_scope"]
     assert sorted(split) == out_classes
     for c, row in split.items():
@@ -593,3 +595,23 @@ def test_t074_unseeded_ledger_key_is_published_not_omitted():
     blk = FP.FieldPlaneComparator.field_loss_block(cmp_)
     assert blk["lost_ledger_eligible_by_field"] == LEDGER_UNSEEDED
     assert blk["lost_by_field"] == {"LexEntry": ["Name"]}
+
+
+def test_t074_unlisted_path_process_exit_matches_artifact(monkeypatch, tmp_path):
+    """QC P1: the single-project command returns HARNESS_ERROR's exit code
+    when run_one_project raises HarnessError, instead of a traceback (exit 1)."""
+    from debug.fullsweep.verdict import exit_code_for
+    driver = load_driver()
+    def boom(*a, **k):
+        raise HarnessError("[R7] unlisted")
+    monkeypatch.setattr(driver, "run_one_project", boom)
+    monkeypatch.setattr(driver, "enumerate_corpus", lambda root: ["S"])
+    monkeypatch.setattr(driver, "freeze_source_manifest", lambda c: ("S",))
+    monkeypatch.setattr(driver, "_preflight_gate", lambda a: (None, {}))
+    monkeypatch.setattr(driver, "_pinned_baseline_from_args", lambda a: None)
+    args = SimpleNamespace(
+        source="S", target="Target", allowlist=None, intent="gate",
+        exclude_categories=[], diagnostic_level="normal", projects_root=None,
+        artifacts_dir=str(tmp_path), contracts_dir=str(CONTRACTS),
+        ws_mapping_mode=None, plane1_census=None, max_objects_per_class=None)
+    assert driver._cmd_project(args) == exit_code_for("HARNESS_ERROR")

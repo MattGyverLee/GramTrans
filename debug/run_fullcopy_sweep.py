@@ -1689,6 +1689,11 @@ def _cmd_project(args) -> int:
         # These MUST abort the whole run -- re-raise after making that loud.
         print("[ABORT-WHOLE-RUN] %s: %s" % (type(exc).__name__, exc))
         raise
+    except HarnessError as exc:
+        # T074(d): the artifact already says HARNESS_ERROR / exit 5; the
+        # process must agree instead of dying with a traceback (exit 1).
+        print("[ERROR] HarnessError: %s" % (exc,))
+        return exit_code_for("HARNESS_ERROR")
     print("[RESULT] %s -> %s (verdict=%s, exit=%d)"
           % (args.source, artifact.status, artifact.verdict, artifact.exit_code))
     return artifact.exit_code
