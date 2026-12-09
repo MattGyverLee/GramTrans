@@ -2521,7 +2521,7 @@ reachable, bounded, disclosed, and self-retiring.
       `specs/035-fullsweep-fidelity/object-inventory.md`, `src/gramtrans/Lib/census.py`,
       `debug/fullsweep/coverage.py`, `debug/fullsweep/census.py`, tests
 
-- [x] **T074** **NEW 2026-12-08 (cycle 20 synthesis). T035 PREREQUISITE.** Artifact
+- [ ] **T074** **NEW 2026-12-08 (cycle 20 synthesis). T035 PREREQUISITE.** Artifact
       observability and the cycle-20 QC code P2s (harness only, `debug/`). Sequenced after
       the T045g merge.
       (a) Publish the per-class OUT split in the artifact: for each OUT class, count,

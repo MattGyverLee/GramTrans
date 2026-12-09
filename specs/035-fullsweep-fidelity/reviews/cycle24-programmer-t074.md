@@ -21,6 +21,7 @@ Branch 035-t074-artifact-observability, based on main 0187cca.
 - Unit gate: 6466 passed, 74 skipped, 13 xfailed, 0 failed.
 - Negative controls re-recorded (FIELD-PLANE:* hashes moved with fieldplane.py); all guards still fail.
 - `survey_class_presence.py --check` against the live corpus (read-only): OK.
+- T074 left UNTICKED in tasks.md because acceptance requires the live run below.
 - NOT VERIFIED: live CLI `project` run showing the OUT split and the "unseeded" key. It restores and
   transfers into Target (a write), so it was not run. Later, with Target free:
   `python debug/run_fullcopy_sweep.py project "Ejagham Mini" --target Target --intent diagnostic`
