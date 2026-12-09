@@ -2561,7 +2561,8 @@ reachable, bounded, disclosed, and self-retiring.
           measured under affixes/stems.
         - (b) custom_fields, pos_inflectable_feats, exception_features and
           writing_systems_check are declared in class-category-map.json
-          `categories_without_in_scope_class`, and the guard never reads that declaration.
+          `categories_without_in_scope_class` (the (a) four are declared there too, under
+          a different reason), and the guard never reads that declaration.
         - (c) inflection_classes, phonological_rules, stem_names and strata: every mapped
           class is absent from the source, corroborated by a raw .fwdata scan, and the
           guard does not consume that outcome either.
@@ -2572,8 +2573,9 @@ reachable, bounded, disclosed, and self-retiring.
         - -> T076.
       - **NO-EXTRA, 206 = 134 ReversalIndexEntry (harness gap) + 72 CmTranslation (new
         defect).**
-        - RIE: all 135 top-level entries are recreated by natural key, as the roster
-          intends. The 10 sub-entries kept their GUIDs. The harness traces by GUID only
+        - RIE: 134 of the 135 top-level entries are recreated by natural key, as the
+          roster intends. One, probably 'POSS 3S CLS1', was not created; see report
+          section 3. The 10 sub-entries kept their GUIDs. The harness traces by GUID only
           and the live run produces no identity-remap record. -> T077.
         - CmTranslation: all 72 are example translations, recreated with fresh GUIDs while
           their parent examples keep theirs. lex-domain rules this a real defect (flexicon
@@ -2590,8 +2592,11 @@ reachable, bounded, disclosed, and self-retiring.
       - The guard reports 12 "never measured" categories that are not never-attempted:
         - (a) covered-via-parent: entry/sense/msa/allomorph, phase-0 surface categories
           absent from `_LEAF_DISPATCH_CATEGORIES`.
-        - (b) declared categoryless: the class-category-map.json
-          `categories_without_in_scope_class` rows.
+        - (b) declared no-object category: the class-category-map.json
+          `categories_without_in_scope_class` rows whose reason is `no-lcm-object-created`
+          or `configuration-artifact-not-an-lcm-object`. The same list also holds the (a)
+          rows (reason `phase0-surface-category-not-in-full-run-dispatch`), so define each
+          state by its reason.
         - (c) enabled, source-empty, corroborated: every mapped class has an
           `absent-or-null` empty-measurement record.
       - Publish each as its own counted state, separate from measured and from
@@ -2617,16 +2622,20 @@ reachable, bounded, disclosed, and self-retiring.
         roster class matched by natural key can never be traced. This is one root with
         three symptoms on Ejagham Mini:
         - NO-EXTRA reports 134 top-level ReversalIndexEntry as untraceable;
-        - T072's OwnerPlacement refuses 10 (FR-085), plus 3 FR-085 link refusals;
+        - T072's OwnerPlacement refuses 10 ReversalIndexEntry owners (FR-085), and 3
+          FR-085 link refusals on LexEntryInflType links (also a roster class);
         - `accounting.counts.identity_substitution` is 0.
-      - Produce the record from the roster keys. For RIE the key is (index, form in the
-        index WS, parent entry), with `on_ambiguous_key` = harness_error. Consume it in
+      - Produce the record from the roster keys for every roster class. For RIE the key is
+        (index, form in the index WS, parent entry); for LexEntryInflType it is the
+        roster's (default analysis WS, exact Name, within variant-entry-types). Use
+        `on_ambiguous_key` = harness_error. Consume it in
         `distortion.extras`, the accounting IDENTITY-SUBSTITUTION bucket and
         `identity.resolve_owner_identity`.
       - Never fall back to GUID or structural guessing.
       - Acceptance: hermetic tests (unique match, ambiguous key -> harness error, roster
         class only); a live CLI run on Ejagham Mini shows RIE extras 0 untraceable,
-        IDENTITY-SUBSTITUTION > 0 and the 10 OwnerPlacement refusals resolved.
+        IDENTITY-SUBSTITUTION > 0, the 10 OwnerPlacement refusals resolved and the 3
+        LexEntryInflType link refusals resolved.
       · `debug/fullsweep/identity.py`, `debug/fullsweep/distortion.py`,
       `debug/fullsweep/fieldplane.py`, `debug/run_fullcopy_sweep.py`, tests
 

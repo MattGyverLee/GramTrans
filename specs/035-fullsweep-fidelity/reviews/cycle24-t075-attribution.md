@@ -53,9 +53,9 @@ cp.py, em.py, own.py, rie.py, rie2.py, chk.py, chk2.py).
   `debug/run_fullcopy_sweep.py:1222-1224`.
 - "Measured" is a category with at least 1 comparison through the T045e class-to-category
   join (`debug/run_fullcopy_sweep.py:808-816`).
-- The guard (`debug/fullsweep/guards.py:401-420`) computes `enabled - measured - excluded`.
+- The guard (`guard_category_coverage`, `debug/fullsweep/guards.py:375`; the computation is at :401-420) computes `enabled - measured - excluded`.
 - `contracts/class-category-map.json` already **declares** 8 of the 12 as
-  `categories_without_in_scope_class`, each with a reason. `coverage.py:949-1099` loads that
+  `categories_without_in_scope_class`, each with a reason. Two reason groups share that list: (a) `phase0-surface-category-not-in-full-run-dispatch` (entry/sense/msa/allomorph) and (b) `no-lcm-object-created` / `configuration-artifact-not-an-lcm-object`. `coverage.py:949-1099` loads that
   declaration, and the artifact republishes it as `comparisons.category_projection.categoryless_categories`.
   But **the guard never reads it** (grep: no consumer in `guards.py`).
 - The other 4 categories have classes, but every one of those classes is absent from the
@@ -72,7 +72,7 @@ cp.py, em.py, own.py, rie.py, rie2.py, chk.py, chk2.py).
 | 5 | custom_fields | (b) no LCM object | **Harness gap**: declared categoryless, but the guard ignores the declaration | map: `no-lcm-object-created` (`categories.py` custom_fields executor is a no-op; schema made in `api._ensure_custom_fields`) | **Yes: #306.** Measured on the owning classes: `LexSense."Target Equivalent"` DISTORTED 27/27; `MoStemAllomorph."Allomorph Comment"` 7 and `MoAffixAllomorph` 2 (= 9, which confirms #306's unverified "9 in Mini"). Custom-field **definitions** are not compared by the field plane. |
 | 6 | pos_inflectable_feats | (b) | **Harness gap**, same as 5 | map: `no-lcm-object-created` (reference wiring into POS.InflectableFeatsRC). `per_class.PartOfSpeech.fields.InflectableFeats` performed 20, findings 0. Source has 6 `<InflectableFeats>` | No. The wiring is measured and clean. Side note: PLAN-CONSERVATION shows planned 13 / accounted 0 for this category. That is a counter-folding issue for PLAN-CONSERVATION, not loss. |
 | 7 | exception_features | (b) | **Harness gap**, same as 5 | map: `no-lcm-object-created`. Source has **0** `<ExceptionFeatures>` (fwdata grep), so nothing existed to wire | No (empty in source). Observation: `ExceptionFeatures` is not among the PartOfSpeech fields the field plane compared, so on a source that has some it would be unmeasured. Not verified why (flexicon surface, MCP down). |
-| 8 | writing_systems_check | (b) config artifact | **Harness gap**, same as 5 | map: `configuration-artifact-not-an-lcm-object` (TABLE 4, FR-185 decision) | **Yes: #305.** `writing_system_mapping` maps only en/etu, `to_create: []`. Findings carry 4,368 fr / 3,789 es / 2,183 zh-CN / 122 etu-fonipa / 100 etu-x-Eastern alternatives (#305's table: 4368/3789/2183/122/96). Drops: `source writing system '9990000xx' absent in target` 355. |
+| 8 | writing_systems_check | (b) config artifact | **Harness gap**, same as 5 | map: `configuration-artifact-not-an-lcm-object` (TABLE 4, FR-185 decision) | **Yes: #305.** `writing_system_mapping` maps only en/etu, `to_create: []`. Findings carry 4,368 fr / 3,789 es / 2,183 zh-CN / 122 etu-fonipa / 96 etu-x-Eastern alternatives, identical to #305's own table. (A raw text match gives 100 for etu-x-Eastern, but 4 of those are `[ws=etu-x-Eastern]` tags embedded in en/etu strings, not alternatives; QC correction.) Drops: `source writing system '9990000xx' absent in target` 355. |
 | 9 | inflection_classes | (c) source-empty | **Harness gap**: a corroborated source-empty category is reported as never measured | only mapped class MoInflClass: `absent-or-null`, corroborated | No (empty in source). |
 | 10 | phonological_rules | (c) | **Harness gap**, same as 9 | all 11 mapped classes (PhRegularRule, PhMetathesisRule, PhSegmentRule, PhSegRuleRHS, PhPhonRuleFeat, PhFeatureConstraint, PhIterationContext, PhSequenceContext, PhSimpleContextBdry/NC/Seg) `absent-or-null`, corroborated (joined programmatically against the map) | No (empty in source). |
 | 11 | stem_names | (c) | **Harness gap**, same as 9 | MoStemName `absent-or-null`, corroborated | No (empty in source). |
@@ -110,7 +110,7 @@ target -> source over `(after - before)` per class. It traces **by GUID equality
 | Class | Untraceable | Source (fwdata) | Target new (written_classes) | Cause | Evidence |
 |---|---|---|---|---|---|
 | CmTranslation | **72** | 72, **all owned by LexExampleSentence**, 1 per example, Type d7f7164a... (Free translation) | 72, traceable 0 | **New defect.** Example translations are recreated with fresh GUIDs. CmTranslation is in the coverage floor (T045h) and **not** on the natural-key roster, so no identity basis admits the substitution. | The 72 parent LexExampleSentence kept their source GUIDs (extras by_class: new 72, traceable 72). `LexExampleSentence.Translations` DISTORTED 72/72 ("set membership differs", source GUID vs new GUID). 72 `absent-from-target` CmTranslation findings. No drop record names either class. `owned.py:10-26`: flexicon `ExampleOperations` Get/ApplySyncableProperties owns `TranslationsOC` end to end. **Unverified** (MCP down): whether that flexicon path can carry or accept a GUID. **Unverified**: translation *content* equality, because the target is restored and CmTranslation has no per_class comparison row (0 pairs). |
-| ReversalIndexEntry | **134** | 145 = 135 top-level (owner: the 'en' ReversalIndex, 135 distinct forms, none formless) + 10 sub-entries | 144 = 134 untraceable + 10 traceable | **Harness coverage gap.** Top-level entries are matched by natural key by design. The roster admits RIE on (index, form, parent). `reversals.py:707-735` says `ReversalEntries.Create` has no guid parameter. The harness cannot trace them because the live run produces no identity-remap record. | All 10 traceable are exactly the 10 source **sub-entries** (owner class ReversalIndexEntry). All 135 non-traced sources are top-level. Same root as T072's 10 FR-085 OwnerPlacement refusals (all ReversalIndexEntry) and the 3 FR-085 link refusals. `accounting.counts.identity_substitution` is 0. |
+| ReversalIndexEntry | **134** | 145 = 135 top-level (owner: the 'en' ReversalIndex, 135 distinct forms, none formless) + 10 sub-entries | 144 = 134 untraceable + 10 traceable | **Harness coverage gap.** Top-level entries are matched by natural key by design. The roster admits RIE on (index, form, parent). `reversals.py:707-735` says `ReversalEntries.Create` has no guid parameter. The harness cannot trace them because the live run produces no identity-remap record. | All 10 traceable are exactly the 10 source **sub-entries** (owner class ReversalIndexEntry). All 135 non-traced sources are top-level. Same root as T072's 10 FR-085 OwnerPlacement refusals (all ReversalIndexEntry). The 3 FR-085 **link** refusals in the same run are on **LexEntryInflType** links, also a roster class, so they share the root but not the class. `accounting.counts.identity_substitution` is 0. |
 
 **Domain ruling (lex-domain, this cycle):**
 - **CmTranslation is a real defect.** S/R / FLEx Bridge merge on object GUID.
@@ -199,12 +199,25 @@ Only one item is a new product defect. The harness gaps are 035-internal and go 
   resolves all 12.
 - **T077** (harness, `debug/`): the live driver produces an identity-remap record for
   natural-key roster classes, consumed by `distortion.extras`, `accounting`
-  (IDENTITY-SUBSTITUTION) and OwnerPlacement. It resolves the 134 RIE extras, T072's 10
-  refusals and the 3 FR-085 link refusals.
+  (IDENTITY-SUBSTITUTION) and OwnerPlacement, for every roster class with a declared key.
+  It resolves the 134 RIE extras and T072's 10 RIE refusals, and (through the
+  LexEntryInflType key) the 3 FR-085 link refusals.
 - The CmTranslation defect waits on the user's approval of the draft issue above.
 - Reopening #305 is the user's action.
 
-## 7. Still unknown
+## 7. QC (this cycle)
+
+An independent general-purpose QC agent re-derived every number from the artifact and the
+fwdata with its own scripts. It confirmed 206 = 134 + 72, the 10 traced RIE = the 10
+sub-entries, the 8 + 4 category split, all cited counts and hashes, and the #305 close by
+426c92e. Corrections it raised are applied here and in tasks.md: etu-x-Eastern 96 (not 100);
+134 of 135 top-level RIE recreated; (a) and (b) share the categoryless list, so they are
+defined by reason; the 3 link refusals are LexEntryInflType; guard line cite. One point was
+raised as debatable: whether group (c), source-empty, is a "harness gap". It is kept, because
+the guard reports "never measured" for a category that was corroborated empty, and FR-136
+wants that as its own state. The run still proves nothing for those categories.
+
+## 8. Still unknown
 
 - Whether flexicon's ExampleOperations can accept a GUID for CmTranslation, and the exact
   flexicon site (FLExToolsMCP down).
