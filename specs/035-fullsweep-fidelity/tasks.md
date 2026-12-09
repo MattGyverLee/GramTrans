@@ -2476,7 +2476,7 @@ reachable, bounded, disclosed, and self-retiring.
       T035 · `debug/fullsweep/field_reader.py`, `debug/fullsweep/fieldplane.py`,
       `debug/fullsweep/identity.py`, `debug/fullsweep/compare.py`, tests
 
-- [ ] **T073** **NEW 2026-12-08 (cycle 18; cycle 9 QC P2, cycle17-domain.md). T035
+- [x] **T073** **NEW 2026-12-08 (cycle 18; cycle 9 QC P2, cycle17-domain.md). T035
       PREREQUISITE.** Census scope for CmDomainQ and CmPerson. Both are currently in
       `contracts/coverage-floor.json` `in_scope_classes` (census-required) with
       `engine_can_create` True but no create site; the cycle-15 pilot reads CmDomainQ
@@ -2520,6 +2520,20 @@ reachable, bounded, disclosed, and self-retiring.
       038 census tests on main still pass · `specs/035-fullsweep-fidelity/contracts/coverage-floor.json`,
       `specs/035-fullsweep-fidelity/object-inventory.md`, `src/gramtrans/Lib/census.py`,
       `debug/fullsweep/coverage.py`, `debug/fullsweep/census.py`, tests
+      **DONE 2026-12-09 (cycle 24, branch `035-t073-census-scope`, work commit `abb5d53`,
+      QC fixes `699e0d2`). CONFLICT RESOLVED BY OPTION (a)**, ruled by lex-domain in
+      cycle24-domain.md (which supersedes the cycle-17 "excluded_present_unmeasured with
+      guard" wording): new floor list `excluded_template_furniture_natural_key`, status
+      `NATURAL_KEY_MEASURED`. Why not (b): it would report "present-unmeasured" for a
+      class a guard did compare, which contradicts R7. in_scope 80 -> 78,
+      REQUIRED_CLASS_COUNT 78, NEVER_CREATED_CLASSES untouched, inventory rows moved to
+      the non-derivation TABLE 5. Divergences are report-only AUTHORED_NOT_CARRIED
+      sub-kinds that lower `reports_clean` (no verdict path); ORDER_DIVERGENT is distinct
+      so #305's order defect cannot hide; source-only fr/es/zh-CN = SOURCE_ONLY_WS, not
+      asserted to be #305 loss. QC APPROVE, no P1; verification offline + read-only
+      live PASS. NOT VERIFIED: the end-to-end Mini -> restored Target sweep (needs a
+      Target write; command in cycle24-synthesis-t073.md). The cycle-15 1,785
+      "both-differ" Questions order finding is NOT resolved here (stays with #305).
 
 - [ ] **T074** **NEW 2026-12-08 (cycle 20 synthesis). T035 PREREQUISITE.** Artifact
       observability and the cycle-20 QC code P2s (harness only, `debug/`). Sequenced after
