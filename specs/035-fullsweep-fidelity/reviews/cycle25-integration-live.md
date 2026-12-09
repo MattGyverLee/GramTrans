@@ -158,8 +158,8 @@ failed with `ModuleNotFoundError: No module named 'tests.integration'`.
 | CATEGORY-COVERAGE | 12 categories | the same 12 | 0 | T075/T076 |
 | PLAN-CONSERVATION | fail, planned 329 / accounted 2,134 | identical | 0 | counter folding (T075 section 2, item 6) |
 
-**Note on TOTAL-ACCOUNTING.** The verification report read TOTAL-ACCOUNTING as "rose
-from 13,037 to 15,142". That misreads the numbers: 13,037 was cycle 23's
+**Note on TOTAL-ACCOUNTING.** The verification report compared cycle 23's 13,037 with
+this run's 15,142 and called it growth of 2,105. That misreads the numbers: 13,037 was cycle 23's
 **unaccounted** count, and 15,142 is the total in both runs. Every delta in the table
 is exactly the CmDomainQ/CmPerson move. T073 changed nothing else in plane 1.
 
@@ -173,9 +173,13 @@ PunctuationForm 586, WfiMorphBundle 494, WfiAnalysis 278, ReversalIndexEntry 135
 Attributed so far:
 * **NO-EXTRA / T075:** ReversalIndexEntry 134/135 is a harness gap (T076/T077), and the
   72 CmTranslation are a new defect, tracked as #313 (CmTranslation GUIDs).
-* **#305 (writing systems not created):** this causes the unmapped-ws alternatives (fr/es/zh-CN, plus etu-fonipa and etu-x-Eastern per T075 item 8)
-  field findings (4,698 ws-alternatives findings in this run). It is also the same set
-  of writing systems as the CmDomainQ SOURCE_ONLY_WS items in 3.1.
+* **#305 (writing systems not created):** 4,595 of this run's 4,698 ws-alternatives
+  findings carry subtype `unmapped-writing-system-with-no-skip-record`. Tallied by
+  alternative: fr 4,368, es 3,789, zh-CN 2,183, etu-fonipa 122, etu-x-Eastern 96. That
+  matches T075 item 8. The same fr/es/zh-CN set appears as the CmDomainQ SOURCE_ONLY_WS
+  items in 3.1.
+  * The other 103 are NOT #305 and are not attributed here: 102 `content-mismatch`
+    (mostly en and etu alternatives) and 1 `leading-or-trailing-whitespace`.
 * **#306 (custom fields):** hidden under CATEGORY-COVERAGE `custom_fields`.
 
 NOT attributed by this cycle: the class-level unaccounted rows above, apart from RIE.
@@ -194,6 +198,10 @@ to T035.
   `sys.path.insert(0, 'tests/integration'); from harness.restore import restore_target`.
 * The T073 P3s and the 038 integration snapshots still carry two CmDomainQ/CmPerson
   rows. They are unchanged (see cycle24-synthesis-t073.md).
-* The cycle-15 1,785 "both-differ" Questions order finding stays with #305. This run
-  found **0 ORDER_DIVERGENT items by natural key**, which is worth recording against
-  #305's order claim.
+* The cycle-15 1,785 "both-differ" Questions order finding stays with #305 or the
+  field-plane owner. This run found 0 ORDER_DIVERGENT items by natural key.
+  * **Caveat:** the transfer has no CmDomainQ create site, and 0 questions are present
+    by GUID. So the target's questions are the restored baseline's own template, and
+    this result compares the source template with the baseline template. **It does not
+    show that the transfer preserves order, and it is not evidence about #305 either
+    way.**
