@@ -58,6 +58,11 @@ from pathlib import Path
 from typing import Iterable, Mapping, Optional, Sequence
 
 from .moves import HarnessError
+from .template_furniture import (
+    AUTHORED_NOT_CARRIED,
+    MEASURES as _TEMPLATE_MEASURES,
+    SUB_KINDS as TEMPLATE_SUB_KINDS,
+)
 
 _ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONTRACTS_DIR = _ROOT / "specs" / "035-fullsweep-fidelity" / "contracts"
@@ -136,6 +141,17 @@ FIELD_LOSS_MEASURED = "measured"
 #: floor knows the class and has recorded, with a reason, that nothing reads it.
 STATUS_PRESENT_UNMEASURED = "present-unmeasured"
 
+#: T073 (cycle24-domain.md item 1, option (a)). The status a class on the floor's
+#: ``excluded_template_furniture_natural_key`` list reports when its natural-key
+#: check RAN. Distinct from CLEAN (that is a GUID/field comparison), from
+#: ``present-unmeasured`` (listed, NOT compared) and from NOT-EVALUATED. A class
+#: whose check did not run, errored, was not supplied, or performed zero
+#: comparisons is NOT-EVALUATED, never this.
+STATUS_NATURAL_KEY_MEASURED = "NATURAL_KEY_MEASURED"
+
+#: The floor's name for the fourth disposition.
+TEMPLATE_FURNITURE_LIST = "excluded_template_furniture_natural_key"
+
 
 class CoverageFloorError(HarnessError):
     """The floor contract itself is malformed or self-contradictory."""
@@ -171,6 +187,29 @@ class AbsentClass:
 
 
 @dataclass(frozen=True)
+class TemplateFurniture:
+    """One ``excluded_template_furniture_natural_key`` row (T073).
+
+    ``measure`` names the natural-key check the class is on the floor for
+    (``template_furniture.MEASURES``); ``owner_class`` / ``owning_field`` are
+    recorded for the owned class (CmDomainQ) and None otherwise."""
+
+    class_name: str
+    measure: str
+    reason: str
+    owner_class: Optional[str] = None
+    owning_field: Optional[str] = None
+
+    def as_dict(self) -> dict:
+        out = {"class": self.class_name, "measure": self.measure, "reason": self.reason}
+        if self.owner_class:
+            out["owner_class"] = self.owner_class
+        if self.owning_field:
+            out["owning_field"] = self.owning_field
+        return out
+
+
+@dataclass(frozen=True)
 class CoverageFloor:
     """``contracts/coverage-floor.json``, parsed.
 
@@ -196,6 +235,13 @@ class CoverageFloor:
     #: the inventory must list (CP-1) and emits a census row for it.
     excluded_present_unmeasured: Mapping = field(default_factory=dict)
     path: Optional[Path] = None
+    #: T073 (cycle24-domain.md item 1): ``{class: TemplateFurniture}`` -- stock
+    #: template furniture the engine has no create site for, MEASURED by a
+    #: natural key (CmDomainQ per owning domain; CmPerson by GUID subset). A
+    #: fourth disposition, never the same one as ``excluded_present_unmeasured``
+    #: (listed, NOT compared). Declared after ``path`` so a positional
+    #: construction of the older shape keeps working.
+    template_furniture: Mapping = field(default_factory=dict)
 
     @property
     def known_absent_names(self) -> frozenset:
@@ -234,6 +280,9 @@ class CoverageFloor:
             "excluded_present_unmeasured": [
                 {"class": c, "reason": r}
                 for c, r in sorted(self.excluded_present_unmeasured.items())
+            ],
+            TEMPLATE_FURNITURE_LIST: [
+                t.as_dict() for _, t in sorted(self.template_furniture.items())
             ],
             "known_absent_corpus_wide": [a.as_dict() for a in self.known_absent_corpus_wide],
         }
@@ -306,6 +355,32 @@ def load_coverage_floor(path: Optional[Path] = None) -> CoverageFloor:
             )
         unmeasured[name] = reason
 
+    template: dict = {}
+    for row in raw.get(TEMPLATE_FURNITURE_LIST) or ():
+        name = row.get("class")
+        reason = (row.get("reason") or "").strip()
+        measure = row.get("measure")
+        if not name:
+            raise CoverageFloorError(
+                "[FR-136] an %s row has no class name" % TEMPLATE_FURNITURE_LIST)
+        if not reason:
+            raise CoverageFloorError(
+                "[FR-136] %r is on %s with no recorded reason. An unexplained "
+                "omission is an invisible coverage gap." % (name, TEMPLATE_FURNITURE_LIST))
+        if measure not in _TEMPLATE_MEASURES:
+            raise CoverageFloorError(
+                "[FR-136] %r is on %s with measure %r, which is not one of %r. A "
+                "template class whose measure is unknown would be reported as "
+                "measured by nothing." % (name, TEMPLATE_FURNITURE_LIST, measure,
+                                          sorted(_TEMPLATE_MEASURES)))
+        if name in template:
+            raise CoverageFloorError(
+                "[FR-136] coverage floor %s lists %r more than once in %s"
+                % (p, name, TEMPLATE_FURNITURE_LIST))
+        template[name] = TemplateFurniture(
+            class_name=name, measure=measure, reason=reason,
+            owner_class=row.get("owner_class"), owning_field=row.get("owning_field"))
+
     absent = []
     for row in raw.get("known_absent_corpus_wide") or ():
         name = row.get("class")
@@ -322,6 +397,7 @@ def load_coverage_floor(path: Optional[Path] = None) -> CoverageFloor:
         schema_version=version, in_scope_classes=in_scope,
         known_absent_corpus_wide=tuple(absent), excluded_not_measurable=excluded,
         excluded_present_unmeasured=unmeasured, path=p,
+        template_furniture=template,
     )
 
     # Self-consistency: an absence recorded for a class the roster does not
@@ -340,9 +416,14 @@ def load_coverage_floor(path: Optional[Path] = None) -> CoverageFloor:
             "not-measurable" % (p, overlap)
         )
     # One class, one disposition: no class on two of the three lists.
+    # T073: ... and no class on two of the FOUR lists (the template list is the
+    # fourth). ``known_absent_corpus_wide`` stays an in_scope-only annotation.
     for label, a, b in (
         ("in-scope and present-unmeasured", set(in_scope), set(unmeasured)),
         ("not-measurable and present-unmeasured", set(excluded), set(unmeasured)),
+        ("template-furniture and in-scope", set(template), set(in_scope)),
+        ("template-furniture and not-measurable", set(template), set(excluded)),
+        ("template-furniture and present-unmeasured", set(template), set(unmeasured)),
     ):
         both = sorted(a & b)
         if both:
@@ -538,6 +619,10 @@ class CoverageReport:
     excluded_survey_measured: bool = True
     #: Names of the floor's excluded_present_unmeasured classes (for status_for).
     excluded_present_unmeasured_names: tuple = ()
+    #: T073: one block per class on the floor's template-furniture list, from
+    #: ``_template_block``. ``status`` is NATURAL_KEY_MEASURED only when the
+    #: natural-key check RAN; otherwise NOT-EVALUATED with a reason.
+    template_furniture: tuple = ()
 
     def bucket(self, name: str) -> tuple:
         if name not in COVERAGE_BUCKETS:
@@ -566,7 +651,25 @@ class CoverageReport:
         """
         return (bool(self.classes) and not self.not_evaluated
                 and not self.contradictions and not self.present_unmeasured
-                and self.excluded_survey_measured)
+                and self.excluded_survey_measured
+                and self.template_furniture_clean)
+
+    @property
+    def template_furniture_clean(self) -> bool:
+        """T073 (cycle24-domain.md item 4): True only if EVERY template-furniture
+        class's natural-key check RAN and found zero AUTHORED_NOT_CARRIED items
+        (SOURCE_ONLY_WS counts). A check that did not run, errored or was not
+        supplied is NOT-EVALUATED and therefore not clean. Vacuously True when
+        the floor lists no template class.
+
+        REPORT-ONLY: this lowers ``reports_clean`` and nothing else. No verdict,
+        exit code or guard reads ``reports_clean`` (grep-verified, T073), and
+        none is added here -- wiring AUTHORED_NOT_CARRIED into a verdict belongs
+        to T074 or later."""
+        return all(
+            b["status"] == STATUS_NATURAL_KEY_MEASURED and b["authored_not_carried"] == 0
+            for b in self.template_furniture
+        )
 
     def status_for(self, class_name: str) -> str:
         for c in self.classes:
@@ -575,6 +678,9 @@ class CoverageReport:
         # T045h: an owned-but-OUT class is known to the floor. Present -> the
         # present-unmeasured status; absent or never surveyed -> not evaluated.
         # Never clean, and never "not on the floor".
+        for b in self.template_furniture:
+            if b["class"] == class_name:
+                return b["status"]
         if class_name in self.excluded_present_unmeasured_names:
             for x in self.present_unmeasured:
                 if x["class"] == class_name and x.get("source_instances", 0) > 0:
@@ -604,8 +710,15 @@ class CoverageReport:
         # The report-level wording is the WEAKEST claim any listed class carries:
         # "compared" only if every in-scope class was compared AND the floor
         # lists no OUT class (which is, by ruling, never compared).
+        # T073: ... and every template-furniture class was natural-key MEASURED.
+        # The template classes are counted in NEITHER ``claim_counts`` key (a
+        # measured one is not "listed, not compared" and was not compared in the
+        # GUID/field sense); their state lives in the ``template_furniture``
+        # block. A NOT-EVALUATED one must not hide behind a "compared" claim.
         all_compared = (bool(self.classes) and n_compared == len(self.classes)
-                        and not self.excluded_present_unmeasured_names)
+                        and not self.excluded_present_unmeasured_names
+                        and all(b["status"] == STATUS_NATURAL_KEY_MEASURED
+                                for b in self.template_furniture))
         return {
             "project": self.project,
             "floor": self.floor_path,
@@ -634,6 +747,7 @@ class CoverageReport:
             "contradictions": [dict(x) for x in self.contradictions],
             "present_unmeasured": [dict(x) for x in self.present_unmeasured],
             "excluded_survey_measured": self.excluded_survey_measured,
+            "template_furniture": [dict(b) for b in self.template_furniture],
             "per_class": [c.as_dict() for c in self.classes],
         }
 
@@ -647,6 +761,7 @@ def classify_coverage(
     reachable_only_through_excluded: Sequence[str] = (),
     project: str = "",
     excluded_survey_measured: bool = True,
+    template_furniture_results: Optional[Mapping] = None,
 ) -> CoverageReport:
     """Intersect the tracked floor with the MEASURED survey (FR-133..FR-137).
 
@@ -668,6 +783,13 @@ def classify_coverage(
     ``reachable_only_through_excluded``: FR-137's second clause -- classes whose
     subject matter is reachable only through a category this run excluded. Also
     ``NOT-EVALUATED``, in their own bucket so the two causes stay legible.
+
+    ``template_furniture_results`` (T073): ``{class: TemplateResult | dict |
+    None}`` for the floor's ``excluded_template_furniture_natural_key`` classes
+    (see ``template_furniture.measure_template_classes``). ``None`` (the mapping,
+    or a class's entry) means the natural-key check was not supplied: that class
+    is NOT-EVALUATED and ``reports_clean`` is False -- never inferred from
+    silence.
     """
     instances: Optional[Mapping]
     if survey is None:
@@ -767,7 +889,8 @@ def classify_coverage(
                 })
         for cls in sorted(set(instances) - set(floor.in_scope_classes)
                           - set(floor.excluded_not_measurable)
-                          - set(floor.excluded_present_unmeasured)):
+                          - set(floor.excluded_present_unmeasured)
+                          - set(floor.template_furniture)):
             if not instances.get(cls):
                 continue
             contradictions.append({
@@ -785,9 +908,74 @@ def classify_coverage(
         present_unmeasured=tuple(present_unmeasured),
         excluded_survey_measured=bool(excluded_survey_measured),
         excluded_present_unmeasured_names=tuple(sorted(floor.excluded_present_unmeasured)),
+        template_furniture=tuple(
+            _template_block(
+                tf, None if template_furniture_results is None
+                else template_furniture_results.get(name))
+            for name, tf in sorted(floor.template_furniture.items())
+        ),
     )
     report.assert_no_unmeasured_class_reports_clean()
     return report
+
+
+def _template_block(tf: TemplateFurniture, result) -> dict:
+    """One class's ``template_furniture`` block (T073).
+
+    NATURAL_KEY_MEASURED only when the check RAN and performed at least one
+    comparison. Anything else -- ``None``, ``{"ran": False, "error": ...}``, a
+    malformed mapping, zero comparisons -- is NOT-EVALUATED with the reason, so
+    "ran over nothing" cannot read as measured (the FR-137 shape)."""
+    base = {
+        "class": tf.class_name,
+        "measure": tf.measure,
+        "reason": tf.reason,
+        "disposition": TEMPLATE_FURNITURE_LIST,
+        "verdict_effect": "report-only: lowers reports_clean, never a verdict",
+    }
+    detail = result.as_dict() if hasattr(result, "as_dict") else result
+    not_evaluated = None
+    if detail is None:
+        not_evaluated = "natural-key check not supplied"
+    elif not isinstance(detail, Mapping):
+        not_evaluated = "natural-key result is malformed (not a mapping)"
+    elif not detail.get("ran"):
+        not_evaluated = "natural-key check did not run: %s" % (detail.get("error") or "no result")
+    else:
+        performed = detail.get("comparisons_performed")
+        kinds = detail.get("counts_by_kind")
+        if not isinstance(performed, int) or not isinstance(kinds, Mapping):
+            not_evaluated = "natural-key result is malformed (no comparisons_performed / counts_by_kind)"
+        elif performed < 1:
+            not_evaluated = "natural-key check performed zero comparisons"
+        else:
+            unknown = sorted(set(kinds) - set(TEMPLATE_SUB_KINDS))
+            if unknown:
+                not_evaluated = "natural-key result carries unknown sub-kinds %r" % (unknown,)
+    if not_evaluated is not None:
+        base.update({
+            "status": STATUS_NOT_EVALUATED,
+            "not_evaluated_reason": not_evaluated,
+            "authored_not_carried": None,
+            "comparisons_performed": None,
+            "counts_by_kind": {},
+        })
+        return base
+    total = sum(int(v) for v in detail["counts_by_kind"].values())
+    base.update({
+        "status": STATUS_NATURAL_KEY_MEASURED,
+        "not_evaluated_reason": None,
+        "authored_not_carried": total,
+        "authored_not_carried_status": AUTHORED_NOT_CARRIED if total else None,
+        "comparisons_performed": int(detail["comparisons_performed"]),
+        "counts_by_kind": dict(detail["counts_by_kind"]),
+        "source_only_ws_alternatives": dict(detail.get("source_only_ws_alternatives") or {}),
+        "stats": dict(detail.get("stats") or {}),
+        "sample": list(detail.get("sample") or ()),
+        "sample_limit": detail.get("sample_limit"),
+        "sample_truncated": bool(detail.get("sample_truncated")),
+    })
+    return base
 
 
 def assert_allowlist_respects_floor(

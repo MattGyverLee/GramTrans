@@ -185,10 +185,8 @@ site or under more than one category.)
 | CmFile | Picture file | `CmPicture.PictureFileRA` | reused by content-hash dedup within the target, else created | wiring wrapped in `try/except (AttributeError, TypeError): pass` |
 | LexEntry / LexSense (copied) | Entry / Sense | `LexReference.TargetsRS` | by identity against `ctx._copy_set`, rebuilt in SOURCE order | partial-member policy in `_evaluate_lexical_relation`; members outside the copy set are reported |
 | Writing system | Writing system | every multistring alt, `ws_map` translation | by language tag through `WSMapping`; created when `create_in_target=True` (`api._ensure_writing_systems`) | alt is dropped and reported; see TABLE 4 |
-| CmPerson | Person (informant) | owned by an in-scope list; NO create or link site in `Lib/` | not resolved: the engine never reads or writes it | permanent expected loss; reported by the count census only (T045h) |
-| CmDomainQ | Semantic-domain question | owned by `CmSemanticDomain.QuestionsOS`; NO create or link site (`Lib/categories.py:4983`, `Lib/transfer.py:287`) | not resolved: Questions are out of scope | permanent expected loss unless the target already ships the stock questions (T045h) |
 
-**Distinct referenced classes in TABLE 2: 26** (24 originally; T045h added the owned-only `CmPerson` and `CmDomainQ`; the 24 were `CmPossibility`, `CmAnthroItem`,
+**Distinct referenced classes in TABLE 2: 24** (T045h added the owned-only `CmPerson` and `CmDomainQ` as 25 and 26; T073 moved both out to the advisory section below, which is NOT a derivation table; the 24 are `CmPossibility`, `CmAnthroItem`,
 `CmSemanticDomain`, `LexEntryType`, `MoMorphType`, `PhEnvironment`, `MoStemName`,
 `PartOfSpeech`, `LexRefType`, `LexAppendix`, `PhBdryMarker`, `PhPhoneme`, `PhNCSegments`,
 `PhNCFeatures`, `PhFeatureConstraint`, `MoStratum`, `FsClosedFeature`, `FsSymFeatVal`,
@@ -242,6 +240,17 @@ an LCM side effect.
 | Picture binaries in `LinkedFiles/Pictures` | copied | `Lib/pictures.py:608` `shutil.copy2` via a staging dir; `Senses.AddPicture` also copies on the happy path | Content-hash dedup; `GetLinkedFilesDir()` resolves the root. Spec FR-174 is the containment assertion for this. |
 | Import Residue tag (`GT\|<run_id>\|<source>\|<iso_ts>`) | mutated onto transferred objects | `Lib/residue.py` -- Carrier A writes `LiftResidue` on 15 classes (`CARRIER_A_CLASSES`, `:35-49`); Carrier B appends a `[GT-Tag]: ` line to `Description` for everything else | Carrier B degrades with `strict=False` for text/wordform classes that have no `Description`. Spec FR-063 expects these fields to diverge. |
 | `identity_remap` / `in_plan_entries` / `_copy_set` on the RunContext | in-memory run state | `Lib/categories.py`, `Lib/transfer.py` | Not persisted; but `identity_remap` is the only record of a minted identity inside a run. |
+
+---
+
+## TABLE 5 -- TEMPLATE FURNITURE, NATURAL-KEY MEASURED (advisory, not a derivation input)
+
+T073 (2026-12-09, `reviews/cycle24-domain.md`). These two classes are stock template furniture the engine never creates or links. They are NOT census-required: `Lib/census.py` derives its class list from TABLE 1 and TABLE 2 only, and this section is deliberately not named like either (`census._iter_table_rows` matches headings by prefix). They stay visible here, and on `coverage-floor.json` `excluded_template_furniture_natural_key`, so they are not an invisible gap. The 035 sweep measures them by a natural key and reports a divergence as `AUTHORED_NOT_CARRIED` (report-only; never a verdict).
+
+| Object (class) | Human-readable | Owner | Measure | Divergence |
+|---|---|---|---|---|
+| CmPerson | Person (informant) | owned by an in-scope list; NO create or link site in `Lib/` | source GUID set is a subset of the target GUID set; a changed Name on a shared GUID | `EXTRA_PERSON`, `PERSON_NAME_CHANGED`, `PERSON_MISSING_IN_SOURCE` |
+| CmDomainQ | Semantic-domain question | owned by `CmSemanticDomain.QuestionsOS`; NO create or link site (`Lib/categories.py:4983`, `Lib/transfer.py:287`) | per owning CmSemanticDomain GUID (never the question GUID, which is minted per project): count, order, and Question text on the shared writing systems | `EXTRA_QUESTION`, `MISSING_QUESTION`, `TEXT_DIVERGENT`, `ORDER_DIVERGENT`, `SOURCE_ONLY_WS` |
 
 ---
 
@@ -435,7 +444,7 @@ the domain word rather than the interface name.
 ## Counts
 
 - **65** distinct primary classes created (70 create rows across categories/sites)
-- **24** distinct referenced classes (3 of them -- `LexRefType`, `LexAppendix`,
+- **24** distinct referenced classes (TABLE 2; T073 moved `CmPerson` and `CmDomainQ` to the advisory TABLE 5, outside the derivation) (3 of them -- `LexRefType`, `LexAppendix`,
   `PhBdryMarker` -- are never created by any path)
 - **18** ride-along owned children / carried fields (TABLE 3)
 - **12** writing-system and configuration artifacts (TABLE 4)

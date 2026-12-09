@@ -24,9 +24,12 @@ from gramtrans.Lib import census  # noqa: E402
 FLOOR_JSON = (_ROOT / "specs" / "035-fullsweep-fidelity" / "contracts"
               / C.COVERAGE_FLOOR_NAME)
 
+# T073 (2026-12-09): CmPerson and CmDomainQ left this set -- they moved from
+# in_scope_classes to excluded_template_furniture_natural_key (cycle24-domain.md),
+# so the T045h in-set is 9 classes, not 11.
 IN_SET = {
     "PhCode", "CmTranslation", "MoAffixProcess", "FsComplexValue",
-    "PhIterationContext", "PhPhonRuleFeat", "CmPerson", "CmDomainQ",
+    "PhIterationContext", "PhPhonRuleFeat",
     "MoCopyFromInput", "MoInsertPhones", "PhVariable",
 }
 
@@ -64,15 +67,19 @@ def _write(tmp_path, doc) -> Path:
 # ---- derive_class_list: CP-1, CP-4 and the count -------------------------
 
 
-def test_derive_class_list_measures_exactly_80_required_classes():
+def test_derive_class_list_measures_exactly_78_required_classes():
+    """T073: 80 -> 78 (CmPerson and CmDomainQ moved to the template-furniture
+    list, which is not census-required; cycle24-domain.md item 7)."""
     cl = census.derive_class_list()
     assert cl.derivation_check["result"] == "match"       # CP-1
-    assert len(cl.required_classes) == 80
-    assert census.REQUIRED_CLASS_COUNT == 80
-    # 69 original floor classes + 11 T045h classes + 0 additions.
+    assert len(cl.required_classes) == 78
+    assert census.REQUIRED_CLASS_COUNT == 78
+    # 69 original floor classes + 9 T045h classes still in scope + 0 additions.
     assert len(cl.required_classes) == 69 + len(IN_SET) + len(census.CENSUS_ADDITIONS)
     # Row count = required + the two abstract excluded_not_measurable rows.
-    assert cl.required_class_count == 82
+    assert cl.required_class_count == 80
+    # The two moved classes get no census row at all (advisory inventory only).
+    assert not ({"CmPerson", "CmDomainQ"} & set(cl.classes))
 
 
 def test_the_additions_ledger_is_empty_and_every_in_class_is_on_the_floor():
@@ -113,8 +120,10 @@ def test_no_owned_out_class_leaks_into_the_census_roster():
 def test_shipped_floor_in_set_and_out_set():
     floor = C.load_coverage_floor()
     assert IN_SET <= set(floor.in_scope_classes)
-    assert len(floor.in_scope_classes) == 80
-    assert "CmDomainQ" in floor.in_scope_classes       # RULED block overrides R1
+    # T073: 80 -> 78. CmDomainQ/CmPerson are now on the fourth list instead.
+    assert len(floor.in_scope_classes) == 78
+    assert "CmDomainQ" not in floor.in_scope_classes
+    assert set(floor.template_furniture) == {"CmDomainQ", "CmPerson"}
     out = floor.excluded_present_unmeasured
     assert len(out) == 34 + len(CYCLE20_UNLISTED) == 79
     assert CYCLE20_UNLISTED <= set(out)                 # pinned to the class set
@@ -126,12 +135,14 @@ def test_shipped_floor_in_set_and_out_set():
     assert "CmDomainQ" not in out
 
 
-def test_the_three_lists_are_pairwise_disjoint():
+def test_the_four_lists_are_pairwise_disjoint():
+    """T073: the template-furniture list is the fourth; one class, one list."""
     floor = C.load_coverage_floor()
-    a = set(floor.in_scope_classes)
-    b = set(floor.excluded_not_measurable)
-    c = set(floor.excluded_present_unmeasured)
-    assert not (a & b) and not (a & c) and not (b & c)
+    lists = [set(floor.in_scope_classes), set(floor.excluded_not_measurable),
+             set(floor.excluded_present_unmeasured), set(floor.template_furniture)]
+    for i in range(len(lists)):
+        for j in range(i + 1, len(lists)):
+            assert not (lists[i] & lists[j]), (i, j)
 
 
 def test_as_dict_round_trips_the_new_field(tmp_path):
@@ -267,7 +278,8 @@ def test_every_present_class_in_the_committed_corpus_is_on_exactly_one_floor_lis
     corpus = json.loads(CORPUS_JSON.read_text(encoding="utf-8"))
     floor = C.load_coverage_floor()
     lists = (set(floor.in_scope_classes), set(floor.excluded_present_unmeasured),
-             set(floor.excluded_not_measurable))
+             set(floor.excluded_not_measurable),
+             set(floor.template_furniture))     # T073: the fourth list
     present = {c for c, n in corpus["corpus"]["instances"].items() if n > 0}
     assert len(present) > 100
     bad = {c: [i for i, l in enumerate(lists) if c in l] for c in sorted(present)

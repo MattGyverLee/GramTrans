@@ -1329,6 +1329,14 @@ class FieldPlaneSide:
     #: hand); the gather always sets a dict. Deliberately NOT in ``as_dict``:
     #: it is one row per object, and its size is in ``cost``.
     owner_index: Optional[dict] = None
+    #: T073. ``{class: inputs | {"__error__": text}}`` for the floor's
+    #: ``excluded_template_furniture_natural_key`` classes (CmDomainQ, CmPerson),
+    #: read in the SAME open by ``template_furniture.extract_template_inputs``.
+    #: ``None`` = nothing was gathered (a hand-built side), which the measure
+    #: reports as NOT-EVALUATED, never as an empty-and-equal class. The
+    #: gather always sets a dict. Not in ``as_dict`` (one entry per question).
+    template_furniture: Optional[dict] = None
+    template_furniture_stats: dict = _dc_field(default_factory=dict)
 
     def source_object_counts(self) -> dict:
         return {c: len(v) for c, v in self.objects_by_class.items()}
@@ -1587,7 +1595,24 @@ def gather_field_plane_side(
         owner_index, owner_unread, owner_unread_example = _build_owner_index(
             reader, objects_by_class)
         side.owner_index = owner_index
+        # T073: the template-furniture natural-key inputs, same open, own cost
+        # keys (``field_reads`` below is read BEFORE and so excludes them). A
+        # failure is recorded per class inside the result, never raised.
+        reads_before_template = int(getattr(reader, "reads", 0))
+        if hasattr(reader, "read_fields"):
+            from .template_furniture import extract_template_inputs  # noqa: PLC0415
+            side.template_furniture, side.template_furniture_stats = (
+                extract_template_inputs(reader, objects_by_class))
+        else:
+            side.template_furniture = {
+                c: {"__error__": "the reader offers no read_fields(cls, guid, names)"}
+                for c in ("CmDomainQ", "CmPerson")}
+        template_reads = int(getattr(reader, "reads", 0)) - reads_before_template
         side.cost = {
+            "template_furniture_reads": template_reads,
+            "template_furniture_errors": sum(
+                1 for v in side.template_furniture.values()
+                if isinstance(v, dict) and "__error__" in v),
             # T072. ``owner_index_unread`` objects are ABSENT from the index
             # and resolve as unresolvable (a finding) wherever they own
             # something; the example is the first failure, verbatim.
@@ -1597,7 +1622,7 @@ def gather_field_plane_side(
             # ``field_reads`` is individual stored-field reads (one per field
             # per object), NOT objects: it was the object count before T045i
             # and the name outgrew it. ``objects_read`` is the object count.
-            "field_reads": int(getattr(reader, "reads", 0)),
+            "field_reads": reads_before_template,
             "objects_read": objects_read,
             "objects_enumerated": sum(len(v) for v in objects_by_class.values()),
             "classes_enumerated": len(objects_by_class),

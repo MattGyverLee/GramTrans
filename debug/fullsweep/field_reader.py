@@ -677,6 +677,36 @@ class FieldReader:
             self.reads += 1
         return out
 
+    def read_fields(self, cls: str, guid: str, names) -> dict:
+        """``{field name: value}`` for ONLY the named stored fields of *cls*.
+
+        T073: the template-furniture extraction reads a handful of fields of
+        7,938 CmDomainQ and 1,785 CmSemanticDomain objects; ``read_object``
+        would read every field of each. Same reads, same failure behaviour
+        (re-raised naming class, field and guid), and counted in ``reads``.
+        A name the class does not store raises ``FieldReaderError`` -- it is
+        never returned as an absent value."""
+        schema = self.schema(cls)
+        hvo = self._hvo_of_guid(guid)
+        out: dict = {}
+        for name in names:
+            f = schema.fields.get(name)
+            if f is None or f.derived:
+                raise FieldReaderError(
+                    "[T073] %s has no stored field %r (stored: %s)"
+                    % (cls, name, ", ".join(sorted(schema.fields))))
+            try:
+                out[name] = self._read(hvo, cls, f)
+            except FieldReaderError:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- attributable, never silent
+                raise FieldReaderError(
+                    "[T073] reading %s.%s (%s, flid %d) of %s raised %s: %s"
+                    % (cls, name, f.type_name, f.flid, guid,
+                       type(exc).__name__, exc)) from exc
+            self.reads += 1
+        return out
+
     def field_source(self, cls: str, guid: str) -> tuple:
         """The ``(model_fields, values)`` pair ``census.census_fields`` takes.
         ``model_fields`` is the class's full stored field set."""
