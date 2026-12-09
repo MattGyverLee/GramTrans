@@ -149,13 +149,18 @@ def test_class_roster_is_derivable_from_the_inventory_prose(cmap):
         )
 
 
-def test_the_twelve_unmapped_classes_are_exactly_the_recorded_ones(cmap):
+def test_the_ten_unmapped_classes_are_exactly_the_recorded_ones(cmap):
     """Pinned deliberately. Moving a class into or out of the unmapped set is a
     coverage decision, so it has to be made by editing this list.
 
     Ten -> twelve at T045h/T069 (2026-12-07): CmPerson and CmDomainQ went IN
-    the floor but have no create or link site anywhere in Lib/, so they take
-    the new reason ``owned-only-never-created`` rather than a category."""
+    the floor but have no create or link site anywhere in Lib/, so they took
+    the reason ``owned-only-never-created`` rather than a category.
+
+    Twelve -> ten at T073 (2026-12-09, cycle24-domain.md): both left
+    in_scope_classes for excluded_template_furniture_natural_key, and
+    ``test_shipped_map_covers_the_floor_exactly`` requires the map's classes to
+    equal in_scope_classes, so their rows left the map too."""
     assert dict(cmap.unmapped_classes) == {
         "CmAnthroItem": "reference-create-arm-only",
         "CmPossibility": "reference-create-arm-only",
@@ -167,8 +172,6 @@ def test_the_twelve_unmapped_classes_are_exactly_the_recorded_ones(cmap):
         "LexRefType": "never-created-referenced-only",
         "PhBdryMarker": "never-created-referenced-only",
         "PunctuationForm": "never-created-referenced-only",
-        "CmPerson": "owned-only-never-created",
-        "CmDomainQ": "owned-only-never-created",
     }
 
 

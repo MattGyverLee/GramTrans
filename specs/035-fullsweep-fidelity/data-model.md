@@ -269,6 +269,13 @@ Four git-tracked lists, each reviewed as source.
   The roster carries **69** classes; `MoForm` and `MoMorphSynAnalysis` are
   deliberately off it, with the reason recorded in `excluded_not_measurable`,
   because an abstract LCM base can have no instance anywhere.
+  **T073 (2026-12-09):** the roster is **78** (80 before T073) and the floor has a
+  fourth disposition, `excluded_template_furniture_natural_key`: `CmDomainQ` and
+  `CmPerson`, stock template furniture the engine has no create site for. They are
+  off the roster, measured by a natural key (per owning CmSemanticDomain GUID;
+  source-GUID-subset-of-target), reported as `NATURAL_KEY_MEASURED` or
+  `NOT-EVALUATED`, and a divergence is report-only `AUTHORED_NOT_CARRIED`. A class
+  is on exactly one of the four lists (`CoverageFloor.template_furniture`).
 
 ---
 

@@ -168,8 +168,8 @@ the sweep stamps its own revision and dirty-tree flag onto every artifact.
 
 `HarnessError [R7] N class(es) are on no coverage floor list: CmCell (29), ...`
 means the SOURCE project holds objects of a class that is in none of
-`in_scope_classes`, `excluded_present_unmeasured` or `excluded_not_measurable`
-in `contracts/coverage-floor.json`. The run refuses to start (it is checked from
+`in_scope_classes`, `excluded_present_unmeasured`, `excluded_not_measurable`
+or `excluded_template_furniture_natural_key` in `contracts/coverage-floor.json`. The run refuses to start (it is checked from
 a read-only byte scan of the source before the first Target write) because such a
 class can be neither compared nor honestly listed as out of scope. The message
 names EVERY unlisted class with its instance count; the failure is recorded in

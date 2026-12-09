@@ -72,8 +72,42 @@ in one phase is never reported as an undifferentiated whole-project failure.
     "never_attempted": [                 // reported NOT-EVALUATED
       { "class": "...", "reason": "absent-corpus-wide" }
     ],
-    "reachable_only_through_excluded": ["..."]   // FR-137, also NOT-EVALUATED
+    "reachable_only_through_excluded": ["..."],  // FR-137, also NOT-EVALUATED
+
+    // T073 (cycle24-domain.md): one block per class on the floor's
+    // `excluded_template_furniture_natural_key` list (CmDomainQ, CmPerson) -- stock
+    // template furniture the engine has no create site for, MEASURED by a natural
+    // key instead of by GUID/field comparison. NOT in any bucket above and NOT in
+    // either `claim_counts` key. Divergences are REPORT-ONLY (AUTHORED_NOT_CARRIED):
+    // they lower `reports_clean` and nothing else; no verdict or exit code reads it.
+    "template_furniture": [
+      {
+        "class": "CmDomainQ",
+        "measure": "per_owner_ordered_natural_key",   // CmPerson: "guid_subset"
+        "reason": "<the floor's reason text>",
+        "disposition": "excluded_template_furniture_natural_key",
+        "verdict_effect": "report-only: lowers reports_clean, never a verdict",
+        "status": "NATURAL_KEY_MEASURED",             // or "NOT-EVALUATED" (see below)
+        "not_evaluated_reason": null,                 // set when status is NOT-EVALUATED
+        "comparisons_performed": 1785,                // CmDomainQ: domains examined (union of both sides)
+        "authored_not_carried": 0,                    // total items; null when NOT-EVALUATED
+        "authored_not_carried_status": null,          // "AUTHORED_NOT_CARRIED" when the total > 0
+        // Sub-kinds present, with counts. CmDomainQ: EXTRA_QUESTION, MISSING_QUESTION,
+        // TEXT_DIVERGENT, ORDER_DIVERGENT, SOURCE_ONLY_WS. CmPerson: EXTRA_PERSON,
+        // PERSON_NAME_CHANGED, PERSON_MISSING_IN_SOURCE. ORDER_DIVERGENT is never merged
+        // into an authored-question count; SOURCE_ONLY_WS is never a text divergence.
+        "counts_by_kind": { "SOURCE_ONLY_WS": 3 },
+        "source_only_ws_alternatives": { "fr": 7933 }, // per ws, summed over fields and domains
+        "stats": { "domains_compared": 1785, "...": "..." },
+        "sample": [ { "kind": "SOURCE_ONLY_WS", "domain": "<guid>", "field": "Question", "ws": "fr", "count": 4 } ],
+        "sample_limit": 25,                           // bounded; the full list is not written to a side file (T073)
+        "sample_truncated": false
+      }
+    ],
   },
+  // A template class is NOT-EVALUATED (never NATURAL_KEY_MEASURED) when its check was not
+  // supplied, errored, was malformed, or performed zero comparisons; `not_evaluated_reason`
+  // says which, and `reports_clean` is false. `status_for(<template class>)` returns the block's status.
 
   "census": {                            // THE FIELD census -- this feature's own
     "roster_excluded_per_class": { "ClassName": ["field", "..."] },  // FR-052/FR-066 (T045i; replaces omitted_properties_per_class)

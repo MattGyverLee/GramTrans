@@ -317,21 +317,25 @@ NOT_EVALUATED_CLASS_REASONS: dict = {
     "CmAnthroItem": "OUT_OF_SCOPE_CLASS",
 }
 
-#: CP-1's arithmetic: `in_scope_classes` (80) + `census_additions` (0). Held as
+#: CP-1's arithmetic: `in_scope_classes` (78) + `census_additions` (0). Held as
 #: a constant so a change in either truth source has to be a deliberate edit
 #: here as well as there.
 #:
 #: NOTE ON THE TWO COUNTS. This is the REQUIRED class count of
 #: fidelity-census.md 3.2 (72 when written; 80 since T045h/T069, which put 11
 #: classes in the floor and emptied the 3-entry additions ledger:
-#: 69 + 11 + 0). It is NOT necessarily
+#: 69 + 11 + 0; 78 since T073, 2026-12-09, which moved `CmPerson` and `CmDomainQ`
+#: to the floor's `excluded_template_furniture_natural_key` list -- stock template
+#: furniture the engine has no create site for, measured by a natural key by the
+#: 035 harness rather than by GUID accounting; see
+#: specs/035-fullsweep-fidelity/reviews/cycle24-domain.md item 7). It is NOT necessarily
 #: `len(classes)`: the same section also requires a NOT_EVALUATED row for each
 #: `excluded_not_measurable` class, and `$defs.classRow.in_class_list_via` has
 #: an `"excluded_not_measurable"` member precisely so those rows can say how
 #: they got in. The artifact's `required_class_count` is therefore emitted as
 #: the ROW count (invariant 1 is `len(classes) == required_class_count` and is
 #: what the validator enforces); `REQUIRED_CLASS_COUNT` stays the CP-1 figure.
-REQUIRED_CLASS_COUNT: int = 80
+REQUIRED_CLASS_COUNT: int = 78
 
 
 # ---------------------------------------------------------------------------
@@ -452,6 +456,26 @@ def load_coverage_floor(path: Path) -> dict:
                 + " -- the census cannot prove FR-012 coverage against a "
                 "floor that does not declare its own scope"
             )
+    # T073: a class on the template-furniture list is OUT of the census's
+    # required set, so it must not ALSO be a required (in_scope) or abstract
+    # (excluded_not_measurable) class: one class, one disposition. The list is
+    # optional (absent = empty) so an older floor still loads.
+    template = tuple(
+        row.get("class") for row in data.get("excluded_template_furniture_natural_key") or ()
+    )
+    held = set(data["in_scope_classes"]) | {
+        row.get("class") for row in data["excluded_not_measurable"]
+    }
+    both = tuple(sorted(c for c in set(template) if c in held))
+    if both:
+        raise CoverageIncomplete(
+            "these classes are on coverage-floor.json "
+            "excluded_template_furniture_natural_key AND on in_scope_classes or "
+            "excluded_not_measurable: " + ", ".join(both)
+            + " -- a class has exactly one disposition (T073), and a "
+            "template-furniture class is not census-required",
+            both,
+        )
     return data
 
 

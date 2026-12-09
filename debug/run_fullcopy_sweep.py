@@ -97,6 +97,7 @@ for _p in (_ROOT, _ROOT / "src", _ROOT / "tests" / "integration", _ROOT / "debug
         sys.path.insert(0, str(_p))
 
 from debug.fullsweep import *  # noqa: F401,F403,E402 -- the package's public surface
+from debug.fullsweep.template_furniture import measure_template_classes  # noqa: E402 -- T073
 from debug.fullsweep.ledger import (  # noqa: E402 -- T045g engine-gap ledger
     DropJoinIndex, LedgerInvalid, LedgerMatcher, compile_signatures,
     finalize_verdict, load_ledger, verify_issues,
@@ -517,7 +518,9 @@ def out_of_scope_predicate(floor) -> Callable:
     """
     in_scope = frozenset(floor.in_scope_classes)
     lists = (("excluded_present_unmeasured", floor.excluded_present_unmeasured),
-             ("excluded_not_measurable", floor.excluded_not_measurable))
+             ("excluded_not_measurable", floor.excluded_not_measurable),
+             # T073: measured by a natural key elsewhere, never by payload_equal.
+             ("excluded_template_furniture_natural_key", floor.template_furniture))
     unlisted: dict = {}
 
     def _out_of_scope(class_name: str, source_id: str):
@@ -548,8 +551,9 @@ def unlisted_classes_message(counts: dict) -> str:
     named = ", ".join("%s (%d)" % (c, counts[c]) for c in sorted(counts))
     return (
         "[R7] %d class(es) are on no coverage floor list: not in "
-        "in_scope_classes, excluded_present_unmeasured or "
-        "excluded_not_measurable: %s. They are not on the coverage floor, so "
+        "in_scope_classes, excluded_present_unmeasured, "
+        "excluded_not_measurable or excluded_template_furniture_natural_key: "
+        "%s. They are not on the coverage floor, so "
         "each can be neither compared nor honestly listed as out of scope. "
         "Add every one to contracts/%s with a reason (see quickstart.md, "
         "'Unlisted-class HarnessError')." % (len(counts), named, COVERAGE_FLOOR_NAME))
@@ -560,7 +564,7 @@ def unlisted_source_classes(floor, source_presence: dict) -> dict:
     list, as ``{class: count}``. Pure; takes ``scan_class_presence``'s
     ``instances`` mapping."""
     known = (set(floor.in_scope_classes) | set(floor.excluded_present_unmeasured)
-             | set(floor.excluded_not_measurable))
+             | set(floor.excluded_not_measurable) | set(floor.template_furniture))
     return {c: n for c, n in source_presence.items() if n > 0 and c not in known}
 
 
@@ -830,6 +834,10 @@ def record_plane_2_measurements(
         floor,
         survey=coverage_survey,
         excluded_survey_measured=out_survey_measured,
+        # T073: the natural-key measures over the two sides' same-open reads.
+        template_furniture_results=measure_template_classes(
+            sorted(floor.template_furniture),
+            comparator.source_side, comparator.target_side),
         comparisons=performed,
         findings_by_class=comparator.findings_by_class(),
         reachable_only_through_excluded=categories_reachable_only_through_excluded(
