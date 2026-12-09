@@ -673,6 +673,11 @@ def build_field_plane(
             # a link whose owning class is on the natural-key roster is REFUSED
             # rather than resolved by identifier comparison, which that rule
             # forbids outright. The refusal is counted and published.
+            # T072: the same holds for an OwnerPlacement whose OWNER is of a
+            # roster class and differs by GUID -- refused, not compared. Every
+            # other owner is resolved by identity over the two sides'
+            # ``owner_index`` (singleton / atomic owning chain), which the
+            # comparator takes from ``source_side`` / ``target_side`` below.
             remap_record=None,
             drops=drops,
             category_for=cmap.categories_for,

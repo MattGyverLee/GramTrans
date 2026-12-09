@@ -588,3 +588,276 @@ def assert_substitution_admissible(class_name: str, roster: NaturalKeyRoster) ->
     on the roster; firing for anything else is a harness error, never a quiet
     reclassification."""
     roster.entry(class_name)
+
+
+# ===========================================================================
+# T072 -- OWNER IDENTITY: is this owner the SAME object in both projects?
+# ===========================================================================
+# The derived ``OwnerPlacement`` key (``field_reader``) names an object's owner
+# by GUID. Two projects routinely hold the same owner BY IDENTITY under two
+# different GUIDs -- the LangProject, the LexDb it owns, the possibility lists
+# hanging off them are minted per project -- so comparing the owner GUID
+# verbatim reports every child of such an owner as re-parented. This section
+# is the rule that answers the identity question instead.
+#
+# It reads a per-project OWNER INDEX: ``{guid: {"class", "owner", "field",
+# "field_type"}}`` for every object of the project -- structure only (what an
+# object is and where it hangs), never a stored payload field.
+
+#: The bases an owner comparison can rest on. The first four are the identity
+#: paths (the owner IS the same object); the last three are not.
+OWNER_BASIS_IDENTITY = "identity"
+OWNER_BASIS_SINGLETON = "singleton"
+OWNER_BASIS_ATOMIC_CHAIN = "atomic-owning-chain"
+OWNER_BASIS_NATURAL_KEY = "natural-key"
+#: A genuinely different owner: the object was re-parented.
+OWNER_BASIS_DIFFERENT = "different-owner"
+#: The question could not be answered (an owner missing from its project's
+#: index, no index at all, a cyclic or runaway chain). A FINDING, never equal.
+OWNER_BASIS_UNRESOLVABLE = "unresolvable"
+#: The rule declined to answer: neither a pass nor a finding.
+OWNER_BASIS_REFUSED = "refused"
+
+OWNER_BASES: tuple[str, ...] = (
+    OWNER_BASIS_IDENTITY, OWNER_BASIS_SINGLETON, OWNER_BASIS_ATOMIC_CHAIN,
+    OWNER_BASIS_NATURAL_KEY, OWNER_BASIS_DIFFERENT, OWNER_BASIS_UNRESOLVABLE,
+    OWNER_BASIS_REFUSED,
+)
+
+#: Classes of which a project holds exactly ONE, unowned instance BY THE MODEL,
+#: so that the instance in one project is the instance in the other whatever
+#: its GUID. Closed and explicit: a class is a singleton because it is
+#: enumerated here, never because a project happens to hold one of it (one
+#: custom possibility list per project is not thereby the same list).
+SINGLETON_OWNER_CLASSES: frozenset = frozenset({"LangProject"})
+
+#: The ``CellarPropertyType`` name of an atomic owning field: a slot that can
+#: hold at most one object, so "the object in that slot of the same owner" is
+#: one object. Collections and sequences hold many and identify nothing.
+OWNING_ATOM_TYPE = "OwningAtom"
+
+#: How far up an ownership chain the rule will climb. Measured LCM atomic
+#: chains are a handful of levels; the cap exists so a corrupt or cyclic index
+#: ends as ``unresolvable`` rather than as a hang.
+OWNER_CHAIN_MAX_DEPTH = 64
+
+#: Parallel to ``fieldplane.NOT_COMPARED_NO_REMAP_RECORD`` (the link rule's
+#: refusal for the same cause).
+OWNER_REFUSED_NO_REMAP_RECORD = (
+    "[FR-085] the OWNER's class is on the natural-key identity roster, so "
+    "whether two owners are the same object may be decided ONLY through the "
+    "run's recorded identity-remap record -- and this run produced none. "
+    "Identifier comparison and structural inference are both forbidden here, "
+    "so the owner placement is left unclassified rather than guessed"
+)
+
+
+@dataclass(frozen=True)
+class OwnerIdentity:
+    """The answer to "are these two owners the same object?".
+
+    ``same`` is three-valued on purpose: ``True`` (same, on ``basis``),
+    ``False`` (a different owner, or an unresolvable one -- both findings) and
+    ``None`` (REFUSED: no comparison was made, which is neither).
+    """
+    same: Optional[bool]
+    basis: str
+    reason: str = ""
+
+    @property
+    def refused(self) -> bool:
+        return self.same is None
+
+    def as_dict(self) -> dict:
+        return {"same": self.same, "basis": self.basis, "reason": self.reason}
+
+
+def _owner_key(guid) -> Optional[str]:
+    """A GUID as every census in this feature spells it, or None for nothing."""
+    return str(guid).lower() if guid else None
+
+
+def _instances_of(index, class_name: str, cache: dict, side: str) -> int:
+    """How many objects of *class_name* one side's owner index holds. Counted
+    once per (side, class) and kept in the caller's memo."""
+    key = ("#instances", side, class_name)
+    hit = cache.get(key)
+    if hit is None:
+        hit = sum(1 for entry in index.values()
+                  if (entry or {}).get("class") == class_name)
+        cache[key] = hit
+    return hit
+
+
+def resolve_owner_identity(
+    source_owner,
+    target_owner,
+    *,
+    source_index,
+    target_index,
+    roster=None,
+    remap_record=None,
+    memo: Optional[dict] = None,
+) -> OwnerIdentity:
+    """Is the source object's owner the SAME object as the target object's?
+
+    ``source_index`` / ``target_index`` are the two projects' owner indexes
+    (``{guid: {"class", "owner", "field", "field_type"}}``), or None when the
+    caller has none. ``roster`` is the natural-key identity roster (anything
+    with ``admits(class)``) and ``remap_record`` the run's identity-remap
+    record (anything with ``target_for(class, source_guid)``).
+
+    The rules, in order -- the first that applies decides:
+
+    1. GUIDs equal -> SAME, ``identity``. Identity is authoritative (FR-186),
+       so this holds with no index at all and for a roster class.
+    2. An owner absent from its project's index, or no index -> NOT same,
+       ``unresolvable``. Unresolvable is a finding, never silently equal.
+    3. The owners' classes differ -> NOT same.
+    4. The class is on the natural-key roster -> ONLY the remap record may
+       answer (FR-085): it names this target -> SAME, ``natural-key``; it does
+       not -> NOT same; there is no record -> REFUSED. Nothing below is tried.
+    5. The class is a declared singleton (``SINGLETON_OWNER_CLASSES``), each
+       project holds exactly one instance of it and both are unowned -> SAME,
+       ``singleton``. Any other count on either side -> NOT same.
+    6. Both owners are themselves owned, in the same owning field, that field
+       is ``OwningAtom`` on both sides, and THEIR owners are the same by this
+       same rule (any basis) -> SAME, ``atomic-owning-chain``. A refusal up
+       the chain is a refusal here; an unresolvable ancestor is unresolvable
+       here. A cycle or a chain past ``OWNER_CHAIN_MAX_DEPTH`` is unresolvable.
+    7. Anything else -> NOT same: a genuinely different owner.
+
+    ``memo`` is an optional dict the caller keeps across calls MADE WITH THE
+    SAME indexes, roster and remap record; it caches every pair on the chain
+    (thousands of objects share one owner). Pass none and each call stands
+    alone.
+    """
+    cache = memo if memo is not None else {}
+    result, _stable = _resolve_owner_pair(
+        _owner_key(source_owner), _owner_key(target_owner),
+        source_index=source_index, target_index=target_index, roster=roster,
+        remap_record=remap_record, cache=cache, active=set(), depth=0)
+    return result
+
+
+def _resolve_owner_pair(src, tgt, *, source_index, target_index, roster,
+                        remap_record, cache, active, depth) -> tuple:
+    """``(OwnerIdentity, stable)``. ``stable`` is False when the answer came
+    from the cycle guard or the depth cap -- it then depends on where the walk
+    STARTED, so it is returned but never cached."""
+    def no(basis, reason):
+        return OwnerIdentity(False, basis, reason)
+
+    if src is None or tgt is None:
+        return no(OWNER_BASIS_UNRESOLVABLE,
+                  "an owner GUID is missing (source=%r, target=%r)"
+                  % (src, tgt)), True
+    if src == tgt:                                               # rule 1
+        return OwnerIdentity(True, OWNER_BASIS_IDENTITY), True
+    if source_index is None or target_index is None:             # rule 2
+        return no(OWNER_BASIS_UNRESOLVABLE,
+                  "the owner GUIDs differ and no owner index was supplied, so "
+                  "whether they are the same object cannot be established"), True
+
+    key = (src, tgt)
+    hit = cache.get(key)
+    if hit is not None:
+        return hit, True
+    if key in active:
+        return no(OWNER_BASIS_UNRESOLVABLE,
+                  "the ownership chain is cyclic at %s / %s" % key), False
+    if depth >= OWNER_CHAIN_MAX_DEPTH:
+        return no(OWNER_BASIS_UNRESOLVABLE,
+                  "the ownership chain is deeper than %d levels"
+                  % OWNER_CHAIN_MAX_DEPTH), False
+
+    def done(result, stable=True):
+        if stable:
+            cache[key] = result
+        return result, stable
+
+    s = source_index.get(src)
+    t = target_index.get(tgt)
+    if s is None or t is None:                                   # rule 2
+        missing = [side for side, entry in (("source", s), ("target", t))
+                   if entry is None]
+        return done(no(OWNER_BASIS_UNRESOLVABLE,
+                       "the owner is absent from the %s project's owner index "
+                       "(source owner %s, target owner %s)"
+                       % (" and ".join(missing), src, tgt)))
+    s_cls, t_cls = s.get("class"), t.get("class")
+    if not s_cls or not t_cls:
+        return done(no(OWNER_BASIS_UNRESOLVABLE,
+                       "an owner's class is not recorded in the owner index"))
+    if s_cls != t_cls:                                           # rule 3
+        return done(no(OWNER_BASIS_DIFFERENT,
+                       "the owners are of different classes (source %s, "
+                       "target %s)" % (s_cls, t_cls)))
+
+    admits = getattr(roster, "admits", None) if roster is not None else None
+    if callable(admits) and admits(s_cls):                       # rule 4
+        if remap_record is None:
+            return done(OwnerIdentity(None, OWNER_BASIS_REFUSED,
+                                      OWNER_REFUSED_NO_REMAP_RECORD))
+        lookup = getattr(remap_record, "target_for", None)
+        expected = lookup(s_cls, src) if callable(lookup) else None
+        if expected is not None and _owner_key(expected) == tgt:
+            return done(OwnerIdentity(True, OWNER_BASIS_NATURAL_KEY))
+        return done(no(OWNER_BASIS_DIFFERENT,
+                       "the %s owners differ by GUID and the identity-remap "
+                       "record %s" % (s_cls, (
+                           "matches the source owner to %s instead" % expected
+                           if expected is not None
+                           else "holds no match for the source owner"))))
+
+    s_owner, t_owner = _owner_key(s.get("owner")), _owner_key(t.get("owner"))
+    if s_cls in SINGLETON_OWNER_CLASSES:                         # rule 5
+        n_src = _instances_of(source_index, s_cls, cache, "source")
+        n_tgt = _instances_of(target_index, s_cls, cache, "target")
+        if n_src != 1 or n_tgt != 1:
+            return done(no(OWNER_BASIS_DIFFERENT,
+                           "%s is a singleton class but the source project "
+                           "holds %d and the target %d; exactly one each is "
+                           "what makes them the same object"
+                           % (s_cls, n_src, n_tgt)))
+        if s_owner is None and t_owner is None:
+            return done(OwnerIdentity(True, OWNER_BASIS_SINGLETON))
+
+    if s_owner is None or t_owner is None:                       # rule 7
+        if s_owner is None and t_owner is None:
+            why = ("both %s owners are unowned, %s is not a singleton class, "
+                   "and their GUIDs differ" % (s_cls, s_cls))
+        else:
+            why = ("the %s owner is itself owned in one project and unowned "
+                   "in the other" % s_cls)
+        return done(no(OWNER_BASIS_DIFFERENT, why))
+    s_field, t_field = s.get("field"), t.get("field")
+    if s_field != t_field:
+        return done(no(OWNER_BASIS_DIFFERENT,
+                       "the %s owners hang in different owning fields "
+                       "(source %r, target %r)" % (s_cls, s_field, t_field)))
+    s_type, t_type = s.get("field_type"), t.get("field_type")
+    if s_type != OWNING_ATOM_TYPE or t_type != OWNING_ATOM_TYPE:
+        return done(no(OWNER_BASIS_DIFFERENT,
+                       "the %s owners have different GUIDs and hang in %r, "
+                       "which is %s / %s rather than an atomic owning field, "
+                       "so nothing but a GUID identifies one of its members"
+                       % (s_cls, s_field, s_type, t_type)))
+
+    active.add(key)                                              # rule 6
+    try:
+        up, stable = _resolve_owner_pair(
+            s_owner, t_owner, source_index=source_index,
+            target_index=target_index, roster=roster,
+            remap_record=remap_record, cache=cache, active=active,
+            depth=depth + 1)
+    finally:
+        active.discard(key)
+    if up.same is True:
+        return done(OwnerIdentity(True, OWNER_BASIS_ATOMIC_CHAIN), stable)
+    if up.same is None:
+        return done(OwnerIdentity(None, OWNER_BASIS_REFUSED, up.reason), stable)
+    return done(no(up.basis,
+                   "the %s owners hang in the atomic field %r, but of owners "
+                   "that are not established as the same object: %s"
+                   % (s_cls, s_field, up.reason)), stable)

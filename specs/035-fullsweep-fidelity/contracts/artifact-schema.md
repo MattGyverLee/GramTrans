@@ -152,6 +152,23 @@ in one phase is never reported as an undifferentiated whole-project failure.
     // FR-097 fails; they are NEVER reported clean.
     "unreadable_classes": { "WfiWordform": "source: CensusContractError: ..." },
 
+    // T072: what the identity-aware OwnerPlacement rule did, per basis. Every
+    // OwnerPlacement comparison is counted under exactly one basis:
+    //   identity / singleton / atomic-owning-chain / natural-key  -> EQUAL
+    //   different-owner / unresolvable / owning-field-differs /
+    //   placement-keys-differ                                    -> a finding
+    //   refused      -> not compared (roster-class owner, no remap record)
+    //   unowned-on-a-side -> decided by the null/shape rules, no owner rule
+    // *_index_objects is the size of each project's owner index (null when a
+    // caller supplied none). The per-side count of objects that could not be
+    // placed in it is census.cost.{source,target}.owner_index_unread.
+    "owner_placement": { "comparisons": 5102,
+                         "by_basis": { "identity": 4980, "atomic-owning-chain": 96,
+                                       "singleton": 4, "refused": 22 },
+                         "distinct_owner_pairs": 611,
+                         "source_index_objects": 48211,
+                         "target_index_objects": 51377 },
+
     // The CATEGORY plane, projected from the class plane through the tracked
     // contracts/class-category-map.json (T045e) -- the only sanctioned bridge
     // between the two `comparisons` shapes. This is what

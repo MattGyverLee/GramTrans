@@ -69,6 +69,12 @@ WHAT IS REFUSED RATHER THAN GUESSED
 * A value shape outside ``VALUE_KINDS`` produces a finding, not a pass. An
   unknown shape means the comparator did not establish equality, and
   "we could not tell" must never read as "they matched".
+* An ``OwnerPlacement`` whose owner is of a natural-key-roster class and
+  differs by GUID is NOT compared while the run has no identity-remap record
+  (FR-085; T072). Every other owner is compared BY IDENTITY, never by GUID
+  alone: ``identity.resolve_owner_identity`` over the two projects' owner
+  indexes (``FieldPlaneSide.owner_index``). An owner that cannot be resolved
+  is a finding, never a pass.
 * A class the reader cannot read (a metadata or read failure; the ten
   ``GetSyncableProperties`` defects recorded in ``field_dispatch`` no longer
   apply, since that surface is not called) is recorded per class as unreadable
@@ -89,6 +95,7 @@ from .compare import (
     FieldPlaneContractError, classify_distortion, classify_link, compare_order,
     compare_ws_alternatives,
 )
+from .identity import resolve_owner_identity
 
 __all__ = [
     "GUID_RE",
@@ -108,6 +115,8 @@ __all__ = [
     "SUB_ABSENT", "WS_MODE_FULL", "WS_MODE_DEFAULT_VERNACULAR", "WS_MODES",
     "FieldPlaneSide", "open_project_readonly", "gather_field_plane_side",
     "build_ws_mapping_for_mode", "depth_results",
+    "DERIVED_PLACEMENT_TYPE", "PLACEMENT_FIELD_DIFFERS", "PLACEMENT_KEYS_DIFFER",
+    "PLACEMENT_NOT_OWNED",
 ]
 
 
@@ -188,8 +197,29 @@ KIND_BY_CELLAR_TYPE: Mapping = {
     "ReferenceCollection": KIND_REFERENCE_SEQUENCE,
     "OwningSequence": KIND_REFERENCE_SEQUENCE,
     "ReferenceSequence": KIND_REFERENCE_SEQUENCE,
+    # The derived ``OwnerPlacement`` key. Its SHAPE is a structure (a mapping),
+    # which is all this table says; two placements are NOT compared as one --
+    # ``_compare_field`` routes the pair to the identity-aware owner rule
+    # (T072), and only the one-sided cases fall to the generic shape rules.
     "DerivedPlacement": KIND_STRUCTURE,
 }
+
+#: ``field_reader.SCHEMA_TYPE_NAMES``'s name for the derived ``OwnerPlacement``
+#: key (transcribed: this module imports no reader).
+DERIVED_PLACEMENT_TYPE = "DerivedPlacement"
+
+#: ``detail["owner_basis"]`` for the two placement findings that are decided
+#: WITHOUT asking whether the owners are the same object. The other values are
+#: ``identity.OWNER_BASES``.
+PLACEMENT_FIELD_DIFFERS = "owning-field-differs"
+PLACEMENT_KEYS_DIFFER = "placement-keys-differ"
+#: The counting bucket (``comparisons.owner_placement.by_basis``) for a pair
+#: with no owner on one or both sides: decided by the generic null / shape
+#: rules before the owner rule is reached, so it carries no ``owner_basis``.
+PLACEMENT_NOT_OWNED = "unowned-on-a-side"
+#: The two keys the owner rule judges; anything else in a placement is
+#: compared verbatim so it can never be silently ignored.
+_PLACEMENT_JUDGED_KEYS = ("owner", "field")
 
 #: The accessor suffix ``compare.order_significance`` classifies on, by type.
 ORDER_SUFFIX_BY_CELLAR_TYPE: Mapping = {
@@ -553,8 +583,16 @@ def _compare_field(
     has_accounting_record: bool = False,
     field_type: Optional[str] = None,
     inline_ws_ok: bool = True,
+    owner_resolver: Optional[Callable] = None,
 ) -> FieldComparison:
     """Judge ONE field of one matched object pair, by exactly one rule.
+
+    ``owner_resolver(source_owner, target_owner) -> identity.OwnerIdentity``
+    decides whether the two owners named by a ``DerivedPlacement`` pair are the
+    same object (T072). ``FieldPlaneComparator`` supplies one bound to both
+    projects' owner indexes. None (a legacy / unit caller) means there is no
+    index to consult: equal GUIDs are still the same owner, and different GUIDs
+    are UNRESOLVABLE -- a finding, exactly as before T072.
 
     ``inline_ws_ok`` is False under any non-full / non-identity writing-system
     mapping: a text value with an inline ``ws=``/``baseWs=`` annotation is then
@@ -615,6 +653,51 @@ def _compare_field(
                    detail={"source_kind": src_kind, "target_kind": tgt_kind,
                            "source_type": type(source_value).__name__,
                            "target_type": type(target_value).__name__})
+
+    # ---- DerivedPlacement: the T072 identity-aware owner rule -----------
+    # Both sides are owned (the one-sided cases were decided above). The
+    # owning field NAME is compared verbatim; the OWNER is compared by
+    # identity, because the same owner routinely carries a different GUID in
+    # the two projects. The rule token stays RULE_STRUCTURE: a placement is a
+    # structural fact about the object, and the artifact's rule vocabulary is
+    # closed.
+    if (field_type == DERIVED_PLACEMENT_TYPE
+            and isinstance(source_value, Mapping)
+            and isinstance(target_value, Mapping)):
+        src_owner, tgt_owner = source_value.get("owner"), target_value.get("owner")
+        src_field, tgt_field = source_value.get("field"), target_value.get("field")
+        if src_field != tgt_field:
+            return _mk(RULE_STRUCTURE, DISTORTED, subtype=SUB_CONTENT,
+                       detail={"owner_basis": PLACEMENT_FIELD_DIFFERS,
+                               "owner_reason": "the object hangs in owning "
+                               "field %r in the source and %r in the target"
+                               % (src_field, tgt_field)})
+        src_rest = {k: v for k, v in source_value.items()
+                    if k not in _PLACEMENT_JUDGED_KEYS}
+        tgt_rest = {k: v for k, v in target_value.items()
+                    if k not in _PLACEMENT_JUDGED_KEYS}
+        if src_rest != tgt_rest:
+            return _mk(RULE_STRUCTURE, DISTORTED, subtype=SUB_CONTENT,
+                       detail={"owner_basis": PLACEMENT_KEYS_DIFFER,
+                               "owner_reason": "the placements differ in a key "
+                               "the owner rule does not judge",
+                               "source": jsonable(src_rest),
+                               "target": jsonable(tgt_rest)})
+        if owner_resolver is not None:
+            owner = owner_resolver(src_owner, tgt_owner)
+        else:
+            owner = resolve_owner_identity(src_owner, tgt_owner,
+                                           source_index=None, target_index=None)
+        if owner.same is None:
+            # Refused: neither a pass nor a finding (FR-137). The basis rides
+            # in ``detail`` so the per-basis count can see it.
+            return _mk(RULE_STRUCTURE, "", performed=False, reason=owner.reason,
+                       detail={"owner_basis": owner.basis})
+        if owner.same:
+            return _mk(RULE_STRUCTURE, EQUAL, detail={"owner_basis": owner.basis})
+        return _mk(RULE_STRUCTURE, DISTORTED, subtype=SUB_CONTENT,
+                   detail={"owner_basis": owner.basis,
+                           "owner_reason": owner.reason})
 
     # ---- KIND_SCALAR: a bool, or an int this feature has declared numeric
     if kind == KIND_SCALAR:
@@ -812,7 +895,27 @@ class FieldPlaneComparator:
         in_scope_classes=None,
         ws_mapping_mode=None,
         ledger=None,
+        source_owner_index=None,
+        target_owner_index=None,
     ) -> None:
+        # T072: the two projects' owner indexes, which the OwnerPlacement rule
+        # resolves owner identity over. Taken from the gathered sides; the
+        # explicit arguments are for callers that have an index and no side.
+        # None on either side = no index: an owner whose GUID differs is then
+        # unresolvable, which is a finding (the pre-T072 behaviour).
+        self.source_owner_index = (
+            source_owner_index if source_owner_index is not None
+            else getattr(source_side, "owner_index", None))
+        self.target_owner_index = (
+            target_owner_index if target_owner_index is not None
+            else getattr(target_side, "owner_index", None))
+        #: (source owner, target owner) -> identity.OwnerIdentity. Thousands
+        #: of children share one owner, so each PAIR is resolved once.
+        self._owner_results: dict = {}
+        #: ``resolve_owner_identity``'s own memo (every pair up the chain).
+        self._owner_chain_memo: dict = {}
+        self._placement_comparisons = 0
+        self._placement_by_basis: dict = {}
         # T045g: a ``ledger.LedgerMatcher`` (or None). Consumption happens
         # HERE because a finding makes payload_equal False, which the object
         # plane would bucket as unaccounted.
@@ -893,6 +996,48 @@ class FieldPlaneComparator:
             return False
         return ((owner, str(field_name or ""), item) in self._drops_owner_field_item
                 or (owner, item) in self._drops_owner_item)
+
+    def _resolve_owner(self, source_owner, target_owner):
+        """T072: are these two owners the same object? Resolved once per
+        (source owner, target owner) pair over both projects' owner indexes,
+        through the SAME natural-key roster and identity-remap record the link
+        rule is given."""
+        key = (str(source_owner).lower() if source_owner else None,
+               str(target_owner).lower() if target_owner else None)
+        hit = self._owner_results.get(key)
+        if hit is None:
+            hit = resolve_owner_identity(
+                key[0], key[1],
+                source_index=self.source_owner_index,
+                target_index=self.target_owner_index,
+                roster=self.natural_key_roster,
+                remap_record=self.remap_record,
+                memo=self._owner_chain_memo)
+            self._owner_results[key] = hit
+        return hit
+
+    def _count_placement(self, comparison: FieldComparison) -> None:
+        """Count one OwnerPlacement comparison under the basis it was decided
+        on. A pair decided before the owner rule (unowned on one or both
+        sides) carries no ``owner_basis`` and is counted as such."""
+        self._placement_comparisons += 1
+        basis = (comparison.detail or {}).get("owner_basis") or PLACEMENT_NOT_OWNED
+        self._placement_by_basis[basis] = self._placement_by_basis.get(basis, 0) + 1
+
+    def owner_placement_block(self) -> dict:
+        """What the OwnerPlacement rule did, per basis. Published because
+        "no owner findings" over an unknown mix of bases is not evidence: a
+        reader must be able to see how many placements passed by GUID, how
+        many by an identity inference, and how many were refused."""
+        def _size(index):
+            return None if index is None else len(index)
+        return {
+            "comparisons": self._placement_comparisons,
+            "by_basis": dict(sorted(self._placement_by_basis.items())),
+            "distinct_owner_pairs": len(self._owner_results),
+            "source_index_objects": _size(self.source_owner_index),
+            "target_index_objects": _size(self.target_owner_index),
+        }
 
     def _ledger_match(self, comparison: FieldComparison, source_id: str):
         """T045g: exact (class, field) ledger match for an ELIGIBLE finding.
@@ -1001,6 +1146,7 @@ class FieldPlaneComparator:
         for field_name in sorted(set(src_obj) | set(tgt_obj)):
             source_value = src_obj.get(field_name)
             target_value = tgt_obj.get(field_name)
+            field_type = self._field_type(class_name, field_name)
             comparison = compare_field(
                 class_name, field_name, source_value, target_value,
                 ws_mapping=self.ws_mapping,
@@ -1013,9 +1159,12 @@ class FieldPlaneComparator:
                 remap_record=self.remap_record,
                 has_accounting_record=self._has_accounting_record(
                     source_id, field_name, source_value),
-                field_type=self._field_type(class_name, field_name),
+                field_type=field_type,
                 inline_ws_ok=self.inline_ws_ok,
+                owner_resolver=self._resolve_owner,
             )
+            if field_type == DERIVED_PLACEMENT_TYPE:
+                self._count_placement(comparison)
             lmatch = self._ledger_match(comparison, source_id)
             self._record(comparison, source_id, lmatch)
             if comparison.performed:
@@ -1125,6 +1274,8 @@ class FieldPlaneComparator:
             "totals": totals,
             "refusal_reasons": refusals,
             "unreadable_classes": dict(sorted(self.unreadable_classes.items())),
+            # T072: a meta key like the ones above, never a class name.
+            "owner_placement": self.owner_placement_block(),
         }
 
 
@@ -1163,6 +1314,15 @@ class FieldPlaneSide:
     undispatchable_classes: dict = _dc_field(default_factory=dict)
     nesting: dict = _dc_field(default_factory=dict)
     cost: dict = _dc_field(default_factory=dict)
+    #: T072. ``{guid: {"class", "owner", "field", "field_type"}}`` for EVERY
+    #: object of the project (not only the in-scope classes): what each object
+    #: is, which object owns it, in which owning field, and that field's
+    #: CellarPropertyType name. The OwnerPlacement rule resolves owner identity
+    #: over it. STRUCTURE ONLY -- see ``_build_owner_index`` for why this does
+    #: not breach R7. ``None`` = no index was built (a side constructed by
+    #: hand); the gather always sets a dict. Deliberately NOT in ``as_dict``:
+    #: it is one row per object, and its size is in ``cost``.
+    owner_index: Optional[dict] = None
 
     def source_object_counts(self) -> dict:
         return {c: len(v) for c, v in self.objects_by_class.items()}
@@ -1247,6 +1407,61 @@ def _enumerate_objects(proj, nesting_classes) -> tuple:
     return {c: sorted(v) for c, v in by_class.items()}, nesting
 
 
+def _build_owner_index(reader, objects_by_class) -> tuple:
+    """``(owner_index, unread_count, first_unread_example)`` over EVERY object
+    the project enumerates -- T072.
+
+    The index is ``{guid: {"class", "owner", "field", "field_type"}}``: the
+    object's class, its owner's GUID (None if unowned), the NAME of the owning
+    field it hangs in and that field's CellarPropertyType name. It is what
+    ``identity.resolve_owner_identity`` walks to decide whether two owners are
+    the same object.
+
+    R7 STILL HOLDS. The index covers OUT-of-scope classes (the LangProject,
+    the LexDb, the lists hanging off them are exactly the owners in question),
+    and R7 says an OUT class is "listed, not compared". Nothing here reads or
+    compares a stored payload field of any class: the read is
+    ``reader.owner_structure`` -- the base ``CmObject`` owner and owning flid,
+    plus metadata -- which is identity and structure, the same plane as the
+    class + GUID enumeration ``_enumerate_objects`` already makes of every
+    object. No OUT class enters the census, the comparator or a finding by
+    this route; it can only be NAMED as somebody's owner.
+
+    It is not narrowed by ``classes`` or capped by ``max_objects_per_class``:
+    an owner outside the compared set must still be resolvable, and a capped
+    index would turn every child of an unindexed owner into a finding.
+
+    An object whose owner cannot be read is LEFT OUT and counted. It then
+    resolves as ``unresolvable`` -- a finding -- wherever it is somebody's
+    owner; it is never guessed and never silently equal.
+    """
+    read = getattr(reader, "owner_structure", None)
+    index: dict = {}
+    unread = 0
+    example = ""
+    for cls in sorted(objects_by_class or {}):
+        for guid in objects_by_class[cls]:
+            if read is None:
+                unread += 1
+                example = example or (
+                    "the reader offers no owner_structure(cls, guid) read")
+                continue
+            try:
+                owner, field_name, field_type = read(cls, guid)
+            except Exception as exc:  # noqa: BLE001 -- per OBJECT, counted
+                unread += 1
+                example = example or "%s %s: %s: %s" % (
+                    cls, guid, type(exc).__name__, str(exc)[:300])
+                continue
+            index[str(guid).lower()] = {
+                "class": cls,
+                "owner": str(owner).lower() if owner else None,
+                "field": field_name if owner else None,
+                "field_type": field_type if owner else None,
+            }
+    return index, unread, example
+
+
 def _writing_systems(proj) -> tuple:
     """``(tags, handle_to_tag, default_vernacular, default_analysis)``.
 
@@ -1303,6 +1518,11 @@ def gather_field_plane_side(
     is only ever something a caller asked for in writing.
 
     ``reader_factory(proj)`` overrides ``FieldReader.from_project`` (tests).
+
+    The same open also builds ``side.owner_index`` (T072) over EVERY object of
+    the project, whatever ``classes`` and the cap say -- structure only, so R7
+    holds; see ``_build_owner_index``. How many objects it holds and how many
+    could not be placed are in ``cost``.
     """
     from .census import census_fields, FieldCensus  # noqa: PLC0415 -- keeps the import graph flat
     from .compare import SAME_CLASS_NESTING_CLASSES  # noqa: PLC0415
@@ -1356,7 +1576,18 @@ def gather_field_plane_side(
                 coverage[cls] = one.coverage[cls]
 
         side.census = FieldCensus(values=values, coverage=coverage)
+        # T072: every object's place in the ownership tree, in the same open.
+        # Whole-project on purpose (see ``_build_owner_index`` for R7).
+        owner_index, owner_unread, owner_unread_example = _build_owner_index(
+            reader, objects_by_class)
+        side.owner_index = owner_index
         side.cost = {
+            # T072. ``owner_index_unread`` objects are ABSENT from the index
+            # and resolve as unresolvable (a finding) wherever they own
+            # something; the example is the first failure, verbatim.
+            "owner_index_objects": len(owner_index),
+            "owner_index_unread": owner_unread,
+            "owner_index_unread_example": owner_unread_example,
             # ``field_reads`` is individual stored-field reads (one per field
             # per object), NOT objects: it was the object count before T045i
             # and the name outgrew it. ``objects_read`` is the object count.
