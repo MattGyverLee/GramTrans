@@ -125,7 +125,7 @@ QUESTION_FIELDS: tuple = ("Question", "ExampleWords", "ExampleSentences")
 #: Step 2). PERSON_MISSING_IN_SOURCE is reserved for a person on this list.
 STOCK_PERSON_GUIDS: frozenset = frozenset({"5d543e4f-50d7-41fe-93a7-cf851c1d229e"})
 
-#: How many items ``TemplateResult.as_dict`` publishes. The full list stays on the
+#: How many items OF EACH SUB-KIND ``TemplateResult.as_dict`` publishes. The full list stays on the
 #: result object (``.items``); a side file is not written (T073 deviation, see the
 #: programmer report).
 DEFAULT_SAMPLE_LIMIT = 25
@@ -190,8 +190,18 @@ class TemplateResult:
                 out[i["ws"]] = out.get(i["ws"], 0) + int(i.get("count", 0))
         return dict(sorted(out.items()))
 
+    def sample(self) -> list:
+        """The bounded sample, PER KIND (QC cycle 24 P2-1): up to
+        ``sample_limit`` items of EACH sub-kind, in ``SUB_KINDS`` order. A flat
+        first-N cut let thousands of SOURCE_ONLY_WS items bury a single
+        ORDER_DIVERGENT -- the signal #305 needs -- out of the sample."""
+        shown: list = []
+        for kind in SUB_KINDS:
+            shown.extend([i for i in self.items if i["kind"] == kind][: self.sample_limit])
+        return shown
+
     def as_dict(self) -> dict:
-        shown = self.items[: self.sample_limit]
+        shown = self.sample()
         return {
             "class": self.class_name,
             "measure": self.measure,
@@ -220,6 +230,20 @@ def _bounded(keys, limit: int = 5) -> list:
 # ---------------------------------------------------------------------------
 
 
+def _lower_keys(by_domain: Mapping, side: str) -> dict:
+    """Domain GUIDs compared case-insensitively, as ``measure_persons`` does for
+    person GUIDs (QC cycle 24 P3-2). Two keys that collide once lowered are a
+    malformed input and RAISE rather than one silently replacing the other."""
+    out: dict = {}
+    for k, v in by_domain.items():
+        lk = str(k).lower()
+        if lk in out:
+            raise ValueError("[T073] %s domain GUID %r appears twice "
+                             "(case-insensitively)" % (side, lk))
+        out[lk] = v
+    return out
+
+
 def _field_ws(questions: Iterable, fld: str) -> set:
     ws: set = set()
     for q in questions:
@@ -242,6 +266,7 @@ def measure_domain_questions(
 
     ``comparisons`` is the number of domains examined (the union of both sides).
     """
+    source, target = _lower_keys(source, "source"), _lower_keys(target, "target")
     res = TemplateResult(class_name=CLASS_DOMAIN_Q,
                          measure=MEASURE_PER_OWNER_ORDERED_NATURAL_KEY,
                          sample_limit=sample_limit)

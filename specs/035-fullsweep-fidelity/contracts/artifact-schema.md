@@ -100,7 +100,7 @@ in one phase is never reported as an undifferentiated whole-project failure.
         "source_only_ws_alternatives": { "fr": 7933 }, // per ws, summed over fields and domains
         "stats": { "domains_compared": 1785, "...": "..." },
         "sample": [ { "kind": "SOURCE_ONLY_WS", "domain": "<guid>", "field": "Question", "ws": "fr", "count": 4 } ],
-        "sample_limit": 25,                           // bounded; the full list is not written to a side file (T073)
+        "sample_limit": 25,                           // bounded PER SUB-KIND (up to 25 of each kind); the full list is not written to a side file (T073)
         "sample_truncated": false
       }
     ],

@@ -136,6 +136,8 @@ def test_disjoint_ws_is_not_silently_equal():
     res = measure({D1: [q("a", ws="fr")]}, {D1: [q("a", ws="en")]})
     assert kinds(res) == {T.KIND_SOURCE_ONLY_WS: 1}
     assert res.stats["vacuous_text_domain_fields"] == 1
+    # QC cycle 24 P2-2: a vacuous domain is never counted clean.
+    assert res.stats["domains_clean"] == 0
 
 
 def test_normalisation_strip_nfc_no_casefold_empty_equals_absent():
@@ -662,3 +664,30 @@ def test_gather_with_a_reader_that_cannot_read_fields_reports_errors_not_equalit
         reader_factory=lambda _p: SimpleNamespace(reads=0))
     assert all("__error__" in v for v in side.template_furniture.values())
     assert side.cost["template_furniture_errors"] == 2
+
+
+def test_sample_is_per_kind_so_source_only_ws_cannot_bury_an_order_divergence():
+    """QC cycle 24 P2-1: 30 SOURCE_ONLY_WS domains sorted BEFORE one
+    ORDER_DIVERGENT domain. A flat first-N sample would show only
+    SOURCE_ONLY_WS; the per-kind sample must carry the ORDER item."""
+    src, tgt = {}, {}
+    for i in range(30):
+        d = "a%03d" % i
+        src[d] = [q("x")]
+        src[d][0]["Question"]["fr"] = "x-fr"
+        tgt[d] = [q("x")]
+    src["zzz"] = [q("a"), q("b")]
+    tgt["zzz"] = [q("b"), q("a")]
+    d = T.measure_domain_questions(src, tgt, sample_limit=5).as_dict()
+    sampled = [i["kind"] for i in d["sample"]]
+    assert T.KIND_ORDER_DIVERGENT in sampled
+    assert sampled.count(T.KIND_SOURCE_ONLY_WS) == 5
+    assert d["sample_truncated"] is True
+    assert d["counts_by_kind"] == {T.KIND_ORDER_DIVERGENT: 1, T.KIND_SOURCE_ONLY_WS: 30}
+
+
+def test_domain_guids_compare_case_insensitively_and_collisions_raise():
+    """QC cycle 24 P3-2: symmetric with measure_persons."""
+    assert measure({"ABC": [q("a")]}, {"abc": [q("a")]}).items == []
+    with pytest.raises(ValueError):
+        measure({"ABC": [q("a")], "abc": [q("a")]}, {"abc": [q("a")]})
