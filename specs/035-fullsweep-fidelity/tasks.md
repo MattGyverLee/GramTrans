@@ -2644,7 +2644,18 @@ reachable, bounded, disclosed, and self-retiring.
         source objects and 0 comparisons still fails; the Ejagham Mini artifact shows 0
         never-attempted categories with 4/4/4 in the new states; negative controls
         re-recorded if hashes move.
-      · `debug/fullsweep/guards.py`, `debug/run_fullcopy_sweep.py`, tests
+      - **Ride-along (added 2026-12-09, cycle 25; T074 QC P2):** make
+        `compare.assert_object_plane_only` (FR-093) check nested keys, not only the top
+        level. T074 added the first nested block inside the object-level accounting
+        (`accounting.out_of_scope`, per class), so a field-plane key nested there would
+        pass today. This is a small recursive walk over `FIELD_PLANE_KEYS`. Add a hermetic
+        test with a field-plane key nested one level down, and re-record the negative
+        controls if hashes move. The other two T074 P2s stay deferred: the unreachable
+        `failure_reason` harness_error fallback is kept, and verdict-at-raise-site for
+        sibling HarnessErrors is fold-in-if-touched (the finally block already derives
+        HARNESS_ERROR, and the process exits 5).
+      · `debug/fullsweep/guards.py`, `debug/run_fullcopy_sweep.py`,
+        `debug/fullsweep/compare.py`, tests
 
 - [ ] **T077** **NEW 2026-12-09 (cycle 24, from T075). T035 PREREQUISITE.** Live
       identity-remap record for natural-key roster classes (harness only, `debug/`).
