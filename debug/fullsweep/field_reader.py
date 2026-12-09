@@ -81,15 +81,27 @@ census's "an object's keys equal the class field set" check stays one rule, and
 so the roster can name it. The raw OwningFlid integer is excluded; this is what
 replaces it.
 
-OWNERPLACEMENT CAVEAT (QC cycle 13 P1-1). The owner GUID is compared VERBATIM
-as ``KIND_STRUCTURE`` (``fieldplane.KIND_BY_CELLAR_TYPE["DerivedPlacement"]``),
-bypassing the link rule and the identity-remap / accounting record. It
-therefore FALSE-POSITIVES whenever the owner was matched by singleton,
-atomic-owning chain or natural key rather than by GUID -- e.g. LangProject,
-LexDb, CmPossibilityList-owned items, ReversalIndexEntry. An OwnerPlacement
-finding is NOT a loss until it has been triaged as a possible identity false
-positive; an identity-aware owner rule must land before T035 counts these
-(tasks.md T035 PREREQUISITE).
+HOW IT IS COMPARED (T072). The owning field NAME is compared verbatim. The owner
+is compared BY IDENTITY, not by GUID: ``identity.resolve_owner_identity`` asks
+whether the two owners are the same object -- GUID-equal, or the declared
+singleton (LangProject), or the occupant of the same atomic owning field of an
+owner that is itself the same (LangProject -> LexDb -> a possibility list), or
+matched by natural key through the run's identity-remap record -- over the
+per-project owner index the gather builds from ``owner_structure`` below. A
+genuinely different owner is a finding, and so is one that cannot be resolved.
+
+OWNERPLACEMENT CAVEAT -- WHAT REMAINS (T072 narrowed QC cycle 13 P1-1 to this).
+An owner whose class is on the natural-key identity roster (WfiWordform,
+ReversalIndex, ReversalIndexEntry, PhPhoneme, PartOfSpeech, MoMorphType ...) and
+whose GUID differs between the projects may be matched ONLY through the
+identity-remap record (FR-085), and the live driver produces none
+(``run_fullcopy_sweep.build_field_plane`` passes ``remap_record=None``). The
+placement of every child of such an owner -- and of anything hanging off it by
+an atomic chain -- is therefore REFUSED: counted and published as not-compared
+(``identity.OWNER_REFUSED_NO_REMAP_RECORD``), neither a pass nor a finding. It
+becomes a comparison the day the run records the natural-key matches. Until
+then an OwnerPlacement FINDING is a real re-parenting or an unresolvable owner;
+the natural-key false positive it used to include is now a refusal instead.
 
 TEXT WITH RUN PROPERTIES. An ITsString whose runs carry nothing beyond the
 alternative's own writing system reads as its plain text. Any other run
@@ -473,6 +485,9 @@ class FieldReader:
         self._str_prop = str_prop
         self._schemas: dict = {}
         self._guid_memo: dict = {}
+        #: owning flid -> (field name, type name), for ``owner_structure``.
+        self._owning_field_memo: dict = {}
+        self._owning_flid_ok = False
         self.reads = 0
 
     # -- construction --------------------------------------------------------
@@ -683,6 +698,61 @@ class FieldReader:
     def owner_placement(self, cls: str, guid: str) -> tuple:
         """``(owner GUID, owning field NAME)`` -- ``(None, None)`` if unowned."""
         return self._placement(self._hvo_of_guid(guid), cls)
+
+    #: ``CmObject.OwningFlid`` -- the base field every class carries (module
+    #: docstring: Guid 101, ClassID 102, OwningFlid 104, OwnOrd 105). Used by
+    #: ``owner_structure`` only, and only after ``_check_owning_flid`` has
+    #: confirmed the metadata cache names it so.
+    _OWNING_FLID_FLID = 104
+
+    def _check_owning_flid(self) -> None:
+        """Confirm, once, that flid 104 IS ``OwningFlid`` in this project's
+        metadata cache. ``owner_structure`` must not go through ``schema(cls)``
+        to find it (see there), so the constant is verified rather than
+        trusted; a cache that disagrees raises, and the caller then records
+        the object as unread -- never a guessed owner."""
+        if self._owning_flid_ok:
+            return
+        name = str(self._mdc.GetFieldName(self._OWNING_FLID_FLID))
+        if name != "OwningFlid":
+            raise FieldReaderError(
+                "[T072] flid %d is %r in this metadata cache, not 'OwningFlid'; "
+                "refusing to read an owning field through it"
+                % (self._OWNING_FLID_FLID, name))
+        self._owning_flid_ok = True
+
+    def owner_structure(self, cls: str, guid: str) -> tuple:
+        """``(owner GUID, owning field NAME, owning field TYPE name)`` -- all
+        ``None`` if unowned. The type name is the ``CellarPropertyType`` member
+        (``"OwningAtom"`` ...), or ``None`` for a type outside the 16 this
+        reader was measured against (the caller can then establish nothing
+        from it, which is the honest outcome).
+
+        STRUCTURE ONLY (T072; rule R7). This is what ``fieldplane``'s owner
+        index is built from, for EVERY object of the project -- including the
+        OUT-of-scope classes (LangProject, LexDb ...) an in-scope object hangs
+        off. R7 says an OUT class is "listed, not compared": none of its stored
+        payload fields is read here. Two structural facts are read, both of
+        the base ``CmObject`` -- the owner (flid 103) and the owning flid --
+        and the owning field's name and type are metadata. It deliberately
+        does NOT call ``schema(cls)``: that enumerates the class's payload
+        fields and RAISES on a class holding a type outside the measured 16,
+        which an OUT class may. It is not counted in ``reads`` (the count of
+        stored-field reads) for the same reason. *cls* is accepted for
+        symmetry with ``owner_placement`` and for the caller's diagnostics.
+        """
+        self._check_owning_flid()
+        hvo = self._hvo_of_guid(guid)
+        owner = int(self._sda.get_ObjectProp(hvo, self._OWNER_FLID))
+        if not owner:
+            return None, None, None
+        flid = int(self._sda.get_IntProp(hvo, self._OWNING_FLID_FLID))
+        hit = self._owning_field_memo.get(flid)
+        if hit is None:
+            hit = (str(self._mdc.GetFieldName(flid)),
+                   CELLAR_TYPE_NAMES.get(int(self._mdc.GetFieldType(flid))))
+            self._owning_field_memo[flid] = hit
+        return (self._guid(owner),) + hit
 
 
 def _gendate_value(gd) -> Optional[dict]:
