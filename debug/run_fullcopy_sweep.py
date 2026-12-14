@@ -98,6 +98,9 @@ for _p in (_ROOT, _ROOT / "src", _ROOT / "tests" / "integration", _ROOT / "debug
 
 from debug.fullsweep import *  # noqa: F401,F403,E402 -- the package's public surface
 from debug.fullsweep.template_furniture import measure_template_classes  # noqa: E402 -- T073
+from debug.fullsweep.identity import (  # noqa: E402 -- T077 identity-remap record
+    AmbiguousNaturalKey, RemapSide, build_identity_remap_record,
+)
 from debug.fullsweep.ledger import (  # noqa: E402 -- T045g engine-gap ledger
     DropJoinIndex, LedgerInvalid, LedgerMatcher, compile_signatures,
     finalize_verdict, load_ledger, verify_issues,
@@ -353,6 +356,7 @@ MEASURABLE_RUN_CONTEXT_FIELDS: tuple = (
     "enabled_categories",
     "measured_categories",   # plane 2, deposited since T045a(c)
     "excluded_categories",
+    "category_declarations", # T076, from the tracked class-category map
     "comparisons",           # plane 2, deposited since T045a(c)
     "drop_reasons",
     "engine_bug_signatures",
@@ -601,6 +605,16 @@ def unlisted_source_classes(floor, source_presence: dict) -> dict:
     return {c: n for c, n in source_presence.items() if n > 0 and c not in known}
 
 
+def remap_lookup(remap_record) -> Callable:
+    """``natural_key_lookup`` for ``reconcile_objects`` over a BUILT record:
+    the candidate list is the record's one recorded target, or empty. Reading,
+    not matching -- the record was built with both sides' keys already."""
+    def lookup(class_name: str, source_id: str) -> list:
+        hit = remap_record.target_for(class_name, source_id)
+        return [hit] if hit is not None else []
+    return lookup
+
+
 def reconcile_project_objects(
     source_inventory: dict,
     target_before: dict,
@@ -613,6 +627,7 @@ def reconcile_project_objects(
     remap=None,
     payload_equal: Callable = payload_never_compared,
     out_of_scope: Optional[Callable] = None,
+    natural_key_lookup: Optional[Callable] = None,
 ):
     """Plane 1 for one project: ``(ObjectAccounting, findings)``.
 
@@ -628,7 +643,7 @@ def reconcile_project_objects(
         source_inventory, target_before, target_after,
         project=project, payload_equal=payload_equal,
         roster=roster, remap=remap, matcher=matcher, drops=drops,
-        out_of_scope=out_of_scope,
+        out_of_scope=out_of_scope, natural_key_lookup=natural_key_lookup,
     )
     return accounting, findings_from_accounting(accounting)
 
@@ -679,6 +694,17 @@ def build_field_plane(
                                   max_objects_per_class=max_objects_per_class)
         target_side = gather_side(target_name, roster=divergent, classes=in_scope,
                                   max_objects_per_class=max_objects_per_class)
+        # T077 / FR-187: the run's identity-remap record, built ONCE from the
+        # roster keys over both sides' reads, before either plane consumes it.
+        # An ambiguous key RAISES out of this function (see the except below):
+        # it is a harness error, not a field-plane measurement failure.
+        remap_record = None
+        if natural_key_roster is not None:
+            remap_record = build_identity_remap_record(
+                natural_key_roster,
+                RemapSide.from_field_plane_side(source_side),
+                RemapSide.from_field_plane_side(target_side))
+            record["identity_remap"] = remap_record.as_dict()
         ws_mapping = build_ws_mapping_for_mode(
             ws_mapping_mode,
             source_tags=source_side.ws_tags,
@@ -706,16 +732,13 @@ def build_field_plane(
             target_handle_to_tag=target_side.handle_to_tag,
             target_ws_tags=target_side.ws_tags,
             natural_key_roster=natural_key_roster,
-            # FR-085: no identity-remap record is produced on this path yet, so
-            # a link whose owning class is on the natural-key roster is REFUSED
-            # rather than resolved by identifier comparison, which that rule
-            # forbids outright. The refusal is counted and published.
-            # T072: the same holds for an OwnerPlacement whose OWNER is of a
-            # roster class and differs by GUID -- refused, not compared. Every
-            # other owner is resolved by identity over the two sides'
-            # ``owner_index`` (singleton / atomic owning chain), which the
-            # comparator takes from ``source_side`` / ``target_side`` below.
-            remap_record=None,
+            # FR-085 / T077: links and OwnerPlacements of a roster class
+            # resolve ONLY through this record. A roster class the record
+            # does not COVER (no key built for it yet) is still REFUSED, as
+            # before -- never resolved by identifier comparison. Every other
+            # owner is resolved by identity over the two sides'
+            # ``owner_index`` (singleton / atomic owning chain).
+            remap_record=remap_record,
             drops=drops,
             category_for=cmap.categories_for,
             unreadable_classes=unreadable,
@@ -735,6 +758,11 @@ def build_field_plane(
         artifact.writing_system_mapping = dict(
             {"mode": ws_mapping_mode}, **ws_mapping.as_dict())
         return comparator
+    except AmbiguousNaturalKey as exc:
+        # on_ambiguous_key = harness_error: propagate, so the run ends
+        # HARNESS_ERROR instead of degrading to an unmeasured field plane.
+        record["error"] = "%s: %s" % (type(exc).__name__, exc)
+        raise
     except Exception as exc:  # noqa: BLE001 -- recorded loudly, never swallowed
         record["error"] = "%s: %s" % (type(exc).__name__, exc)
         artifact.errors.append({
@@ -851,6 +879,16 @@ def record_plane_2_measurements(
         cat for cat, rec in projection["comparisons"].items()
         if rec.get("comparisons_performed", 0) >= 1
     )
+    # T076 / FR-136: the declarations CATEGORY-COVERAGE classifies an
+    # unmeasured category against -- (a)/(b) by their categoryless reason,
+    # (c) by the classes the category creates (checked by the guard against
+    # FR-098's empty-measurement records, not trusted from here).
+    measured["category_declarations"] = {
+        "classes_by_category": {
+            cat: list(cmap.classes_for(cat)) for cat in cmap.category_vocabulary},
+        "categories_without_in_scope_class": [
+            g.as_dict() for g in cmap.categories_without_in_scope_class],
+    }
 
     comparisons = comparator.comparisons_block()
     comparisons["category_projection"] = {
@@ -982,6 +1020,7 @@ def record_distortion_measurements(
         source_census=source_inventory,
         target_before=target_before,
         target_after=target_after,
+        remap_record=getattr(comparator, "remap_record", None),
     )
     measured["extras"] = extra_records
 
@@ -1365,6 +1404,16 @@ def run_one_project(
             # make the parameter a lie.
             payload_equal = comparator.payload_equal
         out_of_scope = out_of_scope_predicate(coverage_floor)
+        # T077: the IDENTITY-SUBSTITUTION bucket reads the SAME record the
+        # field plane was built with. The lookup only READS it -- it never
+        # matches anything itself (record_substitution is idempotent).
+        remap_record = getattr(comparator, "remap_record", None)
+        remap_kwargs = {}
+        if remap_record is not None:
+            remap_kwargs = {
+                "remap": remap_record,
+                "natural_key_lookup": remap_lookup(remap_record),
+            }
         accounting, findings = reconciler(
             source_inventory, census_before, census_after_2,
             project=source_name,
@@ -1372,6 +1421,7 @@ def run_one_project(
             matcher=allowlist_matcher, roster=natural_key_roster,
             payload_equal=payload_equal,
             out_of_scope=out_of_scope,
+            **remap_kwargs,
         )
         out_of_scope.check()    # backstop: one error naming every unlisted class
         measured["accounting"] = accounting

@@ -2617,7 +2617,7 @@ reachable, bounded, disclosed, and self-retiring.
         of docs-only commit 426c92e ("transfer fixes #305/#306"). No src commit since.
         Still reproduces post-T072. Reopening it is the user's action.
 
-- [ ] **T076** **NEW 2026-12-09 (cycle 24, from T075). T035 PREREQUISITE.**
+- [x] **T076** **NEW 2026-12-09 (cycle 24, from T075). T035 PREREQUISITE.**
       CATEGORY-COVERAGE distinct counted states (harness only, `debug/`).
       - The guard reports 12 "never measured" categories that are not never-attempted:
         - (a) covered-via-parent: entry/sense/msa/allomorph, phase-0 surface categories
@@ -2656,8 +2656,12 @@ reachable, bounded, disclosed, and self-retiring.
         HARNESS_ERROR, and the process exits 5).
       · `debug/fullsweep/guards.py`, `debug/run_fullcopy_sweep.py`,
         `debug/fullsweep/compare.py`, tests
+      **DONE 2026-12-14 (cycle 26; reviews/cycle26-t076-t077-live.md).** Owner ruling
+      2026-12-14: only never-attempted fails. Commit 6514495. Live Ejagham Mini artifact:
+      CATEGORY-COVERAGE PASS, 0 never-attempted, 4/4/4 in (a)/(b)/(c); FR-093 nested
+      walk landed; negative controls re-recorded.
 
-- [ ] **T077** **NEW 2026-12-09 (cycle 24, from T075). T035 PREREQUISITE.** Live
+- [x] **T077** **NEW 2026-12-09 (cycle 24, from T075). T035 PREREQUISITE.** Live
       identity-remap record for natural-key roster classes (harness only, `debug/`).
       - `build_field_plane` passes `remap_record=None` (field_reader.py:94-104), so a
         roster class matched by natural key can never be traced. This is one root with
@@ -2679,6 +2683,12 @@ reachable, bounded, disclosed, and self-retiring.
         LexEntryInflType link refusals resolved.
       · `debug/fullsweep/identity.py`, `debug/fullsweep/distortion.py`,
       `debug/fullsweep/fieldplane.py`, `debug/run_fullcopy_sweep.py`, tests
+      **DONE 2026-12-14 (cycle 26; reviews/cycle26-t076-t077-live.md).** Commit 795775c.
+      Live Ejagham Mini: RIE extras 0 untraceable (134 traced via identity-remap),
+      identity_substitution 135, OwnerPlacement refused 10 -> 0 (natural-key 10),
+      LexEntryInflType link refusals 3 -> 0. Keys built for ReversalIndex / RIE /
+      LexEntryInflType only; other roster classes keep the FR-085 refusal (record's
+      covered_classes) -- follow-up.
 
 - [ ] **T064** [P] Crash-resume evidence: a simulated mid-project kill leaves a partial artifact
       naming the last completed phase, in place of no evidence at all (FR-150, SC-009) ·
