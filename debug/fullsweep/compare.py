@@ -226,8 +226,28 @@ FIELD_PLANE_KEYS: frozenset = frozenset(
 
 
 def assert_object_plane_only(block: dict) -> None:
-    """FR-093: the two accounting planes stay structurally separate."""
-    intruders = sorted(FIELD_PLANE_KEYS & set(block))
+    """FR-093: the two accounting planes stay structurally separate.
+
+    Checked at EVERY depth, not only the top level (T076 ride-along): T074
+    put the first nested block inside the object plane
+    (``accounting.out_of_scope``, per class), and a field-plane key nested
+    there would otherwise pass. Intruders are reported by dotted path.
+    """
+    intruders: list = []
+
+    def walk(node, path: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                here = "%s.%s" % (path, key) if path else str(key)
+                if key in FIELD_PLANE_KEYS:
+                    intruders.append(here)
+                walk(value, here)
+        elif isinstance(node, (list, tuple)):
+            for i, item in enumerate(node):
+                walk(item, "%s[%d]" % (path, i))
+
+    walk(block, "")
+    intruders.sort()
     if intruders:
         raise HarnessError(
             "[FR-093] the object-level accounting plane must stay structurally "

@@ -6,152 +6,152 @@
       "seeded_defect": "an accessor reporting 3 unreadable identifiers",
       "verdict_produced": "HARNESS_ERROR",
       "verdict_expected": "HARNESS_ERROR",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "ARTIFACT-INTEGRITY",
       "seeded_defect": "a corpus project with no artifact written",
       "verdict_produced": "INCOMPLETE",
       "verdict_expected": "INCOMPLETE",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "BASELINE-DELTA",
       "seeded_defect": "first transfer changed nothing while 10 actions were planned",
       "verdict_produced": "VACUOUS",
       "verdict_expected": "VACUOUS",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "CATEGORY-COVERAGE",
       "seeded_defect": "an enabled category was never measured and never recorded as excluded",
       "verdict_produced": "COVERAGE_REDUCED",
       "verdict_expected": "COVERAGE_REDUCED",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "CLEAN-CLOSE",
       "seeded_defect": "a project close that timed out before a later census",
       "verdict_produced": "HARNESS_ERROR",
       "verdict_expected": "HARNESS_ERROR",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "COMPARISONS-PERFORMED",
       "seeded_defect": "a category with 5 source objects performed 0 comparisons",
       "verdict_produced": "VACUOUS",
       "verdict_expected": "VACUOUS",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "EMPTY-CORROBORATION",
       "seeded_defect": "an empty source measurement with no independent corroborating count",
       "verdict_produced": "VACUOUS",
       "verdict_expected": "VACUOUS",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "FIELD-PLANE:link",
       "seeded_defect": "a set source reference arriving unset, with no drop or skip record for it",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:f35c4ec0c57e3a009519e9286f31e379b38af0d5c27524c1a666b72524ade78d",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:8c280770b8c4d4203991cfe6ac8449dd87d77a2741f211b498c5c4243b313fef",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "FIELD-PLANE:order",
       "seeded_defect": "an order-critical owned sequence arriving scrambled with identical membership",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:f35c4ec0c57e3a009519e9286f31e379b38af0d5c27524c1a666b72524ade78d",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:8c280770b8c4d4203991cfe6ac8449dd87d77a2741f211b498c5c4243b313fef",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "FIELD-PLANE:text",
       "seeded_defect": "a text value arriving with trailing whitespace added",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:f35c4ec0c57e3a009519e9286f31e379b38af0d5c27524c1a666b72524ade78d",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:8c280770b8c4d4203991cfe6ac8449dd87d77a2741f211b498c5c4243b313fef",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "FIELD-PLANE:ws-alternatives",
       "seeded_defect": "a source writing system the run declared it would create, resolving to nothing in the target",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:f35c4ec0c57e3a009519e9286f31e379b38af0d5c27524c1a666b72524ade78d",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:8c280770b8c4d4203991cfe6ac8449dd87d77a2741f211b498c5c4243b313fef",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "HANDLE-INTEGRITY",
       "seeded_defect": "a project handle that failed to reopen",
       "verdict_produced": "HARNESS_ERROR",
       "verdict_expected": "HARNESS_ERROR",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "IDEMPOTENCY-IN-WRITTEN-CLASSES",
       "seeded_defect": "the second transfer added a new object in a written class",
       "verdict_produced": "NON_IDEMPOTENT",
       "verdict_expected": "NON_IDEMPOTENT",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "NO-ENGINE-BUG-AS-LOSS",
       "seeded_defect": "a drop reason leaking an internal task identifier",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "NO-EXTRA",
       "seeded_defect": "a second instance of a tool-owned-identity class, allowlisted on purpose",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "NO-TRUNCATION",
       "seeded_defect": "the durable artifact omitted 3 drop-reason buckets",
       "verdict_produced": "HARNESS_ERROR",
       "verdict_expected": "HARNESS_ERROR",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "PLAN-CONSERVATION",
       "seeded_defect": "5 planned actions accounted for as 2 added + 1 skipped",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "TOTAL-ACCOUNTING",
       "seeded_defect": "drop one source object with no allowlist entry",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     },
     {
       "guard": "UNHANDLED-SUBTYPE",
       "seeded_defect": "an unhandled subtype reduced to a value that compares equal",
       "verdict_produced": "HARNESS_ERROR",
       "verdict_expected": "HARNESS_ERROR",
-      "guard_module_hash": "sha256:6de6bde49685cdbc2977652e8568a8f889a5d0f69f9545266afae16a5e9139fc",
-      "recorded_at": "2026-12-09"
+      "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
+      "recorded_at": "2026-12-14"
     }
   ]
 }

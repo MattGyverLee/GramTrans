@@ -103,6 +103,13 @@ class RunContext:
     enabled_categories: Optional[Sequence[str]] = None
     measured_categories: Optional[Sequence[str]] = None
     excluded_categories: Optional[Sequence[dict]] = None
+    #: T076: the tracked class-category map's declarations, as
+    #: ``{"classes_by_category": {cat: [cls, ...]},
+    #:   "categories_without_in_scope_class": [{category, reason, detail}]}``.
+    #: What lets CATEGORY-COVERAGE tell a never-attempted category from one of
+    #: the three counted states (FR-136). ``None`` = nothing can be classified,
+    #: so every unmeasured category stays never-attempted (fails closed).
+    category_declarations: Optional[dict] = None
     comparisons: Optional[dict] = None
 
     # -- distortion detectors (FR-098, FR-099, FR-102) ---------------------
@@ -372,8 +379,132 @@ def guard_comparisons_performed(ctx: RunContext) -> GuardResult:
                        evidence=evidence)
 
 
+#: T076 / FR-136: the counted states an enabled-but-unmeasured category can be
+#: in. Each is published as its OWN count, separate from ``measured`` and from
+#: ``never_attempted``, and none of them is an exclusion (FR-137): recording
+#: them as excluded would make every run reduced-coverage permanently.
+#: Owner ruling 2026-12-14: only ``never_attempted`` fails the guard.
+CATEGORY_STATE_MEASURED = "measured"
+CATEGORY_STATE_COVERED_VIA_PARENT = "covered_via_parent"            # (a)
+CATEGORY_STATE_DECLARED_NO_OBJECT = "declared_no_object"            # (b)
+CATEGORY_STATE_SOURCE_EMPTY = "source_empty_corroborated"           # (c)
+CATEGORY_STATE_NEVER_ATTEMPTED = "never_attempted"
+CATEGORY_STATES: tuple = (
+    CATEGORY_STATE_MEASURED,
+    CATEGORY_STATE_COVERED_VIA_PARENT,
+    CATEGORY_STATE_DECLARED_NO_OBJECT,
+    CATEGORY_STATE_SOURCE_EMPTY,
+    CATEGORY_STATE_NEVER_ATTEMPTED,
+)
+
+#: class-category-map.json ``categories_without_in_scope_class`` reasons ->
+#: state. Defined by REASON, not by list membership: the same list carries
+#: both (a) and (b) rows. A reason not named here classifies nothing, so a
+#: newly-invented reason token fails closed as never-attempted.
+CATEGORYLESS_REASON_STATE: dict = {
+    "phase0-surface-category-not-in-full-run-dispatch": CATEGORY_STATE_COVERED_VIA_PARENT,
+    "no-lcm-object-created": CATEGORY_STATE_DECLARED_NO_OBJECT,
+    "configuration-artifact-not-an-lcm-object": CATEGORY_STATE_DECLARED_NO_OBJECT,
+}
+
+#: (b): what such a category leaves UNCOMPARED. Stated on every run that has a
+#: (b) category, so a pass is never read as "these were checked".
+DECLARED_NO_OBJECT_UNCOMPARED: tuple = (
+    "custom-field definitions (the schema api._ensure_custom_fields creates; "
+    "only the values riding on transferred objects are compared)",
+    "writing-system configuration (api._ensure_writing_systems' output is a "
+    "configuration artifact, not an LCM object on the coverage floor)",
+)
+
+#: (c): the caveat every source-empty category carries.
+SOURCE_EMPTY_CAVEAT = (
+    "every class this category creates is absent from the SOURCE (corroborated "
+    "by an independent .fwdata scan), so there was nothing to transfer -- this "
+    "run does NOT demonstrate transfer fidelity for the category; a corpus "
+    "project that carries such objects is needed for that"
+)
+
+
+def classify_category_states(
+    *,
+    enabled: Sequence[str],
+    measured: Sequence[str],
+    excluded: Sequence[str],
+    declarations: Optional[dict],
+    empty_measurements: Optional[Sequence[dict]],
+) -> dict:
+    """T076 / FR-136: put every enabled, non-excluded category in exactly one
+    state. Returns ``{state: [record, ...]}`` for every state in
+    ``CATEGORY_STATES``, each record ``{"category": ..., ...}``.
+
+    (c) is decided here, not trusted from the driver: a category qualifies
+    only when it maps at least one class AND every one of them has an FR-098
+    ``absent-or-null`` record whose independent count is exactly 0. A category
+    with any source object therefore can never reach (c) -- it is measured or
+    it is never-attempted.
+    """
+    out: dict = {s: [] for s in CATEGORY_STATES}
+    excluded_set = set(excluded)
+    measured_set = set(measured)
+    decl = declarations or {}
+    gaps = {g.get("category"): g for g in decl.get("categories_without_in_scope_class") or ()}
+    classes_by_cat = decl.get("classes_by_category") or {}
+    empties = {r.get("class"): r for r in (empty_measurements or ())}
+
+    def corroborated_absent(cls: str) -> bool:
+        rec = empties.get(cls)
+        return bool(
+            rec
+            and rec.get("outcome") == EMPTY_OUTCOME_ABSENT_OR_NULL
+            and rec.get("corroborating_count") == 0
+            and not isinstance(rec.get("corroborating_count"), bool)
+        )
+
+    for cat in sorted(set(enabled) - excluded_set):
+        if cat in measured_set:
+            out[CATEGORY_STATE_MEASURED].append({"category": cat})
+            continue
+        gap = gaps.get(cat)
+        state = CATEGORYLESS_REASON_STATE.get(gap.get("reason")) if gap else None
+        if state == CATEGORY_STATE_COVERED_VIA_PARENT:
+            out[state].append({"category": cat, "reason": gap.get("reason"),
+                               "detail": gap.get("detail", "")})
+            continue
+        if state == CATEGORY_STATE_DECLARED_NO_OBJECT:
+            out[state].append({"category": cat, "reason": gap.get("reason"),
+                               "detail": gap.get("detail", ""),
+                               "uncompared": list(DECLARED_NO_OBJECT_UNCOMPARED)})
+            continue
+        classes = sorted(classes_by_cat.get(cat) or ())
+        if gap is None and classes and empty_measurements is not None \
+                and all(corroborated_absent(c) for c in classes):
+            out[CATEGORY_STATE_SOURCE_EMPTY].append({
+                "category": cat, "classes": classes,
+                "fidelity_demonstrated": False, "caveat": SOURCE_EMPTY_CAVEAT,
+            })
+            continue
+        why = ("no class-category declarations were supplied"
+               if declarations is None else
+               "declared categoryless with unclassified reason %r" % gap.get("reason")
+               if gap is not None else
+               "maps no class" if not classes else
+               "no empty-measurement record was supplied"
+               if empty_measurements is None else
+               "source has (or may have) objects in %r"
+               % [c for c in classes if not corroborated_absent(c)])
+        out[CATEGORY_STATE_NEVER_ATTEMPTED].append({"category": cat, "why": why})
+    return out
+
+
 def guard_category_coverage(ctx: RunContext) -> GuardResult:
     """FR-096 + FR-137. Fails as COVERAGE_REDUCED -- never a silent gap.
+
+    T076 (owner ruling 2026-12-14): an enabled-but-unmeasured category is
+    first classified by ``classify_category_states``. Only the
+    ``never_attempted`` remainder is FR-096's silent gap; (a) covered-via-
+    parent, (b) declared no-object and (c) source-empty-corroborated are
+    published as their own counted states and do NOT fail the guard. They are
+    NOT exclusions either -- FR-137's mode (1) below is untouched.
 
     THREE failure modes, reported together rather than one at a time, because
     a run can have all three and fixing the first would otherwise reveal the
@@ -410,14 +541,26 @@ def guard_category_coverage(ctx: RunContext) -> GuardResult:
         e.get("category") for e in ctx.excluded_categories if not e.get("reason")
     ]
     excluded = sorted(x for x in excluded_named if x)
-    unmeasured = sorted(enabled - measured - excluded_named)
+    unmeasured_all = sorted(enabled - measured - excluded_named)
+    states = classify_category_states(
+        enabled=sorted(enabled), measured=sorted(measured), excluded=excluded,
+        declarations=ctx.category_declarations,
+        empty_measurements=ctx.empty_measurements,
+    )
+    unmeasured = [r["category"] for r in states[CATEGORY_STATE_NEVER_ATTEMPTED]]
 
     evidence = {
         "enabled_count": len(enabled),
         "measured_count": len(measured),
         "excluded": excluded,
         "excluded_count": len(ctx.excluded_categories),
-        "enabled_but_unmeasured": unmeasured,
+        "enabled_but_unmeasured": unmeasured_all,
+        "never_attempted": unmeasured,
+        "category_states": states,
+        "category_state_counts": {s: len(v) for s, v in states.items()},
+        "category_declarations_supplied": ctx.category_declarations is not None,
+        "fidelity_not_demonstrated_for": [
+            r["category"] for r in states[CATEGORY_STATE_SOURCE_EMPTY]],
         "exclusions_missing_a_reason": unrecorded_exclusions,
         "full_coverage": not ctx.excluded_categories and not unmeasured,
     }
@@ -431,8 +574,10 @@ def guard_category_coverage(ctx: RunContext) -> GuardResult:
             % (len(ctx.excluded_categories), excluded))
     if unmeasured:
         reasons.append(
-            "[FR-096] %d enabled category(ies) were never measured and were "
-            "not recorded as excluded: %r" % (len(unmeasured), unmeasured))
+            "[FR-096] %d enabled category(ies) were never attempted -- never "
+            "measured, not recorded as excluded, and in none of the counted "
+            "states (covered-via-parent, declared no-object, source-empty "
+            "corroborated): %r" % (len(unmeasured), unmeasured))
     if unrecorded_exclusions:
         reasons.append(
             "[FR-096] excluded category(ies) %r carry no recorded reason -- "
@@ -440,10 +585,21 @@ def guard_category_coverage(ctx: RunContext) -> GuardResult:
     if reasons:
         return GuardResult(guard=name, result="fail",
                            message="; ".join(reasons), evidence=evidence)
-    return GuardResult(guard=name, result="pass",
-                       message="the measured set covers every enabled category "
-                               "and nothing was excluded",
-                       evidence=evidence)
+    counts = evidence["category_state_counts"]
+    message = ("no enabled category was never-attempted and nothing was "
+               "excluded: %d measured, %d covered-via-parent, %d declared "
+               "no-object, %d source-empty corroborated"
+               % (counts[CATEGORY_STATE_MEASURED],
+                  counts[CATEGORY_STATE_COVERED_VIA_PARENT],
+                  counts[CATEGORY_STATE_DECLARED_NO_OBJECT],
+                  counts[CATEGORY_STATE_SOURCE_EMPTY]))
+    if states[CATEGORY_STATE_DECLARED_NO_OBJECT]:
+        message += ("; still UNCOMPARED for the declared no-object categories: "
+                    + "; ".join(DECLARED_NO_OBJECT_UNCOMPARED))
+    if states[CATEGORY_STATE_SOURCE_EMPTY]:
+        message += ("; fidelity NOT demonstrated for source-empty %r -- %s"
+                    % (evidence["fidelity_not_demonstrated_for"], SOURCE_EMPTY_CAVEAT))
+    return GuardResult(guard=name, result="pass", message=message, evidence=evidence)
 
 
 def guard_total_accounting(ctx: RunContext) -> GuardResult:

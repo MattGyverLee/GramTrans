@@ -353,6 +353,7 @@ MEASURABLE_RUN_CONTEXT_FIELDS: tuple = (
     "enabled_categories",
     "measured_categories",   # plane 2, deposited since T045a(c)
     "excluded_categories",
+    "category_declarations", # T076, from the tracked class-category map
     "comparisons",           # plane 2, deposited since T045a(c)
     "drop_reasons",
     "engine_bug_signatures",
@@ -851,6 +852,16 @@ def record_plane_2_measurements(
         cat for cat, rec in projection["comparisons"].items()
         if rec.get("comparisons_performed", 0) >= 1
     )
+    # T076 / FR-136: the declarations CATEGORY-COVERAGE classifies an
+    # unmeasured category against -- (a)/(b) by their categoryless reason,
+    # (c) by the classes the category creates (checked by the guard against
+    # FR-098's empty-measurement records, not trusted from here).
+    measured["category_declarations"] = {
+        "classes_by_category": {
+            cat: list(cmap.classes_for(cat)) for cat in cmap.category_vocabulary},
+        "categories_without_in_scope_class": [
+            g.as_dict() for g in cmap.categories_without_in_scope_class],
+    }
 
     comparisons = comparator.comparisons_block()
     comparisons["category_projection"] = {
