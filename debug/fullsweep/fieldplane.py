@@ -95,7 +95,7 @@ from .compare import (
     FieldPlaneContractError, classify_distortion, classify_link, compare_order,
     compare_ws_alternatives,
 )
-from .identity import resolve_owner_identity
+from .identity import remap_covers, resolve_owner_identity
 
 __all__ = [
     "GUID_RE",
@@ -726,7 +726,9 @@ def _compare_field(
         if (natural_key_roster is not None
                 and getattr(natural_key_roster, "admits", None) is not None
                 and natural_key_roster.admits(class_name)
-                and remap_record is None):
+                and not remap_covers(remap_record, class_name)):
+            # T077: a record that does not COVER this roster class carries no
+            # statement about it, which is the same as having no record.
             # FR-085 forbids falling back to identifier comparison here, and
             # classify_link raises rather than guess. Refusing the comparison
             # -- visibly, with the reason -- is the honest third option.

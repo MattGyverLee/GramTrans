@@ -312,6 +312,14 @@ def reconcile_objects(
         def _identity_lookup(source_id: str, _t=target_ids) -> Optional[str]:
             return source_id if source_id in _t else None
 
+        # T077: the natural key is consulted ONLY for a roster class the
+        # run's remap record covers; anything else keeps identity alone (and
+        # ``resolve_match`` would rightly raise for a non-roster class).
+        use_nk = bool(
+            natural_key_lookup is not None
+            and (roster is None or roster.admits(class_name))
+            and (remap is None or identity_mod.remap_covers(remap, class_name)))
+
         def _nk_lookup(source_id: str, _c=class_name):
             if natural_key_lookup is None:
                 return None
@@ -337,7 +345,7 @@ def reconcile_objects(
                 class_name,
                 source_id,
                 _identity_lookup,
-                (lambda _s=source_id: _nk_lookup(_s)) if natural_key_lookup else None,
+                (lambda _s=source_id: _nk_lookup(_s)) if use_nk else None,
                 remap=remap,
                 key_value=None,
             )
@@ -1028,8 +1036,14 @@ def classify_link(
                 % (class_name,)
             )
         expected = None
+        # T077: the referent is generally of ANOTHER class than the object
+        # holding the link, so it is looked up by its own (globally unique)
+        # source GUID. Still a read of the record, never a guess.
+        by_ref = getattr(remap_record, "target_for_referent", None)
         lookup = getattr(remap_record, "target_for", None)
-        if callable(lookup):
+        if callable(by_ref):
+            expected = by_ref(source_referent)
+        elif callable(lookup):
             expected = lookup(class_name, source_referent)
         if expected is not None and expected == target_referent:
             return LinkResult(LINK_RESOLVED,

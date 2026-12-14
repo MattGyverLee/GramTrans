@@ -442,11 +442,33 @@ class IdentityRemapRecord:
     substitutions: dict = field(default_factory=dict)
     #: FR-186's aggregated warning: counted, reported ONCE per run.
     ordering_disagreements: list = field(default_factory=list)
+    #: T077: the roster classes this record was BUILT for -- the ones whose
+    #: natural key the run actually computed. ``None`` = every roster class
+    #: (a hand-built record). A roster class outside this set has NO statement
+    #: in the record, which is not the same as "no match": consumers keep
+    #: refusing it (FR-085) instead of reading the empty entry as a mismatch.
+    covered_classes: Optional[frozenset] = None
+
+    def covers(self, class_name: str) -> bool:
+        if not self.roster.admits(class_name):
+            return False
+        return self.covered_classes is None or class_name in self.covered_classes
 
     def record_substitution(
         self, class_name: str, source_guid: str, target_guid: str, key_value,
     ) -> None:
+        """Idempotent for the SAME pair (two writers -- the builder and the
+        object-plane walk -- may both record it); a CONFLICTING target for a
+        source already recorded is an ambiguous correspondence and raises."""
         entry = self.roster.entry(class_name)  # raises for a non-roster class
+        existing = self.target_for(class_name, source_guid)
+        if existing is not None:
+            if existing == target_guid:
+                return
+            raise AmbiguousNaturalKey(
+                "[FR-187] class %r source %s is already recorded as matched to "
+                "%s; a second match to %s would make the remap record "
+                "ambiguous" % (class_name, source_guid, existing, target_guid))
         self.substitutions.setdefault(class_name, []).append({
             "source_guid": source_guid, "target_guid": target_guid,
             "natural_key": entry.natural_key, "key_value": key_value,
@@ -457,6 +479,25 @@ class IdentityRemapRecord:
         for rec in self.substitutions.get(class_name, ()):
             if rec["source_guid"] == source_guid:
                 return rec["target_guid"]
+        return None
+
+    def target_for_referent(self, source_guid: str) -> Optional[str]:
+        """The recorded target for a source GUID, whatever its class. A link's
+        REFERENT is generally of another class than the object holding the
+        link, and GUIDs are unique across classes, so this is still a lookup
+        in the record -- never a guess."""
+        for recs in self.substitutions.values():
+            for rec in recs:
+                if rec["source_guid"] == source_guid:
+                    return rec["target_guid"]
+        return None
+
+    def source_for(self, class_name: str, target_guid: str) -> Optional[str]:
+        """The reverse lookup (FR-102's walk): which source object, if any,
+        this target object was matched to by natural key."""
+        for rec in self.substitutions.get(class_name, ()):
+            if rec["target_guid"] == target_guid:
+                return rec["source_guid"]
         return None
 
     def counts_by_class(self) -> dict[str, int]:
@@ -499,6 +540,8 @@ class IdentityRemapRecord:
         means for the affected classes."""
         return {
             "ordering_basis_used": self.ordering,
+            "covered_classes": (None if self.covered_classes is None
+                                else sorted(self.covered_classes)),
             "identity_substitution_counts_by_class": self.counts_by_class(),
             "identity_substitution_total": self.total(),
             "substitutions": {k: list(v) for k, v in sorted(self.substitutions.items())},
@@ -588,6 +631,212 @@ def assert_substitution_admissible(class_name: str, roster: NaturalKeyRoster) ->
     on the roster; firing for anything else is a harness error, never a quiet
     reclassification."""
     roster.entry(class_name)
+
+
+# ===========================================================================
+# T077 -- BUILDING THE RECORD from the roster keys, over both sides' reads
+# ===========================================================================
+# The record is produced ONCE per run, from each side's field-plane census
+# (``values[class][guid] -> {field: value}``) and owner index, before either
+# plane consumes it. Every key is a natural key built from natural keys -- an
+# entry's parent and index are named by THEIR keys, never by GUID -- so the
+# key reads the same in both projects whether or not a container kept its
+# identity. There is no GUID or structural fallback: an object whose key
+# cannot be built has no key and is not matched.
+
+#: The roster classes whose key this module knows how to build. A roster class
+#: not listed keeps the FR-085 refusal (``IdentityRemapRecord.covers``).
+REMAP_KEYED_CLASSES: tuple = ("ReversalIndex", "ReversalIndexEntry", "LexEntryInflType")
+
+#: LexEntryInflType's key is scoped to this owning field of the LexDb (the
+#: variant-entry-types list) and, below the list, to possibilities nested
+#: through these owning fields.
+_VARIANT_TYPES_LIST_FIELD = "VariantEntryTypes"
+_POSSIBILITY_NESTING_FIELDS = frozenset({"Possibilities", "SubPossibilities"})
+
+
+@dataclass
+class RemapSide:
+    """One project's inputs to the key builder. Plain data, so a hermetic test
+    can hand-build it."""
+    values: dict                       # class -> guid -> {field: value}
+    owner_index: dict                  # guid -> {"class", "owner", "field", ...}
+    handle_to_tag: dict = field(default_factory=dict)
+    default_analysis: str = ""
+
+    @classmethod
+    def from_field_plane_side(cls, side) -> "RemapSide":
+        census = getattr(side, "census", None)
+        return cls(
+            values=dict(getattr(census, "values", None) or {}),
+            owner_index=dict(getattr(side, "owner_index", None) or {}),
+            handle_to_tag=dict(getattr(side, "handle_to_tag", None) or {}),
+            default_analysis=str(getattr(side, "default_analysis", "") or ""),
+        )
+
+    def alt(self, value, tag: str) -> Optional[str]:
+        """The alternative of a multistring in writing system ``tag`` (keys
+        may be tags or this project's handles). Empty -> None: an empty form
+        is not a key."""
+        if not tag or not isinstance(value, dict):
+            return None
+        for key, text in value.items():
+            k = str(key)
+            if k.isdigit():
+                k = self.handle_to_tag.get(k, "")
+            if k == tag:
+                return str(text) if text else None
+        return None
+
+
+class _KeyBuilder:
+    """Natural keys for one side, memoised (sub-entries recurse through their
+    parents)."""
+
+    def __init__(self, side: RemapSide):
+        self.side = side
+        self._memo: dict = {}
+
+    def _obj(self, cls: str, guid: str) -> Optional[dict]:
+        return (self.side.values.get(cls) or {}).get(guid)
+
+    def key(self, cls: str, guid: str):
+        mk = (cls, guid)
+        if mk not in self._memo:
+            self._memo[mk] = None          # cycle guard
+            fn = {"ReversalIndex": self._ri, "ReversalIndexEntry": self._rie,
+                  "LexEntryInflType": self._leit}.get(cls)
+            self._memo[mk] = fn(guid) if fn else None
+        return self._memo[mk]
+
+    def _ri(self, guid):
+        obj = self._obj("ReversalIndex", guid)
+        ws = (obj or {}).get("WritingSystem")
+        return ("ReversalIndex", str(ws)) if ws else None
+
+    def _rie(self, guid):
+        """(owning index, form in the index's WS, parent entry's key)."""
+        obj = self._obj("ReversalIndexEntry", guid)
+        owner = (self.side.owner_index.get(guid) or {}).get("owner")
+        if obj is None or not owner:
+            return None
+        owner_cls = (self.side.owner_index.get(owner) or {}).get("class")
+        if owner_cls == "ReversalIndex":
+            parent_key = self.key("ReversalIndex", owner)
+            ws = parent_key[1] if parent_key else None
+        elif owner_cls == "ReversalIndexEntry":
+            parent_key = self.key("ReversalIndexEntry", owner)
+            ws = parent_key[1] if parent_key else None
+        else:
+            return None
+        if parent_key is None:
+            return None
+        form = self.side.alt(obj.get("ReversalForm"), ws)
+        if form is None:
+            return None
+        # (class, index WS, form, parent key) -- the WS is carried at [1] so a
+        # sub-entry reads its index's WS from its parent's key.
+        return ("ReversalIndexEntry", ws, form, parent_key)
+
+    def _leit(self, guid):
+        """(default analysis WS, exact Name, within variant-entry-types)."""
+        entry = self.side.owner_index.get(guid) or {}
+        if entry.get("class") != "LexEntryInflType":
+            return None
+        obj = self._obj("LexEntryInflType", guid)
+        if obj is None:
+            return None
+        # Walk up through possibility nesting to the owning list; it must be
+        # the LexDb's VariantEntryTypes list.
+        cur, hops = guid, 0
+        while hops < 64:
+            here = self.side.owner_index.get(cur) or {}
+            owner = here.get("owner")
+            if not owner or here.get("field") not in _POSSIBILITY_NESTING_FIELDS:
+                return None
+            up = self.side.owner_index.get(owner) or {}
+            if up.get("class") == "CmPossibilityList":
+                if up.get("field") != _VARIANT_TYPES_LIST_FIELD:
+                    return None
+                break
+            cur, hops = owner, hops + 1
+        else:
+            return None
+        tag = self.side.default_analysis
+        name = self.side.alt(obj.get("Name"), tag)
+        return ("LexEntryInflType", tag, name) if name else None
+
+
+def build_identity_remap_record(
+    roster: NaturalKeyRoster,
+    source: RemapSide,
+    target: RemapSide,
+    *,
+    classes: tuple = REMAP_KEYED_CLASSES,
+) -> IdentityRemapRecord:
+    """T077 / FR-187: match every source object of a keyed roster class whose
+    IDENTITY does not resolve in the target, by its natural key, and record it.
+
+    Identity first (FR-186): a source GUID present in the target is never
+    re-matched, and a target object identity-claimed by a source object is
+    never a candidate. ``on_ambiguous_key`` = harness_error, on BOTH sides:
+    two target candidates, or a source key held by more than one source
+    object, raises ``AmbiguousNaturalKey`` -- never a pick.
+    """
+    covered = frozenset(c for c in classes if roster.admits(c))
+    record = IdentityRemapRecord(roster=roster, covered_classes=covered)
+    src_keys, tgt_keys = _KeyBuilder(source), _KeyBuilder(target)
+
+    for cls in sorted(covered):
+        src_objs = source.values.get(cls) or {}
+        tgt_objs = target.values.get(cls) or {}
+        tgt_ids = set(tgt_objs)
+        src_key_of = {g: src_keys.key(cls, g) for g in src_objs}
+        src_count: dict = {}
+        for k in src_key_of.values():
+            if k is not None:
+                src_count[k] = src_count.get(k, 0) + 1
+        candidates_by_key: dict = {}
+        for g in tgt_objs:
+            if g in src_objs:          # identity-claimed: never a candidate
+                continue
+            k = tgt_keys.key(cls, g)
+            if k is not None:
+                candidates_by_key.setdefault(k, []).append(g)
+
+        for g in sorted(src_objs):
+            k = src_key_of[g]
+
+            def nk_lookup(_k=k, _g=g):
+                if _k is None:
+                    return []
+                if src_count.get(_k, 0) > 1:
+                    raise AmbiguousNaturalKey(
+                        "[FR-185/FR-187] the natural key %r of class %r is held "
+                        "by %d SOURCE objects (one is %s), so no target can be "
+                        "recorded as THE match for any of them"
+                        % (_k, cls, src_count[_k], _g))
+                return sorted(candidates_by_key.get(_k, ()))
+
+            resolve_match(cls, g, lambda s, _t=tgt_ids: s if s in _t else None,
+                          nk_lookup, remap=record, key_value=_printable_key(k))
+    return record
+
+
+def _printable_key(key):
+    """A JSON-friendly rendering of a nested key tuple."""
+    if isinstance(key, tuple):
+        return [_printable_key(k) for k in key]
+    return key
+
+
+def remap_covers(remap_record, class_name: str) -> bool:
+    """Does ``remap_record`` carry a statement about ``class_name``? A record
+    without ``covers`` (a hand-built stand-in) covers everything."""
+    if remap_record is None:
+        return False
+    fn = getattr(remap_record, "covers", None)
+    return bool(fn(class_name)) if callable(fn) else True
 
 
 # ===========================================================================
@@ -803,7 +1052,9 @@ def _resolve_owner_pair(src, tgt, *, source_index, target_index, roster,
 
     admits = getattr(roster, "admits", None) if roster is not None else None
     if callable(admits) and admits(s_cls):                       # rule 4
-        if remap_record is None:
+        # T077: a record that does not COVER this class has no statement
+        # about it -- refuse, exactly as with no record at all.
+        if not remap_covers(remap_record, s_cls):
             return done(OwnerIdentity(None, OWNER_BASIS_REFUSED,
                                       OWNER_REFUSED_NO_REMAP_RECORD))
         lookup = getattr(remap_record, "target_for", None)

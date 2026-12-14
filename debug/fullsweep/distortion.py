@@ -256,8 +256,15 @@ def extras(
     target_before: Mapping,
     target_after: Mapping,
     allowlisted_classes: Optional[Iterable[str]] = None,
+    remap_record=None,
 ) -> list:
     """FR-102: target objects that are newly present and trace to no source.
+
+    ``remap_record`` (T077) is the run's identity-remap record. A new target
+    object the record names as the natural-key match of a source object IS
+    traceable -- through the record, never by guessing -- and is marked
+    ``traced_via: "identity-remap"`` so it stays distinguishable from an
+    identity (GUID) trace.
 
     ``reconcile_objects`` walks source -> target only, so an object the
     transfer ADDED to the target under an identity no source object carries is
@@ -358,8 +365,14 @@ def extras(
                 duplicate_outcome = classify_tool_owned_instances(
                     cls, sorted(tool_owned_population))
 
+        source_for = getattr(remap_record, "source_for", None)
         for obj_id in sorted(new):
             traceable = obj_id in source_ids.get(cls, set())
+            remap_source = (source_for(cls, obj_id)
+                            if (not traceable and callable(source_for)) else None)
+            traced_via = ("identity" if traceable else
+                          "identity-remap" if remap_source is not None else None)
+            traceable = traceable or remap_source is not None
             # An identity the source carries under a DIFFERENT class is not a
             # clean trace, but it is not nothing either -- recorded distinctly
             # so a class-renaming defect does not read as a fresh identity.
@@ -368,6 +381,8 @@ def extras(
                 "class": cls,
                 "id": obj_id,
                 "traceable_to_source": bool(traceable),
+                "traced_via": traced_via,
+                "remap_source_id": remap_source,
                 "traceable_to_source_under_another_class": bool(traceable_other_class),
                 # Only an object IN the tool-owned population carries the
                 # duplicate flag. A native agent sitting beside a duplicated
@@ -405,11 +420,13 @@ def extras_summary(records: Sequence[Mapping]) -> dict:
     for rec in records:
         cls = rec.get("class")
         row = by_class.setdefault(
-            cls, {"new": 0, "traceable": 0, "untraceable": 0,
-                  "tool_owned_duplicate": 0})
+            cls, {"new": 0, "traceable": 0, "traced_via_identity_remap": 0,
+                  "untraceable": 0, "tool_owned_duplicate": 0})
         row["new"] += 1
         if rec.get("traceable_to_source"):
             row["traceable"] += 1
+            if rec.get("traced_via") == "identity-remap":
+                row["traced_via_identity_remap"] += 1
         else:
             row["untraceable"] += 1
         if rec.get("tool_owned_duplicate"):
@@ -418,6 +435,8 @@ def extras_summary(records: Sequence[Mapping]) -> dict:
         "walk": "target -> source (the reverse of reconcile_objects)",
         "extras_examined": len(records),
         "untraceable": sum(1 for r in records if not r.get("traceable_to_source")),
+        "traced_via_identity_remap": sum(
+            1 for r in records if r.get("traced_via") == "identity-remap"),
         "tool_owned_duplicates": sum(
             1 for r in records if r.get("tool_owned_duplicate")),
         "by_class": {c: by_class[c] for c in sorted(by_class)},
