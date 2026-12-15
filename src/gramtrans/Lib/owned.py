@@ -1810,6 +1810,14 @@ _MSENV_FEATSTRUC_UNCREATABLE_REASON = (
     "target feature-structure factory not obtainable -- MsEnvFeaturesOA could "
     "not be reproduced"
 )
+_MSENV_FEATSTRUC_WRITE_FAILED_REASON = (
+    "target feature structure could not be created or assigned -- "
+    "MsEnvFeaturesOA could not be reproduced"
+)
+_MSENV_FEATSPEC_WRITE_FAILED_REASON = (
+    "MsEnv feature value resolved in target, but its feature specification "
+    "could not be created, wired or added to the new structure"
+)
 _MSENV_FEATSTRUC_UNREADABLE_REASON = (
     "MsEnvFeaturesOA feature structure present but its feature specs could not "
     "be enumerated -- reported rather than silently dropped"
@@ -1898,25 +1906,40 @@ def _partition_msenv_specs(specs, target):
     return resolved, unresolved
 
 
-def _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val):
-    """REPORT_DROPPED for one unresolvable/complex MsEnv feature-value spec
-    (never-silent, G1). Item identity is the value when present, else the
-    feature (a complex/open spec has no value)."""
+def _msenv_feature_factories(target):
+    """`(structure_factory, closed_value_factory)`, or `None` when either is
+    unobtainable. Shared by Move and Preview so both make the same check
+    (#307). `_get_owned_factory` RAISES on a failed lookup, so a raise counts
+    as unobtainable just as a `None` does. Read-only: never calls `Create`."""
+    try:
+        factories = (_get_owned_factory(target, "IFsFeatStrucFactory"),
+                     _get_owned_factory(target, "IFsClosedValueFactory"))
+    except Exception:  # noqa: BLE001 -- caller reports the field drop
+        return None
+    return None if any(f is None for f in factories) else factories
+
+
+def _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
+                     reason=_MSENV_FEATSTRUC_UNRESOLVABLE_REASON):
+    """REPORT_DROPPED for one MsEnv feature-value spec that is unresolvable/
+    complex, or (per `reason`) failed to write (never-silent, G1). Item identity
+    is the value when present, else the feature (a complex/open spec has no
+    value)."""
     item = src_val if src_val is not None else src_feat
     _append_dropped(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
         owner_label=owner_label, field_name="MsEnvFeaturesOA",
         item_name=_references._item_label(item),
         item_guid=_references._guid_str(item),
-        reason=_MSENV_FEATSTRUC_UNRESOLVABLE_REASON,
+        reason=reason,
     ))
 
 
 def _drop_msenv_field(dropped, owner_guid, owner_label, src_fs, reason) -> None:
     """Field-level REPORT_DROPPED for the whole `MsEnvFeaturesOA` (identity =
     the source structure) -- used when the structure is present but cannot be
-    reproduced as a unit (specs unreadable, or factory unobtainable). Keeps the
-    never-silent guarantee (G1) and the cycle-16 rollout backstop."""
+    reproduced as a unit (specs unreadable, factory unobtainable, or the
+    create/assign failed). Keeps the never-silent guarantee (G1) and the cycle-16 rollout backstop."""
     _append_dropped(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
         owner_label=owner_label, field_name="MsEnvFeaturesOA",
@@ -1940,7 +1963,9 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
     complex/open (non-closed) feature is REPORT_DROPPED while the resolvable
     remainder is STILL reproduced (partial fidelity, never silent -- G1/INV-3).
     When NOTHING resolves, no structure is created (never empty). Never raises:
-    per-spec failures are caught and reported."""
+    every failed create/assign is caught and REPORTED (#307) -- the catches are
+    broad because a live LCM failure surfaces as a .NET exception, not as
+    `AttributeError`/`TypeError`."""
     src_fs = getattr(_cast_moaffix_allomorph(src_allo), "MsEnvFeaturesOA", None)
     if src_fs is None:
         return
@@ -1959,37 +1984,50 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
         _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val)
     if not resolved:  # nothing resolvable -> never an empty struct
         return
-    fs_factory = _get_owned_factory(target, "IFsFeatStrucFactory")
-    cv_factory = _get_owned_factory(target, "IFsClosedValueFactory")
-    if fs_factory is None or cv_factory is None:
+    factories = _msenv_feature_factories(target)
+    if factories is None:
         # Every resolvable spec is lost with the (uncreatable) structure -- report
         # the field once rather than silently drop (never-silent, G1).
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
                           _MSENV_FEATSTRUC_UNCREATABLE_REASON)
         return
+    fs_factory, cv_factory = factories
     new_fs = _create_owned_via_factory(fs_factory, _references._guid_str(src_fs))
-    if new_fs is None:
-        return
     try:
-        _cast_moaffix_allomorph(new_allo).MsEnvFeaturesOA = new_fs
-    except (AttributeError, TypeError):
+        if new_fs is None:
+            raise ValueError("feature-structure factory created nothing")
+        owner = _cast_moaffix_allomorph(new_allo)
+        owner.MsEnvFeaturesOA = new_fs
+    except Exception as exc:  # noqa: BLE001 -- reported, never silent
+        _log.warning(
+            "owned._reproduce_msenv_features_oa: structure create/assign failed "
+            "for allomorph %s: %s", owner_guid, exc, exc_info=True)
+        _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
+                          _MSENV_FEATSTRUC_WRITE_FAILED_REASON)
         return
-    new_coll = getattr(new_fs, "FeatureSpecsOC", None)
+    landed = False
     for src_spec, target_feat, target_val in resolved:
         new_cv = _create_owned_via_factory(
             cv_factory, _references._guid_str(src_spec))
-        if new_cv is None:
-            continue
         try:
+            if new_cv is None:
+                raise ValueError("closed-value factory created nothing")
             new_cv.FeatureRA = target_feat
             new_cv.ValueRA = target_val
-        except (AttributeError, TypeError):
-            continue
-        if new_coll is not None:
-            try:
-                new_coll.Add(new_cv)
-            except (AttributeError, TypeError):
-                pass
+            new_fs.FeatureSpecsOC.Add(new_cv)
+            landed = True
+        except Exception as exc:  # noqa: BLE001 -- reported, never silent
+            _log.warning(
+                "owned._reproduce_msenv_features_oa: feature spec write failed "
+                "for allomorph %s: %s", owner_guid, exc, exc_info=True)
+            _drop_msenv_spec(dropped, owner_guid, owner_label,
+                             target_feat, target_val,
+                             _MSENV_FEATSPEC_WRITE_FAILED_REASON)
+    if not landed:  # every spec failed (each reported) -> never an empty struct
+        try:
+            owner.MsEnvFeaturesOA = None
+        except Exception:  # noqa: BLE001 -- the loss itself is already reported
+            pass
 
 
 def _create_owned_via_factory(factory, guid_str, kind="owned child"):
@@ -2029,8 +2067,10 @@ def _plan_msenv_features_oa(src_allo, ctx, dropped) -> list:
     """Preview twin of `_reproduce_msenv_features_oa` (G6/INV-6): one LINK
     `ReferenceDecisionRecord` per resolvable feature-value spec (the leg links
     the existing target feature/value -- it never creates one), plus identical
-    `DroppedItemRecord`s for unresolvable/complex specs. Empty/absent source ->
-    nothing. Writes nothing."""
+    `DroppedItemRecord`s for unresolvable/complex specs and for an unobtainable
+    factory (#307). A create/assign that fails only when attempted cannot be
+    foreseen here; Move reports that one. Empty/absent source -> nothing.
+    Writes nothing."""
     src_fs = getattr(_cast_moaffix_allomorph(src_allo), "MsEnvFeaturesOA", None)
     if src_fs is None:
         return []
@@ -2046,6 +2086,10 @@ def _plan_msenv_features_oa(src_allo, ctx, dropped) -> list:
     resolved, unresolved = _partition_msenv_specs(specs, ctx.target_handle)
     for src_feat, src_val in unresolved:
         _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val)
+    if resolved and _msenv_feature_factories(ctx.target_handle) is None:
+        _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
+                          _MSENV_FEATSTRUC_UNCREATABLE_REASON)
+        return []
     records: list = []
     for _src_spec, target_feat, target_val in resolved:
         records.append(ReferenceDecisionRecord(
