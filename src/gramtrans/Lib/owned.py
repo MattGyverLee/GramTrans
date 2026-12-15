@@ -1834,6 +1834,40 @@ def _cast_ifs_closed_value(spec):
         return spec
 
 
+def _cast_ifs_closed_feature(feat):
+    """`IFsClosedFeature(feat)` on a live host. `FeaturesOC` yields
+    `IFsFeatDefn`-typed items on which `ValuesOC` is invisible to pythonnet
+    (#317); pass-through for host-free fakes and for non-closed features
+    (the cast raises, so complex/open features keep reading as no `ValuesOC`)."""
+    try:
+        from SIL.LCModel import IFsClosedFeature
+        return IFsClosedFeature(feat)
+    except Exception:
+        return feat
+
+
+def _spec_pair_guids(spec):
+    """`(feature_guid, value_guid)` of one closed feature spec."""
+    cv = _cast_ifs_closed_value(spec)
+    return (_references._guid_str(getattr(cv, "FeatureRA", None)),
+            _references._guid_str(getattr(cv, "ValueRA", None)))
+
+
+def _new_allo_already_has_msenv_specs(new_allo, specs) -> bool:
+    """True when `new_allo.MsEnvFeaturesOA` already carries every source
+    feature/value pair (flexicon's `Allomorphs.ApplySyncableProperties` writes
+    it first, GUID-preserved; rewriting would replace it -- #317, #139)."""
+    try:
+        fs = getattr(_cast_moaffix_allomorph(new_allo), "MsEnvFeaturesOA", None)
+        if fs is None:
+            return False
+        have = {_spec_pair_guids(sp) for sp in fs.FeatureSpecsOC}
+        want = {_spec_pair_guids(sp) for sp in specs}
+    except Exception:  # noqa: BLE001 -- unreadable -> fall through to the leg
+        return False
+    return bool(want) and want <= have
+
+
 def _resolve_msenv_closed_value(target, src_feat, src_val):
     """Resolve one MsEnv feature-value spec against the target feature system
     BY GUID, reusing feature 031's closed-feature machinery
@@ -1856,7 +1890,7 @@ def _resolve_msenv_closed_value(target, src_feat, src_val):
     for feat in getattr(feature_system, "FeaturesOC", None) or []:
         if _references._guid_str(feat) != feat_guid:
             continue
-        values = getattr(feat, "ValuesOC", None)
+        values = getattr(_cast_ifs_closed_feature(feat), "ValuesOC", None)
         if values is None:  # complex/open feature -- out of scope (report)
             return None, None
         for val in values:
@@ -1979,6 +2013,8 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
         return
     if not specs:  # genuinely empty structure -> no-op (never create empty)
         return
+    if _new_allo_already_has_msenv_specs(new_allo, specs):
+        return  # flexicon already wrote it, GUIDs intact (#317)
     resolved, unresolved = _partition_msenv_specs(specs, target)
     for src_feat, src_val in unresolved:
         _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val)
