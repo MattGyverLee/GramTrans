@@ -76,9 +76,12 @@ from __future__ import annotations
 
 import dataclasses as dc
 import json
+import types
 
 import pytest
 
+from gramtrans.Lib import categories, transfer
+from gramtrans.Lib import deferred_links as dl
 from gramtrans.Lib import report as report_module
 from gramtrans.Lib.models import (
     CATEGORY_REPORT_COUNTERS,
@@ -215,6 +218,14 @@ REPORT_FIELD_ROLES = {
     # Issue #68: a flag saying `added` was built from dispatch outcomes rather
     # than the plan's count. It is a provenance bit on a counter, not an item.
     "outcome_counted": NOT_AN_ITEM,
+    # Issue #282: the planned links and the aggregate apply tally. A link is a
+    # reference BETWEEN items that each have their own outcome, not an item.
+    "deferred_links": NOT_AN_ITEM,
+    "deferred_link_results": NOT_AN_ITEM,
+    # Issue #304: never the only record of a loss. A failure mapped from a
+    # Skip is counted in `skips`; one whose kind RAISED is also a
+    # `LeafExecutionFailure`. See `TestADeferredLinkFailureIsNotAFifthOutcome`.
+    "deferred_link_failures": ANNOTATION,
 }
 
 #: The four, by the key each is counted under in `disposition_totals`.
@@ -671,6 +682,62 @@ class TestTheFifthOutcomeWasReal:
         )
         assert report.unreported_not_reproduced == ("rule-1",)
         assert _payload(report)["disposition"]["no_fifth_outcome"] is False
+
+
+class TestADeferredLinkFailureIsNotAFifthOutcome:
+    """Issue #304: `deferred_link_failures` is an annotation only while every
+    entry is ALSO reported where the panel counts. The console never prints
+    the field itself, so an entry with no second record would be silent."""
+
+    LINKS = (
+        dl.DeferredLink(kind=dl.DeferredLinkKind.MSA_SLOTS,
+                        owner_guid="msa-1", endpoint_guids=("slot-1",)),
+        dl.DeferredLink(kind=dl.DeferredLinkKind.MSA_SLOTS,
+                        owner_guid="msa-2", endpoint_guids=("slot-1",)),
+    )
+
+    def _apply(self, monkeypatch, wire):
+        monkeypatch.setattr(categories, "_wire_msa_slots", wire)
+        ctx = _ctx()
+        object.__setattr__(ctx, "_exec_skips", [])
+        leaf_failures = []
+        result = transfer._apply_deferred_links(
+            ctx, types.SimpleNamespace(deferred_links=self.LINKS), object(),
+            post_pass_failures=leaf_failures)
+        return result, ctx._exec_skips, leaf_failures
+
+    def test_an_unresolved_link_is_a_skip_and_nothing_else(self, monkeypatch):
+        skip = Skip(category=GrammarCategory.AFFIX_TEMPLATES,
+                    source_guid="slot-1",
+                    reason=SkipReason.DEPENDENCY_UNRESOLVED, detail="no slot")
+        result, skips, leaf_failures = self._apply(
+            monkeypatch, lambda *a: [skip])
+        assert result.failures
+        assert skips == [skip]
+        assert leaf_failures == []
+
+    def test_a_raised_kind_reaches_the_console(self, monkeypatch):
+        def boom(*_a):
+            raise RuntimeError("LCM went away")
+
+        result, skips, leaf_failures = self._apply(monkeypatch, boom)
+        assert len(result.failures) == 2
+        assert skips == []
+        # One per KIND, not per link: the pass failed once.
+        assert len(leaf_failures) == 1
+
+        report = RunReport.build_from_plan(
+            _plan(), RunMode.MOVE,
+            extra_leaf_execution_failures=tuple(leaf_failures),
+            extra_deferred_link_failures=result.failures,
+        )
+        assert report.leaf_failed == 1
+        assert any("deferred-links:msa_slots" in ln and "LCM went away" in ln
+                   for ln in _lines(report))
+
+    def test_every_kind_has_a_category_to_be_reported_under(self):
+        assert set(transfer._DEFERRED_LINK_CATEGORY) == {
+            k.value for k in dl.DeferredLinkKind}
 
 
 # ---------------------------------------------------------------------------
