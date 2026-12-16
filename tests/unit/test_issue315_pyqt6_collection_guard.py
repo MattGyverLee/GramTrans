@@ -1,0 +1,51 @@
+"""Issue #315: wizard tests must not install MagicMock PyQt6 stubs at import."""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+
+def _stub_free_guard(source: str) -> bool:
+    return "MagicMock(QtCore=" not in source and 'setdefault("PyQt6"' not in source
+
+
+def test_ui_gating_and_wizard_page_flow_do_not_stub_pyqt6_modules():
+    unit = Path(__file__).resolve().parent
+    for name in ("test_ui_gating.py", "test_wizard_page_flow.py"):
+        text = (unit / name).read_text(encoding="utf-8")
+        assert "importlib.util.find_spec" in text, name
+        assert "allow_module_level=True" in text, name
+        assert _stub_free_guard(text), name + " still stubs PyQt6 in sys.modules"
+
+
+def test_wizard_modules_collect_when_pyqt6_import_blocked():
+    """Collection must not ERROR when PyQt6 is unavailable (subprocess)."""
+    repo = Path(__file__).resolve().parents[2]
+    targets = [
+        str(repo / "tests/unit/test_ui_gating.py"),
+        str(repo / "tests/unit/test_wizard_page_flow.py"),
+        str(repo / "tests/unit/test_wizard_category_sync.py"),
+    ]
+    script = (
+        "import sys\n"
+        "class _BlockPyQt6:\n"
+        "    def find_spec(self, fullname, path=None, target=None):\n"
+        "        if fullname == 'PyQt6' or fullname.startswith('PyQt6.'):\n"
+        "            return None\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockPyQt6())\n"
+        "import pytest\n"
+        "code = pytest.main(['--collect-only', '-q', "
+        + repr(targets)[1:-1]
+        + "])\n"
+        "assert code in (0, 5), 'collection aborted with exit %s' % (code,)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
