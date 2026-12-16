@@ -4349,11 +4349,16 @@ def exception_features_execute_action(action: PlannedAction, context: RunContext
     cache = getattr(target, "Cache")
     feature_system = cache.LangProject.MsFeatureSystemOA
     target_val = None
+    if __package__:
+        from . import owned as _owned_mod
+    else:
+        import owned as _owned_mod  # type: ignore
     for feat in feature_system.FeaturesOC:
-        if not hasattr(feat, "ValuesOC"):
+        values = getattr(_owned_mod._cast_ifs_closed_feature(feat), "ValuesOC", None)
+        if not values:
             continue
         try:
-            for v in feat.ValuesOC:
+            for v in values:
                 if _guid_str_from(v) == val_guid:
                     target_val = v
                     break
