@@ -4,9 +4,10 @@ Why this module exists
 ----------------------
 Writing-system mapping is one decision, made once, project-level. The
 two-stage `NEEDS_WS_MAPPING` handshake this replaced is retired: the page
-enumerates the source's ACTIVE analysis and vernacular writing systems -- not
-the full installed superset, which is a much longer list of systems the project
-does not actually use -- and offers a target for each.
+enumerates the source's ACTIVE analysis and vernacular writing systems, plus any
+inactive one the project's data still uses (issue #305) -- not the full installed
+superset, which is a much longer list of systems the project does not actually
+use -- and offers a target for each.
 
 The two enumeration helpers live here rather than in `wizard_widgets` because
 they are not widget code: they walk a FLEx project's writing systems and are
@@ -25,13 +26,15 @@ from __future__ import annotations
 from PyQt6 import QtCore, QtWidgets
 
 if __package__:
-    from ..models import WSKind, WSMapping, WSMappingEntry
-    from ..ws_mapping import closest_ws_defaults
+    from ..models import WSChoice, WSKind, WSMapping, WSMappingChoice, WSMappingEntry
+    from ..ws_mapping import closest_ws_defaults, inactive_source_ws
     from .wizard_page_base import _FlowPage
 else:
-    from models import WSKind, WSMapping, WSMappingEntry  # type: ignore
+    from models import (  # type: ignore
+        WSChoice, WSKind, WSMapping, WSMappingChoice, WSMappingEntry,
+    )
     from wizard_page_base import _FlowPage  # type: ignore
-    from ws_mapping import closest_ws_defaults  # type: ignore
+    from ws_mapping import closest_ws_defaults, inactive_source_ws  # type: ignore
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +94,8 @@ class _PageWritingSystems(_FlowPage):
         # Feature 032 US4: {source_ws_id: target_ws_id} related-languages MAP
         # defaults, computed in _populate_ws_tables once the target is bound.
         self._ws_map_defaults: dict = {}
+        # Issue #305: inactive source WSs on a SKIP the operator never touched.
+        self._default_skips: set = set()
 
         # Unnumbered: the run assigns the number on entry (FR-009a).
         self.setTitle("Writing Systems")
@@ -240,17 +245,45 @@ class _PageWritingSystems(_FlowPage):
             self._anal_table, anal_ids, kind_value=WSKind.ANALYSIS.value,
             is_vernacular=False,
         )
+        self._append_inactive_rows()
+
+    def _append_inactive_rows(self) -> None:
+        """Issue #305: list the writing systems the source data uses although
+        the project does not have them active, after the active rows.
+
+        They default to their own tag when the target has it and no active row
+        already took it, else to SKIP. Not CREATE: their text cannot be read yet
+        (Preview says so per writing system), and creating them would only add
+        empty writing systems to the target."""
+        self._default_skips = set()
+        taken = {s["target"] for s in self._row_state.values()
+                 if s["choice"] != self._CHOICE_SKIP}
+        for u in inactive_source_ws(self._host):
+            is_vern = u.kind.value == WSKind.VERNACULAR.value
+            free = u.tag in self._target_ws_ids and u.tag not in taken
+            if not free:
+                self._default_skips.add(u.tag)
+            self._fill_table(
+                self._vern_table if is_vern else self._anal_table, [u.tag],
+                kind_value=u.kind.value, is_vernacular=is_vern, append=True,
+                label=f"{u.tag} (inactive in source, {u.alternatives} values)",
+                default=(self._CHOICE_MAP if free else self._CHOICE_SKIP, u.tag),
+            )
 
     def _fill_table(self, table, ws_ids: list, kind_value: str,
-                    is_vernacular: bool) -> None:
-        """Populate `table` with one row per ws_id."""
-        table.setRowCount(0)
+                    is_vernacular: bool, append: bool = False,
+                    label: str = "", default=None) -> None:
+        """Populate `table` with one row per ws_id. `append` keeps the rows
+        already there; `label`/`default` override the displayed source name and
+        the `(choice, target)` default."""
+        if not append:
+            table.setRowCount(0)
         for ws_id in ws_ids:
             row = table.rowCount()
             table.insertRow(row)
 
             # Col 0: source WS label (read-only)
-            src_item = QtWidgets.QTableWidgetItem(ws_id)
+            src_item = QtWidgets.QTableWidgetItem(label or ws_id)
             src_item.setFlags(src_item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
             table.setItem(row, 0, src_item)
 
@@ -267,7 +300,9 @@ class _PageWritingSystems(_FlowPage):
             #                           primary base (don't split the language);
             #   3. else no proposal at all -> CREATE with the source tag.
             proposal = getattr(self, "_ws_map_defaults", {}).get(ws_id)
-            if ws_id in self._target_ws_ids:
+            if default is not None:
+                default_choice, default_target = default
+            elif ws_id in self._target_ws_ids:
                 default_choice = self._CHOICE_MAP
                 default_target = ws_id
             elif proposal is not None:
@@ -314,6 +349,7 @@ class _PageWritingSystems(_FlowPage):
 
     def _on_choice_changed(self, key, idx: int, is_vernacular: bool, ws_id: str) -> None:
         """Update row state; propagate to linked analysis row if vernacular lead."""
+        self._default_skips.discard(ws_id)  # now the operator's own choice
         self._row_state[key] = dict(self._row_state.get(key, {}), choice=idx)
         if is_vernacular:
             # Seed the linked analysis row if it hasn't been independently touched.
@@ -383,6 +419,17 @@ class _PageWritingSystems(_FlowPage):
             for i in range(ws_list.count())
             if ws_list.item(i).isSelected()
         ]
+
+    def ws_skip_choices(self) -> tuple:
+        """The SKIP rows, which `ws_mapping()` leaves out, as
+        `WSMappingChoice`s. A dual-role writing system counts as skipped only
+        when both of its rows are. A row still on the SKIP this page chose for
+        it is left out: the operator decided nothing, so Preview must warn."""
+        kept = set(self.selected_ws_ids()) | self._default_skips
+        return tuple(
+            WSMappingChoice(source_ws_id=ws_id, source_ws_kind=WSKind(kind),
+                            choice=WSChoice.SKIP)
+            for (ws_id, kind) in self._row_state if ws_id not in kept)
 
     def ws_mapping(self) -> "WSMapping":
         """Build a WSMapping from the current page state.
