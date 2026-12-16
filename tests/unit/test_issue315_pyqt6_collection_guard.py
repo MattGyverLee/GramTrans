@@ -8,7 +8,12 @@ from pathlib import Path
 
 def test_ui_gating_and_wizard_page_flow_skip_before_stubbing_pyqt6():
     unit = Path(__file__).resolve().parent
-    for name in ("test_ui_gating.py", "test_wizard_page_flow.py"):
+    for name in (
+        "test_ui_gating.py",
+        "test_wizard_page_flow.py",
+        "test_wizard_category_sync.py",
+        "test_wizard_dry_run_hint.py",
+    ):
         text = (unit / name).read_text(encoding="utf-8")
         assert "importlib.util.find_spec" in text, name
         assert "allow_module_level=True" in text, name
@@ -27,15 +32,16 @@ def test_wizard_modules_collect_when_pyqt6_import_blocked():
         str(repo / "tests/unit/test_ui_gating.py"),
         str(repo / "tests/unit/test_wizard_page_flow.py"),
         str(repo / "tests/unit/test_wizard_category_sync.py"),
+        str(repo / "tests/unit/test_wizard_dry_run_hint.py"),
     ]
     script = (
-        "import sys\n"
-        "class _BlockPyQt6:\n"
-        "    def find_spec(self, fullname, path=None, target=None):\n"
-        "        if fullname == 'PyQt6' or fullname.startswith('PyQt6.'):\n"
-        "            return None\n"
+        "import importlib.util\n"
+        "_real_find_spec = importlib.util.find_spec\n"
+        "def _find_spec(name, package=None):\n"
+        "    if name == 'PyQt6' or name.startswith('PyQt6.'):\n"
         "        return None\n"
-        "sys.meta_path.insert(0, _BlockPyQt6())\n"
+        "    return _real_find_spec(name, package)\n"
+        "importlib.util.find_spec = _find_spec\n"
         "import pytest\n"
         "code = pytest.main(['--collect-only', '-q', "
         + repr(targets)[1:-1]
