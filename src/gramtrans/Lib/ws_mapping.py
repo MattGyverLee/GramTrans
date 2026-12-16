@@ -14,12 +14,23 @@ pythonnet.
 from __future__ import annotations
 
 import logging
+import os
+import re
+from collections import Counter
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import FrozenSet, Iterable, Optional, Set, Tuple
 
 if __package__:
-    from .models import DroppedItemRecord, WSKind, WSMapping
+    from .models import (
+        DROP_ORIGIN_WS_USAGE, DroppedItemRecord, SkipReason, WSChoice, WSKind,
+        WSMapping,
+    )
 else:
-    from models import DroppedItemRecord, WSKind, WSMapping
+    from models import (
+        DROP_ORIGIN_WS_USAGE, DroppedItemRecord, SkipReason, WSChoice, WSKind,
+        WSMapping,
+    )
 
 _log = logging.getLogger(__name__)
 
@@ -797,4 +808,140 @@ def preflight_ws_creates(target, ws_mapping) -> list:
             out.append(ws_create_failure(tag, reason))
         if active is not None:
             active.add(tag.lower())  # Move's Create/skip leaves it active
+    return out
+
+
+# ============================================================================
+# Issue #305: source writing systems the DATA uses, active or not
+# ============================================================================
+
+@dataclass(frozen=True)
+class SourceWSUsage:
+    """One writing system holding text in the source project."""
+    tag: str
+    kind: WSKind
+    alternatives: int   # multistring alternatives in the whole project
+    active: bool        # listed among the project's current writing systems
+
+
+#: One multilingual alternative in a `.fwdata` file.
+_ALTERNATIVE_RE = re.compile(rb'<A(?:Uni|Str) ws="([^"]+)"')
+
+
+@lru_cache(maxsize=4)
+def _count_alternatives(path: str, _mtime_ns: int, _size: int) -> tuple:
+    counts: Counter = Counter()
+    with open(path, "rb") as f:
+        for line in f:
+            counts.update(_ALTERNATIVE_RE.findall(line))
+    return tuple((t.decode("utf-8"), n) for t, n in counts.items())
+
+
+def _loadable_tags(source) -> Optional[Set[str]]:
+    """Tags the open project can address (its writing-system MANAGER), or None
+    when unreadable. `ServiceLocator.WritingSystems.AllWritingSystems` is not
+    this list: it holds only the analysis and vernacular lists, so it omits
+    exactly the writing systems #305 is about."""
+    try:
+        manager = source.project.ServiceLocator.WritingSystemManager
+        return {str(ws.Id) for ws in manager.WritingSystems}
+    except Exception:  # noqa: BLE001
+        _log.debug("source WS manager unreadable", exc_info=True)
+        return None
+
+
+def source_ws_usage(source) -> Tuple[SourceWSUsage, ...]:
+    """Every writing system with text in the source project, most used first.
+
+    Counts come from the saved `.fwdata` file (one read-only pass, cached):
+    the source is never modified, and flexicon's own enumeration is
+    active-only. Counts cover the whole project, not the current selection.
+    Returns `()` for a handle with no project file (host-free fakes).
+
+    A tag in the file that the open project cannot address is left out (LCM
+    did not load that text, so no mapping could carry it) and logged.
+
+    Kind: the project's own vernacular/analysis lists decide for an active
+    writing system. An inactive one is in neither, so it is VERNACULAR when it
+    shares the base language of an active vernacular (`etu-fonipa` beside
+    `etu`), else ANALYSIS."""
+    try:
+        path = str(source.project.ProjectId.Path)
+        st = os.stat(path)
+        counts = _count_alternatives(path, st.st_mtime_ns, st.st_size)
+    except Exception:  # noqa: BLE001 -- no file behind this handle
+        _log.debug("source_ws_usage: no readable project file", exc_info=True)
+        return ()
+    loadable = _loadable_tags(source)
+    active = {w["id"]: w["kind"] for w in _enumerate_ws(source)}
+    vern_bases = {t.split("-", 1)[0] for t, k in active.items()
+                  if k == WSKind.VERNACULAR}
+    out = []
+    for tag, n in counts:
+        if loadable is not None and tag not in loadable:
+            _log.warning("source_ws_usage: %d alternative(s) in %r are in the "
+                         "project file but were not loaded by FieldWorks", n, tag)
+            continue
+        kind = active.get(tag)
+        if kind is None:
+            kind = (WSKind.VERNACULAR if tag.split("-", 1)[0] in vern_bases
+                    else WSKind.ANALYSIS)
+        out.append(SourceWSUsage(tag, kind, n, tag in active))
+    return tuple(sorted(out, key=lambda u: (-u.alternatives, u.tag)))
+
+
+def inactive_source_ws(source) -> Tuple[SourceWSUsage, ...]:
+    """The `source_ws_usage` rows the source project does not list as active."""
+    return tuple(u for u in source_ws_usage(source) if not u.active)
+
+
+def ws_usage_losses(source, target, ws_mapping, ws_choices=()) -> list:
+    """Issue #305: one `DroppedItemRecord` per source writing system whose text
+    this run will not carry. Read-only; Preview computes it and Move folds it
+    into the RunReport (`models.move_blind_plan_drops`).
+
+    * Not mapped, and the target has no active writing system with that tag:
+      skipped by the operator when `ws_choices` says so, else simply unmapped.
+    * Inactive in the source: lost whatever the mapping says, because flexicon
+      reads source text in active writing systems only. Reported even for a
+      MAP/CREATE row, so creating the target writing system cannot look like a
+      transfer of its content."""
+    usage = source_ws_usage(source)
+    if not usage:
+        return []
+    mapped = to_ws_map_dict(ws_mapping)
+    skipped = {c.source_ws_id for c in ws_choices or ()
+               if getattr(c.choice, "value", c.choice) == WSChoice.SKIP.value}
+    target_ids = {w["id"].lower() for w in _enumerate_ws(target)}
+    out = []
+    for u in usage:
+        unmapped = u.tag not in mapped
+        if u.active and (not unmapped or u.tag.lower() in target_ids):
+            # Carried. Unmapped means identity to flexicon, so a SKIP row whose
+            # tag the target has is written anyway: claiming a loss would be false.
+            continue
+        if unmapped and u.tag in skipped:
+            code, severity = SkipReason.UNMAPPED_WS_USER_CHOSE_SKIP, "info"
+            why = "skipped on the Writing Systems page"
+        elif not u.active:
+            code, severity = SkipReason.UNMAPPED_WS, "warning"
+            why = ("inactive in the source project, and only active writing "
+                   "systems can be read; to transfer this text, add the writing "
+                   "system to the source project's active list in FieldWorks")
+        else:
+            code, severity = SkipReason.UNMAPPED_WS, "warning"
+            why = "not mapped, and the target has no such writing system"
+        out.append(DroppedItemRecord(
+            owner_kind="WritingSystem",
+            owner_guid="",
+            owner_label=u.tag,
+            field_name="source_alternatives",
+            item_name=u.tag,
+            item_guid="",
+            reason=(f"{code.value}: text in writing system '{u.tag}' is not "
+                    f"transferred ({why}); the source project holds "
+                    f"{u.alternatives} alternative(s) in it"),
+            severity=severity,
+            origin=DROP_ORIGIN_WS_USAGE,
+        ))
     return out
