@@ -267,7 +267,7 @@ def _write(tmp_path, d) -> Path:
 
 def test_shipped_floor_carries_the_template_list():
     floor = C.load_coverage_floor()
-    assert len(floor.in_scope_classes) == 78
+    assert len(floor.in_scope_classes) == 79
     tf = floor.template_furniture
     assert set(tf) == {"CmDomainQ", "CmPerson"}
     assert tf["CmDomainQ"].measure == "per_owner_ordered_natural_key"
@@ -469,10 +469,10 @@ def test_report_only_no_verdict_reads_reports_clean():
 # ===========================================================================
 
 
-def test_census_pinned_to_78():
-    assert census.REQUIRED_CLASS_COUNT == 78
+def test_census_pinned_to_79():
+    assert census.REQUIRED_CLASS_COUNT == 79
     cl = census.derive_class_list()
-    assert len(cl.required_classes) == 78
+    assert len(cl.required_classes) == 79
     assert "CmDomainQ" not in cl.classes and "CmPerson" not in cl.classes
 
 

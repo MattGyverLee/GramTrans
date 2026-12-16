@@ -275,6 +275,8 @@ VERDICT_UNCLASSIFIED = "UNCLASSIFIED-SHAPE"
 #: rather than inferred by a heuristic at runtime.
 NUMERIC_INT_FIELDS: frozenset = frozenset({
     "LexEntry.HomographNumber",
+    "FsOpenFeature.WsSelector",
+    "FsOpenFeature.CatalogSourceId",
 })
 
 NOT_COMPARED_UNDECLARED_INT = (

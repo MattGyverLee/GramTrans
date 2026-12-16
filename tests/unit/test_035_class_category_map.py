@@ -184,6 +184,13 @@ def test_never_created_classes_agree_with_the_inventory(cmap):
     assert never == {"LexRefType", "LexAppendix", "PhBdryMarker", "PunctuationForm"}
 
 
+def test_fs_open_feature_is_inflection_features_only(cmap):
+    assert cmap.categories_for("FsOpenFeature") == ("inflection_features",)
+    rows = cmap.entries_for("FsOpenFeature")
+    assert len(rows) == 1
+    assert rows[0].inventory_tables == (1,)
+
+
 def test_feature_system_split_classes_carry_the_038_join_key(cmap):
     """The two classes a FieldWorks project owns from BOTH feature systems are
     split on the same discriminator 038's census ``classRow`` uses, so the join
