@@ -400,12 +400,9 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
     since some of these rows (LexExampleSentence's own DoNotPublishInRC/
     PublishIn) are not registered in the global `REFERENCE_FIELD_MAP`.
 
-    Never raises: an `AttributeError`/`TypeError` duck-typing gap is
-    swallowed silently (matches this codebase's posture for benign shape
-    gaps); `UnmappedItemClassError`/`RuntimeError` (genuine orphan-risk /
-    factory-mismatch failures) are logged and turned into a
-    `DroppedItemRecord` instead (Principle I -- never silent for a real
-    failure)."""
+    Never raises: `UnmappedItemClassError`/`RuntimeError`/`AttributeError`/
+    `TypeError` from `apply_reference` are logged or recorded as a
+    `DroppedItemRecord` (Principle I -- never silent for a real failure)."""
     if not child_refs:
         return
     target = ctx.target_handle
@@ -446,7 +443,16 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                     reason=f"apply_reference failed: {exc}",
                 ))
                 continue
-            except (AttributeError, TypeError):
+            except (AttributeError, TypeError) as exc:
+                _append_dropped(dropped, DroppedItemRecord(
+                    owner_kind=spec.owner_class,
+                    owner_guid=owner_guid,
+                    owner_label=owner_label,
+                    field_name=spec.field_name,
+                    item_name="",
+                    item_guid=_references._guid_str(getattr(decision, "source_item", None)),
+                    reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
+                ))
                 continue
             if not atomic and resolved is not None:
                 owner_coll = getattr(new_child, spec.field_name, None)
