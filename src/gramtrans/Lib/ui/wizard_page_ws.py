@@ -94,6 +94,8 @@ class _PageWritingSystems(_FlowPage):
         # Feature 032 US4: {source_ws_id: target_ws_id} related-languages MAP
         # defaults, computed in _populate_ws_tables once the target is bound.
         self._ws_map_defaults: dict = {}
+        # Issue #305: inactive source WSs on a SKIP the operator never touched.
+        self._default_skips: set = set()
 
         # Unnumbered: the run assigns the number on entry (FR-009a).
         self.setTitle("Writing Systems")
@@ -253,11 +255,14 @@ class _PageWritingSystems(_FlowPage):
         already took it, else to SKIP. Not CREATE: their text cannot be read yet
         (Preview says so per writing system), and creating them would only add
         empty writing systems to the target."""
+        self._default_skips = set()
         taken = {s["target"] for s in self._row_state.values()
                  if s["choice"] != self._CHOICE_SKIP}
         for u in inactive_source_ws(self._host):
             is_vern = u.kind.value == WSKind.VERNACULAR.value
             free = u.tag in self._target_ws_ids and u.tag not in taken
+            if not free:
+                self._default_skips.add(u.tag)
             self._fill_table(
                 self._vern_table if is_vern else self._anal_table, [u.tag],
                 kind_value=u.kind.value, is_vernacular=is_vern, append=True,
@@ -344,6 +349,7 @@ class _PageWritingSystems(_FlowPage):
 
     def _on_choice_changed(self, key, idx: int, is_vernacular: bool, ws_id: str) -> None:
         """Update row state; propagate to linked analysis row if vernacular lead."""
+        self._default_skips.discard(ws_id)  # now the operator's own choice
         self._row_state[key] = dict(self._row_state.get(key, {}), choice=idx)
         if is_vernacular:
             # Seed the linked analysis row if it hasn't been independently touched.
@@ -417,8 +423,9 @@ class _PageWritingSystems(_FlowPage):
     def ws_skip_choices(self) -> tuple:
         """The SKIP rows, which `ws_mapping()` leaves out, as
         `WSMappingChoice`s. A dual-role writing system counts as skipped only
-        when both of its rows are."""
-        kept = set(self.selected_ws_ids())
+        when both of its rows are. A row still on the SKIP this page chose for
+        it is left out: the operator decided nothing, so Preview must warn."""
+        kept = set(self.selected_ws_ids()) | self._default_skips
         return tuple(
             WSMappingChoice(source_ws_id=ws_id, source_ws_kind=WSKind(kind),
                             choice=WSChoice.SKIP)

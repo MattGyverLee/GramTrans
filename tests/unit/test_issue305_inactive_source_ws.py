@@ -142,7 +142,7 @@ def test_page_lists_inactive_ws_marked_and_skipped_by_default(make_page):
     assert _rows(page._anal_table) == [
         ("en", page._CHOICE_MAP),
         ("fr (inactive in source, 2 values)", page._CHOICE_SKIP)]
-    assert {c.source_ws_id for c in page.ws_skip_choices()} == {"fr", "etu-fonipa"}
+    assert page.ws_skip_choices() == ()  # nobody chose these; Preview warns
     assert {e.source_ws_id for e in page.ws_mapping().entries} == {"etu", "en"}
 
 
@@ -160,3 +160,11 @@ def test_page_maps_to_an_existing_tag_unless_an_active_row_took_it(make_page):
     page = make_page(_target(anal=("fr",)))
     assert _rows(page._anal_table)[1][1] == page._CHOICE_SKIP
     page.ws_mapping()  # stays one-to-one
+
+
+def test_only_a_skip_the_operator_made_counts_as_chosen(make_page):
+    page = make_page(_target())
+    combo = page._anal_table.cellWidget(1, 1)
+    combo.setCurrentIndex(page._CHOICE_CREATE)
+    combo.setCurrentIndex(page._CHOICE_SKIP)
+    assert [c.source_ws_id for c in page.ws_skip_choices()] == ["fr"]
