@@ -1459,7 +1459,8 @@ def build_run_plan(
         from .ws_mapping import to_ws_map_dict as _to_ws_map_dict
     else:
         from ws_mapping import to_ws_map_dict as _to_ws_map_dict  # type: ignore
-    object.__setattr__(context, '_ws_map', _to_ws_map_dict(ws_mapping))
+    object.__setattr__(context, '_ws_map', _to_ws_map_dict(
+        ws_mapping, getattr(selection, "ws_mapping_choices", ())))
 
     # Issue #306: the run's selected custom fields, read-only here. The entry
     # planners count what Move will fill (spec 016 FR-011).
@@ -1663,7 +1664,8 @@ def build_run_plan(
     # `plan_reversal_decisions` (immediately below) so its whole reversal
     # walk -- and any other reversal-path reader added later -- sees the
     # real mapping.
-    object.__setattr__(context, '_ws_map', to_ws_map_dict(ws_mapping))
+    object.__setattr__(context, '_ws_map', to_ws_map_dict(
+        ws_mapping, getattr(selection, "ws_mapping_choices", ())))
 
     # Issue #78: a `create_in_target` writing system the target already holds
     # in its store but not active will be ACTIVATED (not created) at Move --

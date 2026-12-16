@@ -79,7 +79,23 @@ def required_ws_set(pairs: Iterable[Tuple[str, WSKind]]) -> FrozenSet[Tuple[str,
     return frozenset(pairs)
 
 
-def to_ws_map_dict(ws_mapping) -> dict:
+#: Mapped target Id for a source writing system the operator skipped on the
+# Writing Systems page. flexicon drops values whose mapped Id is absent from
+# the target -- unlike an unmapped Id, which would write by identity (#324).
+_SKIPPED_WS_TARGET_ID = "__gramtrans:skipped-writing-system__"
+
+
+def operator_skipped_ws_tags(ws_choices=()) -> frozenset:
+    """Source writing-system Ids the user chose to SKIP in the WS wizard."""
+    out = set()
+    for c in ws_choices or ():
+        choice = getattr(c, "choice", c)
+        if getattr(choice, "value", choice) == WSChoice.SKIP.value:
+            out.add(c.source_ws_id)
+    return frozenset(out)
+
+
+def to_ws_map_dict(ws_mapping, ws_choices=()) -> dict:
     """Flatten a `WSMapping` into the ``{source_ws_id: target_ws_id}`` dict that
     flexicon's ``BaseOperations.ApplySyncableProperties(item, props, ws_map=...)``
     expects.
@@ -93,12 +109,26 @@ def to_ws_map_dict(ws_mapping) -> dict:
     produces that dict once so the execute layer can pass it to every
     ApplySyncableProperties call.
 
+    Per FR-211 / issue #324, each operator SKIP choice is also mapped to
+    ``_SKIPPED_WS_TARGET_ID`` so flexicon does not write that tag by identity
+    when the target already has a writing system with the same Id.
+
     Returns ``{}`` for a None / empty mapping (identity behavior downstream).
     """
     if ws_mapping is None:
-        return {}
-    entries = getattr(ws_mapping, "entries", None) or ()
-    return {e.source_ws_id: e.target_ws_id for e in entries if e.target_ws_id}
+        out: dict = {}
+    else:
+        entries = getattr(ws_mapping, "entries", None) or ()
+        out = {e.source_ws_id: e.target_ws_id for e in entries if e.target_ws_id}
+    for tag in operator_skipped_ws_tags(ws_choices):
+        out.setdefault(tag, _SKIPPED_WS_TARGET_ID)
+    return out
+
+
+def _mapped_source_ws_tags(ws_mapping) -> Set[str]:
+    if ws_mapping is None:
+        return set()
+    return {e.source_ws_id for e in (getattr(ws_mapping, "entries", None) or ())}
 
 
 def validate(ws_mapping: WSMapping,
@@ -909,20 +939,17 @@ def ws_usage_losses(source, target, ws_mapping, ws_choices=()) -> list:
     usage = source_ws_usage(source)
     if not usage:
         return []
-    mapped = to_ws_map_dict(ws_mapping)
-    skipped = {c.source_ws_id for c in ws_choices or ()
-               if getattr(c.choice, "value", c.choice) == WSChoice.SKIP.value}
+    mapped = _mapped_source_ws_tags(ws_mapping)
+    skipped = operator_skipped_ws_tags(ws_choices)
     target_ids = {w["id"].lower() for w in _enumerate_ws(target)}
     out = []
     for u in usage:
         unmapped = u.tag not in mapped
-        if u.active and (not unmapped or u.tag.lower() in target_ids):
-            # Carried. Unmapped means identity to flexicon, so a SKIP row whose
-            # tag the target has is written anyway: claiming a loss would be false.
-            continue
         if unmapped and u.tag in skipped:
             code, severity = SkipReason.UNMAPPED_WS_USER_CHOSE_SKIP, "info"
             why = "skipped on the Writing Systems page"
+        elif u.active and (not unmapped or u.tag.lower() in target_ids):
+            continue
         elif not u.active:
             code, severity = SkipReason.UNMAPPED_WS, "warning"
             why = ("inactive in the source project, and only active writing "

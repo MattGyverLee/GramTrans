@@ -449,7 +449,11 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     # ``etu``) are SILENTLY DROPPED and the field lands empty. Computed once;
     # threaded to the create path via exec_ctx._ws_map and to the
     # overwrite/update path via the ws_map= parameter.
-    ws_map = to_ws_map_dict(getattr(plan, "ws_mapping", None))
+    _selection = getattr(plan, "selection", None)
+    ws_map = to_ws_map_dict(
+        getattr(plan, "ws_mapping", None),
+        getattr(_selection, "ws_mapping_choices", ()) if _selection else (),
+    )
 
     # Feature 024 (T010/T016, FR-010/FR-012): per-run dropped-item collector
     # and resolver cache, created HERE (rather than alongside exec_ctx below)

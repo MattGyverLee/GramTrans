@@ -98,8 +98,8 @@ def test_active_ws_is_lost_only_when_unmapped_and_absent_from_target(source):
     other = _target(vern=("abc",))
     assert tags(other, _map()) == {"etu"}
     assert tags(other, _map(("etu", "abc"))) == set()
-    # flexicon writes an unmapped tag by identity, so a SKIP is no loss here.
-    assert tags(_target(), _map(), [_skip("etu")]) == set()
+    # Issue #324: operator SKIP is reported even when the target has the tag.
+    assert tags(_target(), _map(), [_skip("etu")]) == {"etu"}
 
 
 def test_move_report_carries_the_preview_records(source):
