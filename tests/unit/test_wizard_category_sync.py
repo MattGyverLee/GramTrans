@@ -15,12 +15,25 @@ The sets are therefore read from the function's source with `ast`.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import inspect
 import os
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+# Issue #315: refuse a MagicMock PyQt6 stub left in sys.modules by an earlier
+# test module (importorskip alone would proceed and hit metaclass conflict).
+try:
+    _pyqt6_spec = importlib.util.find_spec("PyQt6")
+except (ValueError, AttributeError):
+    _pyqt6_spec = None
+if _pyqt6_spec is None:
+    pytest.skip(
+        "PyQt6 not installed (or stubbed)",
+        allow_module_level=True,
+    )
 
 pytest.importorskip("PyQt6")
 

@@ -9,6 +9,7 @@ dry-run button says so; a fresh successful dry run restores the plain label.
 """
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import os
 
@@ -16,6 +17,17 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+
+# Issue #315: importorskip treats a MagicMock PyQt6 stub as installed.
+try:
+    _pyqt6_spec = importlib.util.find_spec("PyQt6")
+except (ValueError, AttributeError):
+    _pyqt6_spec = None
+if _pyqt6_spec is None:
+    pytest.skip(
+        "PyQt6 not installed (or stubbed)",
+        allow_module_level=True,
+    )
 
 PyQt6 = pytest.importorskip("PyQt6")
 

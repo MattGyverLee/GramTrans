@@ -19,10 +19,23 @@ picker_state() resolve correctly.
 """
 from __future__ import annotations
 
+import importlib.util
 import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+# Issue #315: skip when PyQt6 is absent rather than installing MagicMock stubs
+# that make pytest.importorskip succeed and break collection elsewhere.
+try:
+    _pyqt6_spec = importlib.util.find_spec("PyQt6")
+except (ValueError, AttributeError):
+    _pyqt6_spec = None
+if _pyqt6_spec is None:
+    pytest.skip(
+        "PyQt6 not installed (or stubbed)",
+        allow_module_level=True,
+    )
 
 # ---------------------------------------------------------------------------
 # Install Qt stubs BEFORE any gramtrans.Lib.ui import happens.

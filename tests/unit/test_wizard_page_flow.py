@@ -21,10 +21,22 @@ Covers:
 """
 from __future__ import annotations
 
+import importlib.util
 import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+# Issue #315: skip when PyQt6 is absent (see test_ui_gating.py).
+try:
+    _pyqt6_spec = importlib.util.find_spec("PyQt6")
+except (ValueError, AttributeError):
+    _pyqt6_spec = None
+if _pyqt6_spec is None:
+    pytest.skip(
+        "PyQt6 not installed (or stubbed)",
+        allow_module_level=True,
+    )
 
 # ---------------------------------------------------------------------------
 # Install Qt stubs BEFORE importing wizard.
@@ -69,12 +81,7 @@ _qtcore_stub.Qt.Orientation.Horizontal = 1
 _qtcore_stub.Qt.ItemFlag.ItemIsUserCheckable = 16
 _qtcore_stub.Qt.ItemFlag.ItemIsAutoTristate = 64
 _qtcore_stub.Qt.ItemFlag.ItemIsEditable = 2
-# pyqtSignal: must return a descriptor-compatible object, not a plain MagicMock,
-# so that `sig = pyqtSignal()` at class-body level doesn't blow up on attribute
-# access.  A lambda returning a fresh MagicMock is enough.
 _qtcore_stub.pyqtSignal = lambda *a, **kw: MagicMock()
-# pyqtProperty: must work as a decorator.  Return identity so `@pyqtProperty(bool)`
-# returns the decorated function unchanged.
 _qtcore_stub.pyqtProperty = lambda *a, **kw: (lambda f: f)
 
 _qtwidgets_stub_new = MagicMock()
@@ -84,7 +91,6 @@ _qtwidgets_stub_new.QWizard = _QWizard
 _qtwidgets_stub_new.QWizardPage = _QWizardPage
 _qtwidgets_stub_new.QWizard.WizardOption = MagicMock()
 
-# Claim the module slots (no-op if already claimed by test_ui_gating.py).
 sys.modules.setdefault(
     "PyQt6",
     MagicMock(QtCore=_qtcore_stub, QtWidgets=_qtwidgets_stub_new),
@@ -92,10 +98,6 @@ sys.modules.setdefault(
 sys.modules.setdefault("PyQt6.QtCore", _qtcore_stub)
 sys.modules.setdefault("PyQt6.QtWidgets", _qtwidgets_stub_new)
 
-# Unconditionally fix up QWizard / QWizardPage on whatever stub is installed
-# (handles the case where test_ui_gating.py ran first and its stub is already
-# in sys.modules).  test_ui_gating.py never uses these two classes, so
-# overwriting is safe.
 _installed_qtwidgets = sys.modules["PyQt6.QtWidgets"]
 _installed_qtwidgets.QWizard = _QWizard
 _installed_qtwidgets.QWizardPage = _QWizardPage
@@ -105,7 +107,6 @@ if not isinstance(getattr(_installed_qtwidgets, "QWidget", None), type):
     _installed_qtwidgets.QWidget = _QWidget
 
 _installed_qtcore = sys.modules["PyQt6.QtCore"]
-# Only patch pyqtSignal/pyqtProperty if they aren't already set to callables.
 if not callable(getattr(_installed_qtcore, "pyqtSignal", None)):
     _installed_qtcore.pyqtSignal = lambda *a, **kw: MagicMock()
 if not callable(getattr(_installed_qtcore, "pyqtProperty", None)):
