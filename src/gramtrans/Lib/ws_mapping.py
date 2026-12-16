@@ -855,6 +855,8 @@ class SourceWSUsage:
 _ALTERNATIVE_RE = re.compile(rb'<A(?:Uni|Str) ws="([^"]+)"')
 #: Element opens/closes that carry field structure (not `AUni` / `AStr` leaves).
 _FWDATA_TAG_RE = re.compile(rb'<(/?)([A-Za-z][\w.-]*)')
+_FWDATA_CUSTOM_OPEN_RE = re.compile(rb'<Custom\b')
+_FWDATA_CUSTOM_CLOSE_RE = re.compile(rb'</Custom\b')
 _FWDATA_STRUCT_TAGS = frozenset({b"AUni", b"AStr", b"Run", b"Uni"})
 
 _CUSTOM_FIELD_OWNER_CLASSES = (
@@ -866,6 +868,8 @@ def _custom_field_label(rec) -> Optional[str]:
     if isinstance(rec, str):
         return rec or None
     if isinstance(rec, (tuple, list)):
+        if len(rec) >= 2 and isinstance(rec[1], str):
+            return rec[1] or None
         rec = rec[-1] if rec else None
     if rec is None:
         return None
@@ -913,7 +917,8 @@ def _count_alternatives(
 ) -> tuple:
     """Per-tag totals from `.fwdata`: (tag, alternatives, builtin_alternatives).
 
-    When `custom_labels_key` is empty, every alternative counts as built-in.
+    ``builtin`` excludes alternatives inside ``<Custom>`` wrappers (and, when the
+    source field catalog is readable, legacy element-named custom fields).
     """
     custom_labels = frozenset(custom_labels_key) if custom_labels_key else None
     custom_b = ({lbl.encode("utf-8") for lbl in custom_labels}
@@ -921,18 +926,45 @@ def _count_alternatives(
     total: Counter = Counter()
     builtin: Counter = Counter()
     stack: list[bytes] = []
+    custom_depth = 0
+
+    def _in_custom_field() -> bool:
+        if custom_depth > 0 or b"Custom" in stack:
+            return True
+        if not custom_b:
+            return False
+        return any(frame in custom_b for frame in stack)
+
     with open(path, "rb") as f:
         for line in f:
             pos = 0
             while pos < len(line):
                 alt = _ALTERNATIVE_RE.search(line, pos)
+                custom_open = _FWDATA_CUSTOM_OPEN_RE.search(line, pos)
+                custom_close = _FWDATA_CUSTOM_CLOSE_RE.search(line, pos)
                 tag = _FWDATA_TAG_RE.search(line, pos)
-                if alt is None and tag is None:
+                candidates = [(m.start(), "alt", m) for m in (alt,) if m]
+                for m in (custom_open, custom_close, tag):
+                    if m is not None:
+                        kind = "custom_open" if m is custom_open else (
+                            "custom_close" if m is custom_close else "tag")
+                        candidates.append((m.start(), kind, m))
+                if not candidates:
                     break
-                if tag is not None and (alt is None or tag.start() < alt.start()):
-                    close, raw = tag.groups()
+                candidates.sort(key=lambda t: t[0])
+                _, kind, match = candidates[0]
+                if kind == "custom_open":
+                    custom_depth += 1
+                    pos = match.end()
+                    continue
+                if kind == "custom_close":
+                    custom_depth = max(0, custom_depth - 1)
+                    pos = match.end()
+                    continue
+                if kind == "tag":
+                    close, raw = match.groups()
                     name = raw.split(b":")[-1]
-                    pos = tag.end()
+                    pos = match.end()
                     if name in _FWDATA_STRUCT_TAGS:
                         continue
                     if close:
@@ -941,16 +973,15 @@ def _count_alternatives(
                     else:
                         stack.append(name)
                     continue
-                ws = alt.group(1)
+                ws = match.group(1)
                 total[ws] += 1
-                if custom_b is None or not any(frame in custom_b for frame in stack):
+                if not _in_custom_field():
                     builtin[ws] += 1
-                pos = alt.end()
+                pos = match.end()
     rows = []
     for ws_b, n in total.items():
         tag = ws_b.decode("utf-8")
-        b = n if custom_b is None else builtin[ws_b]
-        rows.append((tag, n, b))
+        rows.append((tag, n, builtin[ws_b]))
     return tuple(rows)
 
 

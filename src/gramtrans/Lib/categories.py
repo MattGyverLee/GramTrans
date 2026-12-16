@@ -1584,7 +1584,7 @@ def inflection_features_plan_action(piece, context: RunContext, ws_mapping: WSMa
     )
 
 
-def _ws_map_dict(ws_mapping):
+def _ws_map_dict(ws_mapping, ws_choices=()):
     """Normalize the execute-time `ws_mapping` arg into a
     ``{source_ws_id: target_ws_id}`` dict.
 
@@ -1600,8 +1600,21 @@ def _ws_map_dict(ws_mapping):
             from .ws_mapping import to_ws_map_dict
         else:
             from ws_mapping import to_ws_map_dict  # type: ignore
-        return to_ws_map_dict(ws_mapping)
+        return to_ws_map_dict(ws_mapping, ws_choices)
     return {}
+
+
+def _ws_map_dict_from_plan(plan):
+    """Flatten a run plan's mapping, honouring operator SKIP choices (#324)."""
+    if plan is None:
+        return {}
+    ws_mapping = getattr(plan, "ws_mapping", None)
+    if isinstance(ws_mapping, dict):
+        return ws_mapping
+    selection = getattr(plan, "selection", None)
+    choices = (getattr(selection, "ws_mapping_choices", ())
+               if selection is not None else ())
+    return _ws_map_dict(ws_mapping, choices)
 
 
 def _is_dotnet(obj) -> bool:
@@ -8203,8 +8216,7 @@ def _create_target_lex_ref_type(source_type, ctx, dropped, *, record_failure=Tru
                 ("Name", "Abbreviation", "Description",
                  "ReverseName", "ReverseAbbreviation"),
                 source=source, target=target,
-                ws_map=_ws_map_dict(getattr(
-                    getattr(ctx, "_run_plan", None), "ws_mapping", None)),
+                ws_map=_ws_map_dict_from_plan(getattr(ctx, "_run_plan", None)),
             )
         except (AttributeError, TypeError):
             pass
@@ -12855,8 +12867,7 @@ def _wire_prod_restrictions(context, target):
         _copy_multistrings_ws_mapped(
             src_item, new_item, ("Name", "Abbreviation", "Description"),
             source=source, target=target,
-            ws_map=_ws_map_dict(getattr(
-                getattr(context, "_run_plan", None), "ws_mapping", None)),
+            ws_map=_ws_map_dict_from_plan(getattr(context, "_run_plan", None)),
         )
     return skips
 
@@ -16357,7 +16368,7 @@ def _wire_phoneme_codes(context, target, tag):
     # handle written into the target throws inside XMLBackendProvider.Commit and
     # discards the ENTIRE unit of work). `_copy_multistrings_ws_mapped` maps by
     # WS *Id* and skips a source WS with no target counterpart.
-    ws_map = _ws_map_dict(getattr(plan, "ws_mapping", None))
+    ws_map = _ws_map_dict_from_plan(plan)
     _vern_scope = _matcher._census.WS_SCOPE_VERNACULAR
     src_vern = _matcher.ws_handles_for(source).get(_vern_scope)
     tgt_vern = _matcher.ws_handles_for(target).get(_vern_scope)
@@ -16537,7 +16548,7 @@ def _wire_phoneme_features(context, target, tag):
     # WS-FIDELITY: narrowed props carry no multistring today, but `ws_map` is
     # threaded anyway so a future `GetSyncableProperties` addition cannot
     # reach LCM with an unmapped source WS handle (T024g).
-    ws_map = _ws_map_dict(getattr(plan, "ws_mapping", None))
+    ws_map = _ws_map_dict_from_plan(plan)
 
     filled = 0
     already = 0

@@ -39,7 +39,7 @@ def source_with_custom(tmp_path):
 <Name><AUni ws="en">Sky</AUni><AUni ws="fr">Ciel</AUni></Name>
 <Description><AStr ws="fr"><Run ws="en">x</Run></AStr></Description>
 </rt>
-<rt class="LexEntry"><Tone><AUni ws="fr">high</AUni></Tone></rt>
+<rt class="LexEntry"><Custom name="Tone"><AUni ws="fr">high</AUni></Custom></rt>
 """,
         encoding="utf-8",
     )
@@ -67,10 +67,25 @@ def test_inactive_ws_loss_counts_builtin_only(source_with_custom):
     assert usage["fr"] == (3, 2)
 
 
+def test_fwdata_custom_wrapper_needs_no_field_catalog(tmp_path):
+    """Live `.fwdata` wraps values in ``<Custom name=\"…\">``, not field tags."""
+    fwdata = tmp_path / "live-shape.fwdata"
+    fwdata.write_text(
+        '<rt class="LexEntry">'
+        '<Custom name="Allomorph Comment"><AUni ws="fr">x</AUni></Custom>'
+        '</rt>',
+        encoding="utf-8",
+    )
+    src = NS(project=NS(ProjectId=NS(Path=str(fwdata))))
+    usage = wm.source_ws_usage(src)
+    assert len(usage) == 1 and usage[0].builtin_alternatives == 0
+    assert wm.ws_usage_losses(src, _target(), _map(("fr", "fr"))) == []
+
+
 def test_inactive_ws_custom_only_alternative_is_not_reported(tmp_path):
     fwdata = tmp_path / "custom-only.fwdata"
     fwdata.write_text(
-        '<rt class="LexEntry"><Tone><AUni ws="fr">only-custom</AUni></Tone></rt>',
+        '<rt class="LexEntry"><Custom name="Tone"><AUni ws="fr">only-custom</AUni></Custom></rt>',
         encoding="utf-8",
     )
     lang = NS(CurrentVernacularWritingSystems=[NS(Id="etu")],
