@@ -461,6 +461,11 @@ def _compute_wizard_plan(wizard) -> tuple:
             f"source writing system its own target, or SKIP one of them.",
         )
         return (None, None)
+    # Issue #305: a SKIP row is absent from the mapping, so the choice itself
+    # travels on the Selection for Preview to report as the operator's own.
+    if ws_page is not None and hasattr(ws_page, "ws_skip_choices"):
+        selection = dataclasses.replace(
+            selection, ws_mapping_choices=ws_page.ws_skip_choices())
 
     # FR-023 row 12 -- "Building the transfer plan...". The indicator covers
     # steps 7 and 8, which is where the wait is: everything above is dict merges

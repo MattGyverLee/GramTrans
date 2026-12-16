@@ -63,3 +63,28 @@ Full's entries by GUID, so no source sense carrying that value was newly written
 The create-early schema path — the correctness core of 016 — is fully proven.
 `quickstart.md` (T023) remains unwritten; the scaffold above is the runnable
 artifact.
+
+## Correction 2026-12-15 (issue #306)
+
+The "documented gap" above was a real defect: no value was ever written, so
+SC-004 ("present **and populated**") was NOT met and T019's value-fill half was
+not done. Values are now filled by `src/gramtrans/Lib/custom_values.py`.
+
+Verified read-only on `Ejagham Mini`: the Preview path counts 27
+`LexSense.'Target Equivalent'` and 9 `MoForm.'Allomorph Comment'` values, 0
+drops.
+
+**Live write verified 2026-12-16** (branch `fix-306`, commit `4066a04`),
+`Ejagham Mini` -> `Target` restored from `Target 2026-07-06 0218.fwbackup`:
+`test_custom_fields_live.py::test_values_are_populated_and_a_rerun_is_idempotent`
+PASSED (needs `GRAMTRANS_E2E=1` and `FLEXLIBS_REQUIRE_LIVE=1`). The restored
+target held none of the values before the run; afterwards 27/27 and 9/9 were
+filled with 0 dropped, and values read back from a fresh open equal the source
+on the same owners. A second run plans no create-definition action and leaves
+the values unchanged. Not covered live: Integer, GenDate and list-backed fields
+(no source data found), and a field with more than one writing-system
+alternative (every Allomorph Comment is `en` only).
+
+Type difference: the wizard note ("Values will not be transferred into a
+mismatched field") is what is implemented, with one drop record per value.
+Ruled 2026-12-16: that is the intended behaviour; FR-008 and SC-006 amended.

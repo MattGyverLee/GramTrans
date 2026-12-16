@@ -3956,6 +3956,8 @@ DROP_SEVERITIES = ("info", "warning")
 #: Issue #167: `DroppedItemRecord.origin` of a drop the text walk decided at
 #: Preview time and Move applies without re-deciding (see the class docstring).
 DROP_ORIGIN_PREVIEW_TEXTS = "preview:texts"
+#: Issue #305: per-writing-system loss records (`ws_mapping.ws_usage_losses`).
+DROP_ORIGIN_WS_USAGE = "preview:ws-usage"
 
 
 def move_blind_plan_drops(plan, skipped_text_guids=()) -> tuple:
@@ -3964,13 +3966,17 @@ def move_blind_plan_drops(plan, skipped_text_guids=()) -> tuple:
     Every other plan drop is re-decided at Move, so folding it would report a
     drop Move may have resolved.
 
+    Issue #305: the per-writing-system loss records are carried too. Move
+    applies the same mapping Preview counted under and never sees the text.
+
     Issue #192: a drop whose owning text (`text_guid`) is in
     `skipped_text_guids` is NOT carried -- Move skipped that whole text, and
     its Skip already says so. Records with no `text_guid` are always carried."""
     skipped = {str(g).lower() for g in (skipped_text_guids or ()) if g}
     return tuple(
         d for d in (getattr(plan, "dropped_items", ()) or ())
-        if getattr(d, "origin", "") == DROP_ORIGIN_PREVIEW_TEXTS
+        if getattr(d, "origin", "") in (
+            DROP_ORIGIN_PREVIEW_TEXTS, DROP_ORIGIN_WS_USAGE)
         and not (skipped and str(getattr(d, "text_guid", "") or "").lower()
                  in skipped))
 

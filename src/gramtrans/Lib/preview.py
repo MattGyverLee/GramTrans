@@ -1657,10 +1657,15 @@ def build_run_plan(
     # announce that here (read-only) as an INFO notice so Preview shows it
     # BEFORE Move. Only an undeterminable tag yields a warning.
     if __package__:
-        from .ws_mapping import preflight_ws_creates
+        from .ws_mapping import preflight_ws_creates, ws_usage_losses
     else:
-        from ws_mapping import preflight_ws_creates  # type: ignore
+        from ws_mapping import preflight_ws_creates, ws_usage_losses  # type: ignore
     _dropped.extend(preflight_ws_creates(target, ws_mapping))
+    # Issue #305: text in a writing system this run will not carry is never
+    # silent -- one counted record per writing system.
+    _dropped.extend(ws_usage_losses(
+        source, target, ws_mapping,
+        getattr(selection, "ws_mapping_choices", ())))
 
     if __package__:
         from .categories import plan_reversal_decisions
