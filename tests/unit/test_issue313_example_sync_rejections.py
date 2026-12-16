@@ -45,6 +45,24 @@ class _ExampleOps(_FakeSyncOps):
              "TypeRA": t.TypeRA.Guid if t.TypeRA is not None else None}
             for t in ex.TranslationsOC]}
 
+    def _write_translations_to_example(self, obj, props):
+        """Mirror flexicon writing ``TranslationsOC`` onto the target example."""
+        if not hasattr(obj, "TranslationsOC"):
+            return
+        coll = obj.TranslationsOC
+        coll.Clear()
+        for row in props.get("TranslationsOC") or []:
+            type_ra = (
+                _FakePossibility(row["TypeRA"])
+                if row.get("TypeRA") is not None else None
+            )
+            text = (row.get("Translation") or {}).get("en", "")
+            tr = _FakeTranslation(row["Guid"], text=text, type_ra=type_ra)
+            if hasattr(coll, "Add"):
+                coll.Add(tr)
+            else:
+                coll.append(tr)
+
     def ApplySyncableProperties(self, obj, props, ws_map=None):
         for row in props["TranslationsOC"]:
             if row["TypeRA"] and row["TypeRA"] not in self.known:
@@ -52,6 +70,7 @@ class _ExampleOps(_FakeSyncOps):
             if row["Guid"] in self.taken:
                 raise FakeParameterError("GUID already used")
         super().ApplySyncableProperties(obj, props, ws_map)
+        self._write_translations_to_example(obj, props)
 
 
 def _setup(examples, taken=()):
