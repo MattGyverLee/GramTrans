@@ -17,11 +17,13 @@ from PyQt6 import QtCore, QtWidgets
 
 if __package__:
     from ..models import GrammarCategory, RunMode, RunReport, is_blocked_skip
-    from ..report import not_dispatched_categories, render_text_summary
+    from ..report import (not_dispatched_categories, render_custom_field_fills,
+                          render_text_summary)
     from .theme import theme
 else:
     from models import GrammarCategory, RunMode, RunReport, is_blocked_skip  # type: ignore
-    from report import not_dispatched_categories, render_text_summary  # type: ignore
+    from report import (not_dispatched_categories,  # type: ignore
+                        render_custom_field_fills, render_text_summary)
     from theme import theme  # type: ignore
 
 
@@ -32,6 +34,9 @@ class StatsPanel(QtWidgets.QWidget):
     #: `clear()` (036 FR-041) has to put it back, and two copies of the string
     #: would let the cleared state drift from the initial one.
     _NO_RUN_PLACEHOLDER = "(No run yet -- click Preview.)"
+    _EXTRA_PREVIEW_LABEL = (
+        "Reversals, configuration views & custom-field values "
+        "(Preview -- not yet written):")
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
@@ -81,7 +86,7 @@ class StatsPanel(QtWidgets.QWidget):
         # Move ever writes. Hidden (no row reserved) when there is nothing
         # to show, matching the identity-remap section's own posture below.
         self._extra_label = QtWidgets.QLabel(
-            "Reversals & configuration views (Preview -- not yet written):", self
+            self._EXTRA_PREVIEW_LABEL, self
         )
         self._extra_view = QtWidgets.QPlainTextEdit(self)
         self._extra_view.setReadOnly(True)
@@ -195,6 +200,14 @@ class StatsPanel(QtWidgets.QWidget):
         # reversal Add/Link plan + config-view Add/Overwrite/Skip list --
         # BEFORE Move ever writes (Principle III). Hidden when there's
         # nothing to show (Move-mode reports, or a plan with neither).
+        # Issue #306: after a Move, the measured custom-field value counts
+        # (Preview's planned counts arrive in `extra_lines`).
+        moved = report.mode is RunMode.MOVE
+        if moved:
+            extra_lines = tuple(extra_lines) + render_custom_field_fills(
+                report.custom_field_fills, moved=True)
+        self._extra_label.setText(
+            "Custom-field values:" if moved else self._EXTRA_PREVIEW_LABEL)
         if extra_lines:
             self._extra_label.setVisible(True)
             self._extra_view.setVisible(True)

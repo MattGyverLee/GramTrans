@@ -2318,22 +2318,12 @@ def _run_complex_feature_type_ra_pass(context, target, tag=None):
     return skips
 
 
-# ----- custom_fields (Phase 3b US2: detect-and-report, no creation) --------
+# ----- custom_fields ------------------------------------------------------
 #
-# Custom-field SCHEMA creation is blocked at the flexicon layer:
-# CustomFieldOperations.CreateField raises FP_TransactionError inside the
-# Phase-1 UoW envelope that wraps the entire transfer.execute().  Raw
-# IFwMetaDataCacheManaged.AddCustomField bypass corrupts records on next
-# FLEx UI open (flexicon issue #21, 1,392 stranded senses cited in
-# flexicon/docs/CUSTOM_FIELDS.md).
-#
-# Shipping posture (FR-325, US2 in spec.md): detect target's existing
-# custom fields and Skip(NEEDS_MANUAL) for any source field that's
-# absent.  User must pre-create missing fields via FLEx UI before
-# re-running.  Phase 3c will populate VALUES into pre-existing target
-# fields via SetValue (which works inside the UoW).
-#
-# See specs/006-inflection-prep-block/us2-blocker-memo.md.
+# This category carries the DEFINITIONS. `api._ensure_custom_fields` creates
+# the missing ones before `transfer.execute` runs; the VALUES are filled where
+# each owning entry/sense/example/allomorph is created (`Lib/custom_values.py`,
+# issue #306).
 
 # FLEx supports custom fields on these classes (per flexicon
 # CustomFieldOperations._GetClassID at line ~1341):
@@ -2680,23 +2670,10 @@ def custom_fields_plan_action(piece, context, ws_mapping):
 
 
 def custom_fields_execute_action(action, context, ws_mapping, tag):
-    """T019 — value-fill executor for custom fields.
-
-    This path is reached for REUSE actions (field already in target by
-    identity match, surfaced as PlannedAction by the preview builder's
-    post-definition pass).  Schema creation (CreateDefinitionAction) is
-    handled by api._ensure_custom_fields via PATH-CLOSE-REBIND BEFORE
-    transfer.execute is invoked; by the time this callback fires, every
-    field is guaranteed to exist.
-
-    Value-fill:
-    - Look up the target flid by name at the CURRENT open (flids renumber
-      on reload -- probe-results.md; never cache flids across schema boundary).
-    - Write the source custom-field value onto the already-transferred entry.
-
-    For MVP (T019): no-op -- value population is handled by transfer.execute
-    internals on the matched LCM objects.  This stub remains registered so the
-    leaf-dispatch loop does not warn on a missing callback.
+    """Nothing to do per definition: `api._ensure_custom_fields` created it
+    before `transfer.execute` ran, and values belong to their owners, which are
+    filled as they are created (`Lib/custom_values.py`, issue #306). Registered
+    so the leaf-dispatch loop finds a callback for this category.
     """
     return None
 
@@ -7714,6 +7691,9 @@ def _plan_entry_reference_decisions(src_entry, context, target):
         records.extend(_owned.plan_owned_object_decisions(
             src_entry, context, resolver_cache, dropped,
             owning_fields=frozenset({"PronunciationsOS", "EtymologyOS"})))
+        # Issue #306: custom-field values, Preview twin (counts + drops).
+        _fill_custom_values(
+            "LexEntry", src_entry, None, context, dropped, entry_guid)
         for src_sense in getattr(src_entry, "SensesOS", None) or []:
             s_guid = _guid_str_from(src_sense)
             records.extend(_decide_reference_fields(
@@ -7726,6 +7706,8 @@ def _plan_entry_reference_decisions(src_entry, context, target):
             # relations`'s single final pass (see comment on the entry
             # registration above).
             copy_set[s_guid] = True
+            _fill_custom_values(
+                "LexSense", src_sense, None, context, dropped, s_guid)
             # Feature 024 (T030, US3): sense-owned children -- ExamplesOS (+
             # each example's TranslationsOC) and recursive sub-senses
             # (Sense.SensesOS). Left UNFILTERED, same reasoning as the
@@ -7850,6 +7832,8 @@ def _plan_entry_reference_decisions(src_entry, context, target):
                 copy_set = {}
                 object.__setattr__(context, "_copy_set", copy_set)
             copy_set[a_guid] = True
+            _fill_custom_values(
+                "MoForm", src_allo, None, context, dropped, a_guid)
             records.extend(_owned.plan_allomorph_hung_data_decisions(
                 src_allo, context, resolver_cache, dropped))
         return tuple(records)
@@ -10140,6 +10124,18 @@ def _copy_supplemental_scalars(owner_class, src, new, context, ws_map, dropped,
         owner_guid=owner_guid, owner_label=_owner_label_for(owner_class, src))
 
 
+def _fill_custom_values(owner_class, src, new, context, dropped, owner_guid):
+    """Issue #306: fill the selected custom fields of one created owner, or
+    (`new=None`) count what Move will fill. `owner_class` is the class the
+    fields are DECLARED on -- "MoForm" for every allomorph subclass. See
+    `Lib/custom_values.py`. Never raises."""
+    if __package__:
+        from . import custom_values
+    else:  # pragma: no cover
+        import custom_values  # type: ignore
+    custom_values.fill(context, owner_class, src, new, dropped, owner_guid)
+
+
 def _copy_supplemental_scalars_ctx(owner_class, src, new, context, ws_mapping,
                                    owner_guid):
     """Issue #135 slice 2: `_copy_supplemental_scalars` for execute-actions
@@ -10242,6 +10238,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         pass
     _copy_supplemental_scalars(
         "LexEntry", src_entry, new_entry, context, ws_map, dropped, src_guid)
+    _fill_custom_values(
+        "LexEntry", src_entry, new_entry, context, dropped, src_guid)
     apply_residue(new_entry, ws, tag)
     if in_plan_entries is not None:
         try:
@@ -10320,6 +10318,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
             pass
         _copy_supplemental_scalars(
             "LexSense", src_sense, new_sense, context, ws_map, dropped, s_guid)
+        _fill_custom_values(
+            "LexSense", src_sense, new_sense, context, dropped, s_guid)
         # Feature 024 (T030, US3): sense-owned children -- ExamplesOS (+ each
         # example's TranslationsOC) and recursive sub-senses (Sense.SensesOS,
         # `OwnedObjectSpec.recurse=True`), both via the SAME
@@ -11610,6 +11610,8 @@ def _reproduce_affix_process(src_rule, src_entry, entry_ie, is_lexeme_form,
         skip_fields=_MOFORM_DEFERRED_FIELDS,
         ws_map=getattr(context, "_ws_map", None),
         source=context.source_handle, owner_guid=rule_guid)
+    _fill_custom_values(
+        "MoForm", src_rule, new_rule, context, dropped, rule_guid)
     _apply_residue(new_rule, ws, tag)
 
     new_guid = rule_guid
@@ -11761,6 +11763,8 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             target.Allomorphs.ApplySyncableProperties(new_allo, aprops, ws_map=ws_map)
         except (AttributeError, TypeError):
             pass
+        _fill_custom_values(
+            "MoForm", src_allo, new_allo, context, dropped, src_g)
         # Feature 024 (T016): MorphTypeRA via the generic resolver -- subsumes
         # the old `_resolve_target_morph_type` hand-wire block (research R1).
         # PhoneEnvRC/StemNameRA are skipped here (US3 T029; see docstring).

@@ -1,0 +1,474 @@
+"""Issue #306: custom-field VALUES (spec 016 FR-008/FR-010/FR-011/SC-004).
+
+flexicon's ``GetSyncableProperties`` never emits custom fields, so a transfer
+used to create the field definitions and leave every one of them empty. This
+module is the single reader/writer of custom-field values. It is called right
+where an owner is created (entry, sense, sub-sense, example, allomorph, affix
+process rule) and, with ``write=False``, from the Preview twin of each of those
+sites, so both modes take the same decisions and count the same values.
+
+Why not ``CustomFields.GetValue`` / ``SetValue``: both look the field up by the
+object's CONCRETE class, and ``FindField("MoStemAllomorph", ...)`` finds none of
+the fields declared on ``MoForm`` -- every allomorph value would fail. They also
+reduce a multistring to one writing system and a list item to its short name.
+So the field id is resolved once per run and per project, by (declared owner
+class, name), and the value is moved through the data-access layer.
+
+Rules:
+
+* Field ids and writing-system handles are per project and never cross over.
+* Only SELECTED fields are touched; a deselected one gets no write and no drop.
+* An empty source value never clears the target; an equal value is not
+  rewritten (idempotent).
+* Never silent: whatever cannot be written is a ``DroppedItemRecord``.
+* A same-name field of a different type is not filled -- the wizard row says
+  "Values will not be transferred into a mismatched field".
+"""
+from __future__ import annotations
+
+import logging
+from functools import cached_property
+from types import SimpleNamespace
+from typing import Any, Optional
+
+if __package__:
+    from .models import CustomFieldFill, DroppedItemRecord, GrammarCategory
+else:  # pragma: no cover - script-mode import shim
+    from models import CustomFieldFill, DroppedItemRecord, GrammarCategory  # type: ignore
+
+_log = logging.getLogger("gramtrans.Lib.custom_values")
+
+# CellarPropertyType values.
+_BOOLEAN, _INTEGER, _GENDATE, _STRING = 1, 2, 8, 13
+_MULTI = frozenset((14, 16))          # MultiString, MultiUnicode: one accessor
+_REF_ATOMIC = 24
+_REF_VECTOR = frozenset((26, 28))     # ReferenceCollection, ReferenceSequence
+_OWNING_ATOMIC = 23
+_OWNING_VECTOR = frozenset((25, 27))
+_TYPE_MASK = 0x1F                     # GetFieldType carries flag bits above it
+
+
+def _cats():
+    if __package__:
+        from . import categories as c
+    else:  # pragma: no cover
+        import categories as c  # type: ignore
+    return c
+
+
+def _sda(project):
+    """The project's data-access object, as the managed interface when live
+    (only that one exposes GenDate)."""
+    sda = project.Cache.DomainDataByFlid
+    if _cats()._is_dotnet(sda):
+        from SIL.LCModel.Application import ISilDataAccessManaged
+        return ISilDataAccessManaged(sda)
+    return sda
+
+
+def _field_type(project, flid) -> int:
+    """Masked CellarPropertyType of `flid`; 0 when it cannot be read."""
+    field_type = _cats()._harvest_field_shape(project, flid)[0]
+    if not field_type:
+        try:
+            field_type = int(project.Cache.MetaDataCacheAccessor.GetFieldType(flid))
+        except Exception:  # noqa: BLE001 -- unknown type, reported by the caller
+            return 0
+    return field_type & _TYPE_MASK
+
+
+def _ws_id(project, handle, known) -> str:
+    """WS id for `handle`. `known` covers the ACTIVE writing systems only, so an
+    alternative in an inactive one is named through the factory."""
+    ws_id = known.get(handle)
+    if ws_id is None:
+        try:
+            ws_id = project.Cache.WritingSystemFactory.GetStrFromWs(handle)
+        except Exception:  # noqa: BLE001 -- unnamed handle, still reported
+            ws_id = None
+    return ws_id or "ws-handle %s" % handle
+
+
+def _alternatives(sda, hvo, flid) -> dict:
+    """`{ws_handle: tss}` of every NON-EMPTY alternative actually stored, active
+    writing system or not."""
+    multi = sda.get_MultiStringProp(hvo, flid)
+    out = {}
+    for i in range(multi.StringCount):
+        tss, handle = multi.GetStringFromIndex(i, 0)
+        if tss is not None and _cats()._tss_read_text(tss):
+            out[int(handle)] = tss
+    return out
+
+
+class _Field:
+    """One selected custom field with its id and type on each side."""
+
+    def __init__(self, record, target, writing):
+        self.owner_class = record.owner_class
+        self.name = record.name
+        self.key = (record.owner_class, record.name)
+        self.src_flid = record.field_id
+        self.type = int(record.field_type or 0) & _TYPE_MASK
+        self.outcomes = {}            # owner source guid -> value landed?
+        self.tgt_flid = None
+        try:
+            self.tgt_flid = target.CustomFields.FindField(
+                record.owner_class, record.name) or None
+        except Exception as exc:  # noqa: BLE001 -- reported per value below
+            _log.warning("FindField(%s, %r) failed on the target: %s",
+                         record.owner_class, record.name, exc)
+        # Why NO value of this field can be written; "" when it can.
+        self.blocked = ""
+        if self.tgt_flid is None:
+            # In Preview a NEW field has no target id yet: Move creates it
+            # before any value is written.
+            if writing:
+                self.blocked = "the custom field does not exist in the target"
+        else:
+            tgt_type = _field_type(target, self.tgt_flid)
+            if tgt_type != self.type and not {tgt_type, self.type} <= _MULTI:
+                label = _cats().custom_field_type_label
+                self.blocked = (
+                    "the target's field has a different type (source %s, target "
+                    "%s); values are not transferred into a mismatched field"
+                    % (label(self.type), label(tgt_type)))
+
+
+class ValueFiller:
+    """The run's custom-field value state: which fields, and what happened."""
+
+    def __init__(self, source, target, records, ws_map, write):
+        self.source, self.target, self.write = source, target, write
+        self.ws_map = ws_map or {}
+        self.fields = {}
+        for record in records:
+            self.fields.setdefault(record.owner_class, []).append(
+                _Field(record, target, write))
+
+    # Resolved on first use, i.e. inside `fill`'s guard: a handle that cannot
+    # supply them costs the values (reported), not the whole run.
+    @cached_property
+    def _src(self):
+        return _sda(self.source)
+
+    @cached_property
+    def _tgt(self):
+        return _sda(self.target)
+
+    @cached_property
+    def _src_ids(self):
+        return _cats()._ws_id_by_handle(self.source)
+
+    @cached_property
+    def _tgt_handles(self):
+        return {i: h for h, i in
+                _cats()._ws_id_by_handle(self.target).items()}
+
+    # -- public ------------------------------------------------------------
+    def fill(self, owner_class, src_obj, new_obj, dropped, owner_guid="",
+             owner_label=None, only_if_empty=False) -> None:
+        """Copy every selected custom field of `owner_class` from `src_obj` to
+        `new_obj` (None in Preview). Never raises. `only_if_empty` keeps a
+        target value that is already set (fill-gaps merge)."""
+        for field in self.fields.get(owner_class, ()):
+            def drop(item, reason, item_guid="", relocated=False, _f=field):
+                _cats()._append_dropped_once(dropped, DroppedItemRecord(
+                    owner_kind=owner_class, owner_guid=owner_guid,
+                    owner_label=(_cats()._owner_label_for(owner_class, src_obj)
+                                 if owner_label is None else owner_label),
+                    field_name="custom field %s.%s" % _f.key,
+                    item_name=item, item_guid=item_guid, reason=reason,
+                    relocated=relocated))
+            try:
+                landed = self._fill_one(field, src_obj, new_obj, drop,
+                                        only_if_empty)
+            except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+                _log.warning("custom field %s.%s on %s: %s", owner_class,
+                             field.name, owner_guid, exc, exc_info=True)
+                drop("value", "value not transferred (%s: %s)"
+                     % (type(exc).__name__, exc))
+                landed = False
+            if landed is not None:
+                field.outcomes[owner_guid] = landed
+
+    def counts(self, planned=None) -> tuple:
+        """One `CustomFieldFill` per selected field, empty ones included.
+        `planned` is the plan's own tuple when this is the Move side."""
+        plan = {(p.owner_class, p.field_name): p for p in (planned or ())}
+        rows = []
+        for fields in self.fields.values():
+            for f in fields:
+                before = plan.get(f.key)
+                landed = sum(1 for ok in f.outcomes.values() if ok)
+                rows.append(CustomFieldFill(
+                    owner_class=f.owner_class, field_name=f.name,
+                    # Move runs after the definitions were created, so only the
+                    # plan still knows which ones were new.
+                    is_new=(before.is_new if before is not None
+                            else f.tgt_flid is None),
+                    planned=before.planned if before is not None else landed,
+                    filled=landed if self.write else 0,
+                    dropped=len(f.outcomes) - landed))
+        return tuple(rows)
+
+    # -- one value ---------------------------------------------------------
+    def _fill_one(self, field, src_obj, new_obj, drop, only_if_empty):
+        """True = landed (or would), False = dropped, None = nothing to copy."""
+        hvo, flid, kind = src_obj.Hvo, field.src_flid, field.type
+        tgt_hvo = new_obj.Hvo if self.write else None
+        args = (field, hvo, flid, tgt_hvo, drop, only_if_empty)
+        if kind in _MULTI:
+            return self._multi(*args)
+        if kind == _STRING:
+            return self._string(*args)
+        if kind in (_INTEGER, _BOOLEAN, _GENDATE):
+            return self._scalar(*args)
+        if kind == _REF_ATOMIC or kind in _REF_VECTOR:
+            return self._references(*args)
+        if self._unsupported_has_value(kind, hvo, flid):
+            drop("value", field.blocked or "values of type %r are not supported"
+                 % _cats().custom_field_type_label(kind))
+            return False
+        return None
+
+    def _multi(self, field, hvo, flid, tgt_hvo, drop, only_if_empty):
+        c = _cats()
+        source = _alternatives(self._src, hvo, flid)
+        if not source:
+            return None
+        if field.blocked:
+            drop("value", field.blocked)
+            return False
+        landed = False
+        for handle, tss in source.items():
+            src_id = _ws_id(self.source, handle, self._src_ids)
+            tgt_id = self.ws_map.get(src_id, src_id)
+            tgt_ws = self._tgt_handles.get(tgt_id)
+            if tgt_ws is None:
+                drop(src_id, "no target writing system %r for this alternative"
+                     % tgt_id)
+                continue
+            if not self.write:
+                landed = True
+                continue
+
+            def read(ws=tgt_ws):
+                return self._tgt.get_MultiStringAlt(tgt_hvo, field.tgt_flid, ws)
+            current = c._tss_read_text(read())
+            if current and (only_if_empty or current == c._tss_read_text(tss)):
+                landed = True
+                continue
+            self._tgt.SetMultiStringAlt(
+                tgt_hvo, field.tgt_flid, tgt_ws, self._localize(tss, tgt_ws))
+            if c._tss_read_text(read()) != c._tss_read_text(tss):
+                drop(src_id, "alternative not present on read-back")
+            else:
+                landed = True
+        return landed
+
+    def _string(self, field, hvo, flid, tgt_hvo, drop, only_if_empty):
+        c = _cats()
+        tss = self._src.get_StringProp(hvo, flid)
+        text = c._tss_read_text(tss) if tss is not None else None
+        if not text:
+            return None
+        if field.blocked:
+            drop("value", field.blocked)
+            return False
+        for handle in self._run_handles(tss):
+            src_id = _ws_id(self.source, handle, self._src_ids)
+            tgt_id = self.ws_map.get(src_id, src_id)
+            if tgt_id not in self._tgt_handles:
+                # The text survives; only its language label changes.
+                drop(src_id, "relocated: no target writing system %r; the text "
+                     "is kept in the default analysis writing system" % tgt_id,
+                     relocated=True)
+        if not self.write:
+            return True
+        current = c._tss_read_text(
+            self._tgt.get_StringProp(tgt_hvo, field.tgt_flid))
+        if current and (only_if_empty or current == text):
+            return True
+        self._tgt.SetString(tgt_hvo, field.tgt_flid, self._localize(
+            tss, getattr(self.target.Cache, "DefaultAnalWs", None)))
+        return self._verify(drop, text, c._tss_read_text(
+            self._tgt.get_StringProp(tgt_hvo, field.tgt_flid)))
+
+    def _scalar(self, field, hvo, flid, tgt_hvo, drop, only_if_empty):
+        getter, setter = {
+            _INTEGER: ("get_IntProp", "SetInt"),
+            _BOOLEAN: ("get_BooleanProp", "SetBoolean"),
+            _GENDATE: ("get_GenDateProp", "SetGenDate"),
+        }[field.type]
+
+        def is_empty(v):  # 0 / False are LCM's "never set"
+            return v.IsEmpty if field.type == _GENDATE else not v
+        value = getattr(self._src, getter)(hvo, flid)
+        if is_empty(value):
+            return None
+        if field.blocked:
+            drop("value", field.blocked)
+            return False
+        if not self.write:
+            return True
+        current = getattr(self._tgt, getter)(tgt_hvo, field.tgt_flid)
+        if current == value or (only_if_empty and not is_empty(current)):
+            return True
+        getattr(self._tgt, setter)(tgt_hvo, field.tgt_flid, value)
+        return self._verify(
+            drop, value, getattr(self._tgt, getter)(tgt_hvo, field.tgt_flid))
+
+    def _references(self, field, hvo, flid, tgt_hvo, drop, only_if_empty):
+        """List items, matched by GUID -- never by their short name."""
+        src_items = self._items(self._src, field.type, hvo, flid)
+        if not src_items:
+            return None
+        if field.blocked:
+            drop("value", field.blocked)
+            return False
+        wanted = []
+        for item in src_items:
+            obj = self._object(self.source, item)
+            try:
+                wanted.append(int(self._tgt.get_ObjFromGuid(obj.Guid)))
+            except Exception:  # noqa: BLE001 -- KeyNotFoundException on a miss
+                if __package__:
+                    from .references import _item_label
+                else:  # pragma: no cover
+                    from references import _item_label  # type: ignore
+                guid = str(obj.Guid).lower()
+                drop(_item_label(obj) or guid,
+                     "list item not present in the target", item_guid=guid)
+        if not wanted:
+            return False
+        if not self.write:
+            return True
+        current = self._items(self._tgt, field.type, tgt_hvo, field.tgt_flid)
+        if current == wanted or (only_if_empty and current):
+            return True
+        if field.type == _REF_ATOMIC:
+            self._tgt.SetObjProp(tgt_hvo, field.tgt_flid, wanted[0])
+        else:
+            values = wanted
+            if _cats()._is_dotnet(self._tgt):
+                from System import Array, Int32
+                values = Array[Int32](wanted)
+            self._tgt.Replace(tgt_hvo, field.tgt_flid, 0, len(current),
+                              values, len(wanted))
+        # A collection has no guaranteed order.
+        return self._verify(drop, sorted(wanted), sorted(self._items(
+            self._tgt, field.type, tgt_hvo, field.tgt_flid)))
+
+    # -- helpers -----------------------------------------------------------
+    @staticmethod
+    def _verify(drop, want, got) -> bool:
+        if got == want:
+            return True
+        drop("value", "value not present on read-back")
+        return False
+
+    @staticmethod
+    def _items(sda, kind, hvo, flid) -> list:
+        if kind == _REF_ATOMIC:
+            item = sda.get_ObjectProp(hvo, flid)
+            return [int(item)] if item else []
+        return [int(sda.get_VecItem(hvo, flid, i))
+                for i in range(sda.get_VecSize(hvo, flid))]
+
+    @staticmethod
+    def _object(project, hvo):
+        return project.Cache.ServiceLocator.ObjectRepository.GetObject(hvo)
+
+    def _unsupported_has_value(self, kind, hvo, flid) -> bool:
+        if kind == _OWNING_ATOMIC:
+            return bool(self._src.get_ObjectProp(hvo, flid))
+        if kind in _OWNING_VECTOR:
+            return self._src.get_VecSize(hvo, flid) > 0
+        # FLEx's own dialog cannot create any other type, and there is no
+        # generic "is it set" test for them: report rather than guess empty.
+        return True
+
+    def _localize(self, tss, fallback_ws):
+        """`tss` with its run properties kept and its writing-system handles
+        translated to the target's."""
+        c = _cats()
+        if not c._is_dotnet(tss):
+            return tss
+        return c._tss_remap_ws_runs(
+            tss, fallback_ws, self._src_ids_with(tss), self._tgt_handles,
+            self.ws_map)
+
+    def _src_ids_with(self, tss) -> dict:
+        """The active source ids plus any inactive one `tss` uses."""
+        ids = dict(self._src_ids)
+        for handle in self._run_handles(tss):
+            ids.setdefault(handle, _ws_id(self.source, handle, self._src_ids))
+        return ids
+
+    @staticmethod
+    def _run_handles(tss) -> list:
+        """Distinct writing-system handles of the runs of a live string."""
+        if not _cats()._is_dotnet(tss):
+            return []
+        from SIL.LCModel.Core.KernelInterfaces import FwTextPropType
+        handles = []
+        for i in range(int(tss.RunCount)):
+            res = tss.get_Properties(i).GetIntPropValues(
+                int(FwTextPropType.ktptWs), 0)
+            handle = int(res[0] if isinstance(res, tuple) else res)
+            if handle > 0 and handle not in handles:
+                handles.append(handle)
+        return handles
+
+
+# ---------------------------------------------------------------------------
+# Run wiring
+# ---------------------------------------------------------------------------
+
+def build(source, target, selection, ws_map, *, write) -> Optional[ValueFiller]:
+    """The run's filler over its SELECTED custom fields (the same enumeration
+    the definitions are planned from); None when the category is off."""
+    if selection is None or not selection.is_on(GrammarCategory.CUSTOM_FIELDS):
+        return None
+    records = _cats().custom_fields_enumerate_source(
+        SimpleNamespace(source_handle=source), selection)
+    return ValueFiller(source, target, records, ws_map, write)
+
+
+def attach(context, filler) -> None:
+    """Hang the run's filler (or None) on its context, where `fill` finds it."""
+    object.__setattr__(context, "_custom_values", filler)
+
+
+def fill(context, owner_class, src_obj, new_obj, dropped, owner_guid="",
+         owner_label=None) -> None:
+    """Fill `new_obj`'s custom fields (Move), or count and report what would be
+    filled (Preview, `new_obj=None`). No-op when no filler is attached."""
+    filler = getattr(context, "_custom_values", None)
+    if filler is not None:
+        filler.fill(owner_class, src_obj, new_obj, dropped, owner_guid,
+                    owner_label)
+
+
+# ---------------------------------------------------------------------------
+# Display reader (merge preview pane)
+# ---------------------------------------------------------------------------
+
+def read_for_display(project, obj, flid) -> Any:
+    """Text of custom field `flid` on `obj`: a str, or `{ws_id: text}` with
+    EVERY alternative of a multistring. Returns NotImplemented for the other
+    types and for a handle without a data-access layer, so the caller keeps its
+    own reader for those."""
+    c = _cats()
+    if not getattr(getattr(project, "Cache", None), "DomainDataByFlid", None):
+        return NotImplemented
+    kind = _field_type(project, flid)
+    if kind == _STRING:
+        tss = _sda(project).get_StringProp(obj.Hvo, flid)
+        return c._tss_read_text(tss) if tss is not None else None
+    if kind in _MULTI:
+        known = c._ws_id_by_handle(project)
+        return {_ws_id(project, h, known): c._tss_read_text(t)
+                for h, t in _alternatives(_sda(project), obj.Hvo, flid).items()}
+    return NotImplemented

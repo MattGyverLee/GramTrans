@@ -126,3 +126,73 @@ def test_create_early_and_idempotent():
         "[FAIL] Second run planned %d create-definition action(s); expected 0 "
         "(idempotent by (owner_class, name) match)." % len(creates2)
     )
+
+
+# ---------------------------------------------------------------------------
+# Issue #306: the VALUES arrive (spec 016 SC-004, "present AND populated").
+# A different target from the test above: `Ejagham Full GT-Test` already holds
+# most of these entries by GUID, so they are skipped and nothing would be filled.
+# ---------------------------------------------------------------------------
+
+VALUE_TARGET = "Target"
+VALUE_BACKUP = (Path(__file__).resolve().parents[2] / "backups"
+                / "Target 2026-07-06 0218.fwbackup")
+EXPECTED_VALUES = {("LexSense", "Target Equivalent"): 27,
+                   ("MoForm", "Allomorph Comment"): 9}
+
+
+def _custom_values(project_name):
+    """`{(owner_class, field): {owner_guid: {ws_id: text} | text}}`, non-empty
+    only, read from a fresh read-only open. Lives beside the engine's own reader
+    on purpose: it goes through `read_for_display`, not through the filler."""
+    from gramtrans.Lib import custom_values as CV
+    proj = FLExProject()
+    proj.OpenProject(projectName=project_name, writeEnabled=False)
+    try:
+        owners = {"LexSense": list(proj.Senses.GetAll()), "MoForm": []}
+        for entry in proj.LexEntry.GetAll():
+            owners["MoForm"] += [a for a in (
+                [entry.LexemeFormOA] + list(entry.AlternateFormsOS))
+                if a is not None]
+        out = {}
+        for owner_class, name in EXPECTED_VALUES:
+            flid = proj.CustomFields.FindField(owner_class, name)
+            assert flid, "[FAIL] %s.%s missing in %s" % (
+                owner_class, name, project_name)
+            values = {str(o.Guid).lower(): CV.read_for_display(proj, o, flid)
+                      for o in owners[owner_class]}
+            out[owner_class, name] = {g: v for g, v in values.items() if v}
+        return out
+    finally:
+        proj.CloseProject()
+
+
+def test_values_are_populated_and_a_rerun_is_idempotent():
+    """SC-004: every source value arrives on the same owner with the same text
+    in every writing system; a second run changes nothing."""
+    try:
+        restore.restore_target(VALUE_TARGET, backup_path=VALUE_BACKUP)
+    except restore.RestoreError as exc:
+        pytest.skip(str(exc))
+    source = _custom_values(SOURCE_NAME)
+    assert {k: len(v) for k, v in source.items()} == EXPECTED_VALUES
+
+    target_path = r"C:\ProgramData\SIL\FieldWorks\Projects\Target"
+
+    def transfer():
+        return full_run.run_full_transfer(
+            SOURCE_NAME, VALUE_TARGET, target_path,
+            exclude=full_run.FULL_COVERAGE, ws_mapping_mode="full")
+
+    _plan, report = transfer()
+    fills = {(f.owner_class, f.field_name): f
+             for f in report.custom_field_fills}
+    for key, count in EXPECTED_VALUES.items():
+        assert (fills[key].planned, fills[key].filled, fills[key].dropped) \
+            == (count, count, 0), fills[key]
+    assert _custom_values(VALUE_TARGET) == source
+
+    plan2, _report2 = transfer()
+    assert not [a for a in plan2.actions
+                if isinstance(a, CreateDefinitionAction)]
+    assert _custom_values(VALUE_TARGET) == source

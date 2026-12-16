@@ -3364,6 +3364,27 @@ class CreatedPosChildren:
 
 
 @dataclass(frozen=True)
+class CustomFieldFill:
+    """Issue #306 / spec 016 FR-011: value counts of ONE selected custom field.
+
+    A "value" is one owner's non-empty content for the field; a multistring
+    with several alternatives is one value, landed when any of them landed
+    (each lost alternative still has its own `DroppedItemRecord`).
+
+    is_new  : the definition is created by this run (else reused).
+    planned : values Preview said would be filled.
+    filled  : values Move wrote or found already equal; 0 in Preview.
+    dropped : non-empty source values of which nothing can be transferred.
+    """
+    owner_class: str
+    field_name: str
+    is_new: bool
+    planned: int = 0
+    filled: int = 0
+    dropped: int = 0
+
+
+@dataclass(frozen=True)
 class CreateDefinitionAction:
     """CREATE_DEFINITION — schema-level action for a custom field that does not
     yet exist in the target.
@@ -3656,6 +3677,8 @@ class RunPlan:
     # `extra_lines` param -- P0-2, feature-025 cycle-6 remediation) before
     # Move ever writes.
     reversal_decisions: tuple = ()  # tuple[ReversalDecision, ...]
+    # Issue #306 (spec 016 FR-011): values to fill per selected custom field.
+    custom_field_fills: tuple = ()  # tuple[CustomFieldFill, ...]
     # ---- Feature 038 (transfer fidelity gaps) -------------------------------
     # All four are additive `tuple = ()` so every existing run snapshot stays
     # valid without migration -- the same pattern `dropped_items` above
@@ -4846,6 +4869,9 @@ class RunReport:
     # `PlannedAction.owned_children`; Move overwrites it with the counts the
     # writes measured. Additive, empty default.
     created_pos_children: tuple = ()  # tuple[CreatedPosChildren, ...]
+    # Issue #306 (spec 016 FR-011): value counts per selected custom field.
+    # Preview carries the plan's, Move the measured ones.
+    custom_field_fills: tuple = ()  # tuple[CustomFieldFill, ...]
     # Issue #143: every ReferenceDecisionRecord the plan's actions/overwrites
     # carry, flattened, so the run-report JSON serializes them (Preview
     # computed them but nothing rendered or serialized them).

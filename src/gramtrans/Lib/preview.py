@@ -1461,6 +1461,16 @@ def build_run_plan(
         from ws_mapping import to_ws_map_dict as _to_ws_map_dict  # type: ignore
     object.__setattr__(context, '_ws_map', _to_ws_map_dict(ws_mapping))
 
+    # Issue #306: the run's selected custom fields, read-only here. The entry
+    # planners count what Move will fill (spec 016 FR-011).
+    if __package__:
+        from . import custom_values as _custom_values
+    else:
+        import custom_values as _custom_values  # type: ignore
+    _value_filler = _custom_values.build(
+        source, target, selection, context._ws_map, write=False)
+    _custom_values.attach(context, _value_filler)
+
     # Phase 3a leaf-category dispatch: iterate every Phase 3a category
     # that's enabled in the selection.  Each category's registered
     # callbacks live in Lib/categories.py.  Errors-as-skips: if an
@@ -1977,6 +1987,9 @@ def build_run_plan(
         # Feature 025 (US1, T018/T019): the reversal closure walk's
         # decision output (see the call site above).
         reversal_decisions=tuple(_reversal_decisions),
+        # Issue #306: values to fill per selected custom field.
+        custom_field_fills=(
+            _value_filler.counts() if _value_filler is not None else ()),
         # Feature 025 (US3, T033): the config-view copy plan (see the call
         # site above); `missing_refs` on each record are already folded
         # into `dropped_items` above.
@@ -2807,8 +2820,15 @@ def render_preview_extra_lines(plan: RunPlan) -> Tuple[str, ...]:
         from . import deferred_links as _deferred_links
     else:
         import deferred_links as _deferred_links  # type: ignore
+    if __package__:
+        from .report import render_custom_field_fills
+    else:
+        from report import render_custom_field_fills  # type: ignore
     return (
         tuple(render_reversal_decisions(plan))
+        # Issue #306 (spec 016 FR-011): custom-field value counts.
+        + render_custom_field_fills(
+            getattr(plan, "custom_field_fills", ()), moved=False)
         + tuple(render_config_view_records(plan))
         + tuple(render_feature_category_links(plan))
         + tuple(render_complex_feature_type_refs(plan))
