@@ -9,12 +9,19 @@ example text over a missing type, and must never let the error escape.
 from __future__ import annotations
 
 import pytest
+from test_owned_object_walk import (
+    _FakeContext,
+    _FakeExample,
+    _FakePossibility,
+    _FakeProject,
+    _FakeSourceSense,
+    _FakeSyncOps,
+    _FakeTargetList,
+    _FakeTranslation,
+    _NewSense,
+)
 
 from gramtrans.Lib import owned
-from test_owned_object_walk import (
-    _FakeContext, _FakeExample, _FakePossibility, _FakeProject, _FakeSourceSense,
-    _FakeSyncOps, _FakeTargetList, _FakeTranslation, _NewSense,
-)
 
 KNOWN = "d7f7164a-e8cf-11d3-9764-00c04f186933"
 SUBTYPE = "d7f7164b-e8cf-11d3-9764-00c04f186933"

@@ -4,9 +4,9 @@ GramTrans copies `LexExampleSentence.TranslationsOC` only through flexicon's
 `ExampleOperations.GetSyncableProperties` -> `ApplySyncableProperties`
 (see the note in `Lib/owned.py`), so the GUID survives only if BOTH halves
 carry it (flexicon #985, in the first release after 4.13.1). This runs that
-real flexicon pair over fake LCM objects. It makes no assumption about the key name or helper flexicon uses: it only checks the GUID
-that reaches the factory.
-
+carry it (flexicon #985, in the first release after 4.13.1). This runs that
+real flexicon pair over fake LCM objects. It makes no assumption about the key
+name or helper flexicon uses: it only checks the GUID that reaches the factory.
 The round trip runs in a subprocess because it loads the SIL assemblies, and
 other unit tests depend on those being absent from the pytest process. It skips
 where FieldWorks is not installed (hosted CI).
