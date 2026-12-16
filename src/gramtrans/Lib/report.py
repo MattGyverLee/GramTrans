@@ -100,6 +100,7 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
                      extra_process_rules=(),
                      extra_affix_slot_links=(),
                      extra_created_pos_children=None,
+                     extra_custom_field_fills=None,
                      not_added=None,
                      text_added: int = 0,
                      text_updated: int = 0,
@@ -477,6 +478,10 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
         affix_slot_links=tuple(getattr(plan, "affix_slot_links", ()))
         + tuple(extra_affix_slot_links),
         census=census,
+        # Issue #306: Move passes the measured counts; Preview gets the plan's.
+        custom_field_fills=tuple(
+            extra_custom_field_fills if extra_custom_field_fills is not None
+            else getattr(plan, "custom_field_fills", ())),
         # Issue #126: owned children of each created POS. Move passes the
         # MEASURED rows; every other caller (Preview) gets the plan's
         # projection, so both legs read one shape from one source.
@@ -1921,6 +1926,15 @@ def _to_snapshot_json(self) -> str:
             for r in self.created_pos_children
         ]
 
+    # Issue #306: custom-field value counts.
+    if self.custom_field_fills:
+        payload["custom_field_fills"] = [
+            {"owner_class": f.owner_class, "field_name": f.field_name,
+             "is_new": f.is_new, "planned": f.planned, "filled": f.filled,
+             "dropped": f.dropped, "partial": f.partial}
+            for f in self.custom_field_fills
+        ]
+
     # FR-023..FR-025: MoAffixProcess outcomes, reproduced or not.
     if self.process_rules:
         payload["process_rules"] = [
@@ -2184,6 +2198,26 @@ def _is_source_missing(skip) -> bool:
     """Issue #85: a blocked skip whose SOURCE object was not found -- a source
     data error, worded so by every `ActionOutcome.skipped` site that hits it."""
     return "not found in the source project" in str(getattr(skip, "detail", ""))
+
+
+def render_custom_field_fills(fills, *, moved: bool) -> tuple:
+    """Issue #306 (spec 016 FR-011): per-field custom-value counts. Shared by
+    the text summary, the Preview extra lines and the wizard's stats panel
+    (neither of the last two renders the text summary)."""
+    if not fills:
+        return ()
+
+    def _fill_row(f) -> str:
+        kind = "new field" if f.is_new else "existing field"
+        count = (f"{f.filled} of {f.planned} planned value(s) filled"
+                 if moved else f"{f.planned} value(s) to fill")
+        lost = f", {f.partial} of them only in part" if f.partial else ""
+        if f.dropped:
+            lost += f", {f.dropped} dropped with a reason"
+        return f"    - {f.owner_class}.{f.field_name} ({kind}): {count}{lost}"
+
+    return (f"  Custom fields -- {len(fills)} selected:",
+            *_rows(fills, _fill_row))
 
 
 def render_text_summary(report: RunReport) -> Iterable[str]:
@@ -2744,6 +2778,12 @@ def _render_038_lines(report: RunReport) -> Iterable[str]:
 
         for line in _rows(created_children, _created_children_row):
             yield line
+
+    # ---- Issue #306 (spec 016 FR-011): custom-field values ---------------
+    for line in render_custom_field_fills(
+            getattr(report, "custom_field_fills", ()),
+            moved=report.mode == RunMode.MOVE):
+        yield line
 
     # ---- FR-023..FR-025 / SC-006: process rules --------------------------
     process_rules = getattr(report, "process_rules", ())

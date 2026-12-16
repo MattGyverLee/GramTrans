@@ -1865,6 +1865,10 @@ def _read_custom_fields(handle: Any, obj: Any, owner_class: str, prefix: str) ->
     """
     result: dict[str, Any] = {}
     try:
+        if __package__:
+            from .custom_values import read_for_display
+        else:  # pragma: no cover
+            from custom_values import read_for_display  # type: ignore
         cf_ops = getattr(handle, "CustomFields", None)
         if cf_ops is None:
             return result
@@ -1877,8 +1881,15 @@ def _read_custom_fields(handle: Any, obj: Any, owner_class: str, prefix: str) ->
                 if isinstance(item, (list, tuple)) and len(item) >= 2:
                     _flid, field_name = item[0], item[1]
                 else:
-                    field_name = str(item)
-                value = _coerce_cf_value(cf_ops.GetValue(obj, field_name))
+                    _flid, field_name = None, str(item)
+                # Issue #306: text by field id -- `GetValue` finds no MoForm
+                # field on a concrete allomorph and shows a multistring in one
+                # writing system only. It still serves the other types.
+                value = (read_for_display(handle, obj, _flid)
+                         if _flid else NotImplemented)
+                if value is NotImplemented:
+                    value = cf_ops.GetValue(obj, field_name)
+                value = _coerce_cf_value(value)
                 if not _is_empty_value(value):
                     result[prefix + field_name] = value
             except Exception as _e:

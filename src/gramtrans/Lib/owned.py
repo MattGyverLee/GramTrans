@@ -699,6 +699,16 @@ def _create_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, dr
     return factory.Create(parsed_guid, new_owner)
 
 
+def _custom_values():
+    """`Lib/custom_values.py`, imported lazily like this module's other
+    cross-module helpers."""
+    if __package__:
+        from . import custom_values
+    else:  # pragma: no cover
+        import custom_values  # type: ignore
+    return custom_values
+
+
 def _report_missing_translation_types(src_child, target, dropped) -> set:
     """Translation types (lowercased GUIDs) used by `src_child`'s
     `TranslationsOC` that the target lacks, each reported as a lost `TypeRA`.
@@ -877,6 +887,9 @@ def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, 
     _copy_supp(child_class_name, src_child, new_child, source=source,
                target=target, ws_map=ws_map, dropped=dropped, owner_guid=guid,
                owner_label=_references._item_label(src_child))
+    # Issue #306: custom fields of sub-senses and examples.
+    _custom_values().fill(ctx, child_class_name, src_child, new_child, dropped,
+                          guid, _references._item_label(src_child))
 
     child_refs = spec.child_refs
     if spec.create_kind == OwnedCreateKind.OWNER_PLUS_TYPE and spec.type_ref_field:
@@ -1191,6 +1204,9 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
                     item_name=_references._item_label(src_child),
                     item_guid=child_guid,
                 ))
+                _custom_values().fill(
+                    ctx, _child_class_name(spec.factory), src_child, None,
+                    dropped, child_guid, _references._item_label(src_child))
                 _report_missing_translation_types(
                     src_child, ctx.target_handle, dropped)
                 records.extend(_plan_child_ref_decisions(

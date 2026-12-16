@@ -468,6 +468,15 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     # OVERWRITE loop, which runs first, can record MSA slot-link outcomes on
     # the SAME list the 17.1 sub-pass later appends to.
     _affix_slot_links: list = []
+    # Issue #306: the run's selected custom fields. Built once, here, so the
+    # OVERWRITE loop and the create path share its field ids and counts. The
+    # definitions already exist: api._ensure_custom_fields ran before execute.
+    if __package__:
+        from . import custom_values as _custom_values
+    else:
+        import custom_values as _custom_values  # type: ignore
+    _value_filler = _custom_values.build(
+        source, target, plan.selection, ws_map, write=True)
 
     if _log.isEnabledFor(logging.DEBUG):
         _log.debug(
@@ -626,6 +635,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                 ow, source, target, report_sink, tag, interactive_session,
                 ws_map=ws_map, dropped=_dropped, resolver_cache=_resolver_cache,
                 affix_slot_links=_affix_slot_links,
+                value_filler=_value_filler,
             ) or []
             extra_skips.extend(s for s in _ow_result if isinstance(s, Skip))
 
@@ -700,6 +710,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     # WS remap dict read by the create-path ApplySyncableProperties calls
     # (categories.py) that only receive `context`, not the ws_map arg.
     object.__setattr__(exec_ctx, '_ws_map', ws_map)
+    _custom_values.attach(exec_ctx, _value_filler)
     # Phase 3c: collector for execute-time skips emitted by tail blocks
     # (AFFIX_TEMPLATES 17.1 sub-pass, STEMS post-pass A) — folded into the
     # run report's extra_skips after the leaf loop.
@@ -1179,6 +1190,10 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
         # PLAN, not actual write outcomes).
         extra_leaf_execution_failures=tuple(_leaf_execution_failures),
         extra_created_pos_children=tuple(_created_pos_children),
+        # Issue #306: values actually filled, next to what Preview planned.
+        extra_custom_field_fills=(
+            _value_filler.counts(getattr(plan, "custom_field_fills", ()))
+            if _value_filler is not None else ()),
         not_added=tuple(_not_added),
         text_added=_texts_added,
         text_updated=_texts_updated,
@@ -2059,7 +2074,7 @@ def _apply_merge_decisions(src_props, decisions, tgt_pre_props, run_id, category
     """Phase 2 (FR-202..205) -- filter `src_props` per user resolutions.
 
     Per research.md R3, decisions are applied as a dict-filter pass that
-    mirrors `_dedupe_custom_fields`:
+    never mutates its input:
 
     - TAKE_SOURCE: leave src_props[k] unchanged (Phase 1 default).
     - KEEP_TARGET: drop src_props[k] entirely (target's value survives).
@@ -2114,29 +2129,6 @@ def _apply_merge_decisions(src_props, decisions, tgt_pre_props, run_id, category
             out[k] = d.custom_value
             continue
     return out, skips
-
-
-def _dedupe_custom_fields(src_props, tgt_pre_props):
-    """FR-107: drop custom-field keys from `src_props` whose value already
-    matches the target's pre-overwrite value.  Keys not in `tgt_pre_props`
-    are left in `src_props` (overwrite path).  Keys present in
-    `tgt_pre_props` but not in `src_props` are preserved by virtue of
-    ApplySyncableProperties only touching keys it receives.
-
-    Custom fields are identified by name prefix "Custom" (flexicon emits
-    them as "Custom_<FieldName>" in the syncable props dict).  Non-custom
-    properties pass through unchanged so FR-109 (source wins) still applies.
-
-    Returns a new dict; does not mutate inputs.
-    """
-    if not isinstance(src_props, dict) or not isinstance(tgt_pre_props, dict):
-        return src_props
-    out = {}
-    for k, v in src_props.items():
-        if str(k).startswith("Custom") and k in tgt_pre_props and tgt_pre_props[k] == v:
-            continue  # identical custom field -- skip the no-op write
-        out[k] = v
-    return out
 
 
 def _first_pos_guid(plan: RunPlan):
@@ -2477,9 +2469,7 @@ def _execute_overwrite_identity_remap(
         return
 
     tgt_pre_props = strip_residue_props(target.LexEntry.GetSyncableProperties(tgt_entry))
-    src_props = _dedupe_custom_fields(
-        source.LexEntry.GetSyncableProperties(src_entry), tgt_pre_props
-    )
+    src_props = source.LexEntry.GetSyncableProperties(src_entry)
     target.LexEntry.ApplySyncableProperties(
         tgt_entry, src_props,
         fill_gaps=fill_gaps,
@@ -4534,7 +4524,8 @@ def _overwrite_msa_slots(src_ia, new_ia, target_slots_by_guid, *, src_msa_guid,
 
 def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidueTag,
                        interactive_session=None, ws_map=None, dropped=None,
-                       resolver_cache=None, affix_slot_links=None):
+                       resolver_cache=None, affix_slot_links=None,
+                       value_filler=None):
     """Apply a single PlannedOverwrite: look up the target object by GUID,
     pull source's syncable properties, and apply them via flexicon's
     `ApplySyncableProperties`.
@@ -4549,6 +4540,8 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
     collector (`execute()`'s `_affix_slot_links`); the MSA branch appends a
     record ONLY when its SlotsRC re-sync did not land (see
     `_overwrite_msa_slots`). Defaults to a call-local list.
+    `value_filler` (issue #306): the run's `custom_values.ValueFiller`; the
+    ENTRY / SENSE / ALLOMORPH branches fill custom fields through it.
     `resolver_cache` (same feature): the per-run GUID -> resolved/created
     target item cache (`execute()`'s `_resolver_cache`, FR-012 idempotency,
     also shared with the ADD/closure path). Both default to a fresh,
@@ -4620,9 +4613,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             report_sink.Warning(f"  [OW] POS {src_guid[:8]} not found in source or target")
             return
         tgt_pre_props = strip_residue_props(target.POS.GetSyncableProperties(tgt_obj))
-        src_props = _dedupe_custom_fields(
-            source.POS.GetSyncableProperties(src_obj), tgt_pre_props
-        )
+        src_props = source.POS.GetSyncableProperties(src_obj)
         log = _resolve_decisions_for(overwrite, interactive_session)
         src_props, tagged, ow_skips = _resolve_and_tag(
             src_props, tgt_pre_props, tag, log,
@@ -4718,7 +4709,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
     # ENTRY (Phase 0 verb-vertical) and the entry-shaped Phase 3c leaf
     # categories AFFIXES / STEMS (FR-338 / SC-302) share the identical
     # entry-level overwrite path — no category-specific merge code: the
-    # same _dedupe_custom_fields + _resolve_and_tag generic helpers run for
+    # same _resolve_and_tag generic helper runs for
     # all three, so per-field conflicts surface to Phase 2 uniformly.
     #
     # LATENCY NOTE (feature 024 US2, this cycle): this branch is currently
@@ -4756,9 +4747,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             report_sink.Warning(f"  [OW] Source LexEntry {src_guid[:8]} vanished")
             return
         tgt_pre_props = strip_residue_props(target.LexEntry.GetSyncableProperties(tgt_entry))
-        src_props = _dedupe_custom_fields(
-            source.LexEntry.GetSyncableProperties(src_entry), tgt_pre_props
-        )
+        src_props = source.LexEntry.GetSyncableProperties(src_entry)
         # Feature 024 US2 (FIX 1, root-cause option (a)): strip the
         # entry-level reference fields UNCONDITIONALLY (empty or not)
         # BEFORE the raw ApplySyncableProperties call -- see the
@@ -4797,6 +4786,11 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             # the ADD/closure path's default union semantic.
             clear_before_add=True,
         )
+        if value_filler is not None:
+            value_filler.fill(
+                "LexEntry", src_entry, tgt_entry, dropped, src_guid,
+                only_if_empty=(
+                    getattr(overwrite, "write_mode", "overwrite") == "merge"))
         cache = target.Cache
         apply_residue(tgt_entry, cache.DefaultAnalWs, tagged)
         report_sink.Info(f"  LexEntry overwritten ({cat.value})  guid={src_guid}")
@@ -4855,9 +4849,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             report_sink.Warning(f"  [OW] Source LexSense {src_guid[:8]} vanished")
             return
         tgt_pre_props = strip_residue_props(target.Senses.GetSyncableProperties(tgt_sense))
-        src_props = _dedupe_custom_fields(
-            source.Senses.GetSyncableProperties(src_sense), tgt_pre_props
-        )
+        src_props = source.Senses.GetSyncableProperties(src_sense)
         # Feature 024 US2 (FIX 1, root-cause option (a)): strip the
         # sense-level reference fields UNCONDITIONALLY (empty or not)
         # BEFORE the raw ApplySyncableProperties call -- see the
@@ -4922,6 +4914,11 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
                 item_guid=str(_raw_sense_type_guid),
                 reason="unresolved custom SenseTypeRA reference (no source object available)",
             ))
+        if value_filler is not None:
+            value_filler.fill(
+                "LexSense", src_sense, tgt_sense, dropped, src_guid,
+                only_if_empty=(
+                    getattr(overwrite, "write_mode", "overwrite") == "merge"))
         cache = target.Cache
         apply_residue(tgt_sense, cache.DefaultAnalWs, tagged)
         report_sink.Info(f"  LexSense overwritten  guid={src_guid}")
@@ -5061,15 +5058,18 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         ow_skips = []
         tagged = tag.with_snapshot(tgt_pre_props)
         if src_allo is not None:
-            src_props = _dedupe_custom_fields(
-                source.Allomorphs.GetSyncableProperties(src_allo), tgt_pre_props
-            )
+            src_props = source.Allomorphs.GetSyncableProperties(src_allo)
             log = _resolve_decisions_for(overwrite, interactive_session)
             src_props, tagged, ow_skips = _resolve_and_tag(
                 src_props, tgt_pre_props, tag, log,
                 GrammarCategory.ALLOMORPH, overwrite.target_guid, tag.run_id,
             )
             target.Allomorphs.ApplySyncableProperties(tgt_allo, src_props, ws_map=ws_map)
+        if value_filler is not None and src_allo is not None:
+            value_filler.fill(
+                "MoForm", src_allo, tgt_allo, dropped, src_guid,
+                only_if_empty=(
+                    getattr(overwrite, "write_mode", "overwrite") == "merge"))
         cache = target.Cache
         apply_residue(tgt_allo, cache.DefaultAnalWs, tagged)
         report_sink.Info(f"  IMoAffixAllomorph overwritten  src={src_guid[:8]}  tgt={tgt_guid[:8]}")

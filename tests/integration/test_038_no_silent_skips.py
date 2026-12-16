@@ -204,6 +204,9 @@ REPORT_FIELD_ROLES = {
     # Issue #126: owned children of each created POS. Detail about items
     # already counted as ADDs -- an annotation, not a fifth outcome.
     "created_pos_children": ANNOTATION,
+    # Issue #306: value counts per custom field. Detail about items already
+    # counted as ADDs; each lost value is its own `dropped_items` row.
+    "custom_field_fills": ANNOTATION,
     # Issue #143: per-reference decisions the plan/overwrites carry. Diagnostic
     # detail about items already counted elsewhere.
     "reference_decisions": ANNOTATION,
