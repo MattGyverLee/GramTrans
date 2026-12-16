@@ -709,6 +709,94 @@ def _custom_values():
     return custom_values
 
 
+def _report_missing_translation_types(src_child, target, dropped) -> set:
+    """Translation types (lowercased GUIDs) used by `src_child`'s
+    `TranslationsOC` that the target lacks, each reported as a lost `TypeRA`.
+
+    flexicon's `ExampleOperations.ApplySyncableProperties` rejects the WHOLE
+    example over one such type (flexicon #986), so Move clears them from the
+    payload and the text arrives untyped. Read-only: Preview calls it too.
+    Empty for a child with no `TranslationsOC`."""
+    type_spec = None
+    missing: set = set()
+    for trans in getattr(src_child, "TranslationsOC", None) or ():
+        type_item = getattr(trans, "TypeRA", None)
+        type_guid = _references._guid_str(type_item)
+        if not type_guid:
+            continue
+        if type_spec is None:
+            type_spec, = _references.field_specs_for("CmTranslation")
+        if _references._find_in_possibility_list(
+                type_spec.target_list_path(target), type_guid) is not None:
+            continue
+        missing.add(type_guid)
+        _append_dropped(dropped, DroppedItemRecord(
+            owner_kind="CmTranslation",
+            owner_guid=_references._guid_str(trans),
+            owner_label=_references._item_label(src_child),
+            field_name="TypeRA",
+            item_name=_references._item_label(type_item),
+            item_guid=type_guid,
+            reason="translation type absent in target; text kept without a type",
+        ))
+    return missing
+
+
+def _translation_row_has_text(row) -> bool:
+    """True when a sync payload row carries non-empty translation text."""
+    if not isinstance(row, dict):
+        return False
+    trans = row.get("Translation") or {}
+    return any(text for text in trans.values() if text)
+
+
+def _report_example_translations_not_copied(props, new_child, owner_label, dropped) -> None:
+    """After ExampleOperations sync, report translation rows that never landed (#318).
+
+    flexicon before 4.14.0 skipped any ``TranslationsOC`` row with no
+    resolvable ``TypeRA`` (warning only, no exception). GramTrans copies
+    examples only through that sync path, so the loss was invisible until this
+    reconciliation. flexicon >=4.14.0 (issues #985/#986) keeps untyped rows;
+    when they land on ``new_child``, this function stays quiet."""
+    if not isinstance(props, dict):
+        return
+    rows = props.get("TranslationsOC")
+    if not isinstance(rows, list):
+        return
+    on_target = {
+        (_references._guid_str(trans) or "").lower()
+        for trans in getattr(new_child, "TranslationsOC", None) or ()
+    }
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_guid = row.get("Guid")
+        guid = (
+            _references._guid_str(raw_guid)
+            if not isinstance(raw_guid, str)
+            else str(raw_guid).strip()
+        )
+        if not guid or not _translation_row_has_text(row):
+            continue
+        guid = guid.lower()
+        if guid in on_target:
+            continue
+        reason = (
+            "example translation without type not copied"
+            if not (row.get("TypeRA") if isinstance(row, dict) else None)
+            else "example translation not copied after sync"
+        )
+        _append_dropped(dropped, DroppedItemRecord(
+            owner_kind="CmTranslation",
+            owner_guid=guid,
+            owner_label=owner_label,
+            field_name="TranslationsOC",
+            item_name=guid,
+            item_guid=guid,
+            reason=reason,
+        ))
+
+
 def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, dropped):
     """Create one owned child (one `spec.owning_field` member of `new_owner`),
     copy its syncable properties, resolve its `child_refs`, give it the full
@@ -758,8 +846,20 @@ def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, 
         src_ops = getattr(source, sync_name)
         tgt_ops = getattr(target, sync_name)
         props = src_ops.GetSyncableProperties(src_child)
+        missing_types = _report_missing_translation_types(src_child, target, dropped)
+        if missing_types:
+            for row in props["TranslationsOC"]:
+                if (row["TypeRA"] or "").lower() in missing_types:
+                    row["TypeRA"] = None
         tgt_ops.ApplySyncableProperties(new_child, props, ws_map=ws_map)
-    except (AttributeError, TypeError) as exc:
+        if child_class_name == "LexExampleSentence":
+            _report_example_translations_not_copied(
+                props, new_child, _references._item_label(src_child), dropped)
+    except Exception as exc:
+        # Broad on purpose: flexicon rejects a payload with FP_ParameterError
+        # (e.g. a translation GUID already used in the target, flexicon #985),
+        # which is neither AttributeError nor TypeError, and this walk never
+        # raises. Same posture as the create failure above.
         # QC P2 fix: a swallowed sync-props failure used to leave a
         # content-less child shell with NO record at all -- a fidelity
         # loss just as real as an unresolved reference field (Principle I).
@@ -1107,6 +1207,8 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
                 _custom_values().fill(
                     ctx, _child_class_name(spec.factory), src_child, None,
                     dropped, child_guid, _references._item_label(src_child))
+                _report_missing_translation_types(
+                    src_child, ctx.target_handle, dropped)
                 records.extend(_plan_child_ref_decisions(
                     spec.child_refs, src_child, ctx, resolver_cache, dropped))
                 if spec.recurse:

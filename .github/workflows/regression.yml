@@ -48,10 +48,17 @@ jobs:
         with:
           python-version: '3.12'
 
+      # The floor may name a pyflexicon that is not released yet. When PyPI
+      # cannot satisfy it, install flexicon's main branch instead.
       - name: Install
+        shell: bash
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+          if ! python -m pip install -e ".[dev]"; then
+            echo "::warning::pyflexicon floor not satisfiable from PyPI; using flexicon main"
+            python -m pip install "pyflexicon @ git+https://github.com/MattGyverLee/flexicon@main"
+            python -m pip install -e ".[dev]"
+          fi
           python -m pip install flextoolslib
 
       # 1. SC-011 — the existing suite does not regress.

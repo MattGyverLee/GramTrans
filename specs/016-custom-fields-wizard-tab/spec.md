@@ -47,7 +47,8 @@ Consistent with spec 010 P-1, the page is referenced through a named accessor
 field name)` matches an existing target field is treated as **already present** — the field
 is reused and its values are filled; no new field is created. A **type difference** on a
 same-name/same-class match is **NOT a collision** and MUST NOT block the transfer: it is
-surfaced as an informational note. (This overrides the `IDENTITY_COLLISION` framing in the
+surfaced as an informational note, and that field's values are not transferred: each one is
+reported as dropped (amended 2026-12-16, issue #306). (This overrides the `IDENTITY_COLLISION` framing in the
 006 creation contract for the wizard-driven path.)
 
 Consistent with 009/010: no conflict-mode UI this phase (Layer-1 category default for
@@ -161,7 +162,8 @@ confirm the row reads IN TARGET with a type-difference note and the plan still p
    IN TARGET computed by `(owner class, field name)` match; blank when no target is bound.
 2. **Given** a source field matching a target field of a different data type, **When** the
    page renders, **Then** the row reads IN TARGET with an informational type-difference note
-   and is treated as already-present (reused, not recreated, not blocked).
+   and is treated as already-present (not recreated, not blocked; its values are reported
+   as dropped, per FR-008).
 3. **Given** the type-difference case, **When** the plan is computed, **Then** no
    `IDENTITY_COLLISION` skip is emitted and no create-definition action is planned for that
    field.
@@ -177,7 +179,8 @@ confirm the row reads IN TARGET with a type-difference note and the plan still p
 - **Field present in target, same type**: IN TARGET, no create action, values filled into the
   existing flid.
 - **Field present in target, different type**: IN TARGET + type-difference note, no create
-  action, values filled into the existing flid; NOT a collision (per resolved policy).
+  action; NOT a collision (per resolved policy). Its values are not filled; each is reported
+  as dropped (FR-008).
 - **List-backed field** (`ReferenceAtom` / `ReferenceCollection` pointing at a possibility
   list): the field definition carries its `list_root_guid`; whether the referenced list
   items themselves travel is governed by the existing engine closure, not re-specified here
@@ -217,7 +220,11 @@ confirm the row reads IN TARGET with a type-difference note and the plan still p
   treated as already-present — reused, values filled into the existing flid, no create action.
   A data-type difference on such a match MUST be surfaced as an informational note and MUST
   NOT be treated as a collision, MUST NOT emit `IDENTITY_COLLISION`, and MUST NOT block the
-  transfer.
+  transfer. Values MUST NOT be written into a field of a different type, because converting
+  them could silently alter data; each such value MUST be reported as dropped, with both types
+  named. MultiString and MultiUnicode count as the same type here;
+  formatting that a MultiUnicode field cannot hold MUST be reported. (Amended 2026-12-16, issue
+  #306; previously the values were to be filled.)
 - **FR-009**: For each selected field absent from the target, the transfer plan MUST emit
   exactly one create-definition action (via `MetaDataCacheAccessor.AddCustomField`) carrying
   the source field's type and, for list-backed types, its `list_root_guid`; help text and
@@ -269,7 +276,8 @@ confirm the row reads IN TARGET with a type-difference note and the plan still p
   IN TARGET and 0 create actions are planned; with a fresh target, 100% read NEW.
 - **SC-006**: A same-name/same-class field of differing type produces IN TARGET + a
   type-difference note, 0 `IDENTITY_COLLISION` skips, and 0 create actions — the transfer
-  proceeds and fills the existing flid.
+  proceeds, writes none of that field's values, and reports one drop per source value
+  (FR-008; amended 2026-12-16, issue #306).
 - **SC-007**: The wizard renders the Custom Fields page in position 2, immediately after
   Project+WS and before Phonology.
 - **SC-008**: The page presents no ADD_NEW / MERGE / OVERWRITE conflict-mode control; the
@@ -297,9 +305,8 @@ confirm the row reads IN TARGET with a type-difference note and the plan still p
   Move after the user reviews the dry-run — Principle III is preserved. Custom-field
   definitions ARE schema changes to the target MDC and MUST appear in the Preview.
 - A type difference on a `(class, name)` match is informational, never a collision (resolved
-  with the user); the field is reused as-is. Whether a differing type can even accept the
-  source value is a downstream value-write concern handled by the existing apply path
-  (skip + report on incompatible write), not a page-level block.
+  with the user); the target field is left as-is. Its values are skipped and reported as
+  dropped when values are written (FR-008), not blocked on the page.
 - Whether possibility-list items referenced by list-backed custom fields travel is governed
   by the existing engine closure (Constitution V) elsewhere, not re-specified here.
 - Selection state is derived from the current source inventory per page visit, following the
