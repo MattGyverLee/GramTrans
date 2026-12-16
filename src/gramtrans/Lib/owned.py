@@ -1182,6 +1182,34 @@ def _target_phonological_environments(target) -> list:
         return []
 
 
+def _link_resolved_item(dropped, coll, target_item, src_item, *, owner_kind,
+                        owner_guid, owner_label, field_name) -> None:
+    """`coll.Add(target_item)`, reporting a failure instead of losing the link
+    (#316). `coll` may be None (the new object does not expose the field). The
+    catch is broad because a live LCM failure is a .NET exception, not an
+    `AttributeError`/`TypeError`."""
+    try:
+        if coll is None:
+            raise ValueError("the target object does not expose this collection")
+        coll.Add(target_item)
+    except Exception as exc:  # noqa: BLE001 -- reported, never silent
+        _drop_failed_write(dropped, exc, src_item, owner_kind=owner_kind,
+                           owner_guid=owner_guid, owner_label=owner_label,
+                           field_name=field_name)
+
+
+def _drop_failed_write(dropped, exc, src_item, *, owner_kind, owner_guid,
+                       owner_label, field_name) -> None:
+    """Report one item that resolved in the target but could not be written."""
+    _log.warning("owned: %s write failed for %s %s: %s", field_name, owner_kind,
+                 owner_guid, exc, exc_info=True)
+    _append_dropped(dropped, DroppedItemRecord(
+        owner_kind=owner_kind, owner_guid=owner_guid, owner_label=owner_label,
+        field_name=field_name, item_name=_references._item_label(src_item),
+        item_guid=_references._guid_str(src_item),
+        reason=f"write failed: {type(exc).__name__}: {exc}"))
+
+
 def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
     """Link each of `src_allo.PhoneEnvRC`'s members to its target-project
     counterpart by GUID, or report it dropped -- never creates an
@@ -1198,11 +1226,10 @@ def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
         target_env = next(
             (e for e in target_envs if _references._guid_str(e) == env_guid), None)
         if target_env is not None:
-            if new_coll is not None:
-                try:
-                    new_coll.Add(target_env)
-                except (AttributeError, TypeError):
-                    pass
+            _link_resolved_item(
+                dropped, new_coll, target_env, src_env,
+                owner_kind="MoForm", owner_guid=owner_guid, owner_label=owner_label,
+                field_name="PhoneEnvRC")
             continue
         label = _references._item_label(src_env) or env_guid
         _append_dropped(dropped, DroppedItemRecord(
@@ -1454,21 +1481,26 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
 
     first = getattr(src_apr, "FirstAllomorphRA", None)
     if first is not None:
-        new_apr.FirstAllomorphRA = copy_set.get(_references._guid_str(first))
+        try:
+            new_apr.FirstAllomorphRA = copy_set.get(_references._guid_str(first))
+        except Exception as exc:  # noqa: BLE001 -- reported, never silent
+            _drop_failed_write(
+                dropped, exc, first, owner_kind="MoAlloAdhocProhib",
+                owner_guid=apr_guid, owner_label="", field_name="FirstAllomorphRA")
     for m in getattr(src_apr, "RestOfAllosRS", None) or []:
         copied = copy_set.get(_references._guid_str(m))
         if copied is not None:
-            try:
-                new_apr.RestOfAllosRS.Add(copied)
-            except (AttributeError, TypeError):
-                pass
+            _link_resolved_item(
+                dropped, getattr(new_apr, "RestOfAllosRS", None), copied, m,
+                owner_kind="MoAlloAdhocProhib", owner_guid=apr_guid, owner_label="",
+                field_name="RestOfAllosRS")
     for m in getattr(src_apr, "AllomorphsRS", None) or []:
         copied = copy_set.get(_references._guid_str(m))
         if copied is not None:
-            try:
-                new_apr.AllomorphsRS.Add(copied)
-            except (AttributeError, TypeError):
-                pass
+            _link_resolved_item(
+                dropped, getattr(new_apr, "AllomorphsRS", None), copied, m,
+                owner_kind="MoAlloAdhocProhib", owner_guid=apr_guid, owner_label="",
+                field_name="AllomorphsRS")
 
     try:
         ws = getattr(getattr(target, "Cache", None), "DefaultAnalWs", None)
@@ -1634,8 +1666,12 @@ def _reproduce_msenv_pos_ra(src_allo, new_allo, ctx, tag, resolver_cache,
     if target_pos is not None:
         try:
             _cast_moaffix_allomorph(new_allo).MsEnvPartOfSpeechRA = target_pos
-        except (AttributeError, TypeError):
-            pass
+        except Exception as exc:  # noqa: BLE001 -- reported, never silent
+            _drop_failed_write(
+                dropped, exc, src_pos, owner_kind="MoAffixAllomorph",
+                owner_guid=_references._guid_str(src_allo),
+                owner_label=_references._item_label(src_allo),
+                field_name="MsEnvPartOfSpeechRA")
         return
     _append_dropped(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph",
@@ -1744,11 +1780,10 @@ def _reproduce_inflection_classes_rc(src_allo, new_allo, ctx, tag,
         target_class = _resolve_or_create_infl_class(
             src_class, ctx, tag, resolver_cache)
         if target_class is not None:
-            if new_coll is not None:
-                try:
-                    new_coll.Add(target_class)
-                except (AttributeError, TypeError):
-                    pass
+            _link_resolved_item(
+                dropped, new_coll, target_class, src_class,
+                owner_kind="MoAffixAllomorph", owner_guid=owner_guid, owner_label=owner_label,
+                field_name="InflectionClassesRC")
             continue
         _append_dropped(dropped, DroppedItemRecord(
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
@@ -2265,11 +2300,10 @@ def _reproduce_position_rs(src_allo, new_allo, ctx, dropped) -> None:
         target_env = next(
             (e for e in target_envs if _references._guid_str(e) == env_guid), None)
         if target_env is not None:
-            if new_coll is not None:
-                try:
-                    new_coll.Add(target_env)
-                except (AttributeError, TypeError):
-                    pass
+            _link_resolved_item(
+                dropped, new_coll, target_env, src_env,
+                owner_kind="MoAffixAllomorph", owner_guid=owner_guid, owner_label=owner_label,
+                field_name="PositionRS")
             continue
         label = _references._item_label(src_env) or env_guid
         _append_dropped(dropped, DroppedItemRecord(
