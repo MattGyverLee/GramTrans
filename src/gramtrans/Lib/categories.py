@@ -9582,6 +9582,38 @@ _SENSE_SCOPE_GAP_FIELDS = (
 )
 
 
+def _report_dropped_sense_create_failure(dropped, src_entry, src_sense, reason) -> None:
+    """Issue #331: a top-level sense that failed ``ILexSenseFactory.Create``."""
+    if dropped is None:
+        return
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=_guid_str_from(src_entry),
+        owner_label=_owner_label_for("LexEntry", src_entry),
+        field_name="SensesOS",
+        item_name=_owner_label_for("LexSense", src_sense),
+        item_guid=_guid_str_from(src_sense),
+        reason=reason,
+    ))
+
+
+def _report_dropped_allomorph_create_failure(dropped, src_entry, src_allo,
+                                             is_lexeme_form, reason) -> None:
+    """Issue #331: lexeme form or alternate allomorph create returned / raised."""
+    if dropped is None:
+        return
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=_guid_str_from(src_entry),
+        owner_label=_owner_label_for("LexEntry", src_entry),
+        field_name=("LexemeFormOA" if is_lexeme_form
+                    else "AlternateFormsOS"),
+        item_name=_class_name_of(src_allo) or "(allomorph)",
+        item_guid=_guid_str_from(src_allo),
+        reason=reason,
+    ))
+
+
 def _report_dropped_sense_scope_gaps(src_sense, dropped) -> None:
     """Emit one `DroppedItemRecord` per item referenced by the remaining
     unconditional sense-scope-gap fields (`_SENSE_SCOPE_GAP_FIELDS`, now just
@@ -10309,7 +10341,10 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         s_guid = _guid_str_from(src_sense)
         try:
             new_sense = sense_factory.Create(DotNetGuid.Parse(s_guid), new_entry)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- never silent (#331)
+            _report_dropped_sense_create_failure(
+                dropped, src_entry, src_sense,
+                f"sense create failed: {type(exc).__name__}: {exc}")
             continue
         try:
             sprops = context.source_handle.Senses.GetSyncableProperties(src_sense)
@@ -11762,9 +11797,15 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             # on the Ejagham Mini sweep).
             new_allo = create_with_guid(
                 factory, _guid_str_from(src_allo), subclass)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- never silent (#331)
+            _report_dropped_allomorph_create_failure(
+                dropped, src_entry, src_allo, is_lexeme_form,
+                f"allomorph create failed: {type(exc).__name__}: {exc}")
             return
         if new_allo is None:
+            _report_dropped_allomorph_create_failure(
+                dropped, src_entry, src_allo, is_lexeme_form,
+                "allomorph create failed (factory returned None)")
             return
         if is_lexeme_form and entry_ie.LexemeFormOA is None:
             entry_ie.LexemeFormOA = new_allo
