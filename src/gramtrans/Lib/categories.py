@@ -21154,7 +21154,7 @@ def _repair_rule_input_poses(context, target, picks, dropped, skips):
 
 
 def _insert_missing_in_order(tgt_seq, src_items, by_guid, on_absent,
-                             on_insert_failed=None):
+                             on_insert_failed=None, on_member_landed=None):
     """Insert-only sequence repair shared by the #134 late passes.
 
     The target's members must be an in-order subsequence of the source's,
@@ -21189,23 +21189,25 @@ def _insert_missing_in_order(tgt_seq, src_items, by_guid, on_absent,
                 raise
         chain = _late_ref_guid_chain(tgt_seq)
         confirmed = idx < len(chain) and chain[idx] == g
-        if write_error and confirmed:
-            import logging as _logging
-            _logging.getLogger("gramtrans.Lib.categories").warning(
-                "insert_missing_in_order: Insert(%s) raised but read-back "
-                "shows member at index %s (%s)",
-                g, idx, write_error,
-            )
+        if confirmed:
+            if on_member_landed is not None:
+                on_member_landed(src_obj, g)
+            if write_error:
+                import logging as _logging
+                _logging.getLogger("gramtrans.Lib.categories").warning(
+                    "insert_missing_in_order: Insert(%s) raised but read-back "
+                    "shows member at index %s (%s)",
+                    g, idx, write_error,
+                )
             idx += 1
+            if write_error is None:
+                writes += 1
             continue
-        if write_error or not confirmed:
-            detail = write_error or (
-                "Insert returned but member absent on read-back")
-            if on_insert_failed is not None:
-                on_insert_failed(src_obj, g, detail)
-            continue
-        idx += 1
-        writes += 1
+        detail = write_error or (
+            "Insert returned but member absent on read-back")
+        if on_insert_failed is not None:
+            on_insert_failed(src_obj, g, detail)
+        continue
     return writes
 
 
@@ -21361,6 +21363,16 @@ def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
     return writes
 
 
+def _retract_moform_member_drop(dropped, owner_guid, field_name, item_guid):
+    """Issue #332: drop records from an earlier create-time pass for the same
+    (allomorph, field, item) are stale once the #134 late repair pass lands the
+    member. Mirrors ``_repair_rule_input_poses``'s per-item stale-key removal."""
+    if not dropped or not owner_guid or not field_name:
+        return
+    key = (owner_guid, field_name, item_guid or "")
+    dropped[:] = [r for r in dropped if _dropped_key(r) != key]
+
+
 def _repair_allomorph_refs(context, target, picks, dropped, skips):
     """#134 MED: `PhoneEnvRC`, `PositionRS`, `StemNameRA` on allomorphs that
     are ALREADY in the target (create-time wiring never revisits them, so an
@@ -21489,17 +21501,17 @@ def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips):
                 add_error = f"{type(exc).__name__}: {exc}"
             confirmed, readback_error = _infl_feat_in_collection(
                 tgt_envs, found, eg)
-            if confirmed and add_error is None:
+            if confirmed:
+                _retract_moform_member_drop(dropped, g, "PhoneEnvRC", eg)
                 have.add(eg)
-                writes += 1
-                continue
-            if confirmed and add_error:
-                import logging as _logging
-                _logging.getLogger("gramtrans.Lib.categories").warning(
-                    "late allomorph repair: allomorph %s PhoneEnvRC Add(%s) "
-                    "raised but read-back shows member present (%s)",
-                    g, eg, add_error)
-                have.add(eg)
+                if add_error is None:
+                    writes += 1
+                else:
+                    import logging as _logging
+                    _logging.getLogger("gramtrans.Lib.categories").warning(
+                        "late allomorph repair: allomorph %s PhoneEnvRC Add(%s) "
+                        "raised but read-back shows member present (%s)",
+                        g, eg, add_error)
                 continue
             reason = add_error or readback_error or (
                 "Add returned normally but environment is absent from "
@@ -21516,6 +21528,8 @@ def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips):
             lambda o, og, detail: _drop(
                 "PositionRS", o, og,
                 f"PositionRS Insert failed during late repair ({detail})"),
+            on_member_landed=lambda _o, og: _retract_moform_member_drop(
+                dropped, g, "PositionRS", og),
         )
         if n is None:
             skips.append(Skip(
@@ -21545,6 +21559,7 @@ def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips):
             if _try_wire_allomorph_stem_name_ra(
                     tgt_c, found, sg, owner_guid=g, src_allo=src_form,
                     dropped=dropped):
+                _retract_moform_member_drop(dropped, g, "StemNameRA", sg)
                 writes += 1
         else:
             _drop("StemNameRA", src_sn, sg,
