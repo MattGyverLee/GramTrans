@@ -77,7 +77,7 @@ def test_inactive_ws_is_reported_even_when_mapped(source):
     losses = wm.ws_usage_losses(source, _target(), _map(("fr", "fr")))
     by_tag = {d.owner_label: d for d in losses}
     assert set(by_tag) == {"fr", "etu-fonipa"}
-    assert "2 alternative(s)" in by_tag["fr"].reason
+    assert "2 built-in alternative(s)" in by_tag["fr"].reason
     assert by_tag["fr"].reason.startswith("unmapped_ws: ")
     assert {d.severity for d in losses} == {"warning"}
 
@@ -138,10 +138,10 @@ def test_page_lists_inactive_ws_marked_and_skipped_by_default(make_page):
     page = make_page(_target())
     assert _rows(page._vern_table) == [
         ("etu", page._CHOICE_MAP),
-        ("etu-fonipa (inactive in source, 1 values)", page._CHOICE_SKIP)]
+        ("etu-fonipa (inactive in source, 1 built-in values)", page._CHOICE_SKIP)]
     assert _rows(page._anal_table) == [
         ("en", page._CHOICE_MAP),
-        ("fr (inactive in source, 2 values)", page._CHOICE_SKIP)]
+        ("fr (inactive in source, 2 built-in values)", page._CHOICE_SKIP)]
     assert page.ws_skip_choices() == ()  # nobody chose these; Preview warns
     assert {e.source_ws_id for e in page.ws_mapping().entries} == {"etu", "en"}
 
