@@ -9,7 +9,7 @@ SAFETY: the whole module SKIPS unless BOTH:
 So it never runs by accident (it restores and mutates a real project).
 
 Run it:
-    set GRAMTRANS_E2E=1 && \
+    set GRAMTRANS_E2E=1 && set FLEXLIBS_REQUIRE_LIVE=1 && \
         python -m pytest tests/integration/test_custom_fields_live.py -m integration -v
 
 Prerequisites: FieldWorks 9 installed; source "Ejagham Mini" and a target
@@ -146,6 +146,8 @@ def _custom_values(project_name):
     only, read from a fresh read-only open. Lives beside the engine's own reader
     on purpose: it goes through `read_for_display`, not through the filler."""
     from gramtrans.Lib import custom_values as CV
+    from gramtrans.Lib.flexinit import ensure_flex_initialized
+    ensure_flex_initialized()
     proj = FLExProject()
     proj.OpenProject(projectName=project_name, writeEnabled=False)
     try:
