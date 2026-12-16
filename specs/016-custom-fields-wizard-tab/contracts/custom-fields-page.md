@@ -29,7 +29,8 @@ NEW / IN TARGET status column. Reached via `page_custom_fields()`.
   no create-definition action, values filled into the existing flid.
 - A **data-type difference** on a `(owner_class, name)` match is **NOT a collision**. It MUST
   NOT emit `IDENTITY_COLLISION`, MUST NOT block, and MUST be surfaced as an informational note
-  on the row. (Overrides the 006 contract's `IDENTITY_COLLISION` framing for this path.)
+  on the row. Its values are NOT written; each is reported as dropped (FR-008, amended
+  2026-12-16, issue #306). (Overrides the 006 contract's `IDENTITY_COLLISION` framing for this path.)
 
 ## Create-definition action (target-absent fields only)
 

@@ -80,7 +80,8 @@ mode) tracked in research.md.
 
 2. **Reuse-by-name, type-difference-is-informational** — a `(class, name)` match ⇒ reuse the
    existing flid, no create action, fill values. A type difference is a non-blocking note,
-   never `IDENTITY_COLLISION` (resolved with user). This diverges from the 006 contract's
+   never `IDENTITY_COLLISION` (resolved with user); its values are reported as dropped, not
+   filled (FR-008, amended 2026-12-16). This diverges from the 006 contract's
    `IDENTITY_COLLISION` framing for the wizard path; noted in the contract addendum.
 
 3. **Definition-before-content ordering** — the core engine change. Options considered:

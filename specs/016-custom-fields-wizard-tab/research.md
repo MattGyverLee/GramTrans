@@ -73,7 +73,8 @@ Custom fields have **no LCM GUID**; their identity key is `(owner_class, field_n
   for value-fill.
 - A **type difference** on a matched `(owner_class, name)` is **NOT a collision** and MUST
   NOT block the transfer.  It is surfaced as an informational `type_diff_note` on the row.
-  The transfer proceeds using the target's existing field type.
+  The transfer proceeds, but that field's values are reported as dropped, not filled
+  (FR-008, amended 2026-12-16, issue #306).
 - There is no `IDENTITY_COLLISION` for custom fields; the 006 contract's framing does not
   apply to the wizard-driven path (overridden by spec.md identity policy section).
 - A source field with no match in the target is classified as **NEW**.
