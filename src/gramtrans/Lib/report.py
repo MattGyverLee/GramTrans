@@ -1931,7 +1931,7 @@ def _to_snapshot_json(self) -> str:
         payload["custom_field_fills"] = [
             {"owner_class": f.owner_class, "field_name": f.field_name,
              "is_new": f.is_new, "planned": f.planned, "filled": f.filled,
-             "dropped": f.dropped}
+             "dropped": f.dropped, "partial": f.partial}
             for f in self.custom_field_fills
         ]
 
@@ -2211,7 +2211,9 @@ def render_custom_field_fills(fills, *, moved: bool) -> tuple:
         kind = "new field" if f.is_new else "existing field"
         count = (f"{f.filled} of {f.planned} planned value(s) filled"
                  if moved else f"{f.planned} value(s) to fill")
-        lost = f", {f.dropped} dropped with a reason" if f.dropped else ""
+        lost = f", {f.partial} of them only in part" if f.partial else ""
+        if f.dropped:
+            lost += f", {f.dropped} dropped with a reason"
         return f"    - {f.owner_class}.{f.field_name} ({kind}): {count}{lost}"
 
     return (f"  Custom fields -- {len(fills)} selected:",

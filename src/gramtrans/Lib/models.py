@@ -3375,6 +3375,7 @@ class CustomFieldFill:
     planned : values Preview said would be filled.
     filled  : values Move wrote or found already equal; 0 in Preview.
     dropped : non-empty source values of which nothing can be transferred.
+    partial : of the landed values, those that lost an alternative or list item.
     """
     owner_class: str
     field_name: str
@@ -3382,6 +3383,7 @@ class CustomFieldFill:
     planned: int = 0
     filled: int = 0
     dropped: int = 0
+    partial: int = 0
 
 
 @dataclass(frozen=True)

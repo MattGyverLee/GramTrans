@@ -159,8 +159,9 @@ def _custom_values(project_name):
         out = {}
         for owner_class, name in EXPECTED_VALUES:
             flid = proj.CustomFields.FindField(owner_class, name)
-            assert flid, "[FAIL] %s.%s missing in %s" % (
-                owner_class, name, project_name)
+            if not flid:
+                out[owner_class, name] = {}
+                continue
             values = {str(o.Guid).lower(): CV.read_for_display(proj, o, flid)
                       for o in owners[owner_class]}
             out[owner_class, name] = {g: v for g, v in values.items() if v}
@@ -171,7 +172,9 @@ def _custom_values(project_name):
 
 def test_values_are_populated_and_a_rerun_is_idempotent():
     """SC-004: every source value arrives on the same owner with the same text
-    in every writing system; a second run changes nothing."""
+    in every writing system; a second run changes nothing. (Run 2 skips entries
+    that are already present, so the filler's own equal-value path is covered by
+    the unit tests, not here.)"""
     try:
         restore.restore_target(VALUE_TARGET, backup_path=VALUE_BACKUP)
     except restore.RestoreError as exc:
@@ -185,6 +188,10 @@ def test_values_are_populated_and_a_rerun_is_idempotent():
         return full_run.run_full_transfer(
             SOURCE_NAME, VALUE_TARGET, target_path,
             exclude=full_run.FULL_COVERAGE, ws_mapping_mode="full")
+
+    # Pre-state: the restored target holds none of these values, so whatever is
+    # there afterwards was written by this run.
+    assert _custom_values(VALUE_TARGET) == {k: {} for k in EXPECTED_VALUES}
 
     _plan, report = transfer()
     fills = {(f.owner_class, f.field_name): f

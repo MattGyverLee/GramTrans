@@ -40,9 +40,11 @@ _log = logging.getLogger("gramtrans.Lib.custom_values")
 
 # CellarPropertyType values.
 _BOOLEAN, _INTEGER, _GENDATE, _STRING = 1, 2, 8, 13
-_MULTI = frozenset((14, 16))          # MultiString, MultiUnicode: one accessor
+_MULTI_STRING, _MULTI_UNICODE = 14, 16
+_MULTI = frozenset((_MULTI_STRING, _MULTI_UNICODE))  # one accessor for both
 _REF_ATOMIC = 24
-_REF_VECTOR = frozenset((26, 28))     # ReferenceCollection, ReferenceSequence
+_REF_SEQUENCE = 28
+_REF_VECTOR = frozenset((26, _REF_SEQUENCE))  # 26 = ReferenceCollection
 _OWNING_ATOMIC = 23
 _OWNING_VECTOR = frozenset((25, 27))
 _TYPE_MASK = 0x1F                     # GetFieldType carries flag bits above it
@@ -111,6 +113,9 @@ class _Field:
         self.src_flid = record.field_id
         self.type = int(record.field_type or 0) & _TYPE_MASK
         self.outcomes = {}            # owner source guid -> value landed?
+        self.lossy = set()            # owners whose landed value lost a part
+        self.tgt_list = ""            # root GUID of the list the target field uses
+        self.loses_formatting = False # MultiString -> plain-text MultiUnicode
         self.tgt_flid = None
         try:
             self.tgt_flid = target.CustomFields.FindField(
@@ -127,6 +132,11 @@ class _Field:
                 self.blocked = "the custom field does not exist in the target"
         else:
             tgt_type = _field_type(target, self.tgt_flid)
+            self.loses_formatting = (
+                (self.type, tgt_type) == (_MULTI_STRING, _MULTI_UNICODE))
+            if self.type == _REF_ATOMIC or self.type in _REF_VECTOR:
+                self.tgt_list = str(_cats()._harvest_field_shape(
+                    target, self.tgt_flid)[2] or "").lower()
             if tgt_type != self.type and not {tgt_type, self.type} <= _MULTI:
                 label = _cats().custom_field_type_label
                 self.blocked = (
@@ -138,8 +148,11 @@ class _Field:
 class ValueFiller:
     """The run's custom-field value state: which fields, and what happened."""
 
-    def __init__(self, source, target, records, ws_map, write):
+    def __init__(self, source, target, records, ws_map, write,
+                 pending_ws=()):
         self.source, self.target, self.write = source, target, write
+        # Preview only: target writing systems Move creates before any value.
+        self.pending_ws = frozenset() if write else frozenset(pending_ws)
         self.ws_map = ws_map or {}
         self.fields = {}
         for record in records:
@@ -172,7 +185,12 @@ class ValueFiller:
         `new_obj` (None in Preview). Never raises. `only_if_empty` keeps a
         target value that is already set (fill-gaps merge)."""
         for field in self.fields.get(owner_class, ()):
-            def drop(item, reason, item_guid="", relocated=False, _f=field):
+            lost = []
+
+            def drop(item, reason, item_guid="", relocated=False, _f=field,
+                     lost=lost):
+                if not relocated:
+                    lost.append(item)
                 _cats()._append_dropped_once(dropped, DroppedItemRecord(
                     owner_kind=owner_class, owner_guid=owner_guid,
                     owner_label=(_cats()._owner_label_for(owner_class, src_obj)
@@ -191,6 +209,8 @@ class ValueFiller:
                 landed = False
             if landed is not None:
                 field.outcomes[owner_guid] = landed
+                if landed and lost:
+                    field.lossy.add(owner_guid)
 
     def counts(self, planned=None) -> tuple:
         """One `CustomFieldFill` per selected field, empty ones included.
@@ -209,7 +229,8 @@ class ValueFiller:
                             else f.tgt_flid is None),
                     planned=before.planned if before is not None else landed,
                     filled=landed if self.write else 0,
-                    dropped=len(f.outcomes) - landed))
+                    dropped=len(f.outcomes) - landed,
+                    partial=len(f.lossy)))
         return tuple(rows)
 
     # -- one value ---------------------------------------------------------
@@ -244,11 +265,14 @@ class ValueFiller:
         for handle, tss in source.items():
             src_id = _ws_id(self.source, handle, self._src_ids)
             tgt_id = self.ws_map.get(src_id, src_id)
-            tgt_ws = self._tgt_handles.get(tgt_id)
-            if tgt_ws is None:
-                drop(src_id, "no target writing system %r for this alternative"
-                     % tgt_id)
+            if not self._has_target_ws(tgt_id):
+                drop(src_id, "no active target writing system %r for this "
+                     "alternative" % tgt_id)
                 continue
+            if field.loses_formatting and self._is_formatted(tss):
+                drop(src_id, "relocated: the target's field holds plain text, so "
+                     "the text is kept without its formatting", relocated=True)
+            tgt_ws = self._tgt_handles.get(tgt_id)
             if not self.write:
                 landed = True
                 continue
@@ -279,10 +303,10 @@ class ValueFiller:
         for handle in self._run_handles(tss):
             src_id = _ws_id(self.source, handle, self._src_ids)
             tgt_id = self.ws_map.get(src_id, src_id)
-            if tgt_id not in self._tgt_handles:
+            if not self._has_target_ws(tgt_id):
                 # The text survives; only its language label changes.
-                drop(src_id, "relocated: no target writing system %r; the text "
-                     "is kept in the default analysis writing system" % tgt_id,
+                drop(src_id, "relocated: no active target writing system %r; the "
+                     "text is kept in the default analysis writing system" % tgt_id,
                      relocated=True)
         if not self.write:
             return True
@@ -331,15 +355,24 @@ class ValueFiller:
         for item in src_items:
             obj = self._object(self.source, item)
             try:
-                wanted.append(int(self._tgt.get_ObjFromGuid(obj.Guid)))
+                match = int(self._tgt.get_ObjFromGuid(obj.Guid))
+                reason = ""
+                if field.tgt_list and self._list_guid(match) not in (
+                        "", field.tgt_list):
+                    reason = ("list item belongs to a different list than the "
+                              "one the target's field uses")
             except Exception:  # noqa: BLE001 -- KeyNotFoundException on a miss
+                reason = "list item not present in the target"
+            if not reason:
+                wanted.append(match)
+            else:
                 if __package__:
                     from .references import _item_label
                 else:  # pragma: no cover
                     from references import _item_label  # type: ignore
                 guid = str(obj.Guid).lower()
                 drop(_item_label(obj) or guid,
-                     "list item not present in the target", item_guid=guid)
+                     reason, item_guid=guid)
         if not wanted:
             return False
         if not self.write:
@@ -356,11 +389,37 @@ class ValueFiller:
                 values = Array[Int32](wanted)
             self._tgt.Replace(tgt_hvo, field.tgt_flid, 0, len(current),
                               values, len(wanted))
-        # A collection has no guaranteed order.
-        return self._verify(drop, sorted(wanted), sorted(self._items(
+        # Only a sequence guarantees its order.
+        order = list if field.type == _REF_SEQUENCE else sorted
+        return self._verify(drop, order(wanted), order(self._items(
             self._tgt, field.type, tgt_hvo, field.tgt_flid)))
 
     # -- helpers -----------------------------------------------------------
+    def _has_target_ws(self, ws_id) -> bool:
+        return ws_id in self._tgt_handles or ws_id in self.pending_ws
+
+    def _list_guid(self, hvo) -> str:
+        """Root GUID of the list target item `hvo` is in; "" when unknown."""
+        try:
+            item = self._object(self.target, hvo)
+            if _cats()._is_dotnet(item):
+                from SIL.LCModel import ICmPossibility
+                item = ICmPossibility(item)
+            return str(item.OwningList.Guid).lower()
+        except Exception:  # noqa: BLE001 -- not a list item: nothing to compare
+            return ""
+
+    @staticmethod
+    def _is_formatted(tss) -> bool:
+        """More than one run, or any run property besides the writing system."""
+        runs = int(getattr(tss, "RunCount", 1))
+        if runs != 1:
+            return runs > 1
+        if not hasattr(tss, "get_Properties"):
+            return False
+        props = tss.get_Properties(0)
+        return int(props.IntPropCount) > 1 or int(props.StrPropCount) > 0
+
     @staticmethod
     def _verify(drop, want, got) -> bool:
         if got == want:
@@ -426,14 +485,16 @@ class ValueFiller:
 # Run wiring
 # ---------------------------------------------------------------------------
 
-def build(source, target, selection, ws_map, *, write) -> Optional[ValueFiller]:
+def build(source, target, selection, ws_map, *, write,
+          pending_ws=()) -> Optional[ValueFiller]:
     """The run's filler over its SELECTED custom fields (the same enumeration
-    the definitions are planned from); None when the category is off."""
+    the definitions are planned from); None when the category is off.
+    `pending_ws`: target writing systems Move will create (Preview only)."""
     if selection is None or not selection.is_on(GrammarCategory.CUSTOM_FIELDS):
         return None
     records = _cats().custom_fields_enumerate_source(
         SimpleNamespace(source_handle=source), selection)
-    return ValueFiller(source, target, records, ws_map, write)
+    return ValueFiller(source, target, records, ws_map, write, pending_ws)
 
 
 def attach(context, filler) -> None:

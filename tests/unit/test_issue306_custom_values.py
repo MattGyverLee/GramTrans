@@ -17,7 +17,8 @@ import pytest
 
 from gramtrans.Lib import categories, custom_values, merge_preview, owned
 from gramtrans.Lib.models import (
-    GrammarCategory, RunContext, RunMode, RunReport, Selection, WSMapping,
+    GrammarCategory, RunContext, RunMode, RunReport, Selection, WSKind, WSMapping,
+    WSMappingEntry,
 )
 from gramtrans.Lib.preview import build_run_plan, render_preview_extra_lines
 from gramtrans.Lib.report import render_text_summary
@@ -238,7 +239,69 @@ def test_every_alternative_is_ws_mapped_and_the_unmappable_one_reported():
     # Handles 10/11 are swapped between the projects on purpose.
     assert target.sda.values == {(new.Hvo, 2): {11: "dog", 10: "mbwa"}}
     assert [d.item_name for d in dropped] == ["fr"]
-    assert count.filled == 1
+    assert (count.filled, count.partial, count.dropped) == (1, 1, 0)
+
+
+def test_preview_counts_a_writing_system_the_run_will_create():
+    src = Obj("s")
+    source = Project([(1, "LexSense", "N", MULTI)], {"mgz": 11})
+    target = Project([(2, "LexSense", "N", MULTI)], {"en": 11})
+    source.sda.values[src.Hvo, 1] = {11: "mbwa"}
+
+    def preview(**kw):
+        filler = custom_values.build(
+            source, target, selection(), {}, write=False, **kw)
+        dropped = []
+        filler.fill("LexSense", src, None, dropped, "owner", "x")
+        return filler.counts()[0].planned, len(dropped)
+    assert preview() == (0, 1)
+    assert preview(pending_ws=["mgz"]) == (1, 0)
+
+
+def test_build_run_plan_passes_the_writing_systems_to_be_created(monkeypatch):
+    _, source, target = _pair()
+    seen = {}
+    real = custom_values.build
+
+    def spy(*a, **kw):
+        seen.update(kw)
+        return real(*a, **kw)
+    monkeypatch.setattr(custom_values, "build", spy)
+    entry = WSMappingEntry(
+        source_ws_id="mgz", source_ws_kind=WSKind.VERNACULAR,
+        target_ws_id="mgz", create_in_target=True)
+    build_run_plan(_context(source, target), selection(),
+                   WSMapping((entry,)), source, target)
+    assert list(seen["pending_ws"]) == ["mgz"]
+
+
+def test_formatting_lost_in_a_plain_text_field_is_reported():
+    src, new = Obj("s"), Obj("s")
+    source = Project([(1, "LexSense", "N", 14)], {"en": 10})
+    target = Project([(2, "LexSense", "N", MULTI)], {"en": 11})
+    rich = SimpleNamespace(Text="dog", RunCount=2)
+    source.sda.get_MultiStringProp = lambda hvo, flid: SimpleNamespace(
+        StringCount=1, GetStringFromIndex=lambda i, _: (rich, 10))
+    (count,), (drop,) = run(source, target, "LexSense", src, new)
+    assert target.sda.values == {(new.Hvo, 2): {11: "dog"}}
+    assert drop.relocated and "formatting" in drop.reason
+    assert (count.filled, count.partial) == (1, 0)
+
+
+def test_an_item_of_another_list_is_not_written_into_the_field(monkeypatch):
+    item, src, new = Obj("g-item"), Obj("s"), Obj("s")
+    there = Obj("g-item", OwningList=Obj("LIST-A"))
+    source = Project([(1, "LexSense", "One", REF)], items=[item])
+    target = Project([(2, "LexSense", "One", REF)], items=[there])
+    source.sda.values[src.Hvo, 1] = item.Hvo
+    for root, filled in (("list-b", 0), ("list-a", 1)):
+        monkeypatch.setattr(
+            custom_values._cats(), "_harvest_field_shape",
+            lambda project, flid, r=root: (REF, 0, r))
+        (count,), dropped = run(source, target, "LexSense", src, new)
+        assert count.filled == filled
+        assert ["different list" in d.reason for d in dropped] \
+            == [True] * (1 - filled)
 
 
 @pytest.mark.parametrize("kind, value", [

@@ -1465,10 +1465,13 @@ def build_run_plan(
     # planners count what Move will fill (spec 016 FR-011).
     if __package__:
         from . import custom_values as _custom_values
+        from .ws_mapping import ws_entries_to_create as _ws_to_create
     else:
         import custom_values as _custom_values  # type: ignore
+        from ws_mapping import ws_entries_to_create as _ws_to_create  # type: ignore
     _value_filler = _custom_values.build(
-        source, target, selection, context._ws_map, write=False)
+        source, target, selection, context._ws_map, write=False,
+        pending_ws=[e.target_ws_id for e in _ws_to_create(ws_mapping)])
     _custom_values.attach(context, _value_filler)
 
     # Phase 3a leaf-category dispatch: iterate every Phase 3a category
