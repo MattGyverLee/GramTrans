@@ -1853,9 +1853,7 @@ def _msenv_spec_key(spec):
     a complete copy."""
     if getattr(spec, "ClassName", "") == "FsComplexValue":
         cx = _cast_ifs_complex_value(spec)
-        nested = getattr(cx, "ValueOA", None)
-        value = frozenset(_msenv_spec_key(sp) for sp in
-                          (getattr(nested, "FeatureSpecsOC", None) or []))
+        value = frozenset(_msenv_spec_key(sp) for sp in _nested_specs(cx))
         return _references._guid_str(getattr(cx, "FeatureRA", None)), value
     cv = _cast_ifs_closed_value(spec)
     return (_references._guid_str(getattr(cv, "FeatureRA", None)),
@@ -1869,6 +1867,38 @@ def _cast_ifs_complex_value(spec):
         return IFsComplexValue(spec)
     except Exception:
         return spec
+
+
+def _cast_ifs_feat_struc(struct):
+    """`IFsFeatStruc(struct)` on a live host, pass-through for fakes."""
+    try:
+        from SIL.LCModel import IFsFeatStruc
+        return IFsFeatStruc(struct)
+    except Exception:
+        return struct
+
+
+def _nested_specs(complex_value) -> list:
+    """Specs of the structure a complex value owns. `ValueOA` comes back
+    base-typed, hiding `FeatureSpecsOC` until cast."""
+    nested = getattr(complex_value, "ValueOA", None)
+    if nested is None:
+        return []
+    return list(_cast_ifs_feat_struc(nested).FeatureSpecsOC)
+
+
+def _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label) -> None:
+    """Report a structure type that did not arrive: flexicon refuses the whole
+    write when the target lacks the type, and this leg sets specs only."""
+    src_type = getattr(src_fs, "TypeRA", None)
+    if src_type is None or getattr(new_fs, "TypeRA", None) is not None:
+        return
+    _append_dropped(dropped, DroppedItemRecord(
+        owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
+        owner_label=owner_label, field_name="MsEnvFeaturesOA",
+        item_name=_references._item_label(src_type),
+        item_guid=_references._guid_str(src_type),
+        reason="feature structure copied without its type"))
 
 
 def _existing_msenv_struct(new_allo):
@@ -1898,7 +1928,7 @@ def _complex_spec_resolves(target, spec) -> bool:
         if not feat_guid or all(
                 _references._guid_str(f) != feat_guid for f in features):
             return False
-        nested = list(cx.ValueOA.FeatureSpecsOC)
+        nested = _nested_specs(cx)
     except (AttributeError, TypeError):
         return False
     for sp in nested:
@@ -2115,6 +2145,8 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
                              _MSENV_FEATSPEC_WRITE_FAILED_REASON)
     if not landed and not have:  # every spec failed (each reported)
         _clear_msenv_struct(new_allo)
+        return
+    _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label)
 
 
 def _clear_msenv_struct(new_allo) -> None:

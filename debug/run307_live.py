@@ -31,7 +31,7 @@ MODES = ("unavailable", "create", "spec", "ok")
 
 
 def _struct_guids(name):
-    """Read-only: {allomorph guid: MsEnvFeaturesOA guid} of one project."""
+    """Read-only: {allomorph guid: (MsEnvFeaturesOA guid, {spec guids})}."""
     from flexicon import FLExProject
     from SIL.LCModel import ILexEntry, IMoAffixAllomorph
     proj = FLExProject()
@@ -44,7 +44,8 @@ def _struct_guids(name):
                     continue
                 fs = IMoAffixAllomorph(allo).MsEnvFeaturesOA
                 if fs is not None:
-                    out[str(allo.Guid)] = str(fs.Guid)
+                    out[str(allo.Guid)] = (
+                        str(fs.Guid), {str(sp.Guid) for sp in fs.FeatureSpecsOC})
         return out
     finally:
         proj.CloseProject()
@@ -111,8 +112,12 @@ def main():
     }.get(mode)
     if mode == "ok":
         src_guids, tgt_guids = _struct_guids(base.SOURCE), _struct_guids(base.TARGET)
-        kept = all(tgt_guids.get(a) == g for a, g in src_guids.items())
+        none = (None, set())
+        kept = all(tgt_guids.get(a, none)[0] == g[0] for a, g in src_guids.items())
         print("  structure GUIDs kept: %s (%d source)" % (kept, len(src_guids)))
+        # Informational, not part of PASS: flexicon mints new spec GUIDs.
+        print("  spec GUIDs kept: %s" % all(
+            tgt_guids.get(a, none)[1] == g[1] for a, g in src_guids.items()))
         ok = not preview and not move and post > pre and kept
     else:
         ok = (bool(move) and {r for _, _, r in move} == {expected}

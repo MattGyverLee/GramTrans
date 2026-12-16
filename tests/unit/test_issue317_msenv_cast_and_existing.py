@@ -186,3 +186,41 @@ def test_walk_applies_msenv_apart_from_the_other_properties(monkeypatch):
 
     assert applied == [{"Form": {"etu": "a"}}]
     assert hung == ["allo"]
+
+
+def test_nested_structure_is_read_through_its_cast(monkeypatch):
+    """Live, `ValueOA` hides `FeatureSpecsOC` until cast."""
+    class _Hidden:
+        def __init__(self, real):
+            self.real = real
+
+    monkeypatch.setattr(owned, "_cast_ifs_feat_struc",
+                        lambda s: getattr(s, "real", s))
+
+    def _cx(*nested):
+        spec = _FakeComplexValue("cx", "agr", list(nested))
+        spec.ValueOA = _Hidden(spec.ValueOA)
+        return spec
+
+    good, gone = _src_spec("n-1", "feat", "val-1"), _src_spec("n-2", "feat", "gone")
+    assert _preview([_cx(good)]) == (["agr"], [])
+    _t, _new, dropped = _move(
+        [_cx(good, gone)], _FakeFeatStruc("fs", specs=[_cx(good)]),
+        [_FakeClosedFeature("agr"), _feature()])
+    assert [d.item_guid for d in dropped] == ["agr"]
+
+
+def test_lost_structure_type_is_reported():
+    """flexicon refuses the write on an unknown type; the specs still land."""
+    target = _FakeTarget(features=[_feature()])
+    fs = _FakeFeatStruc("fs", specs=[_src_spec("cv-1", "feat", "val-1")])
+    fs.TypeRA = _FakeClosedFeature("type")
+    existing = _FakeFeatStruc("fs")
+    existing.TypeRA = None
+    dropped: list = []
+    owned.reproduce_moaffix_msenv_data(
+        _FakeAffixAllomorph("allo", msenv_features=fs),
+        _FakeNewAffixAllomorph("allo", msenv_features=existing),
+        _FakeCtx(target), "tag", {}, dropped)
+    assert len(existing.FeatureSpecsOC) == 1
+    assert [d.item_guid for d in dropped] == ["type"]
