@@ -2047,6 +2047,26 @@ Four were ruled; three remain open and are marked as such.
   > those were verified tracked and unignored this session, and the untracked
   > `scratchpad/` artifact location is the recorded storage-split decision. The
   > narrower real gap -- nothing ASSERTS the split -- stays with T049/T050.
+  >
+  > **RULINGS 2026-09-25 (maintainer), ahead of the third attempt:**
+  > 1. **Runtime.** No interpreter on this host could import flexicon, and the
+  >    pinned `D:\...\flexicon` tree no longer exists (no D: drive). flexicon
+  >    4.10.0 (`19b9c9e`) installed editable from `C:\Github\flexicon` into
+  >    `C:\Python314`; the capability fingerprint re-pinned DELIBERATELY by
+  >    measurement (`5291821`) -- 3 differences, all additive `OpenProject`
+  >    parameters (`strict_transactions`, `progress`); every GramTrans call site
+  >    audited keyword-only. This rev also carries the fixes for #332
+  >    (`GetMultiStringDict`) and #348 (`OcmCodes`), the two read defects section 6
+  >    of batch01-results.md named as the blocker on a non-`VACUOUS` verdict.
+  > 2. **Mbugwe source drift -- accept the current `.fwdata` as the pilot
+  >    baseline; the batch is re-run whole at one revision pair, no splicing.**
+  >    Measured at ruling time, the current file hashes `fb6aadab...` (mtime
+  >    2024-08-22) -- i.e. it is back to the August content, not the
+  >    `3fb29a29...` seen on 2026-09-20. The drift is thus reversed on this host;
+  >    the ruling stands as "current content is the baseline" either way.
+  > 3. **Go for batch 1 only**, one pilot per driver invocation
+  >    (`batch --only P --canary P`) to keep each process short-lived after two
+  >    memory-pressure kills. The full-corpus GATED tasks stay gated.
 
 **Checkpoint**: User Story 2 is independently functional. "Faithful" now means every
 field the engine exposes, with a reviewed, tracked exclusion list and an honest count

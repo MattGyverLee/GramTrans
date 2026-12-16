@@ -206,6 +206,46 @@ def _record_post_pass_failure(
     ))
 
 
+#: Category a RAISED Deferred Link kind is reported under (issue #304), keyed
+#: by ``DeferredLinkKind.value``.
+_DEFERRED_LINK_CATEGORY = {
+    "infl_feature_links": GrammarCategory.INFLECTION_FEATURES,
+    "msa_slots": GrammarCategory.AFFIX_TEMPLATES,
+    "msa_infl_feats": GrammarCategory.AFFIXES,
+    "owner_feat_strucs": GrammarCategory.STEMS,
+    "matched_nc_segments": GrammarCategory.NATURAL_CLASSES,
+    "entryref_create": GrammarCategory.STEMS,
+    "entryref_wire": GrammarCategory.STEMS,
+    "complex_feature_type_ra": GrammarCategory.INFLECTION_FEATURES,
+    "struct_type_features_rs": GrammarCategory.FEATURE_STRUCT_TYPES,
+    "late_rule_refs": GrammarCategory.PHONOLOGICAL_RULES,
+    "ref_repoint": GrammarCategory.AFFIXES,
+}
+
+
+def _record_raised_deferred_links(post_pass_failures, result) -> None:
+    """Report each Deferred Link kind that RAISED as a leaf failure (#304).
+
+    ``deferred_links.apply`` catches per kind and continues, so the raise never
+    reaches ``_apply_deferred_links``'s own handler. A failure derived from a
+    Skip is already in the SKIP bucket; a raised one has no Skip, so without
+    this it reaches neither a counter nor the console. One record per KIND, as
+    the retired ``_ensure_*`` passes did (#132): a raise fails every link of
+    its kind, and each record is added to the attempted-create tally.
+    """
+    by_kind: dict = {}
+    for failure in getattr(result, "failures", ()) or ():
+        if failure.exception_type:
+            by_kind.setdefault(failure.kind.value, []).append(failure)
+    for kind, failed in by_kind.items():
+        post_pass_failures.append(LeafExecutionFailure(
+            category=_DEFERRED_LINK_CATEGORY[kind],
+            source_guid=f"post-pass:deferred-links:{kind}",
+            exception_type=failed[0].exception_type,
+            message=f"{failed[0].message} ({len(failed)} link record(s) failed)",
+        ))
+
+
 def _apply_deferred_links(exec_ctx, plan, target, post_pass_failures=None):
     """Apply Deferred Links once after the leaf walk (#291–#294 / #282).
 
@@ -222,7 +262,7 @@ def _apply_deferred_links(exec_ctx, plan, target, post_pass_failures=None):
     else:
         import deferred_links as _deferred_links  # type: ignore
     try:
-        return _deferred_links.apply(links, target, context=exec_ctx)
+        result = _deferred_links.apply(links, target, context=exec_ctx)
     except Exception as exc:  # noqa: BLE001 -- must not lose the run's writes
         _log.exception("execute: deferred_links.apply FAILED (swallowed)")
         _record_post_pass_failure(
@@ -232,6 +272,9 @@ def _apply_deferred_links(exec_ctx, plan, target, post_pass_failures=None):
             exc=exc,
         )
         return None
+    if post_pass_failures is not None:
+        _record_raised_deferred_links(post_pass_failures, result)
+    return result
 
 
 def _ensure_171_subpass(exec_ctx, target, tag, exec_skips, post_pass_failures=None):
