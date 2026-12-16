@@ -42,11 +42,6 @@ if _pyqt6_spec is None:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6 import QtCore as _installed_qtcore  # noqa: E402
-
-_QT_CHECKED = int(_installed_qtcore.Qt.CheckState.Checked)
-_QT_USER_ROLE = int(_installed_qtcore.Qt.ItemDataRole.UserRole)
-
 # ---------------------------------------------------------------------------
 # Now safe to import wizard and model types.
 # ---------------------------------------------------------------------------
