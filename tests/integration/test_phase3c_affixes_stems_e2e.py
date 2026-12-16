@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 
 from gramtrans.Lib import categories
+from gramtrans.Lib import deferred_links as dl
 from gramtrans.Lib.models import (
     GrammarCategory,
     PlannedAction,
@@ -276,12 +277,24 @@ class _FakeWiringTarget:
         return self._objs.get(guid)
 
 
-def test_us2_slots_templates_171() -> None:
-    """Ejagham-Mini-shaped: 13 MSAs, 4 slots; 12 MSAs bound to a slot, the
-    13th (`ro~-`) unbound. After the 17.1 sub-pass: 12 MSA-slot wires, the
-    unbound MSA stays empty, and no skips (all bound slots resolve)."""
+def _apply_slot_links(ctx, target, bindings):
+    """Wire slots the way Move does since #291: planned Deferred Links, applied
+    once after the leaf walk. The plan's own binding dict stays empty so the
+    links are the only thing that can do the wiring."""
     import types
 
+    links = dl.links_from_bindings(msa_slot_bindings=bindings)
+    object.__setattr__(ctx, "_run_plan", types.SimpleNamespace(
+        msa_slot_bindings={}, identity_remap={}, deferred_links=links))
+    object.__setattr__(ctx, "_exec_skips", [])
+    return dl.apply(links, target, context=ctx)
+
+
+def test_us2_slots_templates_171() -> None:
+    """Ejagham-Mini-shaped: 13 MSAs, 4 slots; 12 MSAs bound to a slot, the
+    13th (`ro~-`) unbound. After the Deferred Links apply: 12 MSA-slot wires,
+    the unbound MSA stays empty, and no skips or failures (all bound slots
+    resolve)."""
     msas = {f"msa-{i:03d}": _FakeWiredMSA(f"msa-{i:03d}") for i in range(1, 14)}
     slots = {f"slot-{i}": _FakeSlotObj(f"slot-{i}") for i in range(1, 5)}
     registry = {}
@@ -306,21 +319,20 @@ def test_us2_slots_templates_171() -> None:
         run_id="GT-20260628-090000",
         started_at="2026-06-28T09:00:00",
     )
-    plan = types.SimpleNamespace(msa_slot_bindings=bindings, identity_remap={})
-    object.__setattr__(ctx, "_run_plan", plan)
 
-    skips = categories._run_171_subpass(ctx, target, tag=None)
+    result = _apply_slot_links(ctx, target, bindings)
+    skips = ctx._exec_skips
 
     total_wires = sum(m.SlotsRC.Count for m in msas.values())
     assert total_wires == 12, f"expected 12 MSA-slot wires, got {total_wires}"
     assert msas["msa-013"].SlotsRC.Count == 0, "ro~- must remain unbound"
     assert skips == [], f"unexpected 17.1 skips: {[(s.source_guid, s.detail) for s in skips]}"
+    assert result.applied_count == 12
+    assert result.failures == ()
 
 
 def test_us2_171_unbound_count_matches_phase0() -> None:
     """SC: exactly one MSA unbound (matches Phase 0 Layer 3's `ro~-` case)."""
-    import types
-
     msas = {f"msa-{i:03d}": _FakeWiredMSA(f"msa-{i:03d}") for i in range(1, 14)}
     slots = {"slot-1": _FakeSlotObj("slot-1")}
     target = _FakeWiringTarget({**msas, **slots})
@@ -331,10 +343,8 @@ def test_us2_171_unbound_count_matches_phase0() -> None:
         target_handle=object(), target_project_name="t", target_project_path="/t",
         run_id="GT-1", started_at="t",
     )
-    object.__setattr__(ctx, "_run_plan",
-                       types.SimpleNamespace(msa_slot_bindings=bindings, identity_remap={}))
 
-    categories._run_171_subpass(ctx, target, tag=None)
+    _apply_slot_links(ctx, target, bindings)
 
     unbound = [g for g, m in msas.items() if m.SlotsRC.Count == 0]
     assert unbound == ["msa-013"]
