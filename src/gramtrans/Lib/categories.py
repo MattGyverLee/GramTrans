@@ -11632,6 +11632,25 @@ def _reproduce_affix_process(src_rule, src_entry, entry_ie, is_lexeme_form,
     return new_rule
 
 
+#: The `Allomorphs.GetSyncableProperties` keys that carry `MsEnvFeaturesOA`.
+_MSENV_STRUCT_PROPS = ("MsEnvFeatures", "MsEnvFeaturesGuid")
+
+
+def _apply_msenv_struct(target, new_allo, msenv_props, src_guid) -> None:
+    """flexicon's `MsEnvFeaturesOA` write, on its own so its refusal stays
+    local. It raises `FP_ParameterError` for a feature/value the target lacks;
+    uncaught, that aborted the whole entry before its senses were copied
+    (#317). Not reported here: `owned._reproduce_msenv_features_oa` runs next,
+    completes what it can and records each value that did not arrive."""
+    try:
+        target.Allomorphs.ApplySyncableProperties(new_allo, msenv_props)
+    except Exception as exc:  # noqa: BLE001 -- FP_ParameterError or .NET
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").info(
+            "MsEnvFeatures of allomorph %s not fully applied by flexicon: %s",
+            src_guid, exc)
+
+
 def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, dropped=None):
     """Create IMoForm allomorphs (E3) for an entry: LexemeFormOA then each
     AlternateFormsOS member. GUID is not factory-preservable for allomorphs;
@@ -11758,7 +11777,11 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             pass
         try:
             aprops = context.source_handle.Allomorphs.GetSyncableProperties(src_allo)
+            msenv_props = {k: aprops.pop(k) for k in _MSENV_STRUCT_PROPS
+                           if k in aprops}
             target.Allomorphs.ApplySyncableProperties(new_allo, aprops, ws_map=ws_map)
+            if msenv_props:
+                _apply_msenv_struct(target, new_allo, msenv_props, src_g)
         except (AttributeError, TypeError):
             pass
         # Feature 024 (T016): MorphTypeRA via the generic resolver -- subsumes

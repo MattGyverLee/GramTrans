@@ -1,4 +1,4 @@
-"""Issue #307 live check (attended, DESTRUCTIVE: restores and writes Target).
+"""Issues #307 / #317 live check (attended, DESTRUCTIVE: restores and writes Target).
 
 Restores Target, transfers the inflection features first (so the MsEnv feature
 value resolves), then transfers affixes with a fault injected into the
@@ -6,8 +6,10 @@ MsEnvFeaturesOA write, and checks the drop records Preview and Move produce.
 
 PREREQ: the Ejagham028Src fixture populated by `debug/build028_fixture.py --write`.
 
-NOTE (#317): the shipped resolver never resolves a value live, so this script
-substitutes a corrected one in-process. Without that the faults are unreachable.
+NOTE (#317): flexicon writes MsEnvFeaturesOA before the leg under test runs, and
+the leg then has nothing to do. The three fault modes therefore switch flexicon's
+write off in-process. Mode `ok` runs the shipped code unmodified and is the #317
+acceptance run.
 
 Run one mode at a time:
     set GRAMTRANS_E2E=1 && python debug/run307_live.py MODE
@@ -15,7 +17,8 @@ Run one mode at a time:
     unavailable  factories unobtainable  -> same field drop in Preview and Move
     create       structure create fails  -> Preview clean, Move field drop
     spec         feature-value create fails -> Preview clean, Move spec drop
-    ok           no fault                -> no drop, field populated
+    ok           no fault                -> no drop, field populated, structure
+                                            keeps its source GUID
 """
 from __future__ import annotations
 
@@ -27,19 +30,24 @@ import run028_live as base  # also puts src/ and tests/integration on sys.path
 MODES = ("unavailable", "create", "spec", "ok")
 
 
-def _resolve_with_cast(target, src_feat, src_val):
-    """`owned._resolve_msenv_closed_value` with the `IFsClosedFeature` cast it
-    lacks. Uncast, `FeaturesOC` yields `IFsFeatDefn`, `ValuesOC` is invisible,
-    nothing ever resolves live, and the #307 write paths are unreachable."""
-    from SIL.LCModel import IFsClosedFeature
-    from gramtrans.Lib import references
-    guid = references._guid_str
-    for feat in target.Cache.LangProject.MsFeatureSystemOA.FeaturesOC:
-        if feat.ClassName == "FsClosedFeature" and guid(feat) == guid(src_feat):
-            for val in IFsClosedFeature(feat).ValuesOC:
-                if guid(val) == guid(src_val):
-                    return feat, val
-    return None, None
+def _struct_guids(name):
+    """Read-only: {allomorph guid: MsEnvFeaturesOA guid} of one project."""
+    from flexicon import FLExProject
+    from SIL.LCModel import ILexEntry, IMoAffixAllomorph
+    proj = FLExProject()
+    proj.OpenProject(projectName=name, writeEnabled=False)
+    try:
+        out = {}
+        for e in map(ILexEntry, proj.LexEntry.GetAll()):
+            for allo in [e.LexemeFormOA] + list(e.AlternateFormsOS):
+                if allo is None or allo.ClassName != "MoAffixAllomorph":
+                    continue
+                fs = IMoAffixAllomorph(allo).MsEnvFeaturesOA
+                if fs is not None:
+                    out[str(allo.Guid)] = str(fs.Guid)
+        return out
+    finally:
+        proj.CloseProject()
 
 
 class _Boom:
@@ -57,7 +65,7 @@ def main():
     if mode not in MODES or os.environ.get("GRAMTRANS_E2E") != "1":
         print(__doc__)
         return 3
-    from gramtrans.Lib import models, owned
+    from gramtrans.Lib import categories, models, owned
     from harness import restore
 
     if not base.diagnose("SOURCE", base.SOURCE)["MsEnvFeaturesOA"]:
@@ -76,7 +84,9 @@ def main():
     pre = base.diagnose("after features-only Move")["MsEnvFeaturesOA"]
 
     # Pass 2: affixes, with the fault injected.
-    owned._resolve_msenv_closed_value = _resolve_with_cast
+    real_apply = categories._apply_msenv_struct
+    if mode != "ok":
+        categories._apply_msenv_struct = lambda *_args: None
     real = owned._msenv_feature_factories
     owned._msenv_feature_factories = {
         "unavailable": lambda t: None,
@@ -88,6 +98,7 @@ def main():
         plan, report = base.run_transfer()
     finally:
         owned._msenv_feature_factories = real
+        categories._apply_msenv_struct = real_apply
     post = base.diagnose("after affix Move")["MsEnvFeaturesOA"]
 
     preview, move = _drops(plan), _drops(report)
@@ -99,14 +110,14 @@ def main():
         "spec": owned._MSENV_FEATSPEC_WRITE_FAILED_REASON,
     }.get(mode)
     if mode == "ok":
-        ok = not preview and not move and post > pre
+        src_guids, tgt_guids = _struct_guids(base.SOURCE), _struct_guids(base.TARGET)
+        kept = all(tgt_guids.get(a) == g for a, g in src_guids.items())
+        print("  structure GUIDs kept: %s (%d source)" % (kept, len(src_guids)))
+        ok = not preview and not move and post > pre and kept
     else:
-        # `post` is not asserted: flexicon's Allomorphs.ApplySyncableProperties
-        # usually fills this field before the leg runs (#317), so the value can
-        # be present even though the leg reports it dropped.
         ok = (bool(move) and {r for _, _, r in move} == {expected}
               and preview == (move if mode == "unavailable" else []))
-    print("[%s] issue #307 live check: %s" % ("PASS" if ok else "FAIL", mode))
+    print("[%s] issue #307/#317 live check: %s" % ("PASS" if ok else "FAIL", mode))
     return 0 if ok else 1
 
 
