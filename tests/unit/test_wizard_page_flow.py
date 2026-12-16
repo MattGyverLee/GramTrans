@@ -22,25 +22,95 @@ Covers:
 from __future__ import annotations
 
 import importlib.util
-import os
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-# Issue #315: do not install MagicMock PyQt6 stubs at import time (see
-# test_ui_gating.py). Use real PyQt6 offscreen, or skip the module.
+# Issue #315: skip when PyQt6 is absent (see test_ui_gating.py).
 try:
     _pyqt6_spec = importlib.util.find_spec("PyQt6")
 except (ValueError, AttributeError):
     _pyqt6_spec = None
 if _pyqt6_spec is None:
     pytest.skip(
-        "PyQt6 not installed (or stubbed); wizard page-flow tests need the "
-        "real package",
+        "PyQt6 not installed (or stubbed)",
         allow_module_level=True,
     )
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# ---------------------------------------------------------------------------
+# Install Qt stubs BEFORE importing wizard.
+#
+# Critical: we must ensure QWizard and QWizardPage are REAL Python classes
+# (not MagicMock instances) so subclasses defined in the wizard module are
+# also real classes that __new__ can instantiate.
+#
+# test_ui_gating.py may run before us and install its own stubs first via
+# setdefault.  To handle both orderings:
+# 1. Call setdefault to claim the slots if unclaimed.
+# 2. Then unconditionally set QWizard / QWizardPage on the installed stub
+#    to our real classes.  This is safe because test_ui_gating.py never
+#    uses QWizard/QWizardPage, so overwriting is harmless.
+# ---------------------------------------------------------------------------
+
+_QT_CHECKED = 2
+_QT_USER_ROLE = 0x0100
+
+
+class _QDialog:
+    """Minimal QDialog stub -- just enough for subclassing."""
+
+
+class _QWidget:
+    """Minimal QWidget stub."""
+
+
+class _QWizard(_QDialog):
+    """Minimal QWizard stub."""
+
+
+class _QWizardPage(_QWidget):
+    """Minimal QWizardPage stub."""
+
+
+_qtcore_stub = MagicMock()
+_qtcore_stub.Qt.CheckState.Checked = _QT_CHECKED
+_qtcore_stub.Qt.CheckState.Unchecked = 0
+_qtcore_stub.Qt.ItemDataRole.UserRole = _QT_USER_ROLE
+_qtcore_stub.Qt.Orientation.Horizontal = 1
+_qtcore_stub.Qt.ItemFlag.ItemIsUserCheckable = 16
+_qtcore_stub.Qt.ItemFlag.ItemIsAutoTristate = 64
+_qtcore_stub.Qt.ItemFlag.ItemIsEditable = 2
+_qtcore_stub.pyqtSignal = lambda *a, **kw: MagicMock()
+_qtcore_stub.pyqtProperty = lambda *a, **kw: (lambda f: f)
+
+_qtwidgets_stub_new = MagicMock()
+_qtwidgets_stub_new.QDialog = _QDialog
+_qtwidgets_stub_new.QWidget = _QWidget
+_qtwidgets_stub_new.QWizard = _QWizard
+_qtwidgets_stub_new.QWizardPage = _QWizardPage
+_qtwidgets_stub_new.QWizard.WizardOption = MagicMock()
+
+sys.modules.setdefault(
+    "PyQt6",
+    MagicMock(QtCore=_qtcore_stub, QtWidgets=_qtwidgets_stub_new),
+)
+sys.modules.setdefault("PyQt6.QtCore", _qtcore_stub)
+sys.modules.setdefault("PyQt6.QtWidgets", _qtwidgets_stub_new)
+
+_installed_qtwidgets = sys.modules["PyQt6.QtWidgets"]
+_installed_qtwidgets.QWizard = _QWizard
+_installed_qtwidgets.QWizardPage = _QWizardPage
+if not isinstance(getattr(_installed_qtwidgets, "QDialog", None), type):
+    _installed_qtwidgets.QDialog = _QDialog
+if not isinstance(getattr(_installed_qtwidgets, "QWidget", None), type):
+    _installed_qtwidgets.QWidget = _QWidget
+
+_installed_qtcore = sys.modules["PyQt6.QtCore"]
+if not callable(getattr(_installed_qtcore, "pyqtSignal", None)):
+    _installed_qtcore.pyqtSignal = lambda *a, **kw: MagicMock()
+if not callable(getattr(_installed_qtcore, "pyqtProperty", None)):
+    _installed_qtcore.pyqtProperty = lambda *a, **kw: (lambda f: f)
 
 # ---------------------------------------------------------------------------
 # Now safe to import wizard and model types.

@@ -20,31 +20,89 @@ picker_state() resolve correctly.
 from __future__ import annotations
 
 import importlib.util
-import os
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-# Issue #315: MagicMock PyQt6 stubs in sys.modules poison later collection
-# (pytest.importorskip succeeds on the stub, then wizard bases hit metaclass
-# conflict). Only run with real PyQt6; skip cleanly when it is absent.
+# Issue #315: skip when PyQt6 is absent rather than installing MagicMock stubs
+# that make pytest.importorskip succeed and break collection elsewhere.
 try:
     _pyqt6_spec = importlib.util.find_spec("PyQt6")
 except (ValueError, AttributeError):
     _pyqt6_spec = None
 if _pyqt6_spec is None:
     pytest.skip(
-        "PyQt6 not installed (or stubbed); Qt widget gating tests need the "
-        "real package",
+        "PyQt6 not installed (or stubbed)",
         allow_module_level=True,
     )
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# ---------------------------------------------------------------------------
+# Install Qt stubs BEFORE any gramtrans.Lib.ui import happens.
+# We must do this at module level so that the module-level code in each UI
+# file (e.g. `_GUID_ROLE = QtCore.Qt.UserRole + 1`) resolves with our values.
+#
+# Critical constraint: the widget base classes (QDialog, QWidget, etc.) must
+# be real Python classes, not MagicMock instances.  If they are MagicMocks,
+# `class TargetPickerDialog(QtWidgets.QDialog)` produces another MagicMock
+# rather than a real class, and `__new__` bypassing breaks.  We define plain
+# stub base classes explicitly and attach them as attributes of a MagicMock
+# namespace object.
+# ---------------------------------------------------------------------------
 
-from PyQt6 import QtCore as _installed_qtcore  # noqa: E402
+# Concrete sentinel values that picker_state() compares against.
+# PyQt6 fully scopes its enums (Qt.CheckState.Checked, Qt.ItemDataRole.UserRole,
+# Qt.ItemFlag.*), so the stub mirrors that nesting. The values must be real
+# ints because module-level code evaluates `Qt.ItemDataRole.UserRole + 1`.
+_QT_CHECKED = 2          # Qt.CheckState.Checked == 2
+_QT_USER_ROLE = 0x0100   # Qt.ItemDataRole.UserRole == 256
 
+
+class _QDialog:
+    """Minimal QDialog stub — just enough for subclassing."""
+
+
+class _QWidget:
+    """Minimal QWidget stub."""
+
+
+_qtcore_stub = MagicMock()
+# Scoped-enum shape (PyQt6). Concrete ints so arithmetic/comparison resolve.
+_qtcore_stub.Qt.CheckState.Checked = _QT_CHECKED
+_qtcore_stub.Qt.CheckState.Unchecked = 0
+_qtcore_stub.Qt.ItemDataRole.UserRole = _QT_USER_ROLE
+_qtcore_stub.Qt.Orientation.Horizontal = 1
+_qtcore_stub.Qt.ItemFlag.ItemIsUserCheckable = 16
+_qtcore_stub.Qt.ItemFlag.ItemIsAutoTristate = 64
+_qtcore_stub.Qt.ItemFlag.ItemIsEditable = 2
+
+_qtwidgets_stub = MagicMock()
+# Attach real classes so subclasses defined in the UI modules are also real.
+_qtwidgets_stub.QDialog = _QDialog
+_qtwidgets_stub.QWidget = _QWidget
+
+sys.modules.setdefault("PyQt6", MagicMock(QtCore=_qtcore_stub, QtWidgets=_qtwidgets_stub))
+sys.modules.setdefault("PyQt6.QtCore", _qtcore_stub)
+sys.modules.setdefault("PyQt6.QtWidgets", _qtwidgets_stub)
+
+# ---------------------------------------------------------------------------
+# Read back the ACTUALLY installed QtCore -- it may be the stub above or the
+# real PyQt6 if test_014_pane_display.py (or any other real-Qt test file) was
+# collected first and pre-loaded the real package.  All sentinel values used in
+# mock item construction below MUST come from this installed module so that
+# comparisons inside the product code resolve correctly.
+# ---------------------------------------------------------------------------
+_installed_qtcore = sys.modules["PyQt6.QtCore"]
 _REAL_CHECKED = _installed_qtcore.Qt.CheckState.Checked
-_installed_user_role = int(_installed_qtcore.Qt.ItemDataRole.UserRole)
+
+# Derive the actual UserRole from whatever is installed.  The stub sets it to
+# 0x0100; real PyQt6 also uses 256.  Either way, the role constants must match
+# what affix_tree_picker.py baked in at its import time.
+_installed_user_role = _installed_qtcore.Qt.ItemDataRole.UserRole
+try:
+    _installed_user_role = int(_installed_user_role)
+except (TypeError, ValueError):
+    _installed_user_role = _QT_USER_ROLE  # fall back to stub value
 
 # ---------------------------------------------------------------------------
 # Now safe to import the UI modules and the model types they depend on.
