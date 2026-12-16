@@ -11643,6 +11643,17 @@ def _reproduce_affix_process(src_rule, src_entry, entry_ie, is_lexeme_form,
 _MSENV_STRUCT_PROPS = ("MsEnvFeatures", "MsEnvFeaturesGuid")
 
 
+def _apply_allomorph_syncable_props_split_msenv(target, new_allo, props, src_guid, *,
+                                                ws_map=None) -> None:
+    """Apply allomorph syncable props except MsEnv, which flexicon may refuse
+    part-way (#317/#326); residue and hung-data legs still run after."""
+    props = dict(props)
+    msenv_props = {k: props.pop(k) for k in _MSENV_STRUCT_PROPS if k in props}
+    target.Allomorphs.ApplySyncableProperties(new_allo, props, ws_map=ws_map)
+    if msenv_props:
+        _apply_msenv_struct(target, new_allo, msenv_props, src_guid)
+
+
 def _apply_msenv_struct(target, new_allo, msenv_props, src_guid) -> None:
     """flexicon's `MsEnvFeaturesOA` write, on its own so its refusal stays
     local. It raises `FP_ParameterError` for a feature/value the target lacks;

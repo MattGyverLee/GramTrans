@@ -2821,7 +2821,12 @@ def _create_allomorph_with_guid(target, new_entry, src_guid: str, src_allo, sour
     # flexicon's BaseOperations.ApplySyncableProperties now handles ITsString
     # wrapping for raw-str scalars (landed 2026-06-19).
     src_props = source.Allomorphs.GetSyncableProperties(src_allo)
-    target.Allomorphs.ApplySyncableProperties(new_allo, src_props)
+    if __package__:
+        from . import categories as _cats
+    else:
+        import categories as _cats  # type: ignore
+    _cats._apply_allomorph_syncable_props_split_msenv(
+        target, new_allo, src_props, src_guid)
 
     # MorphTypeRA is an object reference to a global FW morph-type list item
     # — same GUID across every FW project. ApplySyncableProperties dropped
@@ -5064,7 +5069,12 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
                 src_props, tgt_pre_props, tag, log,
                 GrammarCategory.ALLOMORPH, overwrite.target_guid, tag.run_id,
             )
-            target.Allomorphs.ApplySyncableProperties(tgt_allo, src_props, ws_map=ws_map)
+            if __package__:
+                from . import categories as _cats_ow
+            else:
+                import categories as _cats_ow  # type: ignore
+            _cats_ow._apply_allomorph_syncable_props_split_msenv(
+                target, tgt_allo, src_props, src_guid, ws_map=ws_map)
         if value_filler is not None and src_allo is not None:
             value_filler.fill(
                 "MoForm", src_allo, tgt_allo, dropped, src_guid,
