@@ -144,6 +144,9 @@ class _FakeOwningCollection:
     def Add(self, item):
         self._items.append(item)
 
+    def Clear(self):
+        self._items.clear()
+
 
 # ============================================================================
 # Source-side owned-child fakes (read-only; the walk iterates these)
