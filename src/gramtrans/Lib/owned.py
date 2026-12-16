@@ -400,9 +400,9 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
     since some of these rows (LexExampleSentence's own DoNotPublishInRC/
     PublishIn) are not registered in the global `REFERENCE_FIELD_MAP`.
 
-    Never raises: `UnmappedItemClassError`/`RuntimeError`/`AttributeError`/
-    `TypeError` from `apply_reference` are logged or recorded as a
-    `DroppedItemRecord` (Principle I -- never silent for a real failure)."""
+    Never raises: any exception from `apply_reference` (including .NET
+    failures that are not `RuntimeError`/`AttributeError`/`TypeError`) is
+    logged and recorded as a `DroppedItemRecord` (Principle I / #325)."""
     if not child_refs:
         return
     target = ctx.target_handle
@@ -428,30 +428,23 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
             except _references.UnmappedItemClassError as exc:
                 _append_dropped(dropped, exc.dropped)  # already owned (#285)
                 continue
-            except RuntimeError as exc:
-                _log.error(
-                    "owned._apply_child_refs: apply_reference failed for %s.%s: %s",
-                    spec.owner_class, spec.field_name, exc, exc_info=True,
+            except Exception as exc:  # noqa: BLE001 -- never-silent (#325)
+                item = getattr(decision, "source_item", None)
+                item_guid = _references._guid_str(item)
+                log_fn = _log.error if isinstance(exc, RuntimeError) else _log.warning
+                log_fn(
+                    "owned._apply_child_refs: apply_reference failed for %s.%s "
+                    "(item=%s): %s",
+                    spec.owner_class, spec.field_name, item_guid, exc,
+                    exc_info=True,
                 )
                 _append_dropped(dropped, DroppedItemRecord(
                     owner_kind=spec.owner_class,
                     owner_guid=owner_guid,
                     owner_label=owner_label,
                     field_name=spec.field_name,
-                    item_name="",
-                    item_guid=_references._guid_str(getattr(decision, "source_item", None)),
-                    reason=f"apply_reference failed: {exc}",
-                ))
-                continue
-            except (AttributeError, TypeError) as exc:
-                _append_dropped(dropped, DroppedItemRecord(
-                    owner_kind=spec.owner_class,
-                    owner_guid=owner_guid,
-                    owner_label=owner_label,
-                    field_name=spec.field_name,
-                    item_name="",
-                    item_guid=_references._guid_str(
-                        getattr(decision, "source_item", None)),
+                    item_name=_references._item_label(item) if item else "",
+                    item_guid=item_guid,
                     reason=(
                         f"apply_reference failed: {type(exc).__name__}: {exc}"),
                 ))

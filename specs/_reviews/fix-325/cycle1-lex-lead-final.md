@@ -2,17 +2,17 @@
 
 ## Issue selection (lex-lead)
 
-- **Open P0/P1 without an open PR:** #318 and #307 are fixed on `main` (merged #334 / #307) but issues still open; #22/#305 are epic-scale or human-only.
-- **Chosen:** **#325** (bug, needs-triage) — `_apply_child_refs` swallowed `AttributeError`/`TypeError` from `apply_reference` with `continue` and no `DroppedItemRecord`. Bundled in open PR #337 but not merged; this PR lands the slice alone.
+- **Open P0/P1 without an open PR:** none actionable (#318/#307 fixed on `main`; #22/#305 epic or human-only).
+- **Chosen (P2/P3 fallback):** **#325** — `_apply_child_refs` swallowed `AttributeError`/`TypeError` from `apply_reference`; live .NET failures outside those types were also unreported.
 
 ## Diagnosis
 
-Owned-child reference wiring routes each `child_refs` row through `references.apply_reference`. `RuntimeError` and `UnmappedItemClassError` already became drop records; `(AttributeError, TypeError)` did not, so a binding failure on a live LCM host (or a host-free fake that raises `TypeError`) lost the reference with no RunReport line — the same never-silent gap closed for `_reproduce_msenv_features_oa` (#307) and resolved-link `Add` legs (#316).
+Owned-child reference wiring routes each `child_refs` row through `references.apply_reference`. `UnmappedItemClassError` was recorded; `RuntimeError` was recorded; `(AttributeError, TypeError)` used bare `continue` with no `DroppedItemRecord`. Any other exception (typical pythonnet/LCM surface on a live host) escaped the two-tier handler entirely — the same never-silent gap `#316` closed on `_call_apply_reference`.
 
 ## Resolution
 
-- On `(AttributeError, TypeError)` from `apply_reference`, append a `DroppedItemRecord` with reason `apply_reference failed: {ExcType}: {msg}` (same shape as the existing `RuntimeError` path).
-- Unit test drives `_apply_child_refs` with a stub `apply_reference` that raises `TypeError`.
+- Replace the `RuntimeError` / `(AttributeError, TypeError)` split with one `except Exception` arm that logs (error for `RuntimeError`, warning otherwise) and appends the same `DroppedItemRecord` shape categories uses (`apply_reference failed: {ExcType}: {msg}`).
+- Unit tests cover `TypeError` and a stand-in CLR-style exception.
 
 No change when `apply_reference` succeeds.
 
