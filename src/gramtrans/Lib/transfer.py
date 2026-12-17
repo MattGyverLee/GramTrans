@@ -482,6 +482,13 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     _value_filler = _custom_values.build(
         source, target, plan.selection, ws_map, write=True)
 
+    if __package__:
+        from .styles import report_missing_user_styles as _report_missing_user_styles
+    else:
+        from styles import report_missing_user_styles as _report_missing_user_styles  # type: ignore
+    _report_missing_user_styles(
+        source, target, _dropped, context=plan.context)
+
     if _log.isEnabledFor(logging.DEBUG):
         _log.debug(
             "execute: entry  mode=MOVE tag=%r actions=%d overwrites=%d skips=%d "
