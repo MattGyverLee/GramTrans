@@ -729,7 +729,11 @@ def _create_top_level_entry(target, target_index, primary_ws_id, primary_text, f
         getattr(target_index, "EntriesOC", None) or [], target, primary_ws_id, primary_text)
     if existing is not None:
         if first_sense is not None:
-            _link_remaining_senses(existing, [first_sense])
+            _link_remaining_senses(
+                existing, [first_sense], dropped=dropped,
+                owner_guid=decision.source_entry_guid,
+                owner_label=_entry_label_from_form_alts(decision.reversal_form_alts),
+            )
         return existing
     try:
         return target.ReversalEntries.Create(target_index, primary_text, first_sense)
@@ -800,7 +804,11 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
         getattr(parent_entry, "SubentriesOS", None) or [], target, primary_ws_id, primary_text)
     if existing is not None:
         if first_sense is not None:
-            _link_remaining_senses(existing, [first_sense])
+            _link_remaining_senses(
+                existing, [first_sense], dropped=dropped,
+                owner_guid=decision.source_entry_guid,
+                owner_label=_entry_label_from_form_alts(decision.reversal_form_alts),
+            )
         return existing
     try:
         factory = owned._get_owned_factory(target, "IReversalIndexEntryFactory")
@@ -829,17 +837,32 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
         return None
     _set_reversal_form_alt(new_sub, target, primary_ws_id, primary_text)
     if first_sense is not None:
-        _link_remaining_senses(new_sub, [first_sense])
+        _link_remaining_senses(
+            new_sub, [first_sense], dropped=dropped,
+            owner_guid=decision.source_entry_guid,
+            owner_label=_entry_label_from_form_alts(decision.reversal_form_alts),
+        )
     return new_sub
 
 
-def _link_remaining_senses(entry, senses) -> None:
+def _link_remaining_senses(
+    entry,
+    senses,
+    *,
+    dropped=None,
+    owner_guid: str = "",
+    owner_label: str = "",
+) -> None:
     """`.Add()` every sense in `senses` onto `entry.SensesRS` (the first
     copied sense was already linked via `Create(..., sense=...)` for a
     top-level entry, or needs an explicit first Add for a sub-entry --
     either way this covers "every remaining copied sense"). Never raises;
     tolerates a collection lacking `__contains__` by falling through to a
-    bare `.Add()`."""
+    bare `.Add()`.
+
+    Issue #361: failed `.Add()` calls emit a `DroppedItemRecord` when
+    `dropped` is wired (Move path); bare `pass` left sense links missing
+    with no run-report line."""
     coll = getattr(entry, "SensesRS", None)
     if coll is None:
         return
@@ -851,8 +874,24 @@ def _link_remaining_senses(entry, senses) -> None:
             pass
         try:
             coll.Add(sense)
-        except (AttributeError, TypeError):
-            pass
+        except (AttributeError, TypeError) as exc:
+            _log.warning(
+                "reversals._link_remaining_senses: SensesRS.Add failed "
+                "for entry=%s sense=%s: %s",
+                owner_guid or references._guid_str(entry),
+                references._guid_str(sense), exc, exc_info=True,
+            )
+            if dropped is None:
+                continue
+            references.append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="ReversalIndexEntry",
+                owner_guid=owner_guid or references._guid_str(entry),
+                owner_label=owner_label,
+                field_name="SensesRS",
+                item_name=references._item_label(sense),
+                item_guid=references._guid_str(sense),
+                reason=f"SensesRS link failed: {type(exc).__name__}: {exc}",
+            ))
 
 
 def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, resolver_cache,
@@ -1012,12 +1051,16 @@ def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_ca
                                dropped, decision.source_entry_guid)
 
     remaining_senses = target_senses[1:] if first_sense is not None else target_senses
-    _link_remaining_senses(new_entry, remaining_senses)
+    entry_label = _entry_label_from_form_alts(decision.reversal_form_alts)
+    _link_remaining_senses(
+        new_entry, remaining_senses, dropped=dropped,
+        owner_guid=decision.source_entry_guid, owner_label=entry_label,
+    )
 
     _apply_pos_decision(
         decision.pos_decision, target, target_index, new_entry, resolver_cache, tag,
         getattr(ctx, "_ws_map", None), getattr(ctx, "source_handle", None), dropped,
-        decision.source_entry_guid, _entry_label_from_form_alts(decision.reversal_form_alts),
+        decision.source_entry_guid, entry_label,
     )
 
     if residue.has_residue_carrier("ReversalIndexEntry"):
