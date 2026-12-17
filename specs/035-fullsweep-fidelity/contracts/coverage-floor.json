@@ -16,6 +16,7 @@
     "FsComplexValue",
     "FsFeatStruc",
     "FsFeatStrucType",
+    "FsOpenFeature",
     "FsSymFeatVal",
     "LexAppendix",
     "LexEntry",
@@ -215,10 +216,6 @@
     {
       "class": "FsNegatedValue",
       "reason": "Absent from every calibration corpus; authored only via rarely used FLEx features"
-    },
-    {
-      "class": "FsOpenFeature",
-      "reason": "UNMEASURED CANDIDATE for in_scope: the engine CREATES open features (IFsOpenFeatureFactory, issue #29) but no field comparator exists yet; sibling of in-scope FsClosedFeature and FsComplexFeature. Listed, not compared, never reported clean. Tracked in issue #309."
     },
     {
       "class": "FsOpenValue",

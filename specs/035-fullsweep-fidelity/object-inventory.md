@@ -49,6 +49,7 @@ Sorted by GrammarCategory, then class. "GUID preserved?" cites the create call.
 | PartOfSpeech | Part of speech (grammatical category) | GRAM_CATEGORIES | `Lib/categories.py:453` (sub-POS), `:466` (top-level) | yes -- `IPartOfSpeechFactory.Create(Guid, parent)` / `Create(Guid, ICmPossibilityList)`; a failure `raise`s, it does not mint | Owner-taking factory; no 1-arg `Create(Guid)` overload exists. Same idiom re-used at `Lib/transfer.py:802`. |
 | FsClosedFeature | Inflection feature (closed) | INFLECTION_FEATURES | `Lib/categories.py:843` (2-arg), `:854` (1-arg + `FeaturesOC.Add`) | yes -- `IFsClosedFeatureFactory.Create(Guid, featureSystem)`; 1-arg fallback also GUID-taking; raises if neither | Owner is `LangProject.MsFeatureSystemOA.FeaturesOC`. |
 | FsComplexFeature | Complex inflection feature | INFLECTION_FEATURES | `Lib/categories.py:724` (2-arg), `:735` (1-arg) | yes -- same two-path idiom; raises rather than mint | |
+| FsOpenFeature | Open inflection feature | INFLECTION_FEATURES | `Lib/categories.py:1871-1904` (`IFsOpenFeatureFactory`) | yes -- `Create(Guid)` + `FeaturesOC.Add`; `InflectionFeatures.ApplySyncableProperties` | Owner `LangProject.MsFeatureSystemOA.FeaturesOC`. WritingSystem + WsSelector only (issue #29, #309). |
 | FsSymFeatVal | Feature value | INFLECTION_FEATURES | `Lib/categories.py:892` (2-arg), `:899` (1-arg) | yes | Created per `ValuesOC` member of each closed feature. |
 | (no object created) | -- | CUSTOM_FIELDS | `Lib/categories.py:1289` `custom_fields_execute_action` returns `None` | n/a | Schema creation happens in `api._ensure_custom_fields` (`Lib/api.py:671`) -- see TABLE 4. |
 | MoInflClass | Inflection class | INFLECTION_CLASSES | `Lib/categories.py:1465` | yes -- `IMoInflClassFactory.Create(Guid)` + `pos.InflectionClassesOC.Add` | Owned per-POS, not by the (flexicon-mistaken) `ProdRestrictOA` list -- see the note at `:1319`. |
@@ -132,7 +133,7 @@ Sorted by GrammarCategory, then class. "GUID preserved?" cites the create call.
 | PhIterationContext | Rule iteration context | PHONOLOGICAL_RULES | `Lib/categories.py:19399`, `:19485` (`_phon_rule_apply_body`) | not probed by T045h (create site only) | Added by T045h. |
 | PhPhonRuleFeat | Rule feature (phonological) | PHONOLOGICAL_RULES | `Lib/categories.py:17835-17837` `_create_rule_feat` (`IPhPhonRuleFeatFactory`) | not probed by T045h (create site only) | Added by T045h. |
 
-**Distinct LCM classes in TABLE 1: 74** (65 plus the nine T045h/T069 additions; 79 rows; `FsFeatStrucType`, `FsClosedFeature`,
+**Distinct LCM classes in TABLE 1: 75** (65 plus the nine T045h/T069 additions plus FsOpenFeature #309; 80 rows; `FsFeatStrucType`, `FsClosedFeature`,
 `LexEntryType`, `CmSemanticDomain`, `PartOfSpeech`, `MoStemMsa`, `LexExampleSentence`,
 `ReversalIndexEntry` each appear more than once because they are created at more than one
 site or under more than one category.)

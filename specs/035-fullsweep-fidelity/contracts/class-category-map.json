@@ -253,6 +253,19 @@
       "qualifier": null
     },
     {
+      "class": "FsOpenFeature",
+      "owning_feature_system": null,
+      "categories": [
+        "inflection_features"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Issue #309: measured on the 035 fidelity sweep; create at Lib/categories.py:1871-1904."
+    },
+    {
       "class": "FsComplexValue",
       "owning_feature_system": null,
       "categories": [

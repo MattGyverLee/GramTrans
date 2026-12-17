@@ -633,6 +633,34 @@
       "basis": "enumerated-per-class-from-live-lcm-metadata"
     },
     {
+      "class": "FsOpenFeature",
+      "field": "ClassID",
+      "rationale": "Raw internal schema class-identifier integer; liable to differ across host builds with no semantic content. The CLASS of the object is already the key plane 2 is organised by, and plane 1 matches within a class.",
+      "fr": "FR-060",
+      "basis": "enumerated-per-class-from-live-lcm-metadata"
+    },
+    {
+      "class": "FsOpenFeature",
+      "field": "Guid",
+      "rationale": "The object's own primary identifier. It is plane 1's join key (the object was matched BY it), so a plane-2 comparison of it is a tautology that would count as a performed comparison on every class and make a class read 'compared' on the strength of its own identity. Identity faithfulness is measured by plane 1 (compare.reconcile_objects), not here.",
+      "fr": "FR-058",
+      "basis": "enumerated-per-class-from-live-lcm-metadata"
+    },
+    {
+      "class": "FsOpenFeature",
+      "field": "OwnOrd",
+      "rationale": "Owning-sequence position bookkeeping value. Sequence faithfulness is expressed by comparing the ordered sequence itself (E.4), never by this per-item position number.",
+      "fr": "FR-059",
+      "basis": "enumerated-per-class-from-live-lcm-metadata"
+    },
+    {
+      "class": "FsOpenFeature",
+      "field": "OwningFlid",
+      "rationale": "Raw internal schema field-identifier integer; liable to differ across host builds with no semantic content. The identity of the owning object it names IS still compared.",
+      "fr": "FR-060",
+      "basis": "enumerated-per-class-from-live-lcm-metadata"
+    },
+    {
       "class": "FsComplexValue",
       "field": "ClassID",
       "rationale": "Raw internal schema class-identifier integer; liable to differ across host builds with no semantic content. The CLASS of the object is already the key plane 2 is organised by, and plane 1 matches within a class.",
