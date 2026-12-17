@@ -400,12 +400,9 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
     since some of these rows (LexExampleSentence's own DoNotPublishInRC/
     PublishIn) are not registered in the global `REFERENCE_FIELD_MAP`.
 
-    Never raises: an `AttributeError`/`TypeError` duck-typing gap is
-    swallowed silently (matches this codebase's posture for benign shape
-    gaps); `UnmappedItemClassError`/`RuntimeError` (genuine orphan-risk /
-    factory-mismatch failures) are logged and turned into a
-    `DroppedItemRecord` instead (Principle I -- never silent for a real
-    failure)."""
+    Never raises: `UnmappedItemClassError`/`RuntimeError`/`AttributeError`/
+    `TypeError` from `apply_reference` are logged or recorded as a
+    `DroppedItemRecord` (Principle I -- never silent for a real failure)."""
     if not child_refs:
         return
     target = ctx.target_handle
@@ -446,7 +443,16 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                     reason=f"apply_reference failed: {exc}",
                 ))
                 continue
-            except (AttributeError, TypeError):
+            except (AttributeError, TypeError) as exc:
+                _append_dropped(dropped, DroppedItemRecord(
+                    owner_kind=spec.owner_class,
+                    owner_guid=owner_guid,
+                    owner_label=owner_label,
+                    field_name=spec.field_name,
+                    item_name="",
+                    item_guid=_references._guid_str(getattr(decision, "source_item", None)),
+                    reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
+                ))
                 continue
             if not atomic and resolved is not None:
                 owner_coll = getattr(new_child, spec.field_name, None)
@@ -1332,6 +1338,8 @@ def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
     """Link each of `src_allo.PhoneEnvRC`'s members to its target-project
     counterpart by GUID, or report it dropped -- never creates an
     environment (contract non-goal)."""
+    src_allo = _cast_allomorph_for_hung_data(src_allo)
+    new_allo = _cast_allomorph_for_hung_data(new_allo)
     src_envs = list(getattr(src_allo, "PhoneEnvRC", None) or [])
     if not src_envs:
         return
@@ -1409,6 +1417,8 @@ def _reproduce_stem_name_ra(src_allo, new_allo, ctx, dropped) -> None:
     """Resolve `src_allo.StemNameRA` against the OWNING POS's own
     `StemNamesOC` in the target (POS-scoped, not a single global list), or
     report it dropped (REPORT-only -- no StemName is ever created here)."""
+    src_allo = _cast_allomorph_for_hung_data(src_allo)
+    new_allo = _cast_allomorph_for_hung_data(new_allo)
     src_sn = getattr(src_allo, "StemNameRA", None)
     if src_sn is None:
         return
@@ -1460,6 +1470,7 @@ def _apr_member_fields(apr) -> list:
     then AllomorphsRS members) -- used both to check copy-set membership and
     to decide which field name a "member not in copy set" report is filed
     under (the first field the missing member is found in)."""
+    apr = _categories()._cast_rule_concrete(apr)
     fields: list = []
     first = getattr(apr, "FirstAllomorphRA", None)
     if first is not None:
@@ -1553,6 +1564,7 @@ def _wipe_stale_apr_dropped_records(dropped, apr_guid) -> None:
 
 def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
                         dropped, reproduced_guids) -> None:
+    src_apr = _categories()._cast_rule_concrete(src_apr)
     _wipe_stale_apr_dropped_records(dropped, apr_guid)
 
     missing_seen: set = set()
@@ -1726,6 +1738,14 @@ def _categories():
     else:
         import categories as _c  # type: ignore
     return _c
+
+
+def _cast_allomorph_for_hung_data(obj):
+    """Concrete `IMoForm` subclass cast before `PhoneEnvRC` / `StemNameRA`
+    reads (#322). Host-free fakes pass through via `categories._cast_to_concrete`."""
+    if obj is None:
+        return None
+    return _categories()._cast_to_concrete(obj)
 
 
 def _cast_moaffix_allomorph(obj):
@@ -2571,6 +2591,7 @@ def reproduce_allomorph_hung_data(src_allo, new_allo, ctx, tag, resolver_cache,
 # `PlannedAction.reference_decisions` (Principle III).
 
 def _plan_phone_env_rc_decisions(src_allo, ctx, dropped) -> list:
+    src_allo = _cast_allomorph_for_hung_data(src_allo)
     src_envs = list(getattr(src_allo, "PhoneEnvRC", None) or [])
     if not src_envs:
         return []
@@ -2599,6 +2620,7 @@ def _plan_phone_env_rc_decisions(src_allo, ctx, dropped) -> list:
 
 
 def _plan_stem_name_ra_decision(src_allo, ctx, dropped) -> list:
+    src_allo = _cast_allomorph_for_hung_data(src_allo)
     src_sn = getattr(src_allo, "StemNameRA", None)
     if src_sn is None:
         return []
