@@ -479,6 +479,30 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                         )
 
 
+def _lazy_import_categories():
+    """Deferred `categories` import shared by the sub-sense reference passes."""
+    if __package__:
+        from . import categories as _categories
+    else:
+        import categories as _categories  # type: ignore
+    return _categories
+
+
+def _report_subsense_categories_import_failed(src_child, owner_class, dropped) -> None:
+    """Never-silent twin for a failed lazy import on the sub-sense reference pass (#350)."""
+    owner_guid = _references._guid_str(src_child)
+    owner_label = _references._item_label(src_child)
+    _append_dropped(dropped, DroppedItemRecord(
+        owner_kind=owner_class,
+        owner_guid=owner_guid,
+        owner_label=owner_label,
+        field_name="(reference fields)",
+        item_name=owner_label,
+        item_guid=owner_guid,
+        reason="categories import failed; sub-sense reference fields not wired",
+    ))
+
+
 def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, tag,
                                         resolver_cache, dropped) -> None:
     """Recursive sub-sense leg (`OwnedObjectSpec.recurse`): give the newly
@@ -498,17 +522,15 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
     the reverse (categories -> owned) call and makes the dependency
     genuinely mutual at runtime."""
     try:
-        if __package__:
-            from . import categories as _categories
-        else:
-            import categories as _categories  # type: ignore
-    except ImportError:  # pragma: no cover -- categories.py is always present
+        _categories = _lazy_import_categories()
+    except ImportError as exc:  # pragma: no cover -- categories.py is always present
         _log.warning(
             "owned._apply_full_sense_reference_fields: could not import "
             "categories.py -- skipping the full %s reference-field pass for "
             "a recursively-copied sub-sense (only its own child_refs, if "
-            "any, were applied).", owner_class,
+            "any, were applied): %s", owner_class, exc,
         )
+        _report_subsense_categories_import_failed(src_child, owner_class, dropped)
         return
     ws_map = getattr(ctx, "_ws_map", None)
     owner_guid = _references._guid_str(src_child)
@@ -1107,16 +1129,14 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
     call time for T030's wiring, so this reverse (owned -> categories) import
     must stay deferred to call time to avoid a module-load-order cycle."""
     try:
-        if __package__:
-            from . import categories as _categories
-        else:
-            import categories as _categories  # type: ignore
-    except ImportError:  # pragma: no cover -- categories.py is always present
+        _categories = _lazy_import_categories()
+    except ImportError as exc:  # pragma: no cover -- categories.py is always present
         _log.warning(
             "owned._plan_full_sense_reference_decisions: could not import "
             "categories.py -- skipping the full %s reference-decision "
-            "preview for a recursively-planned sub-sense.", owner_class,
+            "preview for a recursively-planned sub-sense: %s", owner_class, exc,
         )
+        _report_subsense_categories_import_failed(src_child, owner_class, dropped)
         return ()
     owner_guid = _references._guid_str(src_child)
     records = list(_categories._decide_reference_fields(
