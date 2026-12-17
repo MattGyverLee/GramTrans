@@ -360,7 +360,10 @@ class TestPreview:
         repair_rows = [r for r in rows if r.strip().startswith("Repair")]
         categories._run_struct_type_features_rs_pass(ctx, tgt)
         assert len(repair_rows) == ctx._struct_type_features_rs_writes == 1
-        assert any("SKIP (already complete)" in r and T2 in r for r in rows)
+        complete_rows = [r for r in rows if "SKIP (already complete)" in r]
+        assert len(complete_rows) == 1 and T2 in complete_rows[0]
+        assert "-> ['%s'] (source order)" % A in complete_rows[0]
+        assert str([B]) not in complete_rows[0]  # target-only X not in source tail
         assert any("target-only member kept" in r and X in r for r in rows)
         assert not any("t3-guid" in r for r in rows)  # absent -> silent
         assert tuple(extra[-len(rows):]) == tuple(rows)
