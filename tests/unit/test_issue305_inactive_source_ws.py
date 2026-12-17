@@ -77,7 +77,7 @@ def test_inactive_ws_is_reported_even_when_mapped(source):
     losses = wm.ws_usage_losses(source, _target(), _map(("fr", "fr")))
     by_tag = {d.owner_label: d for d in losses}
     assert set(by_tag) == {"fr", "etu-fonipa"}
-    assert "2 alternative(s)" in by_tag["fr"].reason
+    assert "2 built-in alternative(s)" in by_tag["fr"].reason
     assert by_tag["fr"].reason.startswith("unmapped_ws: ")
     assert {d.severity for d in losses} == {"warning"}
 
@@ -98,8 +98,8 @@ def test_active_ws_is_lost_only_when_unmapped_and_absent_from_target(source):
     other = _target(vern=("abc",))
     assert tags(other, _map()) == {"etu"}
     assert tags(other, _map(("etu", "abc"))) == set()
-    # flexicon writes an unmapped tag by identity, so a SKIP is no loss here.
-    assert tags(_target(), _map(), [_skip("etu")]) == set()
+    # Issue #324: operator SKIP is reported even when the target has the tag.
+    assert tags(_target(), _map(), [_skip("etu")]) == {"etu"}
 
 
 def test_move_report_carries_the_preview_records(source):
@@ -138,10 +138,10 @@ def test_page_lists_inactive_ws_marked_and_skipped_by_default(make_page):
     page = make_page(_target())
     assert _rows(page._vern_table) == [
         ("etu", page._CHOICE_MAP),
-        ("etu-fonipa (inactive in source, 1 values)", page._CHOICE_SKIP)]
+        ("etu-fonipa (inactive in source, 1 built-in values)", page._CHOICE_SKIP)]
     assert _rows(page._anal_table) == [
         ("en", page._CHOICE_MAP),
-        ("fr (inactive in source, 2 values)", page._CHOICE_SKIP)]
+        ("fr (inactive in source, 2 built-in values)", page._CHOICE_SKIP)]
     assert page.ws_skip_choices() == ()  # nobody chose these; Preview warns
     assert {e.source_ws_id for e in page.ws_mapping().entries} == {"etu", "en"}
 
