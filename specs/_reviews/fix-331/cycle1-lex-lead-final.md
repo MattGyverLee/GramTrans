@@ -2,7 +2,7 @@
 
 ## Issue selection (lex-lead)
 
-- **Open P0/P1 bugs without an open PR:** #318 fix merged on `main` (PR #334) but issue still open; #22 is epic-scale (#305 is enhancement). No other actionable P1 bugs without PR work.
+- **Open P0/P1 bugs without an open PR:** none actionable (#22 epic; #305/#312 ready-for-human; #318/#307 covered by open PR #343 sign-off). **P2/P3 without a dedicated in-flight PR:** **#331** (never-silent entry-closure creates; prior PR #336 not merged onto current `main`).
 - **Chosen:** **#331** (bug, needs-triage) — failed **sense** or **allomorph** create in `_walk_lex_entry_closure` swallowed with no `DroppedItemRecord`.
 
 ## Diagnosis
