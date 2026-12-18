@@ -5594,16 +5594,33 @@ def adhoc_compound_rules_plan_action(piece, context, ws_mapping):
 # --- T008-T011 --------------------------------------------------------------
 
 
+def _report_adhoc_drop(dropped, record, ctx=None) -> None:
+    """Adhoc rule reporting: drop list when wired, else run-report Skip (#418)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.ADHOC_COMPOUND_RULES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
+
+
 def _report_adhoc_unresolved_member(dropped, *, owner_kind, rule_guid, field_name,
-                                    member_guid):
+                                    member_guid, ctx=None):
     """Issue #132: source named a member GUID with no target object — report it.
 
     Preview may already surface the same gap via ``_rules_missing_ref_warnings``;
     Move must not finish quietly when ``context._dropped`` is wired."""
-    if dropped is None or not member_guid:
+    if not member_guid:
         return
     g = str(member_guid).lower()
-    _append_dropped_once(dropped, DroppedItemRecord(
+    _report_adhoc_drop(dropped, DroppedItemRecord(
         owner_kind=owner_kind,
         owner_guid=rule_guid,
         owner_label="",
@@ -5612,11 +5629,11 @@ def _report_adhoc_unresolved_member(dropped, *, owner_kind, rule_guid, field_nam
         item_guid=g,
         reason=(f"{field_name} member {g} not in target after transfer "
                 "(dependency unresolved)"),
-    ))
+    ), ctx)
 
 
 def _try_wire_adhoc_first_ra(new_rule, field_name, tgt_member, rule_guid, dropped,
-                             *, owner_kind: str) -> bool:
+                             *, owner_kind: str, ctx=None) -> bool:
     """Issue #132: never-silent ``FirstAllomorphRA`` / ``FirstMorphemeRA`` assign.
 
     After GUID resolution succeeds, a rejected owning-atomic write must not
@@ -5631,21 +5648,20 @@ def _try_wire_adhoc_first_ra(new_rule, field_name, tgt_member, rule_guid, droppe
             "adhoc rule %s: %s assignment failed for member %s: %s",
             rule_guid, field_name, m_guid, exc, exc_info=True,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind=owner_kind,
-                owner_guid=rule_guid,
-                owner_label="",
-                field_name=field_name,
-                item_name=m_guid or field_name,
-                item_guid=m_guid or "",
-                reason=f"{field_name} assignment failed: {exc}",
-            ))
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=owner_kind,
+            owner_guid=rule_guid,
+            owner_label="",
+            field_name=field_name,
+            item_name=m_guid or field_name,
+            item_guid=m_guid or "",
+            reason=f"{field_name} assignment failed: {exc}",
+        ), ctx)
         return False
 
 
 def _try_add_adhoc_rest_rs_member(rule, field_name, member, rule_guid, dropped,
-                                  *, owner_kind: str):
+                                  *, owner_kind: str, ctx=None):
     """Issue #132: never-silent ``RestOfAllosRS`` / ``RestOfMorphsRS`` Add.
 
     After GUID resolution succeeds, a pythonnet/LCM ``Add`` failure must not
@@ -5658,19 +5674,18 @@ def _try_add_adhoc_rest_rs_member(rule, field_name, member, rule_guid, dropped,
             "adhoc rule %s: %s missing on target rule; member %s not wired",
             rule_guid, field_name, m_guid,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind=owner_kind,
-                owner_guid=rule_guid,
-                owner_label="",
-                field_name=field_name,
-                item_name=m_guid or field_name,
-                item_guid=m_guid or "",
-                reason=(
-                    f"{field_name} collection missing on target rule; "
-                    "reference resolved in target but link not written"
-                ),
-            ))
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=owner_kind,
+            owner_guid=rule_guid,
+            owner_label="",
+            field_name=field_name,
+            item_name=m_guid or field_name,
+            item_guid=m_guid or "",
+            reason=(
+                f"{field_name} collection missing on target rule; "
+                "reference resolved in target but link not written"
+            ),
+        ), ctx)
         return False
     try:
         coll.Add(member)
@@ -5681,16 +5696,15 @@ def _try_add_adhoc_rest_rs_member(rule, field_name, member, rule_guid, dropped,
             "adhoc rule %s %s.Add failed for member %s: %s",
             rule_guid, field_name, m_guid, exc, exc_info=True,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind=owner_kind,
-                owner_guid=rule_guid,
-                owner_label="",
-                field_name=field_name,
-                item_name=m_guid or field_name,
-                item_guid=m_guid or "",
-                reason=f"{field_name}.Add failed: {exc}",
-            ))
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=owner_kind,
+            owner_guid=rule_guid,
+            owner_label="",
+            field_name=field_name,
+            item_name=m_guid or field_name,
+            item_guid=m_guid or "",
+            reason=f"{field_name}.Add failed: {exc}",
+        ), ctx)
         return False
 
 
@@ -5786,13 +5800,13 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 if tgt_allo is not None:
                     _try_wire_adhoc_first_ra(
                         new_rule, "FirstAllomorphRA", tgt_allo, src_guid, dropped,
-                        owner_kind="MoAlloAdhocProhib",
+                        owner_kind="MoAlloAdhocProhib", ctx=context,
                     )
                 else:
                     _report_adhoc_unresolved_member(
                         dropped, owner_kind="MoAlloAdhocProhib",
                         rule_guid=src_guid, field_name="FirstAllomorphRA",
-                        member_guid=fa_guid,
+                        member_guid=fa_guid, ctx=context,
                     )
         except (AttributeError, TypeError):
             pass
@@ -5808,13 +5822,13 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 if tgt_allo is not None:
                     _try_add_adhoc_rest_rs_member(
                         new_rule, "RestOfAllosRS", tgt_allo, src_guid, dropped,
-                        owner_kind="MoAlloAdhocProhib",
+                        owner_kind="MoAlloAdhocProhib", ctx=context,
                     )
                 else:
                     _report_adhoc_unresolved_member(
                         dropped, owner_kind="MoAlloAdhocProhib",
                         rule_guid=src_guid, field_name="RestOfAllosRS",
-                        member_guid=a_guid,
+                        member_guid=a_guid, ctx=context,
                     )
         except (AttributeError, TypeError):
             pass
@@ -5830,13 +5844,13 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 if tgt_msa is not None:
                     _try_wire_adhoc_first_ra(
                         new_rule, "FirstMorphemeRA", tgt_msa, src_guid, dropped,
-                        owner_kind="MoMorphAdhocProhib",
+                        owner_kind="MoMorphAdhocProhib", ctx=context,
                     )
                 else:
                     _report_adhoc_unresolved_member(
                         dropped, owner_kind="MoMorphAdhocProhib",
                         rule_guid=src_guid, field_name="FirstMorphemeRA",
-                        member_guid=fm_guid,
+                        member_guid=fm_guid, ctx=context,
                     )
         except (AttributeError, TypeError):
             pass
@@ -5850,13 +5864,13 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 if tgt_msa is not None:
                     _try_add_adhoc_rest_rs_member(
                         new_rule, "RestOfMorphsRS", tgt_msa, src_guid, dropped,
-                        owner_kind="MoMorphAdhocProhib",
+                        owner_kind="MoMorphAdhocProhib", ctx=context,
                     )
                 else:
                     _report_adhoc_unresolved_member(
                         dropped, owner_kind="MoMorphAdhocProhib",
                         rule_guid=src_guid, field_name="RestOfMorphsRS",
-                        member_guid=m_guid,
+                        member_guid=m_guid, ctx=context,
                     )
         except (AttributeError, TypeError):
             pass
