@@ -9573,6 +9573,34 @@ def _report_dropped_entry_refs(src_entry, dropped, context=None) -> None:
         ))
 
 
+def _report_dropped_entry_sync_failure(dropped, src_entry, exc) -> None:
+    """Issue #376: never-silent flexicon sync for a created lex entry."""
+    owner_guid = _guid_str_from(src_entry)
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for("LexEntry", src_entry),
+        field_name="SyncableProperties",
+        item_name=owner_guid,
+        item_guid=owner_guid,
+        reason=f"entry sync failed: {type(exc).__name__}: {exc}",
+    ))
+
+
+def _report_dropped_allomorph_sync_failure(dropped, src_allo, exc) -> None:
+    """Issue #376: never-silent flexicon sync for a created allomorph."""
+    owner_guid = _guid_str_from(src_allo)
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="MoForm",
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for("MoForm", src_allo),
+        field_name="SyncableProperties",
+        item_name=owner_guid,
+        item_guid=owner_guid,
+        reason=f"allomorph sync failed: {type(exc).__name__}: {exc}",
+    ))
+
+
 # ----------------------------------------------------------------------------
 # LexSense sense-scope-gap fields -- never-silent DROP_REPORTED.
 #
@@ -10251,8 +10279,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     try:
         props = context.source_handle.LexEntry.GetSyncableProperties(src_entry)
         target.LexEntry.ApplySyncableProperties(new_entry, props, ws_map=ws_map)
-    except (AttributeError, TypeError):
-        pass
+    except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
+        _report_dropped_entry_sync_failure(dropped, src_entry, exc)
     _copy_supplemental_scalars(
         "LexEntry", src_entry, new_entry, context, ws_map, dropped, src_guid)
     _fill_custom_values(
@@ -11812,8 +11840,8 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             target.Allomorphs.ApplySyncableProperties(new_allo, aprops, ws_map=ws_map)
             if msenv_props:
                 _apply_msenv_struct(target, new_allo, msenv_props, src_g)
-        except (AttributeError, TypeError):
-            pass
+        except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
+            _report_dropped_allomorph_sync_failure(dropped, src_allo, exc)
         _fill_custom_values(
             "MoForm", src_allo, new_allo, context, dropped, src_g)
         # Feature 024 (T016): MorphTypeRA via the generic resolver -- subsumes
