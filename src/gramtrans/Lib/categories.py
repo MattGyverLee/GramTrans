@@ -8636,7 +8636,24 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
     return (rel_guid, target_type, copied_members)
 
 
-def _try_add_lex_rel_targets_rs_member(rel, member, rel_guid, dropped):
+def _report_lex_rel_drop(dropped, record, ctx=None) -> None:
+    """Lexical-relation reporting: drop list when wired, else run-report Skip (#422)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
+
+
+def _try_add_lex_rel_targets_rs_member(rel, member, rel_guid, dropped, ctx=None):
     """Issue #132: never-silent `TargetsRS.Add` on lexical-relation reproduce.
 
     When ``apply_reference``-style resolution has already succeeded but the
@@ -8657,21 +8674,21 @@ def _try_add_lex_rel_targets_rs_member(rel, member, rel_guid, dropped):
             "LexReference %s TargetsRS.Add failed for member %s: %s",
             rel_guid, m_guid, exc, exc_info=True,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="LexReference",
-                owner_guid=rel_guid,
-                owner_label="",
-                field_name="TargetsRS",
-                item_name=_references._item_label(member),
-                item_guid=m_guid,
-                reason=f"TargetsRS.Add failed: {exc}",
-            ))
+        _report_lex_rel_drop(dropped, DroppedItemRecord(
+            owner_kind="LexReference",
+            owner_guid=rel_guid,
+            owner_label="",
+            field_name="TargetsRS",
+            item_name=_references._item_label(member),
+            item_guid=m_guid,
+            reason=f"TargetsRS.Add failed: {exc}",
+        ), ctx)
         return False
 
 
 def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
-                                        dropped=None, rel_guid="") -> None:
+                                        dropped=None, rel_guid="",
+                                        ctx=None) -> None:
     """Make `existing.TargetsRS` match `copied_members` (already source-
     ordered by `_evaluate_lexical_relation`) exactly, in place -- used ONLY
     by `reproduce_lexical_relation`'s cache-hit branch, which (per that
@@ -8691,7 +8708,7 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
             clear()
             for member in copied_members:
                 _try_add_lex_rel_targets_rs_member(
-                    existing, member, rel_guid, dropped)
+                    existing, member, rel_guid, dropped, ctx)
             return
         except (AttributeError, TypeError) as exc:
             import logging as _logging
@@ -8699,8 +8716,8 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
                 "LexReference %s TargetsRS rebuild (clear path) failed: %s",
                 rel_guid, exc, exc_info=True,
             )
-            if dropped is not None and rel_guid:
-                _append_dropped_once(dropped, DroppedItemRecord(
+            if rel_guid:
+                _report_lex_rel_drop(dropped, DroppedItemRecord(
                     owner_kind="LexReference",
                     owner_guid=rel_guid,
                     owner_label="",
@@ -8708,7 +8725,7 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
                     item_name="",
                     item_guid=rel_guid,
                     reason=f"TargetsRS rebuild failed: {exc}",
-                ))
+                ), ctx)
     try:
         fresh = type(existing.TargetsRS)()
         for member in copied_members:
@@ -8720,8 +8737,8 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
             "LexReference %s TargetsRS rebuild (replace path) failed: %s",
             rel_guid, exc, exc_info=True,
         )
-        if dropped is not None and rel_guid:
-            _append_dropped_once(dropped, DroppedItemRecord(
+        if rel_guid:
+            _report_lex_rel_drop(dropped, DroppedItemRecord(
                 owner_kind="LexReference",
                 owner_guid=rel_guid,
                 owner_label="",
@@ -8729,7 +8746,7 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
                 item_name="",
                 item_guid=rel_guid,
                 reason=f"TargetsRS rebuild failed: {exc}",
-            ))
+            ), ctx)
 
 
 def _discard_empty_lazy_lex_ref_type(target, target_type, created_types,
@@ -8868,7 +8885,8 @@ def reproduce_lexical_relation(src_relation, ctx, tag, resolver_cache, dropped):
     existing = reproduced.get(rel_guid) if rel_guid else None
     if existing is not None:
         _rebuild_targets_rs_in_source_order(
-            existing, copied_members, dropped=dropped, rel_guid=rel_guid)
+            existing, copied_members, dropped=dropped, rel_guid=rel_guid,
+            ctx=ctx)
         _copy_supplemental_scalars(
             "LexReference", src_relation, existing, ctx,
             getattr(ctx, "_ws_map", None), dropped, rel_guid)
@@ -8908,7 +8926,8 @@ def reproduce_lexical_relation(src_relation, ctx, tag, resolver_cache, dropped):
         return None
 
     for member in copied_members:
-        _try_add_lex_rel_targets_rs_member(new_rel, member, rel_guid, dropped)
+        _try_add_lex_rel_targets_rs_member(
+            new_rel, member, rel_guid, dropped, ctx)
 
     # Issue #135: LexReference.Name / Comment (flexicon never carries them).
     _copy_supplemental_scalars(
