@@ -58,24 +58,30 @@ if __package__:
     from .models import (
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     from . import references as _references
 else:
     from models import (  # type: ignore
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     import references as _references  # type: ignore
 
@@ -365,6 +371,36 @@ def _append_dropped(dropped: list, record) -> None:
         if _dropped_key(existing) == key:
             return
     dropped.append(record)
+
+
+def _skip_category_for_owned(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.AFFIXES
+
+
+def _append_owned_drop(dropped, record, ctx=None) -> None:
+    """FR-010 owned report: drop list when wired, else run-report Skip (#408)."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=_skip_category_for_owned(record, ctx),
+        source_guid=guid_for_skip,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {item_label} — {record.reason}",
+    ))
 
 
 def _enrich(record, owner_guid: str, owner_label: str):
@@ -1307,7 +1343,7 @@ def _target_phonological_environments(target) -> list:
 
 
 def _link_resolved_item(dropped, coll, target_item, src_item, *, owner_kind,
-                        owner_guid, owner_label, field_name) -> None:
+                        owner_guid, owner_label, field_name, ctx=None) -> None:
     """`coll.Add(target_item)`, reporting a failure instead of losing the link
     (#316). `coll` may be None (the new object does not expose the field). The
     catch is broad because a live LCM failure is a .NET exception, not an
@@ -1319,19 +1355,19 @@ def _link_resolved_item(dropped, coll, target_item, src_item, *, owner_kind,
     except Exception as exc:  # noqa: BLE001 -- reported, never silent
         _drop_failed_write(dropped, exc, src_item, owner_kind=owner_kind,
                            owner_guid=owner_guid, owner_label=owner_label,
-                           field_name=field_name)
+                           field_name=field_name, ctx=ctx)
 
 
 def _drop_failed_write(dropped, exc, src_item, *, owner_kind, owner_guid,
-                       owner_label, field_name) -> None:
+                       owner_label, field_name, ctx=None) -> None:
     """Report one item that resolved in the target but could not be written."""
     _log.warning("owned: %s write failed for %s %s: %s", field_name, owner_kind,
                  owner_guid, exc, exc_info=True)
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind=owner_kind, owner_guid=owner_guid, owner_label=owner_label,
         field_name=field_name, item_name=_references._item_label(src_item),
         item_guid=_references._guid_str(src_item),
-        reason=f"write failed: {type(exc).__name__}: {exc}"))
+        reason=f"write failed: {type(exc).__name__}: {exc}"), ctx)
 
 
 def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
@@ -1355,10 +1391,10 @@ def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
             _link_resolved_item(
                 dropped, new_coll, target_env, src_env,
                 owner_kind="MoForm", owner_guid=owner_guid, owner_label=owner_label,
-                field_name="PhoneEnvRC")
+                field_name="PhoneEnvRC", ctx=ctx)
             continue
         label = _references._item_label(src_env) or env_guid
-        _append_dropped(dropped, DroppedItemRecord(
+        _append_owned_drop(dropped, DroppedItemRecord(
             owner_kind="MoForm",
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -1366,7 +1402,7 @@ def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
             item_name=_references._item_label(src_env),
             item_guid=env_guid,
             reason=f"environment {label} not present in target",
-        ))
+        ), ctx)
 
 
 def _owner_of(obj):
@@ -1616,21 +1652,22 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
         except Exception as exc:  # noqa: BLE001 -- reported, never silent
             _drop_failed_write(
                 dropped, exc, first, owner_kind="MoAlloAdhocProhib",
-                owner_guid=apr_guid, owner_label="", field_name="FirstAllomorphRA")
+                owner_guid=apr_guid, owner_label="", field_name="FirstAllomorphRA",
+                ctx=ctx)
     for m in getattr(src_apr, "RestOfAllosRS", None) or []:
         copied = copy_set.get(_references._guid_str(m))
         if copied is not None:
             _link_resolved_item(
                 dropped, getattr(new_apr, "RestOfAllosRS", None), copied, m,
                 owner_kind="MoAlloAdhocProhib", owner_guid=apr_guid, owner_label="",
-                field_name="RestOfAllosRS")
+                field_name="RestOfAllosRS", ctx=ctx)
     for m in getattr(src_apr, "AllomorphsRS", None) or []:
         copied = copy_set.get(_references._guid_str(m))
         if copied is not None:
             _link_resolved_item(
                 dropped, getattr(new_apr, "AllomorphsRS", None), copied, m,
                 owner_kind="MoAlloAdhocProhib", owner_guid=apr_guid, owner_label="",
-                field_name="AllomorphsRS")
+                field_name="AllomorphsRS", ctx=ctx)
 
     try:
         ws = getattr(getattr(target, "Cache", None), "DefaultAnalWs", None)
@@ -1921,15 +1958,15 @@ def _reproduce_inflection_classes_rc(src_allo, new_allo, ctx, tag,
             _link_resolved_item(
                 dropped, new_coll, target_class, src_class,
                 owner_kind="MoAffixAllomorph", owner_guid=owner_guid, owner_label=owner_label,
-                field_name="InflectionClassesRC")
+                field_name="InflectionClassesRC", ctx=ctx)
             continue
-        _append_dropped(dropped, DroppedItemRecord(
+        _append_owned_drop(dropped, DroppedItemRecord(
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
             owner_label=owner_label, field_name="InflectionClassesRC",
             item_name=_references._item_label(src_class),
             item_guid=_references._guid_str(src_class),
             reason=_INFLCLASS_OUT_OF_CLOSURE_REASON,
-        ))
+        ), ctx)
 
 
 def _plan_inflection_classes_rc(src_allo, ctx, dropped, resolver_cache=None) -> list:
@@ -2441,10 +2478,10 @@ def _reproduce_position_rs(src_allo, new_allo, ctx, dropped) -> None:
             _link_resolved_item(
                 dropped, new_coll, target_env, src_env,
                 owner_kind="MoAffixAllomorph", owner_guid=owner_guid, owner_label=owner_label,
-                field_name="PositionRS")
+                field_name="PositionRS", ctx=ctx)
             continue
         label = _references._item_label(src_env) or env_guid
-        _append_dropped(dropped, DroppedItemRecord(
+        _append_owned_drop(dropped, DroppedItemRecord(
             owner_kind="MoAffixAllomorph",
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -2452,7 +2489,7 @@ def _reproduce_position_rs(src_allo, new_allo, ctx, dropped) -> None:
             item_name=_references._item_label(src_env),
             item_guid=env_guid,
             reason=f"position environment {label} not present in target",
-        ))
+        ), ctx)
 
 
 def _plan_position_rs(src_allo, ctx, dropped) -> list:
