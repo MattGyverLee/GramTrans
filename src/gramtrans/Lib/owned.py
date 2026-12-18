@@ -892,7 +892,7 @@ def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, 
         from scalar_fields import copy_supplemental_fields as _copy_supp  # type: ignore
     _copy_supp(child_class_name, src_child, new_child, source=source,
                target=target, ws_map=ws_map, dropped=dropped, owner_guid=guid,
-               owner_label=_references._item_label(src_child))
+               owner_label=_references._item_label(src_child), ctx=ctx)
     # Issue #306: custom fields of sub-senses and examples.
     _custom_values().fill(ctx, child_class_name, src_child, new_child, dropped,
                           guid, _references._item_label(src_child))
