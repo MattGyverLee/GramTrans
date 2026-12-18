@@ -29,7 +29,7 @@ import types
 import pytest
 
 from gramtrans.Lib import categories
-from gramtrans.Lib.models import DroppedItemRecord
+from gramtrans.Lib.models import DroppedItemRecord, SkipReason
 
 
 # ---------------------------------------------------------------------------
@@ -216,11 +216,11 @@ def lcm(monkeypatch):
     monkeypatch.setattr(categories, "_create_with_guid_oa", _create_with_guid_oa)
 
 
-def _apply(src_rule, target, dropped):
+def _apply(src_rule, target, dropped, *, context=None):
     new_rule = _Rule()
     categories._phon_rule_apply_body(
         src_rule, new_rule, "PhRegularRule", _Project(), target,
-        ws_mapping=None, tag="t", src_guid="rule-1", context=None,
+        ws_mapping=None, tag="t", src_guid="rule-1", context=context,
         dropped=dropped,
     )
     return new_rule
@@ -418,6 +418,21 @@ def test_fully_resolvable_refs_emit_no_records(lcm):
     assert list(rhs.ReqRuleFeatsRC) == [a]
     assert list(rhs.ExclRuleFeatsRC) == [b]
     assert dropped == []
+
+
+def test_unresolved_rule_feature_ref_reaches_exec_skips_without_drop_collector(lcm):
+    """Issue #392: unresolved RHS refs must reach exec_skips when dropped is unwired."""
+    target = _Project(rule_feats=[])
+    src = _Rule(rhs_list=[_RHS("rhs-1", req=[_Ref("rf-gone", "PhPhonRuleFeat")])])
+    exec_skips = []
+    ctx = type("Ctx", (), {"_exec_skips": exec_skips})()
+
+    _apply(src, target, None, context=ctx)
+
+    assert len(exec_skips) == 1
+    assert exec_skips[0].reason == SkipReason.DEPENDENCY_UNRESOLVED
+    assert "ReqRuleFeatsRC" in exec_skips[0].detail
+    assert "rf-gone" in exec_skips[0].detail
 
 
 class _MetathesisRule:
