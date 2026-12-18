@@ -462,12 +462,24 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                             from . import categories as _categories
                         else:
                             import categories as _categories  # type: ignore
-                    except ImportError:  # pragma: no cover
+                    except ImportError as exc:  # pragma: no cover
                         _log.warning(
                             "owned._apply_child_refs: categories import "
-                            "failed -- cannot Add to %s.%s",
-                            spec.owner_class, spec.field_name,
+                            "failed -- cannot Add to %s.%s: %s",
+                            spec.owner_class, spec.field_name, exc,
+                            exc_info=True,
                         )
+                        _append_dropped(dropped, DroppedItemRecord(
+                            owner_kind=spec.owner_class,
+                            owner_guid=owner_guid,
+                            owner_label=owner_label,
+                            field_name=spec.field_name,
+                            item_name=_references._item_label(resolved),
+                            item_guid=_references._guid_str(resolved),
+                            reason=(
+                                "reference collection Add skipped: categories "
+                                f"import failed: {exc}"),
+                        ))
                     else:
                         _categories._add_resolved_to_reference_collection(
                             owner_coll, resolved, dropped=dropped,
