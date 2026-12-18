@@ -18809,7 +18809,8 @@ def _report_dropped_nc_constraint_rs(
     ))
 
 
-def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc):
+def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc, *,
+                                    context=None):
     """DroppedItemRecord for ONE `StrucDescOS` context cell of a
     `PhRegularRule` that could not be built (feature 038, T120 second entry).
 
@@ -18840,22 +18841,37 @@ def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc):
     record exists for the residue that resolution genuinely cannot save, so
     that a rule which loses a context cell says so instead of arriving as a
     silent MATCHED shell.
-    """
-    if dropped is None:
+
+    When ``dropped`` is unwired, append a run-report ``Skip`` on
+    ``context._exec_skips`` instead (issue #396 / #138)."""
+    reason = (
+        f"StrucDescOS context cell could not be built "
+        f"({type(exc).__name__}: {exc}). The rule shell was already "
+        f"created, so the census reads this rule MATCHED; without this "
+        f"record the loss is invisible. Remaining StrucDescOS cells and "
+        f"the rule's right-hand sides were still attempted."
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhRegularRule",
+            owner_guid=rule_guid or "",
+            owner_label=f"rule={_short_guid(rule_guid)}",
+            field_name="StrucDescOS",
+            item_name=f"cell={_short_guid(cell_guid)}",
+            item_guid=cell_guid or "",
+            reason=reason,
+        ))
         return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="PhRegularRule",
-        owner_guid=rule_guid or "",
-        owner_label=f"rule={_short_guid(rule_guid)}",
-        field_name="StrucDescOS",
-        item_name=f"cell={_short_guid(cell_guid)}",
-        item_guid=cell_guid or "",
-        reason=(
-            f"StrucDescOS context cell could not be built "
-            f"({type(exc).__name__}: {exc}). The rule shell was already "
-            f"created, so the census reads this rule MATCHED; without this "
-            f"record the loss is invisible. Remaining StrucDescOS cells and "
-            f"the rule's right-hand sides were still attempted."
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONOLOGICAL_RULES,
+        source_guid=rule_guid or f"cell:{cell_guid}",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"PhRegularRule {rule_guid or '?'} StrucDescOS cell "
+            f"{cell_guid or '?'}: {reason}"
         ),
     ))
 
@@ -19494,7 +19510,9 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             pass
         except Exception as exc:  # noqa: BLE001 -- reported, never hidden
             _report_dropped_struc_desc_cell(
-                _dropped_list, src_guid, _guid_str_from(src_cell), exc)
+                _dropped_list, src_guid, _guid_str_from(src_cell), exc,
+                context=context,
+            )
             continue
 
     # -----------------------------------------------------------------------
