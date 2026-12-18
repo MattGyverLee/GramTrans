@@ -18884,27 +18884,44 @@ def _rule_ref_display_name(src_item):
 
 
 def _report_dropped_rule_ref(dropped, rule_guid, rhs_guid, field_name, item_guid, src_item,
-                             reason=None):
+                             reason=None, *, context=None):
     """DroppedItemRecord for an RHS reference-collection item
     (InputPOSesRC/ReqRuleFeatsRC/ExclRuleFeatsRC) absent from the target
     (coordinator live-run defect B, feature 037). Replaces the previous bare
     `[WARN] print`, which vanished on an export-mode report sink exactly like
     the FeaturesOA finding (task 4) -- the rule silently lost this
-    conditioning feature/POS restriction with no trace in the run report."""
-    if dropped is None:
-        return
+    conditioning feature/POS restriction with no trace in the run report.
+
+    When ``dropped`` is unwired, append a run-report ``Skip`` on
+    ``context._exec_skips`` instead (issue #392 / #138)."""
+    default_reason = (
+        f"{field_name} item absent from target -- rule silently lost "
+        f"this conditioning feature/POS restriction"
+    )
+    full_reason = reason or default_reason
     item_name = _rule_ref_display_name(src_item)
     label = item_name or f"guid={_short_guid(item_guid)}"
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="PhSegRuleRHS",
-        owner_guid=rhs_guid or "",
-        owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
-        field_name=field_name,
-        item_name=label,
-        item_guid=item_guid or "",
-        reason=reason or (
-            f"{field_name} item absent from target -- rule silently lost "
-            f"this conditioning feature/POS restriction"
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhSegRuleRHS",
+            owner_guid=rhs_guid or "",
+            owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
+            field_name=field_name,
+            item_name=label,
+            item_guid=item_guid or "",
+            reason=full_reason,
+        ))
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONOLOGICAL_RULES,
+        source_guid=rule_guid or f"rhs:{rhs_guid}",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"PhSegRuleRHS {field_name} {item_guid or '?'} ({label}): "
+            f"{full_reason}"
         ),
     ))
 
@@ -19628,12 +19645,14 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                                     f"failed ({rf_exc}) -- rule lost this "
                                     f"conditioning feature/POS restriction"
                                 ),
+                                context=context,
                             )
                             continue
                         if tgt_item is None:
                             _report_dropped_rule_ref(
                                 _dropped_list, src_guid, rhs_guid, rc_attr,
                                 ig, src_item,
+                                context=context,
                             )
                             continue
                         try:
@@ -19653,6 +19672,7 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                                     f"-- rule lost this conditioning "
                                     f"feature/POS restriction"
                                 ),
+                                context=context,
                             )
                 except (AttributeError, TypeError):
                     pass
