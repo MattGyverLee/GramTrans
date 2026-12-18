@@ -635,14 +635,29 @@ def _create_owner_plus_type_child(spec, src_child, new_owner, ctx, tag, resolver
                 )
             except _references.UnmappedItemClassError as exc:
                 _append_dropped(dropped, exc.dropped)  # already owned (#285)
-            except RuntimeError as exc:
-                _log.error(
+            except Exception as exc:  # noqa: BLE001 -- never-silent (#346 / #325)
+                log_fn = _log.error if isinstance(exc, RuntimeError) else _log.warning
+                log_fn(
                     "owned._create_owner_plus_type_child: apply_reference "
                     "failed for %s.%s: %s",
                     spec.owner_class, spec.type_ref_field, exc, exc_info=True,
                 )
-            except (AttributeError, TypeError):
-                pass
+                _append_dropped(dropped, DroppedItemRecord(
+                    owner_kind=spec.owner_class,
+                    owner_guid=owner_guid,
+                    owner_label=owner_label,
+                    field_name=spec.type_ref_field or "TypeRA",
+                    item_name=(
+                        _references._item_label(source_type_item)
+                        if source_type_item is not None else ""
+                    ),
+                    item_guid=(
+                        _references._guid_str(source_type_item)
+                        if source_type_item is not None else ""
+                    ),
+                    reason=(
+                        f"apply_reference failed: {type(exc).__name__}: {exc}"),
+                ))
 
     if resolved_type is None:
         fallback = _first_available_item(
