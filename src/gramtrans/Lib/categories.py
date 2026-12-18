@@ -18743,7 +18743,7 @@ def _short_guid(guid) -> str:
     return str(guid)[:8]
 
 
-def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc):
+def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc, *, context=None):
     """DroppedItemRecord for a whole `IPhSegRuleRHS` that could not be built
     (feature 038 T120).
 
@@ -18767,20 +18767,34 @@ def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc):
     `_report_dropped_struc_desc_cell` below; this one now also catches
     `Exception`, so a raise from `_copy_context_cell` inside the RHS loop
     costs one right-hand side instead of the rest of the rule.
-    """
-    if dropped is None:
+
+    When ``dropped`` is unwired, append a run-report ``Skip`` on
+    ``context._exec_skips`` instead (issue #394 / #138)."""
+    reason = (
+        f"right-hand side could not be built ({type(exc).__name__}: {exc}); "
+        f"its StrucChange/LeftContext/RightContext children are lost with "
+        f"it. Remaining right-hand sides of this rule were still attempted."
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhSegRuleRHS",
+            owner_guid=rhs_guid or "",
+            owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
+            field_name="RightHandSidesOS",
+            item_name=f"rhs={_short_guid(rhs_guid)}",
+            item_guid=rhs_guid or "",
+            reason=reason,
+        ))
         return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="PhSegRuleRHS",
-        owner_guid=rhs_guid or "",
-        owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
-        field_name="RightHandSidesOS",
-        item_name=f"rhs={_short_guid(rhs_guid)}",
-        item_guid=rhs_guid or "",
-        reason=(
-            f"right-hand side could not be built ({type(exc).__name__}: {exc}); "
-            f"its StrucChange/LeftContext/RightContext children are lost with "
-            f"it. Remaining right-hand sides of this rule were still attempted."
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONOLOGICAL_RULES,
+        source_guid=rule_guid or f"rhs:{rhs_guid}",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"PhSegRuleRHS {rhs_guid or '?'} (RightHandSidesOS): {reason}"
         ),
     ))
 
@@ -19669,8 +19683,10 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             # loop, where the `PhSegRuleRHS` object already exists and only
             # its contexts are lost -- which is why ejagham reads 6/6 MATCHED
             # and still loses content a counts-only gate cannot see.
-            _report_dropped_rhs(_dropped_list, src_guid,
-                                _guid_str_from(src_rhs), exc)
+            _report_dropped_rhs(
+                _dropped_list, src_guid, _guid_str_from(src_rhs), exc,
+                context=context,
+            )
             continue
 
     # -----------------------------------------------------------------------
