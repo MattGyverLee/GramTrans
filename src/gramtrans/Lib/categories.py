@@ -18786,25 +18786,42 @@ def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc):
 
 
 def _report_dropped_nc_constraint_rs(
-    dropped, rule_guid, cell_guid, rs_attr, constr_guid, exc,
+    dropped, rule_guid, cell_guid, rs_attr, constr_guid, exc, *,
+    context=None,
 ):
     """Issue #132: ``PhSimpleContextNC.PlusConstrRS`` / ``MinusConstrRS`` Add
-    failures must not vanish behind ``except (AttributeError, TypeError): pass``."""
-    if dropped is None:
+    failures must not vanish behind ``except (AttributeError, TypeError): pass``.
+
+    When ``dropped`` is unwired, append a run-report ``Skip`` on
+    ``context._exec_skips`` instead (issue #390 / #138)."""
+    reason = (
+        f"{rs_attr} constraint could not be wired "
+        f"({type(exc).__name__}: {exc})"
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhSimpleContextNC",
+            owner_guid=cell_guid or "",
+            owner_label=(
+                f"rule={_short_guid(rule_guid)} "
+                f"cell={_short_guid(cell_guid)}"
+            ),
+            field_name=rs_attr,
+            item_name=f"constraint={_short_guid(constr_guid)}",
+            item_guid=constr_guid or "",
+            reason=reason,
+        ))
         return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="PhSimpleContextNC",
-        owner_guid=cell_guid or "",
-        owner_label=(
-            f"rule={_short_guid(rule_guid)} "
-            f"cell={_short_guid(cell_guid)}"
-        ),
-        field_name=rs_attr,
-        item_name=f"constraint={_short_guid(constr_guid)}",
-        item_guid=constr_guid or "",
-        reason=(
-            f"{rs_attr} constraint could not be wired "
-            f"({type(exc).__name__}: {exc})"
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONOLOGICAL_RULES,
+        source_guid=rule_guid or f"nc-cell:{cell_guid}",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"PhSimpleContextNC {rs_attr} constraint {constr_guid or '?'}: "
+            f"{reason}"
         ),
     ))
 
@@ -19399,7 +19416,7 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                         except (AttributeError, TypeError) as add_exc:
                             _report_dropped_nc_constraint_rs(
                                 _dropped_list, src_guid, cell_guid,
-                                rs_attr, cg, add_exc,
+                                rs_attr, cg, add_exc, context=context,
                             )
                 except RuntimeError:
                     raise

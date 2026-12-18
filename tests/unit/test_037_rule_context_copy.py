@@ -29,7 +29,7 @@ import types
 import pytest
 
 from gramtrans.Lib import categories
-from gramtrans.Lib.models import DroppedItemRecord
+from gramtrans.Lib.models import DroppedItemRecord, SkipReason
 
 
 # ---------------------------------------------------------------------------
@@ -216,11 +216,11 @@ def lcm(monkeypatch):
     monkeypatch.setattr(categories, "_create_with_guid_oa", _create_with_guid_oa)
 
 
-def _apply(src_rule, target, dropped):
+def _apply(src_rule, target, dropped, *, context=None):
     new_rule = _Rule()
     categories._phon_rule_apply_body(
         src_rule, new_rule, "PhRegularRule", _Project(), target,
-        ws_mapping=None, tag="t", src_guid="rule-1", context=None,
+        ws_mapping=None, tag="t", src_guid="rule-1", context=context,
         dropped=dropped,
     )
     return new_rule
@@ -508,3 +508,46 @@ def test_nc_plus_constr_rs_add_failure_emits_drop(lcm, monkeypatch):
     assert dropped[0].item_guid == "fc-1"
     assert "could not be wired" in dropped[0].reason
     assert len(list(new_rule.StrucDescOS)) == 1
+
+
+def test_nc_plus_constr_rs_add_failure_emits_exec_skip_without_dropped(
+    lcm, monkeypatch,
+):
+    """Issue #390: same failure must reach exec_skips when dropped is unwired."""
+    nc = _Ref("nc-1", "PhNCFeatures")
+    constr = _Ref("fc-1", "PhFeatureConstraint")
+    target = _Project()
+    target.NaturalClasses = _Accessor([nc])
+    src = _Rule(struc_desc=[
+        _Cell("PhSimpleContextNC", "cell-nc", feature=nc, plus=[constr]),
+    ])
+    exec_skips = []
+    ctx = type("Ctx", (), {"_exec_skips": exec_skips})()
+
+    def _make(factory_iface, guid):
+        cls = _FACTORIES[factory_iface.__name__]
+        if cls == "PhSimpleContextNC":
+            cell = _Cell(cls, guid)
+            cell.PlusConstrRS = _RejectingColl()
+            return cell
+        return _RHS(guid) if cls is None else _Cell(cls, guid)
+
+    def _create_with_guid(factory_iface, owner_collection, guid, _target):
+        obj = _make(factory_iface, guid)
+        owner_collection.Add(obj)
+        return obj, True
+
+    def _reuse_or_create_with_guid(factory_iface, owner_collection, guid, _target):
+        obj = _make(factory_iface, guid)
+        owner_collection.Add(obj)
+        return obj, False
+
+    monkeypatch.setattr(categories, "_create_with_guid", _create_with_guid)
+    monkeypatch.setattr(categories, "_reuse_or_create_with_guid", _reuse_or_create_with_guid)
+
+    _apply(src, target, None, context=ctx)
+
+    assert len(exec_skips) == 1
+    assert exec_skips[0].reason == SkipReason.DEPENDENCY_UNRESOLVED
+    assert "PlusConstrRS" in exec_skips[0].detail
+    assert "fc-1" in exec_skips[0].detail
