@@ -3113,6 +3113,7 @@ def feature_struct_types_execute_action(
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
                         exc=add_err,
+                        category=GrammarCategory.FEATURE_STRUCT_TYPES,
                     )
     except Exception as e:
         log.warning(
@@ -3370,6 +3371,7 @@ def phon_feat_types_execute_action(
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
                         exc=add_err,
+                        category=GrammarCategory.PHON_FEAT_TYPES,
                     )
     except Exception as e:
         log.warning(
@@ -3678,15 +3680,32 @@ def _features_rs_add_failed_drop(type_guid, type_label, member_guid,
 
 
 def _record_features_rs_add_failure(context, *, type_guid, type_label,
-                                    member_guid, member_label, exc):
+                                    member_guid, member_label, exc,
+                                    category=None):
+    """Issue #132 / #384: never log-only when FeaturesRS.Add fails at create."""
+    drop = _features_rs_add_failed_drop(
+        type_guid, type_label, member_guid, member_label, exc)
     dropped = getattr(context, "_dropped", None)
-    if dropped is None:
+    if dropped is not None:
+        _append_dropped_once(dropped, drop)
         return
-    _append_dropped_once(
-        dropped,
-        _features_rs_add_failed_drop(
-            type_guid, type_label, member_guid, member_label, exc),
-    )
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    cat = category
+    if cat is None and context is not None:
+        cat = getattr(context, "_closure_category", None)
+    if cat is None:
+        cat = GrammarCategory.FEATURE_STRUCT_TYPES
+    reason = drop.reason
+    exec_skips.append(Skip(
+        category=cat,
+        source_guid=type_guid or f"struct-type:{member_guid}",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"FeaturesRS member {member_guid or member_label}: {reason}"
+        ),
+    ))
 
 
 def plan_struct_type_features_rs_drops(refs, target, actions, dropped) -> None:
