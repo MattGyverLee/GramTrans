@@ -32,9 +32,13 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 if __package__:
-    from .models import CustomFieldFill, DroppedItemRecord, GrammarCategory
+    from .models import (
+        CustomFieldFill, DroppedItemRecord, GrammarCategory, Skip, SkipReason,
+    )
 else:  # pragma: no cover - script-mode import shim
-    from models import CustomFieldFill, DroppedItemRecord, GrammarCategory  # type: ignore
+    from models import (  # type: ignore
+        CustomFieldFill, DroppedItemRecord, GrammarCategory, Skip, SkipReason,
+    )
 
 _log = logging.getLogger("gramtrans.Lib.custom_values")
 
@@ -56,6 +60,32 @@ def _cats():
     else:  # pragma: no cover
         import categories as c  # type: ignore
     return c
+
+
+def _skip_category_for_custom(owner_class, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if owner_class in ("MoAffixProcess", "MoMorphAdhocProhib", "MoAlloAdhocProhib"):
+        return GrammarCategory.AFFIX_TEMPLATES
+    return GrammarCategory.ENTRY
+
+
+def _report_custom_field_drop(dropped, record, ctx=None) -> None:
+    """Drop list when wired, else one run-report Skip (#416 / #138)."""
+    if dropped is not None:
+        _cats()._append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or "").lower()
+    exec_skips.append(Skip(
+        category=_skip_category_for_custom(record.owner_kind, ctx),
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
 
 
 def _sda(project):
@@ -180,7 +210,7 @@ class ValueFiller:
 
     # -- public ------------------------------------------------------------
     def fill(self, owner_class, src_obj, new_obj, dropped, owner_guid="",
-             owner_label=None, only_if_empty=False) -> None:
+             owner_label=None, only_if_empty=False, ctx=None) -> None:
         """Copy every selected custom field of `owner_class` from `src_obj` to
         `new_obj` (None in Preview). Never raises. `only_if_empty` keeps a
         target value that is already set (fill-gaps merge)."""
@@ -191,13 +221,13 @@ class ValueFiller:
                      lost=lost):
                 if not relocated:
                     lost.append(item)
-                _cats()._append_dropped_once(dropped, DroppedItemRecord(
+                _report_custom_field_drop(dropped, DroppedItemRecord(
                     owner_kind=owner_class, owner_guid=owner_guid,
                     owner_label=(_cats()._owner_label_for(owner_class, src_obj)
                                  if owner_label is None else owner_label),
                     field_name="custom field %s.%s" % _f.key,
                     item_name=item, item_guid=item_guid, reason=reason,
-                    relocated=relocated))
+                    relocated=relocated), ctx)
             try:
                 landed = self._fill_one(field, src_obj, new_obj, drop,
                                         only_if_empty)
@@ -509,7 +539,7 @@ def fill(context, owner_class, src_obj, new_obj, dropped, owner_guid="",
     filler = getattr(context, "_custom_values", None)
     if filler is not None:
         filler.fill(owner_class, src_obj, new_obj, dropped, owner_guid,
-                    owner_label)
+                    owner_label, ctx=context)
 
 
 # ---------------------------------------------------------------------------
