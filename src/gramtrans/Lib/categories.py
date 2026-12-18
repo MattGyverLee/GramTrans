@@ -10048,7 +10048,8 @@ def _create_and_wire_sense_msa(src_sense, new_sense, src_entry, new_entry, conte
                 dropped, src_entry, src_msa,
                 kind or _class_name_of(src_msa),
                 f"MSA create raised {type(exc).__name__}: {exc} -- "
-                "MSA not transferred")
+                "MSA not transferred",
+                **_msa_skip_report_kw(context))
             new_msa = None
         if new_msa is not None and m_guid:
             msa_by_src_guid[m_guid] = new_msa
@@ -10072,7 +10073,8 @@ def _create_and_wire_sense_msa(src_sense, new_sense, src_entry, new_entry, conte
                 kind or _class_name_of(src_msa),
                 f"MSA was created/reused but the referring sense "
                 f"could not be wired to it ({type(exc).__name__}: "
-                f"{exc}) -- MSA not transferred")
+                f"{exc}) -- MSA not transferred",
+                **_msa_skip_report_kw(context))
 
 
 def _wire_subsense_msas(src_parent_sense, src_entry, new_entry, context, tag,
@@ -11976,23 +11978,51 @@ def _create_msa_with_guid(target, new_entry, new_sense, subclass, src_guid, pos_
     return new_msa
 
 
-def _report_dropped_msa(dropped, src_entry, src_msa, kind, reason):
+def _msa_skip_report_kw(context):
+    """Keyword args for `_report_dropped_msa` from a closure `ProcessContextSpec`."""
+    if context is None:
+        return {}
+    return {
+        "exec_skips": getattr(context, "_exec_skips", None),
+        "category": getattr(context, "_closure_category", None),
+    }
+
+
+def _report_dropped_msa(dropped, src_entry, src_msa, kind, reason, *,
+                        exec_skips=None, category=None):
     """Emit the FR-010 report line for an MSA that will not be reproduced.
 
-    No-ops when the caller has no `dropped` collector (duck-typed unit fakes
-    that call `_create_msa_for_closure` directly); the report is a backstop,
-    never a precondition for the transfer itself."""
-    if dropped is None:
+    When ``dropped`` is unwired, append a run-report ``Skip`` on ``exec_skips``
+    instead (issue #402 / #138). No-ops when neither collector is wired
+    (duck-typed unit fakes that call `_create_msa_for_closure` directly); the
+    report is a backstop, never a precondition for the transfer itself."""
+    entry_guid = (_guid_str_from(src_entry) if src_entry is not None else "")
+    msa_guid = _guid_str_from(src_msa)
+    kind_label = kind or "(unknown MSA subclass)"
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="LexEntry",
+            owner_guid=entry_guid,
+            owner_label=(_owner_label_for("LexEntry", src_entry)
+                         if src_entry is not None else ""),
+            field_name="MorphoSyntaxAnalysesOC",
+            item_name=kind_label,
+            item_guid=msa_guid,
+            reason=reason,
+        ))
         return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="LexEntry",
-        owner_guid=_guid_str_from(src_entry) if src_entry is not None else "",
-        owner_label=(_owner_label_for("LexEntry", src_entry)
-                     if src_entry is not None else ""),
-        field_name="MorphoSyntaxAnalysesOC",
-        item_name=kind or "(unknown MSA subclass)",
-        item_guid=_guid_str_from(src_msa),
-        reason=reason,
+    if exec_skips is None:
+        return
+    cat = category or GrammarCategory.STEMS
+    guid_for_skip = entry_guid or msa_guid or ""
+    exec_skips.append(Skip(
+        category=cat,
+        source_guid=guid_for_skip.lower() if guid_for_skip else "",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"MorphoSyntaxAnalysesOC: {kind_label} "
+            f"(msa={msa_guid[:8] if msa_guid else '?'}) — {reason}"
+        ),
     ))
 
 
@@ -12044,7 +12074,8 @@ def _find_reusable_target_msa(new_entry, subclass, pos_fields):
 
 
 def _create_via_wrapper_or_reuse(create_fn, new_entry, subclass, pos_fields,
-                                 src_msa, dropped, src_entry, new_sense=None):
+                                 src_msa, dropped, src_entry, new_sense=None,
+                                 *, context=None):
     """Call a flexicon MSA-wrapper create function; turn a raised exception
     into REUSE-or-REPORT instead of an uncaught crash (T123(a)).
 
@@ -12105,7 +12136,8 @@ def _create_via_wrapper_or_reuse(create_fn, new_entry, subclass, pos_fields,
                 dropped, src_entry, src_msa, subclass,
                 f"{subclass} create wrapper raised {type(exc).__name__}: {exc} "
                 "-- the GUID-preserving path was also unavailable and no "
-                "matching MSA exists on the entry to reuse; MSA not transferred")
+                "matching MSA exists on the entry to reuse; MSA not transferred",
+                **_msa_skip_report_kw(context))
             return None
 
     if new_sense is not None:
@@ -12116,7 +12148,8 @@ def _create_via_wrapper_or_reuse(create_fn, new_entry, subclass, pos_fields,
                 dropped, src_entry, src_msa, subclass,
                 f"{subclass} MSA was created/reused but the referring sense "
                 f"could not be wired to it ({type(wire_exc).__name__}: "
-                f"{wire_exc}) -- MSA not transferred")
+                f"{wire_exc}) -- MSA not transferred",
+                **_msa_skip_report_kw(context))
             return None
     return new_msa
 
@@ -12165,7 +12198,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
         _report_dropped_msa(
             dropped, src_entry, src_msa, class_name,
             f"MSA subclass {class_name or 'unknown'} is not reproducible by "
-            "this engine (NEEDS_MANUAL) -- sense left without an MSA")
+            "this engine (NEEDS_MANUAL) -- sense left without an MSA",
+            **_msa_skip_report_kw(context))
         return None
 
     # Cast to the concrete MSA subclass so PartOfSpeechRA / From/ToPartOfSpeechRA
@@ -12248,7 +12282,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
                 dropped, src_entry, src_msa, subclass,
                 f"{subclass}.{which} (POS guid={pg or 'empty'}) {why} -- MSA "
                 "not transferred; the sense keeps its entry and allomorphs "
-                "but loses its part-of-speech analysis")
+                "but loses its part-of-speech analysis",
+                **_msa_skip_report_kw(context))
         return tp
 
     def _null_pos_fallback_blocked(which):
@@ -12270,7 +12305,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
             f"{subclass}.{which} is empty on source (legal in FLEx -- Category "
             "= <Not Sure>) but the GUID-preserving create path was unavailable "
             "and the flexicon wrapper fallback rejects a null part of speech "
-            "-- MSA not transferred")
+            "-- MSA not transferred",
+            **_msa_skip_report_kw(context))
 
     if subclass == "MoInflAffMsa":
         tgt_pos = _resolve_or_none("PartOfSpeechRA", "PartOfSpeechRA")
@@ -12283,7 +12319,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
         if new_msa is None:
             new_msa = _create_via_wrapper_or_reuse(
                 lambda: target.MSA.CreateInflAff(new_sense, tgt_pos, slots=None),
-                new_entry, subclass, pos_fields, src_msa, dropped, src_entry, new_sense=new_sense)
+                new_entry, subclass, pos_fields, src_msa, dropped, src_entry,
+                new_sense=new_sense, context=context)
     elif subclass == "MoStemMsa":
         # A stem MSA may legally carry NO part of speech (Category =
         # <Not Sure>), so an empty source POS is reproduced, not dropped.
@@ -12301,7 +12338,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
                 return None
             new_msa = _create_via_wrapper_or_reuse(
                 lambda: target.MSA.CreateStem(new_sense, tgt_pos),
-                new_entry, subclass, pos_fields, src_msa, dropped, src_entry, new_sense=new_sense)
+                new_entry, subclass, pos_fields, src_msa, dropped, src_entry,
+                new_sense=new_sense, context=context)
         _wire_stratum(src_msa, new_msa, target, context, source_guid=src_g)
     elif subclass == "MoDerivAffMsa":
         from_pos = _resolve_or_none("FromPartOfSpeechRA", "FromPartOfSpeechRA")
@@ -12314,7 +12352,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
         if new_msa is None:
             new_msa = _create_via_wrapper_or_reuse(
                 lambda: target.MSA.CreateDerivAff(new_sense, from_pos, to_pos),
-                new_entry, subclass, pos_fields, src_msa, dropped, src_entry, new_sense=new_sense)
+                new_entry, subclass, pos_fields, src_msa, dropped, src_entry,
+                new_sense=new_sense, context=context)
     elif subclass == "MoUnclassifiedAffixMsa":
         # "Unclassified" affix: an unspecified category is the whole point of
         # the subclass, so a null POS is legal here for the same reason it is
@@ -12335,7 +12374,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
                 return None
             new_msa = _create_via_wrapper_or_reuse(
                 lambda: target.MSA.CreateUnclassifiedAffix(new_sense, tgt_pos),
-                new_entry, subclass, pos_fields, src_msa, dropped, src_entry, new_sense=new_sense)
+                new_entry, subclass, pos_fields, src_msa, dropped, src_entry,
+                new_sense=new_sense, context=context)
 
     if new_msa is None:
         return None
@@ -12470,7 +12510,8 @@ def _create_entry_owned_msas_without_sense(src_entry, new_entry, context, tag,
                 "MSA is sense-reachable but reached the no-referencing-"
                 "sense hardening backstop unclaimed (T123(a) defect shape "
                 "recurring) -- created parentless; referring sense's "
-                "MorphoSyntaxAnalysisRA left null")
+                "MorphoSyntaxAnalysisRA left null",
+                **_msa_skip_report_kw(context))
         try:
             new_msa = _create_msa_for_closure(
                 src_msa, None, new_entry, context, tag, identity_remap,
@@ -12488,7 +12529,8 @@ def _create_entry_owned_msas_without_sense(src_entry, new_entry, context, tag,
             _report_dropped_msa(
                 dropped, src_entry, src_msa, kind or _class_name_of(src_msa),
                 f"entry-owned MSA with no referencing sense: create raised "
-                f"{type(exc).__name__}: {exc} -- MSA not transferred")
+                f"{type(exc).__name__}: {exc} -- MSA not transferred",
+                **_msa_skip_report_kw(context))
             new_msa = None
         if new_msa is not None and m_guid:
             msa_by_src_guid[m_guid] = new_msa
