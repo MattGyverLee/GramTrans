@@ -3764,57 +3764,73 @@ def _record_update_scalar_failure(overwrite, dropped, exc):
     """Issue #132: when the scalar UPDATE half of `_execute_update_semantic`
     raises, log+Warning alone hides the failure from `RunReport.dropped_items`.
     One owner-level record when the collector is wired (enrichment half is
-    separate)."""
-    if dropped is None:
-        return
-    cats = _categories_mod()
-    if __package__:
-        from .models import DroppedItemRecord
-    else:
-        from models import DroppedItemRecord  # type: ignore
+    separate). When the collector is absent, return a run-report ``Skip`` for
+    the overwrite loop to fold into ``extra_skips`` (issue #388 / #138)."""
     guid = overwrite.source_guid or ""
     label = (getattr(overwrite, "summary", "") or "").strip() or guid
-    owner_kind = (_ENRICH_OWNER_KIND
-                  if overwrite.category in (GrammarCategory.GRAM_CATEGORIES,
-                                            GrammarCategory.POS)
-                  else overwrite.category.value)
-    cats._append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind=owner_kind,
-        owner_guid=guid,
-        owner_label=label,
-        field_name="(scalar UPDATE)",
-        item_name="",
-        item_guid="",
-        reason=(f"scalar UPDATE failed: {type(exc).__name__}: {exc}"),
-    ))
+    reason = f"scalar UPDATE failed: {type(exc).__name__}: {exc}"
+    if dropped is not None:
+        cats = _categories_mod()
+        if __package__:
+            from .models import DroppedItemRecord
+        else:
+            from models import DroppedItemRecord  # type: ignore
+        owner_kind = (_ENRICH_OWNER_KIND
+                      if overwrite.category in (GrammarCategory.GRAM_CATEGORIES,
+                                                GrammarCategory.POS)
+                      else overwrite.category.value)
+        cats._append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind=owner_kind,
+            owner_guid=guid,
+            owner_label=label,
+            field_name="(scalar UPDATE)",
+            item_name="",
+            item_guid="",
+            reason=reason,
+        ))
+        return None
+    return Skip(
+        category=overwrite.category,
+        source_guid=guid,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{label or guid}: {reason}",
+    )
 
 
 def _record_enrichment_pass_failure(overwrite, dropped, exc):
     """Issue #132: when the owned-collection enrichment pass raises, log+Warning
     alone would hide the failure from `RunReport.dropped_items` (Preview can
     still show per-child drops from planning). One owner-level record when the
-    collector is wired."""
-    if dropped is None:
-        return
+    collector is wired. When the collector is absent, return a ``Skip`` (issue
+    #388 / #138)."""
     planned = getattr(overwrite, "enrichment", None)
-    cats = _categories_mod()
-    if __package__:
-        from .models import DroppedItemRecord
-    else:
-        from models import DroppedItemRecord  # type: ignore
     guid = overwrite.source_guid or ""
     label = ((planned.label if planned else "") or guid).strip() or guid
-    obj_class = (planned.object_class if planned else _ENRICH_OWNER_KIND)
-    cats._append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind=obj_class,
-        owner_guid=guid,
-        owner_label=label,
-        field_name="(owned-collection enrichment)",
-        item_name="",
-        item_guid="",
-        reason=("owned-collection enrichment failed: "
-                f"{type(exc).__name__}: {exc}"),
-    ))
+    reason = ("owned-collection enrichment failed: "
+              f"{type(exc).__name__}: {exc}")
+    if dropped is not None:
+        cats = _categories_mod()
+        if __package__:
+            from .models import DroppedItemRecord
+        else:
+            from models import DroppedItemRecord  # type: ignore
+        obj_class = (planned.object_class if planned else _ENRICH_OWNER_KIND)
+        cats._append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind=obj_class,
+            owner_guid=guid,
+            owner_label=label,
+            field_name="(owned-collection enrichment)",
+            item_name="",
+            item_guid="",
+            reason=reason,
+        ))
+        return None
+    return Skip(
+        category=overwrite.category,
+        source_guid=guid,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{label or guid}: {reason}",
+    )
 
 
 def _record_unfilled_pos_collections(action, dropped, reason):
@@ -3953,6 +3969,9 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
     Only categories for which flexicon exposes a syncable-property ops accessor are
     handled here.  Unknown/unsupported categories fall through to a warning and no-op.
 
+    Return value: ``Skip`` instances for failures that could not be recorded on
+    ``dropped`` (issue #388); the overwrite loop extends ``extra_skips`` with them.
+
     `dropped` (coordinator live-run defect B, feature 037): the per-run
     `DroppedItemRecord` collector, threaded through to
     `_execute_phon_rule_structural_update` -> `categories._phon_rule_apply_body`
@@ -3988,6 +4007,7 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
     cat = overwrite.category
     src_guid = overwrite.source_guid
     tgt_guid = overwrite.target_guid
+    report_skips: list = []
 
     # Task 7 (feature 037): a PHONOLOGICAL_RULES overwrite whose
     # `write_mode == "structural_rebuild"` came from
@@ -4157,7 +4177,9 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
             f"  [{cat.value}] _execute_update_semantic raised"
             f" {type(exc).__name__}: {exc}  guid={src_guid[:8]}"
         )
-        _record_update_scalar_failure(overwrite, dropped, exc)
+        _scalar_skip = _record_update_scalar_failure(overwrite, dropped, exc)
+        if _scalar_skip is not None:
+            report_skips.append(_scalar_skip)
 
     # ---- Feature 038 T045 (FR-020..FR-022): the add-only collection half ----
     # In its OWN try, deliberately: a collection-level failure must not be able
@@ -4180,11 +4202,14 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
                 f"  [{cat.value}] owned-collection enrichment raised"
                 f" {type(exc).__name__}: {exc}  guid={src_guid[:8]}"
             )
-            _record_enrichment_pass_failure(overwrite, dropped, exc)
+            _enrich_skip = _record_enrichment_pass_failure(
+                overwrite, dropped, exc)
+            if _enrich_skip is not None:
+                report_skips.append(_enrich_skip)
         else:
             if measured is not None and enrichments is not None:
                 enrichments.append(measured)
-    return []
+    return report_skips
 
 
 # Issue #16: categories whose UPDATE compare/write is projected into the
