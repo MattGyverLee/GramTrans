@@ -5594,6 +5594,23 @@ def adhoc_compound_rules_plan_action(piece, context, ws_mapping):
 # --- T008-T011 --------------------------------------------------------------
 
 
+def _report_adhoc_drop(dropped, record, ctx=None) -> None:
+    """Adhoc rule reporting: drop list when wired, else run-report Skip (#418/#420)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.ADHOC_COMPOUND_RULES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name or record.item_guid} — {record.reason}",
+    ))
+
+
 def _report_adhoc_unresolved_member(dropped, *, owner_kind, rule_guid, field_name,
                                     member_guid):
     """Issue #132: source named a member GUID with no target object — report it.
@@ -5916,23 +5933,22 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                         # Owning-collection Add MOVES; never Remove() first.
                         new_rule.MembersOC.Add(tgt_child)
                     except Exception as exc:  # noqa: BLE001 -- see above
-                        if dropped is not None:
-                            _append_dropped_once(dropped, DroppedItemRecord(
-                                owner_kind="MoAdhocProhibGr",
-                                owner_guid=src_guid or "",
-                                owner_label="",
-                                field_name="MembersOC",
-                                item_name="",
-                                item_guid=child_guid or "",
-                                reason=(
-                                    "ad-hoc prohibition could not be "
-                                    "re-parented into its group ("
-                                    + type(exc).__name__ + ") -- the rule "
-                                    "exists in the target but hangs off "
-                                    "MoMorphData instead of its group, which "
-                                    "no class count can show"
-                                ),
-                            ))
+                        _report_adhoc_drop(dropped, DroppedItemRecord(
+                            owner_kind="MoAdhocProhibGr",
+                            owner_guid=src_guid or "",
+                            owner_label="",
+                            field_name="MembersOC",
+                            item_name=child_guid or "",
+                            item_guid=child_guid or "",
+                            reason=(
+                                "ad-hoc prohibition could not be "
+                                "re-parented into its group ("
+                                + type(exc).__name__ + ") -- the rule "
+                                "exists in the target but hangs off "
+                                "MoMorphData instead of its group, which "
+                                "no class count can show"
+                            ),
+                        ), ctx=context)
         except (AttributeError, TypeError):
             pass
 
