@@ -58,24 +58,30 @@ if __package__:
     from .models import (
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     from . import references as _references
 else:
     from models import (  # type: ignore
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     import references as _references  # type: ignore
 
@@ -365,6 +371,36 @@ def _append_dropped(dropped: list, record) -> None:
         if _dropped_key(existing) == key:
             return
     dropped.append(record)
+
+
+def _skip_category_for_owned(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.AFFIXES
+
+
+def _append_owned_drop(dropped, record, ctx=None) -> None:
+    """FR-010 owned report: drop list when wired, else run-report Skip (#410)."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=_skip_category_for_owned(record, ctx),
+        source_guid=guid_for_skip,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {item_label} — {record.reason}",
+    ))
 
 
 def _enrich(record, owner_guid: str, owner_label: str):
@@ -1323,15 +1359,15 @@ def _link_resolved_item(dropped, coll, target_item, src_item, *, owner_kind,
 
 
 def _drop_failed_write(dropped, exc, src_item, *, owner_kind, owner_guid,
-                       owner_label, field_name) -> None:
+                       owner_label, field_name, ctx=None) -> None:
     """Report one item that resolved in the target but could not be written."""
     _log.warning("owned: %s write failed for %s %s: %s", field_name, owner_kind,
                  owner_guid, exc, exc_info=True)
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind=owner_kind, owner_guid=owner_guid, owner_label=owner_label,
         field_name=field_name, item_name=_references._item_label(src_item),
         item_guid=_references._guid_str(src_item),
-        reason=f"write failed: {type(exc).__name__}: {exc}"))
+        reason=f"write failed: {type(exc).__name__}: {exc}"), ctx)
 
 
 def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
@@ -1453,7 +1489,7 @@ def _reproduce_stem_name_ra(src_allo, new_allo, ctx, dropped) -> None:
         "stem name not found in target POS's StemNamesOC" if target_pos is not None
         else "stem name's owning POS not resolvable in target"
     )
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind="MoForm",
         owner_guid=owner_guid,
         owner_label=owner_label,
@@ -1461,7 +1497,7 @@ def _reproduce_stem_name_ra(src_allo, new_allo, ctx, dropped) -> None:
         item_name=_references._item_label(src_sn),
         item_guid=sn_guid,
         reason=reason,
-    ))
+    ), ctx)
 
 
 def _apr_member_fields(apr) -> list:
@@ -1809,9 +1845,9 @@ def _reproduce_msenv_pos_ra(src_allo, new_allo, ctx, tag, resolver_cache,
                 dropped, exc, src_pos, owner_kind="MoAffixAllomorph",
                 owner_guid=_references._guid_str(src_allo),
                 owner_label=_references._item_label(src_allo),
-                field_name="MsEnvPartOfSpeechRA")
+                field_name="MsEnvPartOfSpeechRA", ctx=ctx)
         return
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph",
         owner_guid=_references._guid_str(src_allo),
         owner_label=_references._item_label(src_allo),
@@ -1819,7 +1855,7 @@ def _reproduce_msenv_pos_ra(src_allo, new_allo, ctx, tag, resolver_cache,
         item_name=_references._item_label(src_pos),
         item_guid=_references._guid_str(src_pos),
         reason="target POS not present and could not be created",
-    ))
+    ), ctx)
 
 
 def _plan_msenv_pos_ra(src_allo, ctx, dropped, resolver_cache=None) -> list:
@@ -1862,13 +1898,13 @@ def _plan_msenv_pos_ra(src_allo, ctx, dropped, resolver_cache=None) -> list:
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
             field_name="MsEnvPartOfSpeechRA", action=ReferenceAction.CREATE,
             item_name=pos_name, item_guid=pos_guid)]
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
         owner_label=_references._item_label(src_allo),
         field_name="MsEnvPartOfSpeechRA", item_name=pos_name,
         item_guid=pos_guid,
         reason="target POS not present and could not be created",
-    ))
+    ), ctx)
     return []
 
 
@@ -2651,11 +2687,11 @@ def _plan_stem_name_ra_decision(src_allo, ctx, dropped) -> list:
         "stem name not found in target POS's StemNamesOC" if target_pos is not None
         else "stem name's owning POS not resolvable in target"
     )
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind="MoForm", owner_guid=owner_guid, owner_label=owner_label,
         field_name="StemNameRA", item_name=_references._item_label(src_sn),
         item_guid=sn_guid, reason=reason,
-    ))
+    ), ctx)
     return []
 
 
