@@ -285,10 +285,23 @@ def _persist_without_close(proj, what: str) -> None:
 # See probe-results.md §"destinationClass / list-field ruling".
 _LIST_FIELD_TYPES: frozenset = frozenset((24, 26))
 
-# CmPossibility.ClassID in LCM — used as destinationClass for list-backed
-# reference fields in the 7-arg AddCustomField overload.
+# Object-typed custom fields: destinationClass names the owned/referred class.
+_OBJECT_CUSTOM_FIELD_TYPES: frozenset = frozenset((23, 24, 25, 26, 27, 28))
+
+# CmPossibility.ClassID in LCM — legacy fallback when the source MDC yields no
+# destination class for a list-backed field (#320).
 # See probe-results.md §"Corrected API facts" and LCM class registry.
 _CM_POSSIBILITY_CLASS_ID: int = 7  # CmPossibility
+
+
+def _add_custom_field_destination_class(act) -> int:
+    """Map a CreateDefinitionAction to AddCustomField's destinationClass arg."""
+    dest = int(getattr(act, "destination_class", 0) or 0)
+    if act.field_type in _LIST_FIELD_TYPES:
+        return dest if dest else _CM_POSSIBILITY_CLASS_ID
+    if act.field_type in _OBJECT_CUSTOM_FIELD_TYPES:
+        return dest
+    return 0
 
 # CellarPropertyType values LibLCM's commit serializer can actually write
 # (the exhaustive case list of BackendProvider.GetFlidTypeAsString; anything
@@ -780,23 +793,24 @@ def _ensure_custom_fields(proj, create_actions: list) -> list:
         from System import Guid as DotNetGuid  # noqa: PLC0415
         field_type_enum = CellarPropertyType(act.field_type)
         field_ws = getattr(act, "field_ws", 0)
+        destination_class = _add_custom_field_destination_class(act)
         if act.field_type in _LIST_FIELD_TYPES:
             # 7-arg overload for list-backed reference fields:
-            #   (className, fieldName, fieldType, destinationClass=CmPossibility,
+            #   (className, fieldName, fieldType, destinationClass,
             #    fieldHelp, fieldWs, fieldListRoot: Guid)
             list_root_guid = DotNetGuid.Parse(act.list_root_guid)
             flid = mdc_managed.AddCustomField(
                 act.owner_class, act.field_name, field_type_enum,
-                _CM_POSSIBILITY_CLASS_ID, "", field_ws, list_root_guid,
+                destination_class, "", field_ws, list_root_guid,
             )
         else:
             # 7-arg overload so the source's wsSelector carries over
             # (String/MultiUnicode fields need it for FLEx display):
-            #   (className, fieldName, fieldType, destinationClass=0,
+            #   (className, fieldName, fieldType, destinationClass,
             #    fieldHelp, fieldWs, fieldListRoot=Guid.Empty)
             flid = mdc_managed.AddCustomField(
-                act.owner_class, act.field_name, field_type_enum, 0,
-                "", field_ws, DotNetGuid.Empty,
+                act.owner_class, act.field_name, field_type_enum,
+                destination_class, "", field_ws, DotNetGuid.Empty,
             )
         if not flid:
             raise RuntimeError(
