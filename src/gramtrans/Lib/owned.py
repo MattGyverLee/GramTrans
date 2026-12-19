@@ -58,24 +58,30 @@ if __package__:
     from .models import (
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     from . import references as _references
 else:
     from models import (  # type: ignore
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     import references as _references  # type: ignore
 
@@ -365,6 +371,25 @@ def _append_dropped(dropped: list, record) -> None:
         if _dropped_key(existing) == key:
             return
     dropped.append(record)
+
+
+def _append_owned_report(dropped, record, ctx=None) -> None:
+    """FR-010 owned report: drop list when wired, else run-report Skip (#444)."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=GrammarCategory.SENSE,
+        source_guid=guid_for_skip,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {item_label} — {record.reason}",
+    ))
 
 
 def _enrich(record, owner_guid: str, owner_label: str):
@@ -715,7 +740,7 @@ def _custom_values():
     return custom_values
 
 
-def _report_missing_translation_types(src_child, target, dropped) -> set:
+def _report_missing_translation_types(src_child, target, dropped, ctx=None) -> set:
     """Translation types (lowercased GUIDs) used by `src_child`'s
     `TranslationsOC` that the target lacks, each reported as a lost `TypeRA`.
 
@@ -736,7 +761,7 @@ def _report_missing_translation_types(src_child, target, dropped) -> set:
                 type_spec.target_list_path(target), type_guid) is not None:
             continue
         missing.add(type_guid)
-        _append_dropped(dropped, DroppedItemRecord(
+        _append_owned_report(dropped, DroppedItemRecord(
             owner_kind="CmTranslation",
             owner_guid=_references._guid_str(trans),
             owner_label=_references._item_label(src_child),
@@ -744,7 +769,7 @@ def _report_missing_translation_types(src_child, target, dropped) -> set:
             item_name=_references._item_label(type_item),
             item_guid=type_guid,
             reason="translation type absent in target; text kept without a type",
-        ))
+        ), ctx)
     return missing
 
 
@@ -756,7 +781,9 @@ def _translation_row_has_text(row) -> bool:
     return any(text for text in trans.values() if text)
 
 
-def _report_example_translations_not_copied(props, new_child, owner_label, dropped) -> None:
+def _report_example_translations_not_copied(
+    props, new_child, owner_label, dropped, ctx=None,
+) -> None:
     """After ExampleOperations sync, report translation rows that never landed (#318).
 
     flexicon before 4.14.0 skipped any ``TranslationsOC`` row with no
@@ -792,7 +819,7 @@ def _report_example_translations_not_copied(props, new_child, owner_label, dropp
             if not (row.get("TypeRA") if isinstance(row, dict) else None)
             else "example translation not copied after sync"
         )
-        _append_dropped(dropped, DroppedItemRecord(
+        _append_owned_report(dropped, DroppedItemRecord(
             owner_kind="CmTranslation",
             owner_guid=guid,
             owner_label=owner_label,
@@ -800,7 +827,7 @@ def _report_example_translations_not_copied(props, new_child, owner_label, dropp
             item_name=guid,
             item_guid=guid,
             reason=reason,
-        ))
+        ), ctx)
 
 
 def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, dropped):
@@ -852,7 +879,8 @@ def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, 
         src_ops = getattr(source, sync_name)
         tgt_ops = getattr(target, sync_name)
         props = src_ops.GetSyncableProperties(src_child)
-        missing_types = _report_missing_translation_types(src_child, target, dropped)
+        missing_types = _report_missing_translation_types(
+            src_child, target, dropped, ctx)
         if missing_types:
             for row in props["TranslationsOC"]:
                 if (row["TypeRA"] or "").lower() in missing_types:
@@ -860,7 +888,7 @@ def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, 
         tgt_ops.ApplySyncableProperties(new_child, props, ws_map=ws_map)
         if child_class_name == "LexExampleSentence":
             _report_example_translations_not_copied(
-                props, new_child, _references._item_label(src_child), dropped)
+                props, new_child, _references._item_label(src_child), dropped, ctx)
     except Exception as exc:
         # Broad on purpose: flexicon rejects a payload with FP_ParameterError
         # (e.g. a translation GUID already used in the target, flexicon #985),
@@ -1214,7 +1242,7 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
                     ctx, _child_class_name(spec.factory), src_child, None,
                     dropped, child_guid, _references._item_label(src_child))
                 _report_missing_translation_types(
-                    src_child, ctx.target_handle, dropped)
+                    src_child, ctx.target_handle, dropped, ctx)
                 records.extend(_plan_child_ref_decisions(
                     spec.child_refs, src_child, ctx, resolver_cache, dropped))
                 if spec.recurse:
