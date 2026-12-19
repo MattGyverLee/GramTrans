@@ -17114,12 +17114,33 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
         )
 
 
-def _try_add_nc_segments_rc_member(tgt_segs, tgt_phon, *, owner_guid, dropped):
+def _report_nc_segments_drop(dropped, record, context=None) -> None:
+    """Issue #132 / #438: key-matched PhNCSegments loss — drop list or Skip."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "?").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.NATURAL_CLASSES,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name} {record.item_name}: {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+
+def _try_add_nc_segments_rc_member(tgt_segs, tgt_phon, *, owner_guid, dropped,
+                                   context=None):
     """Issue #132: never-silent `SegmentsRC.Add` on key-matched PhNCSegments.
 
     Returns True when the member is present after Add (including idempotent
-    membership), False when Add failed and a drop was recorded (or only logged
-    when ``dropped`` is None).
+    membership), False when Add failed and a drop/skip was recorded (or only
+    logged when no sink is wired).
     """
     if tgt_segs is None or tgt_phon is None:
         return False
@@ -17136,21 +17157,19 @@ def _try_add_nc_segments_rc_member(tgt_segs, tgt_phon, *, owner_guid, dropped):
             owner_guid, tgt_guid, exc,
             exc_info=True,
         )
-        if dropped is not None:
-            _append_dropped_once(
-                dropped,
-                DroppedItemRecord(
-                    owner_kind="PhNCSegments",
-                    owner_guid=owner_guid,
-                    owner_label="guid=%s" % _short_guid(owner_guid),
-                    field_name="SegmentsRC",
-                    item_name="guid=%s" % _short_guid(tgt_guid),
-                    item_guid=tgt_guid,
-                    reason=(
-                        f"SegmentsRC.Add failed: {type(exc).__name__}: {exc}"
-                    ),
-                ),
-            )
+        _report_nc_segments_drop(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="PhNCSegments",
+                owner_guid=owner_guid,
+                owner_label="guid=%s" % _short_guid(owner_guid),
+                field_name="SegmentsRC",
+                item_name="guid=%s" % _short_guid(tgt_guid),
+                item_guid=tgt_guid,
+                reason=f"SegmentsRC.Add failed: {type(exc).__name__}: {exc}",
+            ),
+            context,
+        )
         return False
     if not _collection_already_has(tgt_segs, tgt_phon):
         return False
@@ -17189,7 +17208,7 @@ def _wire_matched_nc_segments(context, target, plan):
     wiring.
 
     Returns a list of Skip (always empty; unresolved members are reported via
-    `context._dropped`).
+    `context._dropped`, else `context._exec_skips`, issue #438).
     """
     skips = []
     if plan is None or target is None:
@@ -17226,8 +17245,9 @@ def _wire_matched_nc_segments(context, target, plan):
             tgt_phon, _basis = _resolve_scoped_referent(
                 context, src_phon, tgt_phoneme_by_guid, "PhPhoneme")
             if tgt_phon is None:
-                if dropped is not None:
-                    _append_dropped_once(dropped, DroppedItemRecord(
+                _report_nc_segments_drop(
+                    dropped,
+                    DroppedItemRecord(
                         owner_kind="PhNCSegments",
                         owner_guid=ov.target_guid,
                         owner_label="guid=%s" % _short_guid(ov.target_guid),
@@ -17241,7 +17261,9 @@ def _wire_matched_nc_segments(context, target, plan):
                             "remap, or roster name); not added to the "
                             "key-matched class"
                         ),
-                    ))
+                    ),
+                    context,
+                )
                 continue
             tgt_guid = _guid_str_from(tgt_phon)
             if tgt_guid in present:
@@ -17249,7 +17271,8 @@ def _wire_matched_nc_segments(context, target, plan):
             if _try_add_nc_segments_rc_member(
                     tgt_segs, tgt_phon,
                     owner_guid=ov.target_guid,
-                    dropped=dropped):
+                    dropped=dropped,
+                    context=context):
                 present.add(tgt_guid)
                 added_total += 1
     if added_total:
