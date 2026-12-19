@@ -7240,6 +7240,33 @@ def _append_dropped_once(dropped: list, record) -> None:
     dropped.append(record)
 
 
+def _append_dropped_once_or_exec_skip(dropped, record, context=None) -> None:
+    """FR-010 collector when wired; else ``context._exec_skips`` (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    cat = (
+        getattr(context, "_closure_category", None)
+        if context is not None
+        else None
+    ) or GrammarCategory.STEMS
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=cat,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"{record.owner_kind}.{record.field_name}: {item_label} — "
+            f"{record.reason}"
+        ),
+    ))
+
+
 def _enrich_dropped(owner_class: str, owner_guid: str, src_obj, record):
     """Legacy restamp helper kept for non-reference drop sites that still
     build hollow records locally. Reference-module drops are already owned
