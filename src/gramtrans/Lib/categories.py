@@ -2372,7 +2372,7 @@ class _CustomFieldRecord:
 
     __slots__ = (
         "guid", "Guid", "owner_class", "name", "field_id",
-        "field_type", "list_root_guid", "ws_selector",
+        "field_type", "list_root_guid", "ws_selector", "destination_class",
     )
 
     def __init__(
@@ -2383,6 +2383,7 @@ class _CustomFieldRecord:
         field_type: int = 0,
         list_root_guid: str = "",
         ws_selector: int = 0,
+        destination_class: int = 0,
     ):
         # Synthetic identity: custom fields have no LCM Guid.  Use
         # "cf:<owner>:<name>" as the canonical key.
@@ -2394,6 +2395,7 @@ class _CustomFieldRecord:
         self.field_type = field_type
         self.list_root_guid = list_root_guid
         self.ws_selector = ws_selector
+        self.destination_class = destination_class
 
     @property
     def concrete(self):
@@ -2480,6 +2482,22 @@ def _harvest_field_shape(project, flid):
         return 0, 0, ""
 
 
+def _harvest_destination_class(project, flid):
+    """Return AddCustomField's destinationClass for a source custom field flid.
+
+    LibLCM stores this as ``m_dstClsid`` on the field record
+    (``LcmMetaDataCache.GetDstClsId``). List-backed fields may name
+    ``CmLocation`` (12) rather than ``CmPossibility`` (7); owning fields
+    such as multiparagraph text name ``StText`` rather than 0.
+    """
+    try:
+        from SIL.LCModel.Infrastructure import IFwMetaDataCacheManaged  # noqa: PLC0415
+        mdc = IFwMetaDataCacheManaged(project.Cache.MetaDataCacheAccessor)
+        return int(mdc.GetDstClsId(flid))
+    except Exception:  # noqa: BLE001 -- host-free tests / old bindings
+        return 0
+
+
 def _enumerate_custom_fields(project):
     """Yield _CustomFieldRecord for every custom field on the supported
     owner classes.  Read-only -- safe inside the Phase-1 UoW envelope
@@ -2510,11 +2528,13 @@ def _enumerate_custom_fields(project):
                     field_type, ws_selector, list_root_guid = (
                         _harvest_field_shape(project, field_id)
                     )
+                destination_class = _harvest_destination_class(project, field_id)
                 yield _CustomFieldRecord(
                     cls, label, field_id,
                     field_type=field_type,
                     list_root_guid=list_root_guid,
                     ws_selector=ws_selector,
+                    destination_class=destination_class,
                 )
         except Exception:
             # Class missing or read error -- continue with other classes.
@@ -2679,6 +2699,7 @@ def custom_fields_plan_action(piece, context, ws_mapping):
             f"(type {piece.field_type}) in target via MDC AddCustomField."
         ),
         field_ws=getattr(piece, "ws_selector", 0),
+        destination_class=getattr(piece, "destination_class", 0),
     )
 
 

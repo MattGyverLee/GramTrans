@@ -3413,6 +3413,9 @@ class CreateDefinitionAction:
                   kwsAnal, -3 kwsAnals); 0 when the source did not specify.
     list_root_guid : GUID string of the possibility-list root for list-typed
                   fields; empty string for all other types.
+    destination_class : LCM class id for object-typed fields (owning / reference);
+                  0 for value types. Harvested from the source MDC via
+                  ``GetDstClsId`` (#319 / #320).
     summary     : human-readable one-liner for the preview pane / report log.
     """
     category: GrammarCategory
@@ -3423,6 +3426,7 @@ class CreateDefinitionAction:
     list_root_guid: str
     summary: str
     field_ws: int = 0
+    destination_class: int = 0
 
 
 @dataclass(frozen=True)
