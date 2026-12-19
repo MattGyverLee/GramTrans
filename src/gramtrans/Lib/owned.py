@@ -58,24 +58,30 @@ if __package__:
     from .models import (
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     from . import references as _references
 else:
     from models import (  # type: ignore
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     import references as _references  # type: ignore
 
@@ -365,6 +371,40 @@ def _append_dropped(dropped: list, record) -> None:
         if _dropped_key(existing) == key:
             return
     dropped.append(record)
+
+
+def _skip_category_for_owned_plan(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.AFFIXES
+
+
+def _report_owned_plan_drop(dropped, record, ctx=None) -> None:
+    """Preview owned/hung plan loss: ``context._dropped``, then
+    ``context._exec_skips``, else closure-local ``dropped`` (#458, #454)."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped(wired_dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=_skip_category_for_owned_plan(record, ctx),
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped(dropped, record)
 
 
 def _enrich(record, owner_guid: str, owner_label: str):
@@ -1554,7 +1594,7 @@ def _wipe_stale_apr_dropped_records(dropped, apr_guid) -> None:
     `apr_guid` whose `field_name` is one of `_APR_MEMBER_FIELD_NAMES` are
     removed; genuine still-true drops are re-appended by the caller
     immediately afterward."""
-    if not apr_guid:
+    if not apr_guid or dropped is None:
         return
     dropped[:] = [
         r for r in dropped
@@ -2611,11 +2651,11 @@ def _plan_phone_env_rc_decisions(src_allo, ctx, dropped) -> list:
             ))
             continue
         label = _references._item_label(src_env) or env_guid
-        _append_dropped(dropped, DroppedItemRecord(
+        _report_owned_plan_drop(dropped, DroppedItemRecord(
             owner_kind="MoForm", owner_guid=owner_guid, owner_label=owner_label,
             field_name="PhoneEnvRC", item_name=_references._item_label(src_env),
             item_guid=env_guid, reason=f"environment {label} not present in target",
-        ))
+        ), ctx)
     return records
 
 
@@ -2651,11 +2691,11 @@ def _plan_stem_name_ra_decision(src_allo, ctx, dropped) -> list:
         "stem name not found in target POS's StemNamesOC" if target_pos is not None
         else "stem name's owning POS not resolvable in target"
     )
-    _append_dropped(dropped, DroppedItemRecord(
+    _report_owned_plan_drop(dropped, DroppedItemRecord(
         owner_kind="MoForm", owner_guid=owner_guid, owner_label=owner_label,
         field_name="StemNameRA", item_name=_references._item_label(src_sn),
         item_guid=sn_guid, reason=reason,
-    ))
+    ), ctx)
     return []
 
 
@@ -2684,11 +2724,11 @@ def _plan_aprs_for_allomorph_decisions(src_allo, ctx, resolver_cache, dropped) -
             all_present = False
             if m_guid and m_guid not in missing_seen:
                 missing_seen.add(m_guid)
-                _append_dropped(dropped, DroppedItemRecord(
+                _report_owned_plan_drop(dropped, DroppedItemRecord(
                     owner_kind="MoAlloAdhocProhib", owner_guid=apr_guid, owner_label="",
                     field_name=field_name, item_name=_references._item_label(member),
                     item_guid=m_guid, reason="member not in copy set",
-                ))
+                ), ctx)
         if not all_present:
             continue
         planned_guids.add(apr_guid)
