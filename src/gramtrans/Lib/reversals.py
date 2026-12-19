@@ -49,12 +49,15 @@ if __package__:
     from . import ws_mapping
     from .models import (
         DroppedItemRecord,
+        GrammarCategory,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecision,
         ReferenceFieldSpec,
         ReversalDecision,
         ReversalFieldSpec,
+        Skip,
+        SkipReason,
     )
 else:
     import owned
@@ -66,12 +69,15 @@ else:
     import ws_mapping
     from models import (  # type: ignore
         DroppedItemRecord,
+        GrammarCategory,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecision,
         ReferenceFieldSpec,
         ReversalDecision,
         ReversalFieldSpec,
+        Skip,
+        SkipReason,
     )
 
 
@@ -535,8 +541,40 @@ def plan_reversals(copied_senses, src_project, target, ctx, resolver_cache, drop
 _INDEX_CREATED_KEY = "__reversals_index_created__"
 
 
+def _report_reversal_form_write_failure(
+    dropped, ctx, entry_guid: str, ws_id: str, text: str, reason: str,
+) -> None:
+    """Issue #436 / #138: ReversalForm write failure — drop list, else run Skip."""
+    record = DroppedItemRecord(
+        owner_kind="ReversalIndexEntry",
+        owner_guid=entry_guid,
+        owner_label=text,
+        field_name="ReversalForm",
+        item_name=ws_id,
+        item_guid=ws_id,
+        reason=reason,
+    )
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        wired_dropped.append(record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (entry_guid or ws_id or "?").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.ENTRY,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"ReversalForm {ws_id}: {reason}",
+        ))
+        return
+    if dropped is not None:
+        dropped.append(record)
+
+
 def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
-                           dropped=None, entry_guid: str = "") -> None:
+                           dropped=None, entry_guid: str = "",
+                           ctx=None) -> None:
     """Best-effort per-WS `ReversalForm` write. Never raises.
 
     Issue #46: a live write whose `WSHandle` lookup misses (returns `None`)
@@ -583,7 +621,11 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
 
     try:
         from SIL.LCModel.Core.Text import TsStringUtils  # lazy -- host-only
-    except ImportError:
+    except ImportError as exc:
+        reason = f"ReversalForm write failed: ImportError: {exc}"
+        _log.warning("_set_reversal_form_alt: %s (entry %s)", reason, entry_guid)
+        _report_reversal_form_write_failure(
+            dropped, ctx, entry_guid, ws_id, text, reason)
         return
     try:
         ws_handle = target.WSHandle(ws_id)
@@ -595,16 +637,8 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
     except Exception as exc:  # noqa: BLE001 -- .NET exceptions are not TypeError
         reason = f"ReversalForm write failed: {type(exc).__name__}: {exc}"
     _log.warning("_set_reversal_form_alt: %s (entry %s)", reason, entry_guid)
-    if dropped is not None:
-        dropped.append(DroppedItemRecord(
-            owner_kind="ReversalIndexEntry",
-            owner_guid=entry_guid,
-            owner_label=text,
-            field_name="ReversalForm",
-            item_name=ws_id,
-            item_guid=ws_id,
-            reason=reason,
-        ))
+    _report_reversal_form_write_failure(
+        dropped, ctx, entry_guid, ws_id, text, reason)
 
 
 def _primary_form(decision: "ReversalDecision"):
@@ -751,7 +785,7 @@ def _create_top_level_entry(target, target_index, primary_ws_id, primary_text, f
 
 
 def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_sense,
-                       decision, dropped):
+                       decision, dropped, ctx=None):
     """Create `decision`'s target SUB-entry. `ReversalIndexEntryOperations.
     Create` always attaches to `index.EntriesOC` (no parent-entry overload)
     -- sub-entries fall back to the raw `IReversalIndexEntryFactory`
@@ -827,7 +861,9 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
             reason=f"create failed: {exc}",
         ))
         return None
-    _set_reversal_form_alt(new_sub, target, primary_ws_id, primary_text)
+    _set_reversal_form_alt(
+        new_sub, target, primary_ws_id, primary_text,
+        dropped, decision.source_entry_guid, ctx)
     if first_sense is not None:
         _link_remaining_senses(new_sub, [first_sense])
     return new_sub
@@ -1001,15 +1037,16 @@ def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_ca
     else:
         new_entry = _create_sub_entry(
             target, parent_target_entry, primary_ws_id, primary_text, first_sense,
-            decision, dropped)
+            decision, dropped, ctx)
     if new_entry is None:
         return None
 
     for ws_id, text in decision.reversal_form_alts.items():
         if ws_id == primary_ws_id:
             continue  # already written via Create()'s single-WS form param
-        _set_reversal_form_alt(new_entry, target, ws_id, text,
-                               dropped, decision.source_entry_guid)
+        _set_reversal_form_alt(
+            new_entry, target, ws_id, text,
+            dropped, decision.source_entry_guid, ctx)
 
     remaining_senses = target_senses[1:] if first_sense is not None else target_senses
     _link_remaining_senses(new_entry, remaining_senses)
