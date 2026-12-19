@@ -58,12 +58,15 @@ if __package__:
     from .models import (
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     from . import references as _references
 else:
@@ -76,6 +79,9 @@ else:
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        GrammarCategory,
+        Skip,
+        SkipReason,
     )
     import references as _references  # type: ignore
 
@@ -367,6 +373,40 @@ def _append_dropped(dropped: list, record) -> None:
     dropped.append(record)
 
 
+def _skip_category_for_owned(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.STEMS
+
+
+def _report_owned_child_ref_drop(dropped, record, ctx=None) -> None:
+    """Issue #448: owned child-ref loss -- ``context._dropped`` when wired,
+    else ``context._exec_skips``, else the closure local ``dropped`` list."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped(wired_dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=_skip_category_for_owned(record, ctx),
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped(dropped, record)
+
+
 def _enrich(record, owner_guid: str, owner_label: str):
     """Legacy restamp for locally-built hollow records. Reference-module
     drops are already owned (#285) and must not go through this."""
@@ -426,14 +466,14 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                     owner_guid=owner_guid, owner_label=owner_label,
                 )
             except _references.UnmappedItemClassError as exc:
-                _append_dropped(dropped, exc.dropped)  # already owned (#285)
+                _report_owned_child_ref_drop(dropped, exc.dropped, ctx)  # #285
                 continue
             except RuntimeError as exc:
                 _log.error(
                     "owned._apply_child_refs: apply_reference failed for %s.%s: %s",
                     spec.owner_class, spec.field_name, exc, exc_info=True,
                 )
-                _append_dropped(dropped, DroppedItemRecord(
+                _report_owned_child_ref_drop(dropped, DroppedItemRecord(
                     owner_kind=spec.owner_class,
                     owner_guid=owner_guid,
                     owner_label=owner_label,
@@ -441,10 +481,10 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                     item_name="",
                     item_guid=_references._guid_str(getattr(decision, "source_item", None)),
                     reason=f"apply_reference failed: {exc}",
-                ))
+                ), ctx)
                 continue
             except (AttributeError, TypeError) as exc:
-                _append_dropped(dropped, DroppedItemRecord(
+                _report_owned_child_ref_drop(dropped, DroppedItemRecord(
                     owner_kind=spec.owner_class,
                     owner_guid=owner_guid,
                     owner_label=owner_label,
@@ -452,7 +492,7 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                     item_name="",
                     item_guid=_references._guid_str(getattr(decision, "source_item", None)),
                     reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
-                ))
+                ), ctx)
                 continue
             if not atomic and resolved is not None:
                 owner_coll = getattr(new_child, spec.field_name, None)
@@ -476,6 +516,7 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                             src_obj=src_child,
                             field_name=spec.field_name,
                             source_item=item,
+                            context=ctx,
                         )
 
 
@@ -1023,7 +1064,7 @@ def walk_owned_children(src_owner, new_owner, ctx, tag, resolver_cache, dropped,
             for src_child in src_children:
                 child_guid = _references._guid_str(src_child)
                 if child_guid and child_guid in visited:
-                    _append_dropped(dropped, DroppedItemRecord(
+                    _report_owned_child_ref_drop(dropped, DroppedItemRecord(
                         owner_kind=spec.owner_class,
                         owner_guid=owner_guid,
                         owner_label=_references._item_label(src_owner),
@@ -1031,7 +1072,7 @@ def walk_owned_children(src_owner, new_owner, ctx, tag, resolver_cache, dropped,
                         item_name=_references._item_label(src_child),
                         item_guid=child_guid,
                         reason="cyclic owned-object reference",
-                    ))
+                    ), ctx)
                     continue
                 new_child = _copy_one_owned_child(
                     spec, src_child, new_owner, ctx, tag, resolver_cache, dropped)

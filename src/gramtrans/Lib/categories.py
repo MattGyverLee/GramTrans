@@ -7442,9 +7442,31 @@ def _collection_already_has(owner_coll, resolved) -> bool:
         return False
 
 
+def _report_ref_collection_add_drop(dropped, record, context=None) -> None:
+    """Reference-collection Add loss: drop list, else run-report Skip (#448)."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=GrammarCategory.STEMS,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+
 def _add_resolved_to_reference_collection(
     owner_coll, resolved, *, dropped, owner_class, owner_guid, src_obj,
-    field_name, source_item=None,
+    field_name, source_item=None, context=None,
 ):
     """Issue #132 batch 2 (#161 GenresRC pattern): after `apply_reference`
     resolves an item, `.Add` it onto the owner's reference collection.
@@ -7465,7 +7487,7 @@ def _add_resolved_to_reference_collection(
             type(exc).__name__, owner_class, field_name, item_guid, exc,
             exc_info=True,
         )
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_ref_collection_add_drop(dropped, DroppedItemRecord(
             owner_kind=owner_class,
             owner_guid=owner_guid,
             owner_label=_owner_label_for(owner_class, src_obj),
@@ -7476,7 +7498,7 @@ def _add_resolved_to_reference_collection(
                 f"reference collection Add failed: "
                 f"{type(exc).__name__}: {exc}"
             ),
-        ))
+        ), context)
 
 
 def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
