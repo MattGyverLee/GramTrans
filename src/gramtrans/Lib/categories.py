@@ -7240,6 +7240,33 @@ def _append_dropped_once(dropped: list, record) -> None:
     dropped.append(record)
 
 
+def _append_dropped_once_or_exec_skip(dropped, record, context=None) -> None:
+    """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #466)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    cat = (
+        getattr(context, "_closure_category", None)
+        if context is not None
+        else None
+    ) or GrammarCategory.STEMS
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=cat,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"{record.owner_kind}.{record.field_name}: {item_label} — "
+            f"{record.reason}"
+        ),
+    ))
+
+
 def _enrich_dropped(owner_class: str, owner_guid: str, src_obj, record):
     """Legacy restamp helper kept for non-reference drop sites that still
     build hollow records locally. Reference-module drops are already owned
@@ -7375,7 +7402,8 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
 
 
 def _decide_reference_fields(owner_class, owner_guid, src_obj, target,
-                              resolver_cache, dropped, skip_fields=(), source=None):
+                              resolver_cache, dropped, skip_fields=(), source=None,
+                              context=None):
     """Preview-mode (T017): pure `decide_reference` pass over every
     `references.field_specs_for(owner_class)` row applicable to `src_obj` --
     no writes, ever (Principle III). Appends any REPORT_DROPPED record to
@@ -7403,7 +7431,8 @@ def _decide_reference_fields(owner_class, owner_guid, src_obj, target,
         for item in _iter_reference_items(spec, src_obj):
             decision = _references.decide_reference(
                 item, target, spec, resolver_cache, source=source,
-                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
+                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+                context=context)
             if decision is None:
                 continue
             records.append(_reference_decision_record(owner_class, owner_guid, spec, decision))
@@ -7645,7 +7674,7 @@ def _plan_entry_reference_decisions(src_entry, context, target):
     surface a crash, not silently show "nothing to report"."""
     try:
         dropped = getattr(context, "_dropped", None)
-        if dropped is None:
+        if dropped is None and getattr(context, "_exec_skips", None) is None:
             dropped = []
         resolver_cache = _get_resolver_cache(context)
         # WS-keying structural fix (this cycle): thread the SOURCE project
@@ -7660,7 +7689,7 @@ def _plan_entry_reference_decisions(src_entry, context, target):
         entry_guid = _guid_str_from(src_entry)
         records = list(_decide_reference_fields(
             "LexEntry", entry_guid, src_entry, target, resolver_cache, dropped,
-            source=source))
+            source=source, context=context))
         # Cycle-16 lead adjudication (DROP_REPORTED): SAME report-only
         # function the Move path (`_walk_lex_entry_closure`) calls -- no
         # separate Preview decision logic exists for EntryRefsOS (no
@@ -7672,7 +7701,8 @@ def _plan_entry_reference_decisions(src_entry, context, target):
         # surfaced here, read-only, so Preview shows them (and their drops)
         # before Move writes.
         records.extend(_plan_entryref_type_decisions(
-            src_entry, target, resolver_cache, dropped, source=source))
+            src_entry, target, resolver_cache, dropped, source=source,
+            context=context))
         # Issue #127: Update rows for refs already on the target.
         records.extend(_plan_entryref_update_decisions(
             src_entry, context, target))
@@ -7716,7 +7746,7 @@ def _plan_entry_reference_decisions(src_entry, context, target):
             s_guid = _guid_str_from(src_sense)
             records.extend(_decide_reference_fields(
                 "LexSense", s_guid, src_sense, target, resolver_cache, dropped,
-                source=source))
+                source=source, context=context))
             # Feature 024 (T031, US3, FR-008): register the sense into
             # `ctx._copy_set` (same placeholder-marker convention as the
             # entry above) -- registration only; lexical-relation discovery
@@ -7797,16 +7827,20 @@ def _plan_entry_reference_decisions(src_entry, context, target):
                     getattr(context, "identity_remap", None),
                     plan_time=True)
                 if _plan_script is None:
-                    _append_dropped_once(dropped, DroppedItemRecord(
-                        owner_kind="LexEntry",
-                        owner_guid=_guid_str_from(src_entry),
-                        owner_label=_owner_label_for("LexEntry", src_entry),
-                        field_name=("LexemeFormOA" if src_allo is lf
-                                    else "AlternateFormsOS"),
-                        item_name="MoAffixProcess",
-                        item_guid=a_guid,
-                        reason=_plan_blocker,
-                    ))
+                    _append_dropped_once_or_exec_skip(
+                        dropped,
+                        DroppedItemRecord(
+                            owner_kind="LexEntry",
+                            owner_guid=_guid_str_from(src_entry),
+                            owner_label=_owner_label_for("LexEntry", src_entry),
+                            field_name=("LexemeFormOA" if src_allo is lf
+                                        else "AlternateFormsOS"),
+                            item_name="MoAffixProcess",
+                            item_guid=a_guid,
+                            reason=_plan_blocker,
+                        ),
+                        context,
+                    )
                     if a_guid:
                         _record_process_rule(
                             context, ProcessRuleTransferRecord(
@@ -7816,26 +7850,31 @@ def _plan_entry_reference_decisions(src_entry, context, target):
                             ))
                     continue
             if _dispatch_allomorph_subclass(_allo_class) is None:
-                _append_dropped_once(dropped, DroppedItemRecord(
-                    owner_kind="LexEntry",
-                    owner_guid=_guid_str_from(src_entry),
-                    owner_label=_owner_label_for("LexEntry", src_entry),
-                    field_name=("LexemeFormOA" if src_allo is lf
-                                else "AlternateFormsOS"),
-                    item_name=_allo_class or "(unknown allomorph subclass)",
-                    item_guid=a_guid,
-                    reason=(
-                        "allomorph subclass "
-                        f"{_allo_class or 'unknown'} is not reproducible by "
-                        "this engine (NEEDS_MANUAL) -- will not be "
-                        "transferred (007-affixes-stems spec.md "
-                        "'Out of scope')"
+                _append_dropped_once_or_exec_skip(
+                    dropped,
+                    DroppedItemRecord(
+                        owner_kind="LexEntry",
+                        owner_guid=_guid_str_from(src_entry),
+                        owner_label=_owner_label_for("LexEntry", src_entry),
+                        field_name=("LexemeFormOA" if src_allo is lf
+                                    else "AlternateFormsOS"),
+                        item_name=_allo_class or "(unknown allomorph subclass)",
+                        item_guid=a_guid,
+                        reason=(
+                            "allomorph subclass "
+                            f"{_allo_class or 'unknown'} is not reproducible by "
+                            "this engine (NEEDS_MANUAL) -- will not be "
+                            "transferred (007-affixes-stems spec.md "
+                            "'Out of scope')"
+                        ),
                     ),
-                ))
+                    context,
+                )
                 continue
             records.extend(_decide_reference_fields(
                 "MoForm", a_guid, src_allo, target, resolver_cache, dropped,
-                skip_fields=_MOFORM_DEFERRED_FIELDS, source=source))
+                skip_fields=_MOFORM_DEFERRED_FIELDS, source=source,
+                context=context))
             # Feature 024 (T029/T030, US3): read-only twin of the Move-mode
             # `owned.reproduce_allomorph_hung_data` call in
             # `_walk_entry_allomorphs` -- PhoneEnvRC/StemNameRA link-or-report
@@ -13836,7 +13875,7 @@ def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
 
 
 def _plan_entryref_type_decisions(src_entry, target, resolver_cache, dropped,
-                                  source=None):
+                                  source=None, context=None):
     """Preview twin of `_run_entryref_create_pass`'s C3 entry-type
     resolution (issue #32, Principle III: Preview must surface what Move
     will do). For each source `EntryRefsOS` ref that Move would CREATE --
@@ -13858,7 +13897,7 @@ def _plan_entryref_type_decisions(src_entry, target, resolver_cache, dropped,
         type_src, type_skip = _entryref_type_source(rec)
         records.extend(_decide_reference_fields(
             "LexEntryRef", ref_guid, type_src, target, resolver_cache, dropped,
-            skip_fields=type_skip, source=source))
+            skip_fields=type_skip, source=source, context=context))
     return records
 
 

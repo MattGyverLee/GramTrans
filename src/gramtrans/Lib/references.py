@@ -58,7 +58,7 @@ else:
 # owner identity itself and appends through one seam; callers only collect.
 
 
-def append_dropped_once(dropped, record) -> None:
+def append_dropped_once(dropped, record, context=None) -> None:
     """Append ``record`` to ``dropped`` unless an IDENTICAL record is already
     present. Writer-side helper for reference-module drops (#285).
 
@@ -66,13 +66,28 @@ def append_dropped_once(dropped, record) -> None:
     here; the collector-level first-loss collapse still happens at callers'
     `_append_dropped_once` / `_append_dropped` seam.
 
-    No-ops when ``dropped`` is None. Never raises."""
-    if dropped is None or record is None:
+    When ``dropped`` is None and ``context._exec_skips`` is wired, routes to
+    that sink (#466). No-ops when neither collector is available. Never raises."""
+    if record is None:
         return
-    for existing in dropped:
-        if existing == record:
-            return
-    dropped.append(record)
+    if dropped is not None:
+        for existing in dropped:
+            if existing == record:
+                return
+        dropped.append(record)
+        return
+    if context is None:
+        return
+    cats = _categories_mod()
+    cats._append_dropped_once_or_exec_skip(None, record, context)
+
+
+def _categories_mod():
+    if __package__:
+        from . import categories as c
+    else:  # pragma: no cover
+        import categories as c  # type: ignore
+    return c
 
 
 def _drop_record(*, owner_kind, owner_guid, owner_label, field_name,
@@ -831,7 +846,8 @@ def rebind_planned_link(decision, target, spec, cache, source=None,
 # ============================================================================
 
 def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dict,
-                      source=None, owner_guid="", owner_label="", dropped=None):
+                      source=None, owner_guid="", owner_label="", dropped=None,
+                      context=None):
     """Pure decision function -- classifies one referenced possibility item.
 
     See `contracts/reference-resolver.md` for the full decision table. Never
@@ -873,7 +889,7 @@ def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dic
             item_guid=guid,
             reason=reason,
         )
-        append_dropped_once(dropped, record)
+        append_dropped_once(dropped, record, context=context)
         return ReferenceDecision(
             action=ReferenceAction.REPORT_DROPPED,
             target_item=target_item,
