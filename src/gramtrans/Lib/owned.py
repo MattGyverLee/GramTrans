@@ -58,24 +58,30 @@ if __package__:
     from .models import (
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     from . import references as _references
 else:
     from models import (  # type: ignore
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     import references as _references  # type: ignore
 
@@ -365,6 +371,40 @@ def _append_dropped(dropped: list, record) -> None:
         if _dropped_key(existing) == key:
             return
     dropped.append(record)
+
+
+def _skip_category_for_owned_plan(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.AFFIXES
+
+
+def _report_owned_plan_drop(dropped, record, ctx=None) -> None:
+    """Preview owned-object plan loss: ``context._dropped``, then
+    ``context._exec_skips``, else closure-local ``dropped`` (#452, #460)."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped(wired_dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=_skip_category_for_owned_plan(record, ctx),
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped(dropped, record)
 
 
 def _enrich(record, owner_guid: str, owner_label: str):
@@ -1144,7 +1184,7 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
 
 
 def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
-                                 owning_fields=None) -> tuple:
+                                owning_fields=None) -> tuple:
     """T030 (US3, Principle III) -- read-only twin of `walk_owned_children`:
     for every `OWNED_OBJECT_MAP` spec applicable to `src_owner` (same
     `owning_fields` filter semantics as `walk_owned_children` -- see its
@@ -1192,7 +1232,7 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
             for src_child in src_children:
                 child_guid = _references._guid_str(src_child)
                 if child_guid and child_guid in visited:
-                    _append_dropped(dropped, DroppedItemRecord(
+                    _report_owned_plan_drop(dropped, DroppedItemRecord(
                         owner_kind=spec.owner_class,
                         owner_guid=owner_guid,
                         owner_label=_references._item_label(src_owner),
@@ -1200,7 +1240,7 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
                         item_name=_references._item_label(src_child),
                         item_guid=child_guid,
                         reason="cyclic owned-object reference",
-                    ))
+                    ), ctx)
                     continue
                 records.append(ReferenceDecisionRecord(
                     owner_kind=spec.owner_class,
