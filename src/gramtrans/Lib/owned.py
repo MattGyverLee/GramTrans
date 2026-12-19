@@ -522,10 +522,10 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
     # them from `_walk_lex_entry_closure`, so a sub-sense must get the SAME
     # three calls here (any depth: this runs once per recursed sub-sense).
     _categories._resolve_sense_appendixes(
-        src_child, new_child, ctx.target_handle, dropped)
+        src_child, new_child, ctx.target_handle, dropped, context=ctx)
     _categories._resolve_sense_thesaurus_items(
         src_child, new_child, ctx.target_handle, resolver_cache, dropped,
-        tag=tag, ws_map=ws_map, source=ctx.source_handle)
+        tag=tag, ws_map=ws_map, source=ctx.source_handle, context=ctx)
     _categories._report_dropped_sense_scope_gaps(src_child, dropped)
     try:
         if __package__:
