@@ -621,13 +621,40 @@ def _walk_paragraphs(source_text, source, target, ctx, ws_map, tgt_ws_ids,
     para_plans: List[ParagraphPlan] = []
     seg_ops = getattr(source, "Segments", None)
     para_ops = getattr(source, "Paragraphs", None)
-    try:
-        paragraphs = list(source.Texts.GetParagraphs(source_text) or [])
-    except Exception:
+    paragraphs: List = []
+    para_read_err = None
+    get_paras = getattr(getattr(source, "Texts", None), "GetParagraphs", None)
+    if callable(get_paras):
         try:
-            paragraphs = list(para_ops.GetAll(source_text) or []) if para_ops else []
-        except Exception:
-            paragraphs = []
+            paragraphs = list(get_paras(source_text) or [])
+        except Exception as e:
+            para_read_err = e
+    if para_read_err is not None:
+        if para_ops is not None:
+            get_all = getattr(para_ops, "GetAll", None)
+            if callable(get_all):
+                try:
+                    paragraphs = list(get_all(source_text) or [])
+                    para_read_err = None
+                except Exception as e:
+                    para_read_err = e
+        if para_read_err is not None:
+            _log.warning(
+                "texts.plan: paragraphs of text %s could not be read: %s: %s",
+                text_guid, type(para_read_err).__name__, para_read_err)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Text", owner_guid=text_guid or "?", owner_label=text_label,
+                    field_name="Paragraphs",
+                    item_name=text_label or "", item_guid="",
+                    reason=("text paragraphs could not be read from the source: "
+                            f"{type(para_read_err).__name__}: {para_read_err}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
+            return tuple(para_plans)
 
     for para in paragraphs:
         para_guid = _guid_str(para)
@@ -638,10 +665,30 @@ def _walk_paragraphs(source_text, source, target, ctx, ws_map, tgt_ws_ids,
         ) if para_ops else {}
 
         seg_plans: List[SegmentPlan] = []
-        try:
-            segments = list(seg_ops.GetAll(para) or []) if seg_ops else []
-        except Exception:
-            segments = []
+        segments: List = []
+        if seg_ops is not None:
+            get_all = getattr(seg_ops, "GetAll", None)
+            if callable(get_all):
+                try:
+                    segments = list(get_all(para) or [])
+                except Exception as e:
+                    _log.warning(
+                        "texts.plan: segments of paragraph %s could not be read: %s: %s",
+                        para_guid, type(e).__name__, e)
+                    _categories_mod._append_dropped_once_or_exec_skip(
+                        dropped,
+                        DroppedItemRecord(
+                            owner_kind="StTxtPara", owner_guid=para_guid or "?",
+                            owner_label=text_label,
+                            field_name="Segments",
+                            item_name=text_label or "", item_guid="",
+                            reason=("paragraph segments could not be read from the "
+                                    f"source: {type(e).__name__}: {e}"),
+                        ),
+                        ctx,
+                        category=GrammarCategory.TEXTS,
+                    )
+                    segments = []
         for seg in segments:
             seg_guid = _guid_str(seg)
             baseline_text = _safe(lambda: seg_ops.GetBaselineText(seg)) if seg_ops else None
