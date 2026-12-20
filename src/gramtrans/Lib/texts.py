@@ -46,6 +46,7 @@ if __package__:
         SkipReason,
         TextTransferPlan,
     )
+    from . import categories as _categories_mod
     from . import references as _references
     from . import owned as _owned
 else:  # pragma: no cover - executed only when run as a bare script
@@ -61,6 +62,7 @@ else:  # pragma: no cover - executed only when run as a bare script
         SkipReason,
         TextTransferPlan,
     )
+    import categories as _categories_mod  # type: ignore
     import references as _references  # type: ignore
     import owned as _owned  # type: ignore
 
@@ -856,7 +858,8 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
         if plan.is_translated is not None:
             _safe(lambda: text_ops.SetIsTranslated(target_text, plan.is_translated))
         # Genres (FR-005) via the shared resolver.
-        _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map, dropped)
+        _apply_genres(plan, target, target_text, resolver_cache, tag, source,
+                      ws_map, dropped, ctx)
         already, _paras_created = _apply_paragraphs(
             plan, target, target_text, para_ops, seg_ops,
             ctx, tag, ws_map, tgt_id2h, default_vern_handle,
@@ -1027,7 +1030,8 @@ def _text_genres_rc(target_text):
     return coll
 
 
-def _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map, dropped):
+def _apply_genres(plan, target, target_text, resolver_cache, tag, source,
+                  ws_map, dropped, ctx=None):
     """Move-mode: attach each planned genre to the target text's `GenresRC`.
 
     Issue #161: `GenresRC` is a reference COLLECTION, so `apply_reference` is
@@ -1042,13 +1046,18 @@ def _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map
     text_guid = getattr(plan, "source_guid", "") or "?"
 
     def _drop(src, reason):
-        dropped.append(DroppedItemRecord(
-            owner_kind="Text", owner_guid=text_guid, owner_label="",
-            field_name=spec.field_name,
-            item_name=_references._item_label(src) if src is not None else "",
-            item_guid=_guid_str(src) if src is not None else "",
-            reason=reason,
-        ))
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid=text_guid, owner_label="",
+                field_name=spec.field_name,
+                item_name=_references._item_label(src) if src is not None else "",
+                item_guid=_guid_str(src) if src is not None else "",
+                reason=reason,
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
 
     coll = None
     for decision in plan.genre_decisions:
