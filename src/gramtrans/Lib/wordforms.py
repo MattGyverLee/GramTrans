@@ -32,12 +32,14 @@ import logging
 from typing import List, Optional
 
 if __package__:
+    from . import categories as _categories_mod
     from .models import (
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -51,12 +53,14 @@ if __package__:
     from . import texts as _texts
     from .lcm_unwrap import unwrap as _unwrap
 else:  # pragma: no cover
+    import categories as _categories_mod  # type: ignore
     from models import (  # type: ignore
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -71,6 +75,13 @@ else:  # pragma: no cover
     from lcm_unwrap import unwrap as _unwrap  # type: ignore
 
 _log = logging.getLogger("gramtrans.Lib.wordforms")
+
+
+def _report_texts_drop(dropped, record, ctx=None) -> None:
+    """Preview/Move texts losses: FR-010 list or ``context._exec_skips`` (#138)."""
+    _categories_mod._append_dropped_once_or_exec_skip(
+        dropped, record, ctx, category=GrammarCategory.TEXTS)
+
 
 # Shared helpers from Lib/texts.py — one definition of the WS gate / GUID reader.
 _guid_str = _texts._guid_str
@@ -482,7 +493,7 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
                 # FR-016: the downgrade itself is a reported gap — the approve is
                 # written no-verdict (T027), so the report is the only signal the
                 # linguist has to find and re-approve it once the morpheme lands.
-                dropped.append(DroppedItemRecord(
+                _report_texts_drop(dropped, DroppedItemRecord(
                     owner_kind="WfiAnalysis",
                     owner_guid=_guid_str(analysis) or "?",
                     owner_label=wf_label,
@@ -491,7 +502,7 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
                     item_guid=_guid_str(analysis),
                     reason="approve downgraded to needs-review: "
                            "unresolved morph-bundle reference(s)",
-                ))
+                ), ctx)
 
             plans.append(AnalysisPlan(
                 source_guid=_guid_str(analysis),
@@ -1323,12 +1334,12 @@ def plan_morph_bundles(analysis, target, ctx, dropped, context_label="") -> List
                 # FR-016: unresolved referent — unlinked + reported, with the
                 # wordform (owner_label) + morpheme form (item_name) so the gap
                 # can be located and finished manually.
-                dropped.append(DroppedItemRecord(
+                _report_texts_drop(dropped, DroppedItemRecord(
                     owner_kind="WfiMorphBundle", owner_guid=bundle_guid or "?",
                     owner_label=context_label, field_name=field_name,
                     item_name=_first_text(form), item_guid=ref.source_guid,
                     reason="referent not copied to target",
-                ))
+                ), ctx)
         plans.append(MorphBundlePlan(
             source_guid=bundle_guid,
             form=form,
