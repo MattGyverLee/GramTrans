@@ -524,7 +524,7 @@ def _source_genres(source, source_text) -> list:
     return list(coll)
 
 
-def _decide_genres(source_text, source, target, resolver_cache, dropped):
+def _decide_genres(source_text, source, target, resolver_cache, dropped, ctx=None):
     """Resolve `GenresRC` via the shared resolver → tuple[ReferenceDecision].
 
     Each source genre possibility is decided (LINK/CREATE/UPDATE/REPORT_DROPPED)
@@ -542,11 +542,17 @@ def _decide_genres(source_text, source, target, resolver_cache, dropped):
     except Exception as e:
         _log.warning("texts.plan: genres of text %s could not be read: %s: %s",
                      text_guid, type(e).__name__, e)
-        dropped.append(DroppedItemRecord(
-            owner_kind="Text", owner_guid=text_guid, owner_label="",
-            field_name=spec.field_name, item_name="", item_guid="",
-            reason=f"text genres could not be read from the source: {type(e).__name__}: {e}",
-        ))
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid=text_guid, owner_label="",
+                field_name=spec.field_name, item_name="", item_guid="",
+                reason=f"text genres could not be read from the source: "
+                       f"{type(e).__name__}: {e}",
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
         return ()
     for g in genres:
         try:
@@ -556,13 +562,18 @@ def _decide_genres(source_text, source, target, resolver_cache, dropped):
         except Exception as e:
             _log.warning("texts.plan: genre %s of text %s could not be decided: %s: %s",
                          _guid_str(g), text_guid, type(e).__name__, e)
-            _references.append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="Text", owner_guid=text_guid, owner_label="",
-                field_name=spec.field_name, item_name=_references._item_label(g),
-                item_guid=_guid_str(g),
-                reason=("text genre could not be resolved against the target: "
-                        f"{type(e).__name__}: {e}"),
-            ))
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Text", owner_guid=text_guid, owner_label="",
+                    field_name=spec.field_name, item_name=_references._item_label(g),
+                    item_guid=_guid_str(g),
+                    reason=("text genre could not be resolved against the target: "
+                            f"{type(e).__name__}: {e}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
             continue
         if decision is None:
             continue
@@ -749,7 +760,8 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
         _n_drops_before = len(dropped)
         action, target_guid = _text_disposition(
             target, src_guid, title, source=source, source_text=text)
-        genre_decisions = _decide_genres(text, source, target, resolver_cache, dropped)
+        genre_decisions = _decide_genres(
+            text, source, target, resolver_cache, dropped, ctx=ctx)
         tags_by_seg = _tags_by_begin_segment(source, text)
         paragraphs = _walk_paragraphs(
             text, source, target, ctx, ws_map, tgt_ws_ids,
