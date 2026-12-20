@@ -866,6 +866,18 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
     """
     text_ops = getattr(source, "Texts", None)
     if text_ops is None:
+        _log.warning("texts.plan: source has no Texts operations surface")
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid="?", owner_label="",
+                field_name="Texts",
+                item_name="", item_guid="",
+                reason="source text inventory is unavailable (no Texts operations)",
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
         return []
     picks = set(getattr(selection, "text_picks", None) or ())
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
@@ -873,7 +885,22 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
 
     try:
         all_texts = list(text_ops.GetAll() or [])
-    except Exception:
+    except Exception as e:
+        _log.warning(
+            "texts.plan: source text inventory could not be read: %s: %s",
+            type(e).__name__, e)
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid="?", owner_label="",
+                field_name="TextsOC",
+                item_name="", item_guid="",
+                reason=("source text inventory could not be read: "
+                        f"{type(e).__name__}: {e}"),
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
         return []
 
     plans: List[TextTransferPlan] = []
