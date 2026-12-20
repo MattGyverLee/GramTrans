@@ -1083,7 +1083,9 @@ def _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map
                 owner_guid=text_guid, owner_label="",
             )
         except _references.UnmappedItemClassError as exc:
-            _references.append_dropped_once(dropped, exc.dropped)  # already owned
+            # exc.dropped is already owner-stamped (#285).
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped, exc.dropped, ctx, category=GrammarCategory.TEXTS)
             continue
         except Exception as e:
             _log.warning("texts.apply: genre apply failed for text %s: %s: %s",
