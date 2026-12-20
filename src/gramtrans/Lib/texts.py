@@ -372,13 +372,15 @@ def _tags_by_begin_segment(source, text) -> dict:
     return out
 
 
-def _decide_segment_tags(tags, source, target, resolver_cache, dropped):
+def _decide_segment_tags(tags, source, target, resolver_cache, dropped, ctx=None):
     """Resolve each tag's `TagRA` possibility via the shared resolver →
     tuple[ReferenceDecision] (US5, FR-017).
 
     Create-allowed (a tag absent from the target list is CREATEd, GUID-
     preserving); an unresolvable tag (target list absent) is a REPORT_DROPPED
-    decision carrying its own DroppedItemRecord. Never raises.
+    decision carrying its own DroppedItemRecord. Never raises. Never silent:
+    a tag whose possibility cannot be decided appends a DroppedItemRecord (or
+    an exec_skip when `dropped` is absent but `ctx._exec_skips` is wired).
 
     Returns `(decisions, source_tag_guids)` — the second tuple is positionally
     parallel to the first and carries each owning source `ITextTag`'s OWN GUID
@@ -394,16 +396,33 @@ def _decide_segment_tags(tags, source, target, resolver_cache, dropped):
         poss = getattr(tag, "TagRA", None)
         if poss is None:
             continue
+        tag_guid = _guid_str(tag)
         try:
             decision = _references.decide_reference(
                 poss, target, spec, resolver_cache, source=source,
-                owner_guid=_guid_str(tag), owner_label="", dropped=dropped)
-        except Exception:
-            decision = None
+                owner_guid=tag_guid, owner_label="", dropped=dropped)
+        except Exception as e:
+            _log.warning(
+                "texts.plan: segment tag %s could not be decided: %s: %s",
+                tag_guid, type(e).__name__, e)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="TextTag", owner_guid=tag_guid or "?", owner_label="",
+                    field_name=spec.field_name,
+                    item_name=_references._item_label(poss),
+                    item_guid=_guid_str(poss),
+                    reason=("segment text-markup tag could not be resolved against "
+                            f"the target: {type(e).__name__}: {e}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
+            continue
         if decision is None:
             continue
         decisions.append(decision)
-        src_guids.append(_guid_str(tag))
+        src_guids.append(tag_guid)
     return tuple(decisions), tuple(src_guids)
 
 
@@ -652,7 +671,7 @@ def _walk_paragraphs(source_text, source, target, ctx, ws_map, tgt_ws_ids,
             # US5 (T034): per-segment text-markup tag references.
             tag_decisions, tag_source_guids = _decide_segment_tags(
                 tags_by_seg.get(seg_guid, ()), source, target,
-                resolver_cache, dropped)
+                resolver_cache, dropped, ctx=ctx)
 
             seg_plans.append(SegmentPlan(
                 source_guid=seg_guid,
