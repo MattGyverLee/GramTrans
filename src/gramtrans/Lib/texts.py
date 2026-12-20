@@ -1171,6 +1171,21 @@ def _apply_segment_tags(seg_plan, target, target_text, tgt_seg, resolver_cache,
         if possibility is None:
             possibility = getattr(decision, "target_item", None)
         if possibility is None:
+            src = getattr(decision, "source_item", None)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Segment",
+                    owner_guid=seg_plan.source_guid or "?",
+                    owner_label="",
+                    field_name=spec.field_name,
+                    item_name=_references._item_label(src) if src is not None else "",
+                    item_guid=_guid_str(src) if src is not None else "",
+                    reason="text-markup tag reference could not be resolved on the target",
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
             continue
         src_tag_guid = src_tag_guids[idx] if idx < len(src_tag_guids) else ""
         _create_text_tag(target, target_text, tgt_seg, possibility, tt_ops,
