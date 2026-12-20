@@ -858,7 +858,8 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
         if plan.is_translated is not None:
             _safe(lambda: text_ops.SetIsTranslated(target_text, plan.is_translated))
         # Genres (FR-005) via the shared resolver.
-        _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map, dropped)
+        _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map,
+                      dropped, ctx=ctx)
         already, _paras_created = _apply_paragraphs(
             plan, target, target_text, para_ops, seg_ops,
             ctx, tag, ws_map, tgt_id2h, default_vern_handle,
@@ -990,7 +991,7 @@ def _resolve_or_create_text_ex(plan, text_ops, ws_map, tgt_id2h, dropped):
 
 
 def _rebind_or_drop(decision, target, spec, resolver_cache, source, dropped,
-                    owner_kind, owner_guid, field_name):
+                    owner_kind, owner_guid, field_name, ctx=None):
     """Issue #146: re-decide a Preview-planned LINK against Move's cache.
     Returns the rebound decision, or None after appending a DroppedItemRecord
     when the rebind raises or yields nothing -- never a silent fall-back to the
@@ -1005,15 +1006,20 @@ def _rebind_or_drop(decision, target, spec, resolver_cache, source, dropped,
         rebound = None
     if rebound is None:
         src = getattr(decision, "source_item", None)
-        _references.append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind=owner_kind,
-            owner_guid=owner_guid or "?",
-            owner_label="",
-            field_name=field_name,
-            item_name=_references._item_label(src) if src is not None else "",
-            item_guid=_guid_str(src) if src is not None else "",
-            reason="planned reference could not be rebound against the target",
-        ))
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind=owner_kind,
+                owner_guid=owner_guid or "?",
+                owner_label="",
+                field_name=field_name,
+                item_name=_references._item_label(src) if src is not None else "",
+                item_guid=_guid_str(src) if src is not None else "",
+                reason="planned reference could not be rebound against the target",
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
     return rebound
 
 
@@ -1029,7 +1035,8 @@ def _text_genres_rc(target_text):
     return coll
 
 
-def _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map, dropped):
+def _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map,
+                    dropped, ctx=None):
     """Move-mode: attach each planned genre to the target text's `GenresRC`.
 
     Issue #161: `GenresRC` is a reference COLLECTION, so `apply_reference` is
@@ -1060,7 +1067,7 @@ def _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map
         # Issue #146: a Preview-planned LINK is re-decided against Move's cache.
         rebound = _rebind_or_drop(
             decision, target, spec, resolver_cache, source, dropped,
-            "Text", text_guid, spec.field_name)
+            "Text", text_guid, spec.field_name, ctx=ctx)
         if rebound is None:
             continue
         if rebound is not decision and getattr(rebound, "dropped", None) is not None:
@@ -1151,7 +1158,7 @@ def _apply_segment_tags(seg_plan, target, target_text, tgt_seg, resolver_cache,
         decision = _rebind_or_drop(
             decision, target, spec, resolver_cache, source, dropped,
             "TextTag", src_tag_guids[idx] if idx < len(src_tag_guids) else "",
-            spec.field_name)
+            spec.field_name, ctx=ctx)
         if decision is None:
             continue
         possibility = _safe(lambda d=decision: _references.apply_reference(
