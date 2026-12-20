@@ -32,12 +32,14 @@ import logging
 from typing import List, Optional
 
 if __package__:
+    from . import categories as _categories_mod
     from .models import (
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -51,12 +53,14 @@ if __package__:
     from . import texts as _texts
     from .lcm_unwrap import unwrap as _unwrap
 else:  # pragma: no cover
+    import categories as _categories_mod  # type: ignore
     from models import (  # type: ignore
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -700,21 +704,25 @@ def _apply_glosses(plan, target, analysis_obj, ctx, dropped) -> None:
         # the remaining writing systems.
         first_form, first_h = _first_form_and_handle(gplan.forms, ws_map, tgt_id2h)
         if not first_form:
-            dropped.append(DroppedItemRecord(
+            drop = DroppedItemRecord(
                 owner_kind="WfiGloss", owner_guid=gplan.source_guid or "?",
                 owner_label="", field_name="Form", item_name="",
                 item_guid="", reason="gloss form has no mappable writing system",
-            ))
+            )
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped, drop, ctx, category=GrammarCategory.TEXTS)
             continue
         gloss = _texts._safe(
             lambda f=first_form, hh=first_h: gl_ops.Create(
                 analysis_obj, f, hh, guid=gplan.source_guid or None))
         if gloss is None:
-            dropped.append(DroppedItemRecord(
+            drop = DroppedItemRecord(
                 owner_kind="WfiGloss", owner_guid=gplan.source_guid or "?",
                 owner_label="", field_name="Create", item_name="",
                 item_guid="", reason="gloss create failed",
-            ))
+            )
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped, drop, ctx, category=GrammarCategory.TEXTS)
             continue
         # Remaining writing systems (the first was set at Create; SetForm is
         # idempotent for that WS, so re-setting it is harmless).
