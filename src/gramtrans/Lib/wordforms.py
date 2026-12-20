@@ -441,7 +441,7 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
             wf_form = capture_per_ws(
                 lambda o, h: wf_ops.GetForm(o, h), wordform, source, ws_map, tgt_ws_ids,
                 owner_kind="WfiWordform", owner_guid=_guid_str(wordform),
-                owner_label="", field_name="Form", dropped=dropped,
+                owner_label="", field_name="Form", dropped=dropped, ctx=ctx,
             )
         spelling = None
         if wf_ops is not None and hasattr(wf_ops, "GetSpellingStatus"):
@@ -672,7 +672,7 @@ def plan_glosses(analysis, source, target, ctx, dropped) -> List:
             forms = capture_per_ws(
                 lambda o, h: gl_ops.GetForm(o, h), gloss, source, ws_map, tgt_ws_ids,
                 owner_kind="WfiGloss", owner_guid=_guid_str(gloss),
-                owner_label="", field_name="Form", dropped=dropped,
+                owner_label="", field_name="Form", dropped=dropped, ctx=ctx,
             )
         plans.append(GlossPlan(
             source_guid=_guid_str(gloss),
@@ -1312,7 +1312,7 @@ def plan_morph_bundles(analysis, target, ctx, dropped, context_label="") -> List
             form = capture_per_ws(
                 lambda o, h: mb_ops.GetForm(o, h), bundle, source, ws_map, tgt_ws_ids,
                 owner_kind="WfiMorphBundle", owner_guid=bundle_guid,
-                owner_label="", field_name="Form", dropped=dropped,
+                owner_label="", field_name="Form", dropped=dropped, ctx=ctx,
             )
         refs = {}
         for field_name, getter_name in _BUNDLE_REF_GETTERS:
