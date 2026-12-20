@@ -333,38 +333,96 @@ def _tag_spec() -> ReferenceFieldSpec:
     )
 
 
-def _source_text_tags(source, text) -> list:
+def _source_text_tags(source, text, *, dropped=None, ctx=None,
+                      text_guid="?", text_label="") -> list:
     """Return the source text's `ITextTag` objects (US5), or [].
 
     Prefers a duck-typed `text.tags` (the offline fake shape). Production reaches
     the raw LCM surface: `TextOperations.GetContents(text)` -> `IStText.TagsOC`
-    (no flexicon wrapper exists for text-markup tags). Never raises."""
+    (no flexicon wrapper exists for text-markup tags). Never raises. On read
+    failure, reports once via `dropped` or `ctx._exec_skips` when wired."""
     tags = getattr(text, "tags", None)
     if tags is not None:
         try:
             return list(tags)
-        except Exception:
+        except Exception as e:
+            _log.warning(
+                "texts.plan: tags of text %s could not be read: %s: %s",
+                text_guid, type(e).__name__, e)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Text", owner_guid=text_guid or "?",
+                    owner_label=text_label,
+                    field_name="TagsOC",
+                    item_name=text_label or "", item_guid="",
+                    reason=("text-markup tags could not be read from the "
+                            f"source: {type(e).__name__}: {e}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
             return []
     text_ops = getattr(source, "Texts", None)
-    contents = None
-    if text_ops is not None and hasattr(text_ops, "GetContents"):
-        contents = _safe(lambda: text_ops.GetContents(text))
-    tags_oc = getattr(contents, "TagsOC", None)
+    get_contents = (
+        getattr(text_ops, "GetContents", None) if text_ops is not None else None)
+    if not callable(get_contents):
+        return []
+    try:
+        contents = get_contents(text)
+    except Exception as e:
+        _log.warning(
+            "texts.plan: text contents of %s could not be read for tags: %s: %s",
+            text_guid, type(e).__name__, e)
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid=text_guid or "?",
+                owner_label=text_label,
+                field_name="TagsOC",
+                item_name=text_label or "", item_guid="",
+                reason=("text contents could not be read for markup tags: "
+                        f"{type(e).__name__}: {e}"),
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
+        return []
+    tags_oc = getattr(contents, "TagsOC", None) if contents is not None else None
     if tags_oc is None:
         return []
     try:
         return list(tags_oc)
-    except Exception:
+    except Exception as e:
+        _log.warning(
+            "texts.plan: TagsOC of text %s could not be read: %s: %s",
+            text_guid, type(e).__name__, e)
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid=text_guid or "?",
+                owner_label=text_label,
+                field_name="TagsOC",
+                item_name=text_label or "", item_guid="",
+                reason=("text-markup tag collection could not be read: "
+                        f"{type(e).__name__}: {e}"),
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
         return []
 
 
-def _tags_by_begin_segment(source, text) -> dict:
+def _tags_by_begin_segment(source, text, *, dropped=None, ctx=None,
+                           text_guid="?", text_label="") -> dict:
     """Group the text's tags by their begin-segment source GUID (US5).
 
     A tag with no `TagRA` (no referenced possibility) or no begin segment is
     skipped — nothing to reproduce."""
     out: dict = {}
-    for tag in _source_text_tags(source, text):
+    for tag in _source_text_tags(
+            source, text, dropped=dropped, ctx=ctx,
+            text_guid=text_guid, text_label=text_label):
         if getattr(tag, "TagRA", None) is None:
             continue
         begin_guid = _guid_str(getattr(tag, "BeginSegmentRA", None))
@@ -844,7 +902,10 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
             target, src_guid, title, source=source, source_text=text)
         genre_decisions = _decide_genres(
             text, source, target, resolver_cache, dropped, ctx=ctx)
-        tags_by_seg = _tags_by_begin_segment(source, text)
+        tags_by_seg = _tags_by_begin_segment(
+            source, text, dropped=dropped, ctx=ctx,
+            text_guid=src_guid, text_label=title,
+        )
         paragraphs = _walk_paragraphs(
             text, source, target, ctx, ws_map, tgt_ws_ids,
             resolver_cache, dropped, src_guid, title,
