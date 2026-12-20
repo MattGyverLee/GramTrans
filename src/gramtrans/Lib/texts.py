@@ -46,6 +46,7 @@ if __package__:
         SkipReason,
         TextTransferPlan,
     )
+    from . import categories as _categories_mod
     from . import references as _references
     from . import owned as _owned
 else:  # pragma: no cover - executed only when run as a bare script
@@ -61,6 +62,7 @@ else:  # pragma: no cover - executed only when run as a bare script
         SkipReason,
         TextTransferPlan,
     )
+    import categories as _categories_mod  # type: ignore
     import references as _references  # type: ignore
     import owned as _owned  # type: ignore
 
@@ -834,7 +836,7 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
     _skips: list = []
     for plan in plans:
         target_text, _created = _resolve_or_create_text_ex(
-            plan, text_ops, ws_map, tgt_id2h, dropped)
+            plan, text_ops, ws_map, tgt_id2h, dropped, ctx)
         if target_text is None:
             _skips.append(Skip(
                 category=GrammarCategory.TEXTS,
@@ -931,12 +933,12 @@ def _untitled_create_name(plan):
     return f"{UNTITLED_LABEL} {short}".rstrip()
 
 
-def _resolve_or_create_text(plan, text_ops, ws_map, tgt_id2h, dropped):
+def _resolve_or_create_text(plan, text_ops, ws_map, tgt_id2h, dropped, ctx=None):
     """UPDATE (by GUID/title) or ADD a target text; returns the target object."""
-    return _resolve_or_create_text_ex(plan, text_ops, ws_map, tgt_id2h, dropped)[0]
+    return _resolve_or_create_text_ex(plan, text_ops, ws_map, tgt_id2h, dropped, ctx)[0]
 
 
-def _resolve_or_create_text_ex(plan, text_ops, ws_map, tgt_id2h, dropped):
+def _resolve_or_create_text_ex(plan, text_ops, ws_map, tgt_id2h, dropped, ctx=None):
     """As `_resolve_or_create_text` but returns `(text, created)`.
 
     `created` is True only when a new target text was really created, so the
@@ -978,12 +980,17 @@ def _resolve_or_create_text_ex(plan, text_ops, ws_map, tgt_id2h, dropped):
                                guid=plan.source_guid or None,
                                contents_guid=getattr(plan, "contents_guid", None) or None), True
     except Exception as e:  # never silent
-        dropped.append(DroppedItemRecord(
-            owner_kind="Text", owner_guid=plan.source_guid or "?",
-            owner_label=plan.title, field_name="Create",
-            item_name=plan.title, item_guid="",
-            reason=f"text create failed: {type(e).__name__}",
-        ))
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid=plan.source_guid or "?",
+                owner_label=plan.title, field_name="Create",
+                item_name=plan.title, item_guid="",
+                reason=f"text create failed: {type(e).__name__}",
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
         return None, False
 
 
