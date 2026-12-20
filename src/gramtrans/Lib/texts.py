@@ -752,7 +752,23 @@ def _capture_notes(seg, seg_ops, source, ws_map, tgt_ws_ids, seg_guid, text_labe
         return tuple(out)
     try:
         note_objs = list(seg_ops.GetNotes(seg) or [])
-    except Exception:
+    except Exception as e:
+        _log.warning(
+            "texts.plan: notes of segment %s could not be read: %s: %s",
+            seg_guid, type(e).__name__, e)
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Segment", owner_guid=seg_guid or "?",
+                owner_label=text_label,
+                field_name="Notes",
+                item_name=text_label or "", item_guid="",
+                reason=("segment notes could not be read from the "
+                        f"source: {type(e).__name__}: {e}"),
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
         return tuple(out)
     for note in note_objs:
         content = getattr(note, "Content", None) or note
