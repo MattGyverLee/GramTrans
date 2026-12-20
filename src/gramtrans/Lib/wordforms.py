@@ -32,12 +32,14 @@ import logging
 from typing import List, Optional
 
 if __package__:
+    from . import categories as _categories_mod
     from .models import (
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -51,12 +53,14 @@ if __package__:
     from . import texts as _texts
     from .lcm_unwrap import unwrap as _unwrap
 else:  # pragma: no cover
+    import categories as _categories_mod  # type: ignore
     from models import (  # type: ignore
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -1355,11 +1359,13 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
         bundle = _texts._safe(
             lambda p=plan: mb_ops.Create(analysis_obj, guid=p.source_guid or None))
         if bundle is None:
-            dropped.append(DroppedItemRecord(
+            drop = DroppedItemRecord(
                 owner_kind="WfiMorphBundle", owner_guid=plan.source_guid or "?",
                 owner_label="", field_name="Create", item_name="",
                 item_guid="", reason="morph-bundle create failed",
-            ))
+            )
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped, drop, ctx, category=GrammarCategory.TEXTS)
             continue
         # Always write the form (legible bundle even when refs are unlinked).
         for src_id, text in (plan.form or {}).items():
