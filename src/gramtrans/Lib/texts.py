@@ -46,6 +46,7 @@ if __package__:
         SkipReason,
         TextTransferPlan,
     )
+    from . import categories as _categories_mod
     from . import references as _references
     from . import owned as _owned
 else:  # pragma: no cover - executed only when run as a bare script
@@ -61,6 +62,7 @@ else:  # pragma: no cover - executed only when run as a bare script
         SkipReason,
         TextTransferPlan,
     )
+    import categories as _categories_mod  # type: ignore
     import references as _references  # type: ignore
     import owned as _owned  # type: ignore
 
@@ -1099,7 +1101,7 @@ def _apply_genres(plan, target, target_text, resolver_cache, tag, source, ws_map
                        f"GenresRC: {type(e).__name__}: {e}")
 
 
-def _apply_segment_notes(seg_plan, tgt_seg, dropped):
+def _apply_segment_notes(seg_plan, tgt_seg, dropped, ctx=None):
     """Reproduce (or report) a segment's captured notes.
 
     flexicon's `SegmentOperations` exposes `GetNotes` (read) but no note
@@ -1111,17 +1113,22 @@ def _apply_segment_notes(seg_plan, tgt_seg, dropped):
     raw note factory is deferred to the same live-probe pass as R5 (T039).
     """
     for note_text in (seg_plan.notes or ()):
-        dropped.append(DroppedItemRecord(
-            owner_kind="Segment", owner_guid=seg_plan.source_guid or "?",
-            owner_label="", field_name="NotesOS",
-            item_name=str(note_text)[:60], item_guid="",
-            reason="segment note not reproduced: no confirmed note write path "
-                   "(deferred to live-probe, T039)",
-        ))
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Segment", owner_guid=seg_plan.source_guid or "?",
+                owner_label="", field_name="NotesOS",
+                item_name=str(note_text)[:60], item_guid="",
+                reason="segment note not reproduced: no confirmed note write path "
+                       "(deferred to live-probe, T039)",
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
 
 
 def _apply_segment_tags(seg_plan, target, target_text, tgt_seg, resolver_cache,
-                        tag, source, ws_map, dropped):
+                        tag, source, ws_map, dropped, ctx=None):
     """US5 Move-mode — reproduce the per-segment text-markup tag references.
 
     For each tag ReferenceDecision on the segment: apply it via the shared
@@ -1158,11 +1165,11 @@ def _apply_segment_tags(seg_plan, target, target_text, tgt_seg, resolver_cache,
             continue
         src_tag_guid = src_tag_guids[idx] if idx < len(src_tag_guids) else ""
         _create_text_tag(target, target_text, tgt_seg, possibility, tt_ops,
-                         seg_plan, dropped, src_tag_guid=src_tag_guid)
+                         seg_plan, dropped, src_tag_guid=src_tag_guid, ctx=ctx)
 
 
 def _create_text_tag(target, target_text, tgt_seg, possibility, tt_ops,
-                     seg_plan, dropped, src_tag_guid=""):
+                     seg_plan, dropped, src_tag_guid="", ctx=None):
     """Create one per-segment `ITextTag` wired to `possibility` (US5).
 
     Prefers a duck-typed `target.TextTags.Create` (offline seam / any future
@@ -1178,11 +1185,16 @@ def _create_text_tag(target, target_text, tgt_seg, possibility, tt_ops,
     created = _safe(lambda: _raw_create_text_tag(
         target, target_text, tgt_seg, possibility, src_tag_guid=src_tag_guid))
     if created is None:
-        dropped.append(DroppedItemRecord(
-            owner_kind="TextTag", owner_guid=seg_plan.source_guid or "?",
-            owner_label="", field_name="TagRA", item_name="",
-            item_guid="", reason="text-markup tag reference could not be created",
-        ))
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="TextTag", owner_guid=seg_plan.source_guid or "?",
+                owner_label="", field_name="TagRA", item_name="",
+                item_guid="", reason="text-markup tag reference could not be created",
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
     return created
 
 
@@ -1571,7 +1583,7 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
                     ))
                     continue
             _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h)
-            _apply_segment_notes(seg_plan, tgt_seg, dropped)
+            _apply_segment_notes(seg_plan, tgt_seg, dropped, ctx)
             # US2: analyses + AnalysesRS alignment.
             _wordforms.apply_analyses(
                 seg_plan.analyses, source_of(ctx), target, ctx, tag,
@@ -1579,7 +1591,7 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
             _wordforms.apply_alignment(tgt_seg, seg_plan.alignment, ctx, dropped)
             # US5 (T035): per-segment text-markup tag references.
             _apply_segment_tags(seg_plan, target, target_text, tgt_seg,
-                                resolver_cache, tag, source, ws_map, dropped)
+                                resolver_cache, tag, source, ws_map, dropped, ctx)
     return False, _created_paras
 
 
