@@ -32,12 +32,14 @@ import logging
 from typing import List, Optional
 
 if __package__:
+    from . import categories as _categories_mod
     from .models import (
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -51,12 +53,14 @@ if __package__:
     from . import texts as _texts
     from .lcm_unwrap import unwrap as _unwrap
 else:  # pragma: no cover
+    import categories as _categories_mod  # type: ignore
     from models import (  # type: ignore
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -1043,11 +1047,13 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
         analysis_obj = _texts._safe(
             lambda: wa_ops.Create(wordform, guid=plan.source_guid or None))
         if analysis_obj is None:
-            dropped.append(DroppedItemRecord(
+            drop = DroppedItemRecord(
                 owner_kind="WfiAnalysis", owner_guid=plan.source_guid or "?",
                 owner_label="", field_name="Create", item_name="",
                 item_guid="", reason="analysis create failed",
-            ))
+            )
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped, drop, ctx, category=GrammarCategory.TEXTS)
             continue
         analysis_map[plan.source_guid] = analysis_obj
         fp_index[fp] = analysis_obj  # register so a later duplicate is skipped
