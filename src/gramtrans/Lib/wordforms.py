@@ -32,12 +32,14 @@ import logging
 from typing import List, Optional
 
 if __package__:
+    from . import categories as _categories_mod
     from .models import (
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -51,12 +53,14 @@ if __package__:
     from . import texts as _texts
     from .lcm_unwrap import unwrap as _unwrap
 else:  # pragma: no cover
+    import categories as _categories_mod  # type: ignore
     from models import (  # type: ignore
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -1372,10 +1376,10 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
         # wired by `SetMorph`. It used to go through `SetMorphType`, which
         # flexicon retired (it always raises), so no bundle ever got its
         # allomorph link and `_safe` hid that.
-        _wire_ref(mb_ops, "SetSense", bundle, plan.sense_ref, plan, dropped)
-        _wire_ref(mb_ops, "SetMSA", bundle, plan.msa_ref, plan, dropped)
-        _wire_ref(mb_ops, "SetMorph", bundle, plan.morph_ref, plan, dropped)
-        _wire_ref(mb_ops, "SetInflType", bundle, plan.infl_type_ref, plan, dropped)
+        _wire_ref(mb_ops, "SetSense", bundle, plan.sense_ref, plan, dropped, ctx)
+        _wire_ref(mb_ops, "SetMSA", bundle, plan.msa_ref, plan, dropped, ctx)
+        _wire_ref(mb_ops, "SetMorph", bundle, plan.morph_ref, plan, dropped, ctx)
+        _wire_ref(mb_ops, "SetInflType", bundle, plan.infl_type_ref, plan, dropped, ctx)
     return None
 
 
@@ -1383,7 +1387,7 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
 BUNDLE_REF_SET_FAILED_REASON = "reference set failed in target"
 
 
-def _wire_ref(mb_ops, setter_name, bundle, ref, plan=None, dropped=None):
+def _wire_ref(mb_ops, setter_name, bundle, ref, plan=None, dropped=None, ctx=None):
     """Wire one RESOLVED bundle reference. A setter that raises is reported
     as a Move-time drop (issue #168), never swallowed."""
     if ref is None or not ref.resolved or ref.target_obj is None:
@@ -1399,14 +1403,15 @@ def _wire_ref(mb_ops, setter_name, bundle, ref, plan=None, dropped=None):
             "apply_morph_bundles: %s failed for bundle %s (%s: %s) -- %s left "
             "unset", setter_name, owner_guid, type(exc).__name__, exc,
             ref.field_name)
-        if dropped is not None:
-            dropped.append(DroppedItemRecord(
-                owner_kind="WfiMorphBundle", owner_guid=owner_guid,
-                owner_label="", field_name=ref.field_name,
-                item_name=_first_text(getattr(plan, "form", None) or {}),
-                item_guid=ref.source_guid or "",
-                reason=BUNDLE_REF_SET_FAILED_REASON,
-            ))
+        drop = DroppedItemRecord(
+            owner_kind="WfiMorphBundle", owner_guid=owner_guid,
+            owner_label="", field_name=ref.field_name,
+            item_name=_first_text(getattr(plan, "form", None) or {}),
+            item_guid=ref.source_guid or "",
+            reason=BUNDLE_REF_SET_FAILED_REASON,
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 # ===========================================================================
