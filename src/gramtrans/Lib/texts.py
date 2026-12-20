@@ -484,7 +484,9 @@ def _decide_segment_tags(tags, source, target, resolver_cache, dropped, ctx=None
     return tuple(decisions), tuple(src_guids)
 
 
-def _text_disposition(target, src_guid: str, title: str, source=None, source_text=None):
+def _text_disposition(target, src_guid: str, title: str, source=None, source_text=None,
+                      *, all_targets=None, dropped=None, ctx=None,
+                      text_guid: str = "", text_label: str = ""):
     """ADD / UPDATE-shaped disposition for one source text (FR-021).
 
     GUID match against the target's texts first, else a title match
@@ -497,14 +499,35 @@ def _text_disposition(target, src_guid: str, title: str, source=None, source_tex
     text's own fingerprint (`_text_fingerprint`). A match → UPDATE
     (non-destructive re-run, never a duplicate); no match → ADD (modeled as
     CREATE). Returns (action, target_guid_or_None).
+
+    When `all_targets` is supplied (plan_texts pre-load), target `GetAll` is
+    not called again. Inventory read failures are reported once in
+    `plan_texts`; per-text `Find` failures are reported here.
     """
     text_ops = getattr(target, "Texts", None)
     if text_ops is None:
         return ReferenceAction.CREATE, None
-    try:
-        all_targets = list(text_ops.GetAll() or [])
-    except Exception:
-        all_targets = []
+    if all_targets is None:
+        try:
+            all_targets = list(text_ops.GetAll() or [])
+        except Exception as e:
+            _log.warning(
+                "texts.plan: target text inventory could not be read: %s: %s",
+                type(e).__name__, e)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Text", owner_guid=text_guid or src_guid or "?",
+                    owner_label=text_label or title or "",
+                    field_name="TextsOC",
+                    item_name=text_label or title or "", item_guid="",
+                    reason=("target text inventory could not be read: "
+                            f"{type(e).__name__}: {e}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
+            all_targets = []
     # GUID-first identity.
     for t in all_targets:
         if _guid_str(t) == src_guid:
@@ -515,7 +538,24 @@ def _text_disposition(target, src_guid: str, title: str, source=None, source_tex
         if find is not None:
             try:
                 match = find(title)
-            except Exception:
+            except Exception as e:
+                _log.warning(
+                    "texts.plan: target Find(%r) failed for text %s: %s: %s",
+                    title, src_guid, type(e).__name__, e)
+                _categories_mod._append_dropped_once_or_exec_skip(
+                    dropped,
+                    DroppedItemRecord(
+                        owner_kind="Text",
+                        owner_guid=text_guid or src_guid or "?",
+                        owner_label=text_label or title or "",
+                        field_name="Find",
+                        item_name=title or "", item_guid="",
+                        reason=("target text lookup by title failed: "
+                                f"{type(e).__name__}: {e}"),
+                    ),
+                    ctx,
+                    category=GrammarCategory.TEXTS,
+                )
                 match = None
             if match is not None:
                 return ReferenceAction.UPDATE, _guid_str(match)
@@ -903,6 +943,29 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
         )
         return []
 
+    target_texts: Optional[list] = None
+    target_text_ops = getattr(target, "Texts", None)
+    if target_text_ops is not None:
+        try:
+            target_texts = list(target_text_ops.GetAll() or [])
+        except Exception as e:
+            _log.warning(
+                "texts.plan: target text inventory could not be read: %s: %s",
+                type(e).__name__, e)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Text", owner_guid="?", owner_label="",
+                    field_name="TextsOC",
+                    item_name="", item_guid="",
+                    reason=("target text inventory could not be read for "
+                            f"disposition: {type(e).__name__}: {e}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
+            target_texts = []
+
     plans: List[TextTransferPlan] = []
     for text in all_texts:
         src_guid = _guid_str(text)
@@ -924,9 +987,11 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
             is_translated = None
         source_text_str = _best_str(text_ops, text, "GetSource") or ""
 
-        _n_drops_before = len(dropped)
+        _n_drops_before = len(dropped) if dropped is not None else 0
         action, target_guid = _text_disposition(
-            target, src_guid, title, source=source, source_text=text)
+            target, src_guid, title, source=source, source_text=text,
+            all_targets=target_texts, dropped=dropped, ctx=ctx,
+            text_guid=src_guid, text_label=title)
         genre_decisions = _decide_genres(
             text, source, target, resolver_cache, dropped, ctx=ctx)
         tags_by_seg = _tags_by_begin_segment(
@@ -940,7 +1005,7 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
         )
         # Issue #192: stamp this text's drops with its GUID so Move can leave
         # out the planned drops of a text it skips whole.
-        if src_guid:
+        if src_guid and dropped is not None:
             dropped[_n_drops_before:] = [
                 dataclasses.replace(d, text_guid=src_guid)
                 if dataclasses.is_dataclass(d) else d
