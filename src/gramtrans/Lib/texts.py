@@ -46,6 +46,7 @@ if __package__:
         SkipReason,
         TextTransferPlan,
     )
+    from . import categories as _categories_mod
     from . import references as _references
     from . import owned as _owned
 else:  # pragma: no cover - executed only when run as a bare script
@@ -61,6 +62,7 @@ else:  # pragma: no cover - executed only when run as a bare script
         SkipReason,
         TextTransferPlan,
     )
+    import categories as _categories_mod  # type: ignore
     import references as _references  # type: ignore
     import owned as _owned  # type: ignore
 
@@ -1514,23 +1516,33 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
                 para_ops, target, target_text, content, default_vern_handle,
                 guid=para_plan.source_guid or None)
         except Exception as e:
-            dropped.append(DroppedItemRecord(
-                owner_kind="StTxtPara", owner_guid=para_plan.source_guid or "?",
-                owner_label=plan.title, field_name="Create",
-                item_name=(content or "")[:60], item_guid="",
-                reason=f"paragraph create failed: {type(e).__name__}",
-            ))
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="StTxtPara", owner_guid=para_plan.source_guid or "?",
+                    owner_label=plan.title, field_name="Create",
+                    item_name=(content or "")[:60], item_guid="",
+                    reason=f"paragraph create failed: {type(e).__name__}",
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
             continue
         if new_para is None:
             # A genuinely blank source paragraph whose raw-create fallback
             # also failed (no confirmed write surface) — a DISTINCT reason
             # from the generic exception label above, per FIX 3.
-            dropped.append(DroppedItemRecord(
-                owner_kind="StTxtPara", owner_guid=para_plan.source_guid or "?",
-                owner_label=plan.title, field_name="Create",
-                item_name="", item_guid="",
-                reason="paragraph has no mappable baseline text",
-            ))
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="StTxtPara", owner_guid=para_plan.source_guid or "?",
+                    owner_label=plan.title, field_name="Create",
+                    item_name="", item_guid="",
+                    reason="paragraph has no mappable baseline text",
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
             continue
         _created_paras += 1
         _safe(lambda: apply_residue(new_para, default_vern_handle, tag, class_name="StTxtPara"))
@@ -1563,12 +1575,17 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
                     new_para, b, default_vern_handle,
                     guid=sp.source_guid or None))
                 if tgt_seg is None:
-                    dropped.append(DroppedItemRecord(
-                        owner_kind="Segment", owner_guid=seg_plan.source_guid or "?",
-                        owner_label=plan.title, field_name="AppendSentence",
-                        item_name=base[:60], item_guid="",
-                        reason="target segment slot could not be created",
-                    ))
+                    _categories_mod._append_dropped_once_or_exec_skip(
+                        dropped,
+                        DroppedItemRecord(
+                            owner_kind="Segment", owner_guid=seg_plan.source_guid or "?",
+                            owner_label=plan.title, field_name="AppendSentence",
+                            item_name=base[:60], item_guid="",
+                            reason="target segment slot could not be created",
+                        ),
+                        ctx,
+                        category=GrammarCategory.TEXTS,
+                    )
                     continue
             _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h)
             _apply_segment_notes(seg_plan, tgt_seg, dropped)
