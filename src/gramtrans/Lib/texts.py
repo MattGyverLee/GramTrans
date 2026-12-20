@@ -974,18 +974,34 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
 
         # Feature 033: capture the owned IStText contents GUID so the target's
         # contents object is created under the SAME identity (read-only here).
+        src_contents_guid = ""
         try:
-            src_contents_guid = _guid_str(text.ContentsOA) if text.ContentsOA is not None else ""
-        except Exception:  # noqa: BLE001 -- absent/duck fake
-            src_contents_guid = ""
+            if text.ContentsOA is not None:
+                src_contents_guid = _guid_str(text.ContentsOA)
+        except Exception as e:  # noqa: BLE001 -- absent/duck fake
+            _log.warning(
+                "texts.plan: ContentsOA of text %s could not be read: %s: %s",
+                src_guid, type(e).__name__, e)
+            _report_plan_scalar_failure(
+                field_name="ContentsOA", text_guid=src_guid, text_label="",
+                reason=("text contents GUID could not be read from the source: "
+                        f"{type(e).__name__}: {e}"),
+                dropped=dropped, ctx=ctx)
 
-        title = _best_str(text_ops, text, "GetName")
-        abbrev = _best_str(text_ops, text, "GetAbbreviation")
-        try:
-            is_translated = text_ops.GetIsTranslated(text)
-        except Exception:
-            is_translated = None
-        source_text_str = _best_str(text_ops, text, "GetSource") or ""
+        title = _plan_best_str(
+            text_ops, text, "GetName", field_name="Name",
+            text_guid=src_guid, text_label="", dropped=dropped, ctx=ctx)
+        abbrev = _plan_best_str(
+            text_ops, text, "GetAbbreviation", field_name="Abbreviation",
+            text_guid=src_guid, text_label=title, dropped=dropped, ctx=ctx)
+        is_translated = _plan_is_translated(
+            text_ops, text, text_guid=src_guid, text_label=title,
+            dropped=dropped, ctx=ctx)
+        source_text_str = (
+            _plan_best_str(
+                text_ops, text, "GetSource", field_name="Source",
+                text_guid=src_guid, text_label=title, dropped=dropped, ctx=ctx)
+            or "")
 
         _n_drops_before = len(dropped) if dropped is not None else 0
         action, target_guid = _text_disposition(
@@ -1026,6 +1042,67 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
         ))
     _log.debug("plan_texts: built %d text plan(s) (picks=%d)", len(plans), len(picks))
     return plans
+
+
+def _report_plan_scalar_failure(*, field_name, text_guid, text_label, reason,
+                                dropped, ctx):
+    """Never-silent plan-time scalar read failure (issue #516, FR-023)."""
+    _categories_mod._append_dropped_once_or_exec_skip(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="Text",
+            owner_guid=text_guid or "?",
+            owner_label=text_label or "",
+            field_name=field_name,
+            item_name=text_label or "",
+            item_guid="",
+            reason=reason,
+        ),
+        ctx,
+        category=GrammarCategory.TEXTS,
+    )
+
+
+def _plan_best_str(text_ops, text, method, *, field_name, text_guid, text_label,
+                   dropped, ctx):
+    """Plan-phase best-alt getter; reports read failures (never silent)."""
+    fn = getattr(text_ops, method, None)
+    if fn is None:
+        return ""
+    try:
+        val = fn(text)
+    except Exception as e:
+        _log.warning(
+            "texts.plan: %s of text %s could not be read: %s: %s",
+            field_name, text_guid, type(e).__name__, e)
+        _report_plan_scalar_failure(
+            field_name=field_name, text_guid=text_guid, text_label=text_label,
+            reason=(f"text {field_name} could not be read from the source: "
+                    f"{type(e).__name__}: {e}"),
+            dropped=dropped, ctx=ctx)
+        return ""
+    if not val or val in ("***",):
+        return ""
+    return str(val)
+
+
+def _plan_is_translated(text_ops, text, *, text_guid, text_label, dropped, ctx):
+    """Plan-phase `GetIsTranslated`; reports read failures (never silent)."""
+    fn = getattr(text_ops, "GetIsTranslated", None)
+    if fn is None:
+        return None
+    try:
+        return fn(text)
+    except Exception as e:
+        _log.warning(
+            "texts.plan: IsTranslated of text %s could not be read: %s: %s",
+            text_guid, type(e).__name__, e)
+        _report_plan_scalar_failure(
+            field_name="IsTranslated", text_guid=text_guid, text_label=text_label,
+            reason=("text translation-complete flag could not be read from "
+                    f"the source: {type(e).__name__}: {e}"),
+            dropped=dropped, ctx=ctx)
+        return None
 
 
 def _best_str(ops, obj, method: str) -> str:
