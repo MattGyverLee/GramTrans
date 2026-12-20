@@ -32,12 +32,14 @@ import logging
 from typing import List, Optional
 
 if __package__:
+    from . import categories as _categories_mod
     from .models import (
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -51,12 +53,14 @@ if __package__:
     from . import texts as _texts
     from .lcm_unwrap import unwrap as _unwrap
 else:  # pragma: no cover
+    import categories as _categories_mod  # type: ignore
     from models import (  # type: ignore
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -1055,7 +1059,7 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
         # Category (resolve-or-report). Only wire on a resolved (LINK/CREATE/
         # UPDATE→has target_item) decision; REPORT_DROPPED leaves it unset.
         _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_map, dropped,
-                        source=source)
+                        source=source, ctx=ctx)
 
         # Morph bundles (identity wiring).
         apply_morph_bundles(analysis_obj, plan.morph_bundles, target, ctx, dropped)
@@ -1089,8 +1093,14 @@ def _write_verdict(plan, wa_ops, analysis_obj, agent):
                    plan.source_guid)
 
 
+def _report_category_drop(dropped, record, ctx=None) -> None:
+    """CategoryRA Move losses: FR-010 list or ``context._exec_skips`` (#480)."""
+    _categories_mod._append_dropped_once_or_exec_skip(
+        dropped, record, ctx, category=GrammarCategory.TEXTS)
+
+
 def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_map, dropped,
-                    source=None):
+                    source=None, *, ctx=None):
     decision = plan.category_decision
     if decision is None or decision.action == ReferenceAction.REPORT_DROPPED:
         return  # already reported; leave category unset (FR-011)
@@ -1120,7 +1130,7 @@ def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_
             "apply_analyses: category LINK has no target_item for analysis %s "
             "(planned=%s) -- category left unset",
             plan.source_guid, getattr(decision, "planned", False))
-        dropped.append(DroppedItemRecord(
+        _report_category_drop(dropped, DroppedItemRecord(
             owner_kind="WfiAnalysis",
             owner_guid=plan.source_guid or "?",
             owner_label="",
@@ -1128,7 +1138,7 @@ def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_
             item_name=_references._item_label(src) if src is not None else "",
             item_guid=_guid_str(src) if src is not None else "",
             reason="category LINK had no target item (unresolved planned link)",
-        ))
+        ), ctx)
         return
     if target_item is None:
         return
@@ -1156,7 +1166,7 @@ def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_
                 "apply_analyses: category UPDATE failed for analysis %s "
                 "(%s: %s) -- linking without the update",
                 plan.source_guid, type(exc).__name__, exc)
-            dropped.append(DroppedItemRecord(
+            _report_category_drop(dropped, DroppedItemRecord(
                 owner_kind="WfiAnalysis",
                 owner_guid=plan.source_guid or "?",
                 owner_label="",
@@ -1165,7 +1175,7 @@ def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_
                 item_guid=(_guid_str(src) if src is not None else "")
                 or _guid_str(target_item) or "",
                 reason=CATEGORY_UPDATE_FAILED_REASON,
-            ))
+            ), ctx)
     category = _as_part_of_speech(target_item)
     try:
         wa_ops.SetCategory(analysis_obj, category)
@@ -1174,7 +1184,7 @@ def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_
         _log.warning(
             "apply_analyses: SetCategory failed for analysis %s (%s: %s) -- "
             "category left unset", plan.source_guid, type(exc).__name__, exc)
-        dropped.append(DroppedItemRecord(
+        _report_category_drop(dropped, DroppedItemRecord(
             owner_kind="WfiAnalysis",
             owner_guid=plan.source_guid or "?",
             owner_label="",
@@ -1183,7 +1193,7 @@ def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_
             item_guid=(_guid_str(src) if src is not None else "")
             or _guid_str(target_item) or "",
             reason=CATEGORY_SET_FAILED_REASON,
-        ))
+        ), ctx)
 
 
 # Issue #168: fixed reason for a Move-time CategoryRA set failure (the
