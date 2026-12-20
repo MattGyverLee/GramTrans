@@ -178,8 +178,24 @@ def gate_ws_id(src_id: str, ws_map: dict, tgt_ws_ids: frozenset):
     return tgt_id
 
 
+def _report_ws_not_mapped(dropped, *, owner_kind, owner_guid, owner_label,
+                          field_name, text, ctx=None):
+    record = DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=owner_guid or "?",
+        owner_label=owner_label,
+        field_name=field_name,
+        item_name=str(text)[:60],
+        item_guid="",
+        reason="writing system not mapped",
+    )
+    _categories_mod._append_dropped_once_or_exec_skip(
+        dropped, record, context=ctx, category=GrammarCategory.TEXTS)
+
+
 def capture_per_ws(getter, obj, source, ws_map, tgt_ws_ids, *,
-                   owner_kind, owner_guid, owner_label, field_name, dropped):
+                   owner_kind, owner_guid, owner_label, field_name, dropped,
+                   ctx=None):
     """WS-gated capture of a per-writing-system string field into
     ``{source_ws_id: text}`` (source-truthful keying; apply translates via
     ws_map).
@@ -211,22 +227,18 @@ def capture_per_ws(getter, obj, source, ws_map, tgt_ws_ids, *,
         if not text or text in ("***",):
             continue
         if gate_ws_id(str(src_id), ws_map, tgt_ws_ids) is None:
-            dropped.append(DroppedItemRecord(
-                owner_kind=owner_kind,
-                owner_guid=owner_guid or "?",
-                owner_label=owner_label,
-                field_name=field_name,
-                item_name=str(text)[:60],
-                item_guid="",
-                reason="writing system not mapped",
-            ))
+            _report_ws_not_mapped(
+                dropped, owner_kind=owner_kind, owner_guid=owner_guid,
+                owner_label=owner_label, field_name=field_name, text=text,
+                ctx=ctx)
             continue
         out[str(src_id)] = text
     return out
 
 
 def capture_vernacular(text, source, ws_map, tgt_ws_ids, *,
-                       owner_kind, owner_guid, owner_label, field_name, dropped):
+                       owner_kind, owner_guid, owner_label, field_name, dropped,
+                       ctx=None):
     """WS-gated capture of a single default-vernacular string into
     ``{source_ws_id: text}`` (for getters like `Segments.GetBaselineText` that
     return one vernacular string and take no WS handle).
@@ -239,12 +251,9 @@ def capture_vernacular(text, source, ws_map, tgt_ws_ids, *,
     if not src_id:
         return {}
     if gate_ws_id(str(src_id), ws_map, tgt_ws_ids) is None:
-        dropped.append(DroppedItemRecord(
-            owner_kind=owner_kind, owner_guid=owner_guid or "?",
-            owner_label=owner_label, field_name=field_name,
-            item_name=str(text)[:60], item_guid="",
-            reason="writing system not mapped",
-        ))
+        _report_ws_not_mapped(
+            dropped, owner_kind=owner_kind, owner_guid=owner_guid,
+            owner_label=owner_label, field_name=field_name, text=text, ctx=ctx)
         return {}
     return {str(src_id): text}
 
@@ -595,7 +604,7 @@ def _walk_paragraphs(source_text, source, target, ctx, ws_map, tgt_ws_ids,
         para_baseline = capture_per_ws(
             lambda o, h: para_ops.GetText(o, h), para, source, ws_map, tgt_ws_ids,
             owner_kind="StTxtPara", owner_guid=para_guid, owner_label=text_label,
-            field_name="Contents", dropped=dropped,
+            field_name="Contents", dropped=dropped, ctx=ctx,
         ) if para_ops else {}
 
         seg_plans: List[SegmentPlan] = []
@@ -609,20 +618,20 @@ def _walk_paragraphs(source_text, source, target, ctx, ws_map, tgt_ws_ids,
             baseline = capture_vernacular(
                 baseline_text, source, ws_map, tgt_ws_ids,
                 owner_kind="Segment", owner_guid=seg_guid, owner_label=text_label,
-                field_name="BaselineText", dropped=dropped,
+                field_name="BaselineText", dropped=dropped, ctx=ctx,
             )
             free_tr = capture_per_ws(
                 lambda o, h: seg_ops.GetFreeTranslation(o, h), seg, source, ws_map, tgt_ws_ids,
                 owner_kind="Segment", owner_guid=seg_guid, owner_label=text_label,
-                field_name="FreeTranslation", dropped=dropped,
+                field_name="FreeTranslation", dropped=dropped, ctx=ctx,
             )
             lit_tr = capture_per_ws(
                 lambda o, h: seg_ops.GetLiteralTranslation(o, h), seg, source, ws_map, tgt_ws_ids,
                 owner_kind="Segment", owner_guid=seg_guid, owner_label=text_label,
-                field_name="LiteralTranslation", dropped=dropped,
+                field_name="LiteralTranslation", dropped=dropped, ctx=ctx,
             )
             notes = _capture_notes(seg, seg_ops, source, ws_map, tgt_ws_ids,
-                                   seg_guid, text_label, dropped)
+                                   seg_guid, text_label, dropped, ctx=ctx)
 
             # US2 delegation (T025): human-evaluated analyses + alignment.
             analyses = tuple(_wordforms.plan_analyses(
@@ -653,7 +662,8 @@ def _walk_paragraphs(source_text, source, target, ctx, ws_map, tgt_ws_ids,
     return tuple(para_plans)
 
 
-def _capture_notes(seg, seg_ops, source, ws_map, tgt_ws_ids, seg_guid, text_label, dropped):
+def _capture_notes(seg, seg_ops, source, ws_map, tgt_ws_ids, seg_guid, text_label,
+                   dropped, ctx=None):
     """WS-gated capture of a segment's notes → tuple[str] (best-alt per note).
 
     `Segments.GetNotes` yields note objects; each note's content is a
@@ -682,12 +692,10 @@ def _capture_notes(seg, seg_ops, source, ws_map, tgt_ws_ids, seg_guid, text_labe
                 continue
             src_id = s2i.get(handle, str(handle))
             if gate_ws_id(str(src_id), ws_map, tgt_ws_ids) is None:
-                dropped.append(DroppedItemRecord(
-                    owner_kind="Segment", owner_guid=seg_guid or "?",
-                    owner_label=text_label, field_name="Notes",
-                    item_name=str(text)[:60], item_guid="",
-                    reason="writing system not mapped",
-                ))
+                _report_ws_not_mapped(
+                    dropped, owner_kind="Segment", owner_guid=seg_guid,
+                    owner_label=text_label, field_name="Notes", text=text,
+                    ctx=ctx)
                 continue
             out.append(text)
     return tuple(out)
