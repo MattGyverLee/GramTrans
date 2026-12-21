@@ -2492,6 +2492,22 @@ def _harvest_field_shape(project, flid):
         return 0, 0, "", 0
 
 
+def _harvest_destination_class(project, flid):
+    """Return AddCustomField's destinationClass for a source custom field flid.
+
+    LibLCM stores this as ``m_dstClsid`` on the field record
+    (``LcmMetaDataCache.GetDstClsId``). List-backed fields may name
+    ``CmLocation`` (12) rather than ``CmPossibility`` (7); owning fields
+    such as multiparagraph text name ``StText`` rather than 0.
+    """
+    try:
+        from SIL.LCModel.Infrastructure import IFwMetaDataCacheManaged  # noqa: PLC0415
+        mdc = IFwMetaDataCacheManaged(project.Cache.MetaDataCacheAccessor)
+        return int(mdc.GetDstClsId(flid))
+    except Exception:  # noqa: BLE001 -- host-free tests / old bindings
+        return 0
+
+
 def _enumerate_custom_fields(project):
     """Yield _CustomFieldRecord for every custom field on the supported
     owner classes.  Read-only -- safe inside the Phase-1 UoW envelope
@@ -2521,6 +2537,9 @@ def _enumerate_custom_fields(project):
                         _harvested = _harvest_field_shape(project, field_id)
                         ws_selector = _harvested[1]
                         destination_class = _harvested[3]
+                        if not destination_class:
+                            destination_class = _harvest_destination_class(
+                                project, field_id)
                 else:
                     # Shipping-flexicon 2-tuple path: enrich from the MDC.
                     field_id, label = row[0], row[1]

@@ -57,9 +57,14 @@ class FakeSourceMDC:
     keyed by flid.
     """
 
-    def __init__(self, flid_map: Dict[int, Tuple[str, int, str]]):
+    def __init__(
+        self,
+        flid_map: Dict[int, Tuple[str, int, str]],
+        dst_by_flid: Optional[Dict[int, int]] = None,
+    ):
         # flid_map: {flid: (name, field_type, list_root_guid)}
         self._map = flid_map
+        self._dst_by_flid = dst_by_flid or {}
 
     def GetFieldType(self, flid: int) -> int:
         return self._map[flid][1]
@@ -69,6 +74,9 @@ class FakeSourceMDC:
 
     def GetFieldListRoot(self, flid: int) -> str:
         return self._map[flid][2]
+
+    def GetDstClsId(self, flid: int) -> int:  # noqa: N802
+        return int(self._dst_by_flid.get(flid, 0))
 
     def GetDstClsId(self, flid: int) -> int:
         return self._map[flid][3] if len(self._map[flid]) > 3 else 0
@@ -107,8 +115,12 @@ class FakeSourceCustomFields:
 class FakeSourceCache:
     """Fake source Cache object exposing MetaDataCacheAccessor."""
 
-    def __init__(self, flid_map: Dict[int, Tuple[str, int, str]]):
-        self.MetaDataCacheAccessor = FakeSourceMDC(flid_map)
+    def __init__(
+        self,
+        flid_map: Dict[int, Tuple[str, int, str]],
+        dst_by_flid: Optional[Dict[int, int]] = None,
+    ):
+        self.MetaDataCacheAccessor = FakeSourceMDC(flid_map, dst_by_flid)
 
 
 class FakeSourceHandle:
@@ -129,10 +141,14 @@ class FakeSourceHandle:
         self.CustomFields = FakeSourceCustomFields(fields_by_class)
         # Build the flid -> (name, field_type, list_root_guid) map for MDC.
         flid_map: Dict[int, Tuple[str, int, str]] = {}
+        dst_by_flid: Dict[int, int] = {}
         for tuples in fields_by_class.values():
-            for fid, name, ftype, root in tuples:
+            for row in tuples:
+                fid, name, ftype, root = row[0], row[1], row[2], row[3]
                 flid_map[fid] = (name, ftype, root)
-        self.Cache = FakeSourceCache(flid_map)
+                if len(row) >= 5:
+                    dst_by_flid[fid] = int(row[4])
+        self.Cache = FakeSourceCache(flid_map, dst_by_flid)
 
 
 # ---------------------------------------------------------------------------

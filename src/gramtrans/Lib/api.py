@@ -285,10 +285,23 @@ def _persist_without_close(proj, what: str) -> None:
 # See probe-results.md §"destinationClass / list-field ruling".
 _LIST_FIELD_TYPES: frozenset = frozenset((24, 26))
 
+# Object-typed custom fields: destinationClass names the owned/referred class.
+_OBJECT_CUSTOM_FIELD_TYPES: frozenset = frozenset((23, 24, 25, 26, 27, 28))
+
 # CmPossibility.ClassID in LCM — legacy default when the source MDC does not
 # yield a destination class for a list-backed reference field (#320).
 # Prefer the source's ``GetDstClsId`` (``CreateDefinitionAction.destination_class``).
 _CM_POSSIBILITY_CLASS_ID: int = 7  # CmPossibility
+
+
+def _add_custom_field_destination_class(act) -> int:
+    """Map a CreateDefinitionAction to AddCustomField's destinationClass arg."""
+    dest = int(getattr(act, "destination_class", 0) or 0)
+    if act.field_type in _LIST_FIELD_TYPES:
+        return dest if dest else _CM_POSSIBILITY_CLASS_ID
+    if act.field_type in _OBJECT_CUSTOM_FIELD_TYPES:
+        return dest
+    return 0
 
 # CellarPropertyType values LibLCM's commit serializer can actually write
 # (the exhaustive case list of BackendProvider.GetFlidTypeAsString; anything
@@ -780,10 +793,8 @@ def _ensure_custom_fields(proj, create_actions: list) -> list:
         from System import Guid as DotNetGuid  # noqa: PLC0415
         field_type_enum = CellarPropertyType(act.field_type)
         field_ws = getattr(act, "field_ws", 0)
-        destination_class = int(getattr(act, "destination_class", 0) or 0)
+        destination_class = _add_custom_field_destination_class(act)
         if act.field_type in _LIST_FIELD_TYPES:
-            if not destination_class:
-                destination_class = _CM_POSSIBILITY_CLASS_ID
             # 7-arg overload for list-backed reference fields:
             #   (className, fieldName, fieldType, destinationClass,
             #    fieldHelp, fieldWs, fieldListRoot: Guid)
@@ -794,7 +805,9 @@ def _ensure_custom_fields(proj, create_actions: list) -> list:
             )
         else:
             # 7-arg overload so the source's wsSelector carries over
-            # (String/MultiUnicode fields need it for FLEx display).
+            # (String/MultiUnicode fields need it for FLEx display):
+            #   (className, fieldName, fieldType, destinationClass,
+            #    fieldHelp, fieldWs, fieldListRoot=Guid.Empty)
             # OwningAtomic/multiparagraph fields need the source destination
             # class (e.g. StText), not 0 (#319).
             flid = mdc_managed.AddCustomField(
