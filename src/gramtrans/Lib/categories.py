@@ -2368,11 +2368,16 @@ class _CustomFieldRecord:
     list_root_guid : str | None
         GUID of the possibility-list root for ReferenceAtomic /
         ReferenceCollection fields; ``None`` for all other types.
+    destination_class : int
+        LCM destination class id (``GetDstClsId``) for object-typed custom
+        fields: ``StText`` for multiparagraph (OwningAtomic), list-item class
+        for ReferenceAtomic/Collection (``CmPossibility``, ``CmLocation``, …).
+        0 for basic value types (ignored by AddCustomField) or when unknown.
     """
 
     __slots__ = (
         "guid", "Guid", "owner_class", "name", "field_id",
-        "field_type", "list_root_guid", "ws_selector",
+        "field_type", "list_root_guid", "ws_selector", "destination_class",
     )
 
     def __init__(
@@ -2383,6 +2388,7 @@ class _CustomFieldRecord:
         field_type: int = 0,
         list_root_guid: str = "",
         ws_selector: int = 0,
+        destination_class: int = 0,
     ):
         # Synthetic identity: custom fields have no LCM Guid.  Use
         # "cf:<owner>:<name>" as the canonical key.
@@ -2394,6 +2400,7 @@ class _CustomFieldRecord:
         self.field_type = field_type
         self.list_root_guid = list_root_guid
         self.ws_selector = ws_selector
+        self.destination_class = destination_class
 
     @property
     def concrete(self):
@@ -2459,7 +2466,7 @@ def _harvest_field_shape(project, flid):
     deadlocking every subsequent Save/Close. Diagnosed live from managed
     stacks; see specs/016-custom-fields-wizard-tab/probe-results.md addendum.
 
-    Returns (0, 0, "") when the MDC is unreachable (host-free unit tests).
+    Returns (0, 0, "", 0) when the MDC is unreachable (host-free unit tests).
     """
     try:
         from SIL.LCModel.Infrastructure import IFwMetaDataCacheManaged  # noqa: PLC0415
@@ -2475,9 +2482,14 @@ def _harvest_field_shape(project, flid):
                 list_root_guid = root
         except Exception:  # noqa: BLE001 -- non-list fields may throw
             pass
-        return field_type, ws_selector, list_root_guid
+        destination_class = 0
+        try:
+            destination_class = int(mdc.GetDstClsId(flid))
+        except Exception:  # noqa: BLE001 -- host-free fakes may omit this
+            pass
+        return field_type, ws_selector, list_root_guid, destination_class
     except Exception:  # noqa: BLE001 -- no live LCM (unit tests) / bad flid
-        return 0, 0, ""
+        return 0, 0, "", 0
 
 
 def _enumerate_custom_fields(project):
@@ -2499,22 +2511,28 @@ def _enumerate_custom_fields(project):
         try:
             for row in cf_ops.GetAllFields(cls):
                 ws_selector = 0
+                destination_class = 0
                 if len(row) >= 4:
                     field_id, label, field_type, list_root_guid = (
                         row[0], row[1], row[2], row[3]
                     )
                     list_root_guid = list_root_guid or ""
+                    if field_id:
+                        _harvested = _harvest_field_shape(project, field_id)
+                        ws_selector = _harvested[1]
+                        destination_class = _harvested[3]
                 else:
                     # Shipping-flexicon 2-tuple path: enrich from the MDC.
                     field_id, label = row[0], row[1]
-                    field_type, ws_selector, list_root_guid = (
-                        _harvest_field_shape(project, field_id)
-                    )
+                    (field_type, ws_selector, list_root_guid,
+                     destination_class) = _harvest_field_shape(
+                        project, field_id)
                 yield _CustomFieldRecord(
                     cls, label, field_id,
                     field_type=field_type,
                     list_root_guid=list_root_guid,
                     ws_selector=ws_selector,
+                    destination_class=destination_class,
                 )
         except Exception:
             # Class missing or read error -- continue with other classes.
@@ -2679,6 +2697,7 @@ def custom_fields_plan_action(piece, context, ws_mapping):
             f"(type {piece.field_type}) in target via MDC AddCustomField."
         ),
         field_ws=getattr(piece, "ws_selector", 0),
+        destination_class=getattr(piece, "destination_class", 0),
     )
 
 

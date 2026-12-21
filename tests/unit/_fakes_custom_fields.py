@@ -70,6 +70,9 @@ class FakeSourceMDC:
     def GetFieldListRoot(self, flid: int) -> str:
         return self._map[flid][2]
 
+    def GetDstClsId(self, flid: int) -> int:
+        return self._map[flid][3] if len(self._map[flid]) > 3 else 0
+
 
 # ---------------------------------------------------------------------------
 # CustomFields accessor fakes (source side)
