@@ -293,6 +293,24 @@ def test_the_struc_desc_reporter_tolerates_no_sink():
         None, SRC_GUID, DEST_GUID, RuntimeError("boom"))
 
 
+def test_struc_desc_reporter_emits_exec_skip_without_drop_collector():
+    from gramtrans.Lib.models import GrammarCategory, SkipReason
+
+    exec_skips: list = []
+    ctx = type("Ctx", (), {"_exec_skips": exec_skips})()
+    categories._report_dropped_struc_desc_cell(
+        None, SRC_GUID, DEST_GUID, RuntimeError("phoneme absent"),
+        context=ctx,
+    )
+    assert len(exec_skips) == 1
+    skip = exec_skips[0]
+    assert skip.category is GrammarCategory.PHONOLOGICAL_RULES
+    assert skip.source_guid == SRC_GUID
+    assert skip.reason is SkipReason.DEPENDENCY_UNRESOLVED
+    assert "StrucDescOS" in skip.detail
+    assert "RuntimeError" in skip.detail
+
+
 def test_the_rhs_reporter_now_catches_runtime_error():
     """Every one of the 31 measured failures is a `RuntimeError`, so the old
     `except (AttributeError, TypeError)` could not catch a single real one.
