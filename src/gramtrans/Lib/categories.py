@@ -3771,6 +3771,7 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
         ref = refs[type_guid]
         types_cat = GrammarCategory.FEATURE_STRUCT_TYPES
         inserted: list = []
+        wrote_features_rs = False
         try:
             system = ref["system"]
             attr, types_cat, _feats_cat = STRUCT_TYPE_FEATURE_SYSTEMS[system]
@@ -3800,6 +3801,11 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
                     log.warning("struct-type %s: FeaturesRS repair failed "
                                 "after inserting %s: %r", type_guid,
                                 inserted, exc)
+                    # Issue #138: count the mutation before reporting Skip;
+                    # a failed Skip append must not under-count partial repairs.
+                    if inserted:
+                        writes += 1
+                        wrote_features_rs = True
                     skips.append(Skip(
                         category=types_cat, source_guid=type_guid,
                         reason=SkipReason.DEPENDENCY_UNRESOLVED,
@@ -3809,13 +3815,9 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
                                 f"{inserted if inserted else 'nothing'}; no "
                                 "existing member was moved or removed"),
                     ))
-                    # Issue #138: a partial repair still mutated the target;
-                    # the live gate counts writes from this tally, not from
-                    # the Skip alone.
-                    if inserted:
-                        writes += 1
                 else:
                     writes += 1
+                    wrote_features_rs = True
                     reorder_note = (
                         f"; shared members already {FEATURES_RS_REORDERED_NOTE}"
                         if shared_reordered else "")
@@ -3872,6 +3874,8 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
         except Exception as exc:  # noqa: BLE001 -- one bad type must not abort
             log.warning("struct-type %s: FeaturesRS pass failed: %r",
                         type_guid, exc)
+            if inserted and not wrote_features_rs:
+                writes += 1
             skips.append(Skip(
                 category=types_cat, source_guid=type_guid,
                 reason=SkipReason.DEPENDENCY_UNRESOLVED,

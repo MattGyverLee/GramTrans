@@ -621,3 +621,31 @@ class TestIssue138:
             "shared members already" in r.message
             and categories.FEATURES_RS_REORDERED_NOTE in r.message
             for r in caplog.records)
+
+    def test_partial_repair_write_tally_before_skip_report(self, monkeypatch) -> None:
+        """Issue #138: partial inserts must count as writes even when Skip() raises."""
+        from gramtrans.Lib.models import Skip as _Skip
+
+        a, b, c, x = _Defn(A), _Defn(B), _Defn(C), _Defn(X)
+        t1 = _Type(T1, [x])
+        t1.FeaturesRS = _FailingSeq([x], fail_on=2)
+        tgt = _Proj(ms_feats=[a, b, c, x], ms_types=[t1])
+        ctx = _ctx(_Proj(), tgt, {T1: _ref([A, B, C])})
+        append_calls = [0]
+
+        def _skip_maybe_boom(*args, **kwargs):
+            append_calls[0] += 1
+            detail = kwargs.get("detail") or (args[3] if len(args) > 3 else "")
+            if (append_calls[0] == 1
+                    and kwargs.get("reason") == SkipReason.DEPENDENCY_UNRESOLVED
+                    and "FeaturesRS repair failed" in str(detail)):
+                raise RuntimeError("Skip() failed while reporting partial repair")
+            return _Skip(*args, **kwargs)
+
+        monkeypatch.setattr(categories, "Skip", _skip_maybe_boom)
+        skips = categories._run_struct_type_features_rs_pass(ctx, tgt)
+        assert _guids(t1.FeaturesRS) == [A, X]
+        assert ctx._struct_type_features_rs_writes == 1
+        outer = [s for s in skips if "FeaturesRS pass failed" in (s.detail or "")]
+        assert len(outer) == 1
+        assert "Skip() failed" in outer[0].detail
