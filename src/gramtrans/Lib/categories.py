@@ -5886,10 +5886,25 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
     # --- T009: adhoc reference wiring ----------------------------------------
     if class_name == "MoAlloAdhocProhib":
         # Wire FirstAllomorphRA (RA -> IMoForm)
-        try:
-            first_allo = getattr(src_rule, "FirstAllomorphRA", None)
-            if first_allo is not None:
+        first_allo = getattr(src_rule, "FirstAllomorphRA", None)
+        if first_allo is not None:
+            try:
                 fa_guid = str(ICmObject(first_allo).Guid).lower()
+            except (AttributeError, TypeError) as exc:
+                # Issue #554: populated FirstAllomorphRA must not swallow GUID reads.
+                _report_adhoc_drop(dropped, DroppedItemRecord(
+                    owner_kind="MoAlloAdhocProhib",
+                    owner_guid=src_guid or "",
+                    owner_label="",
+                    field_name="FirstAllomorphRA",
+                    item_name="FirstAllomorphRA",
+                    item_guid="",
+                    reason=(
+                        f"FirstAllomorphRA reference could not be read "
+                        f"({type(exc).__name__}: {exc})"
+                    ),
+                ), ctx=context)
+            else:
                 tgt_allo = _find_target_obj_by_guid(
                     _iter_all_allomorphs(target), fa_guid)
                 if tgt_allo is not None:
@@ -5903,8 +5918,6 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                         rule_guid=src_guid, field_name="FirstAllomorphRA",
                         member_guid=fa_guid, ctx=context,
                     )
-        except (AttributeError, TypeError):
-            pass
         # Wire AllomorphsRS (read-only seq; use RestOfAllosRS add pattern)
         # AllomorphsRS is computed from FirstAllomorphRA + RestOfAllosRS.
         # We wire RestOfAllosRS by adding each resolved target allomorph.
@@ -5930,10 +5943,25 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
 
     elif class_name == "MoMorphAdhocProhib":
         # Wire FirstMorphemeRA (RA -> IMoMorphSynAnalysis)
-        try:
-            first_morph = getattr(src_rule, "FirstMorphemeRA", None)
-            if first_morph is not None:
+        first_morph = getattr(src_rule, "FirstMorphemeRA", None)
+        if first_morph is not None:
+            try:
                 fm_guid = str(ICmObject(first_morph).Guid).lower()
+            except (AttributeError, TypeError) as exc:
+                # Issue #556: populated FirstMorphemeRA must not swallow GUID reads.
+                _report_adhoc_drop(dropped, DroppedItemRecord(
+                    owner_kind="MoMorphAdhocProhib",
+                    owner_guid=src_guid or "",
+                    owner_label="",
+                    field_name="FirstMorphemeRA",
+                    item_name="FirstMorphemeRA",
+                    item_guid="",
+                    reason=(
+                        f"FirstMorphemeRA reference could not be read "
+                        f"({type(exc).__name__}: {exc})"
+                    ),
+                ), ctx=context)
+            else:
                 tgt_msa = _find_target_obj_by_guid(
                     _iter_all_msas(target), fm_guid)
                 if tgt_msa is not None:
@@ -5947,8 +5975,6 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                         rule_guid=src_guid, field_name="FirstMorphemeRA",
                         member_guid=fm_guid, ctx=context,
                     )
-        except (AttributeError, TypeError):
-            pass
         # Wire RestOfMorphsRS
         try:
             rest_morphs = list(getattr(src_rule, "RestOfMorphsRS", None) or [])
@@ -6046,8 +6072,11 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
 
     # --- T010: compound owned-MSA wiring -------------------------------------
     elif class_name in ("MoEndoCompound", "MoExoCompound"):
-        _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
-                            IMoStemMsaFactory, IPartOfSpeech, ICmObject)
+        _wire_compound_msas(
+            src_rule, new_rule, class_name, target, cache,
+            IMoStemMsaFactory, IPartOfSpeech, ICmObject,
+            dropped=dropped, ctx=context, rule_guid=src_guid,
+        )
 
     else:
         raise RuntimeError(
@@ -6101,7 +6130,8 @@ def _iter_all_msas(project):
 
 
 def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
-                        IMoStemMsaFactory, IPartOfSpeech, ICmObject):
+                        IMoStemMsaFactory, IPartOfSpeech, ICmObject, *,
+                        dropped=None, ctx=None, rule_guid=""):
     """Create owned IMoStemMsa children for compound rule member/result slots.
 
     For each of LeftMsaOA, RightMsaOA, and (endo) OverridingMsaOA / (exo) ToMsaOA:
@@ -6112,6 +6142,21 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
     Also carries HeadLast (bool) for IMoEndoCompound.
     Also carries LinkerOA if present (both subtypes).
     """
+    def _report_owned_msa_failure(slot_name, msa_guid, exc):
+        """Issue #542: owned MSA slot failures must reach dropped or exec_skips."""
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=class_name,
+            owner_guid=rule_guid or "",
+            owner_label="",
+            field_name=slot_name,
+            item_name=msa_guid or slot_name,
+            item_guid=msa_guid or "",
+            reason=(
+                f"owned IMoStemMsa for {slot_name} could not be created or "
+                f"assigned ({type(exc).__name__}: {exc})"
+            ),
+        ), ctx=ctx)
+
     def _resolve_pos(src_msa):
         """Return target POS for src_msa.PartOfSpeechRA, or None."""
         try:
@@ -6126,12 +6171,36 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
             pass
         return None
 
-    def _create_owned_msa(src_msa, parent_rule, slot_name):
+    def _report_unresolved_owned_msa_pos(slot_name, msa_guid, pos_guid):
+        """Issue #546: source POS missing in target must reach dropped or exec_skips."""
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=class_name,
+            owner_guid=rule_guid or "",
+            owner_label="",
+            field_name=f"{slot_name}.PartOfSpeechRA",
+            item_name=pos_guid or f"{slot_name}.PartOfSpeechRA",
+            item_guid=pos_guid or "",
+            reason=(
+                f"owned IMoStemMsa PartOfSpeechRA {pos_guid} not in target "
+                "after transfer (dependency unresolved)"
+            ),
+        ), ctx=ctx)
+
+    def _create_owned_msa(src_msa, slot_name):
         """Create an IMoStemMsa owned by the compound rule and assign to slot."""
         try:
             msa_guid = str(ICmObject(src_msa).Guid).lower()
-        except (AttributeError, TypeError):
+        except (AttributeError, TypeError) as exc:
+            # Issue #548: source slot populated but GUID unreadable — dual sink.
+            _report_owned_msa_failure(slot_name, "", exc)
             return
+        src_pos_guid = None
+        try:
+            src_pos = src_msa.PartOfSpeechRA
+            if src_pos is not None:
+                src_pos_guid = str(ICmObject(src_pos).Guid).lower()
+        except (AttributeError, TypeError):
+            src_pos_guid = None
         try:
             # Owner for the factory is the rule itself (owned MSA)
             # _create_with_guid uses owner.Add(); for OA we set directly after Create.
@@ -6146,56 +6215,116 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
             tgt_pos = _resolve_pos(src_msa)
             if tgt_pos is not None:
                 new_msa.PartOfSpeechRA = tgt_pos
-        except Exception as e:
-            raise RuntimeError(
-                f"Failed to create owned IMoStemMsa for {slot_name} on "
-                f"{class_name} guid={msa_guid}: {e!r}"
-            ) from e
+            elif src_pos_guid:
+                _report_unresolved_owned_msa_pos(slot_name, msa_guid, src_pos_guid)
+        except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+            _report_owned_msa_failure(slot_name, msa_guid, exc)
 
     # Left and Right MSAs are on both subclasses
     for slot in ("LeftMsaOA", "RightMsaOA"):
         src_msa = getattr(src_rule, slot, None)
         if src_msa is not None:
-            try:
-                _create_owned_msa(src_msa, new_rule, slot)
-            except Exception:
-                pass  # non-fatal; missing POS logged via apply_carrier_b residue
+            _create_owned_msa(src_msa, slot)
 
     # Subclass-specific slots
     if class_name == "MoEndoCompound":
         # OverridingMsaOA
         src_msa = getattr(src_rule, "OverridingMsaOA", None)
         if src_msa is not None:
-            try:
-                _create_owned_msa(src_msa, new_rule, "OverridingMsaOA")
-            except Exception:
-                pass
+            _create_owned_msa(src_msa, "OverridingMsaOA")
         # HeadLast (bool)
         try:
-            new_rule.HeadLast = src_rule.HeadLast
-        except (AttributeError, TypeError):
-            pass
+            head_last = src_rule.HeadLast
+        except (AttributeError, TypeError) as exc:
+            # Issue #550: populated MoEndoCompound should expose HeadLast.
+            _report_adhoc_drop(dropped, DroppedItemRecord(
+                owner_kind=class_name,
+                owner_guid=rule_guid or "",
+                owner_label="",
+                field_name="HeadLast",
+                item_name="HeadLast",
+                item_guid="",
+                reason=(
+                    f"source HeadLast could not be read "
+                    f"({type(exc).__name__}: {exc})"
+                ),
+            ), ctx=ctx)
+        else:
+            try:
+                new_rule.HeadLast = head_last
+            except (AttributeError, TypeError) as exc:
+                # Issue #550: HeadLast copy must reach dropped or exec_skips.
+                _report_adhoc_drop(dropped, DroppedItemRecord(
+                    owner_kind=class_name,
+                    owner_guid=rule_guid or "",
+                    owner_label="",
+                    field_name="HeadLast",
+                    item_name=str(head_last),
+                    item_guid="",
+                    reason=(
+                        f"HeadLast could not be copied to target rule "
+                        f"({type(exc).__name__}: {exc})"
+                    ),
+                ), ctx=ctx)
     elif class_name == "MoExoCompound":
         # ToMsaOA
         src_msa = getattr(src_rule, "ToMsaOA", None)
         if src_msa is not None:
-            try:
-                _create_owned_msa(src_msa, new_rule, "ToMsaOA")
-            except Exception:
-                pass
+            _create_owned_msa(src_msa, "ToMsaOA")
 
     # LinkerOA (optional, both subtypes) — carry if present
-    try:
-        linker = getattr(src_rule, "LinkerOA", None)
-        if linker is not None:
+    linker = getattr(src_rule, "LinkerOA", None)
+    if linker is not None:
+        try:
             linker_guid = str(ICmObject(linker).Guid).lower()
+        except (AttributeError, TypeError) as exc:
+            # Issue #552: populated LinkerOA must not swallow GUID read failures.
+            _report_adhoc_drop(dropped, DroppedItemRecord(
+                owner_kind=class_name,
+                owner_guid=rule_guid or "",
+                owner_label="",
+                field_name="LinkerOA",
+                item_name="LinkerOA",
+                item_guid="",
+                reason=(
+                    f"LinkerOA reference could not be read "
+                    f"({type(exc).__name__}: {exc})"
+                ),
+            ), ctx=ctx)
+        else:
             # LinkerOA is an owned IMoAffixForm; find in target by GUID
             tgt_linker = _find_target_obj_by_guid(
                 _iter_all_allomorphs(target), linker_guid)
             if tgt_linker is not None:
-                new_rule.LinkerOA = tgt_linker
-    except (AttributeError, TypeError):
-        pass
+                try:
+                    new_rule.LinkerOA = tgt_linker
+                except Exception as exc:  # noqa: BLE001 -- LCM/COM assign
+                    _report_adhoc_drop(dropped, DroppedItemRecord(
+                        owner_kind=class_name,
+                        owner_guid=rule_guid or "",
+                        owner_label="",
+                        field_name="LinkerOA",
+                        item_name=linker_guid,
+                        item_guid=linker_guid,
+                        reason=(
+                            f"LinkerOA assignment failed "
+                            f"({type(exc).__name__}: {exc})"
+                        ),
+                    ), ctx=ctx)
+            else:
+                # Issue #544: unresolved linker must reach dropped or exec_skips.
+                _report_adhoc_drop(dropped, DroppedItemRecord(
+                    owner_kind=class_name,
+                    owner_guid=rule_guid or "",
+                    owner_label="",
+                    field_name="LinkerOA",
+                    item_name=linker_guid,
+                    item_guid=linker_guid,
+                    reason=(
+                        "LinkerOA allomorph not in target after transfer "
+                        "(dependency unresolved)"
+                    ),
+                ), ctx=ctx)
 
 
 def _iter_all_pos(project):

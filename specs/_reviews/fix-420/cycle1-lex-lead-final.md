@@ -15,4 +15,4 @@
 PYTHONPATH=src python3 -m pytest tests/unit/test_issue420_adhoc_group_exec_skips.py -q
 ```
 
-**Verdict: GO** — refs **#420** / **#138**.
+**Verdict: GO** — refs **#420** / **#138**.>>>>>>> train
