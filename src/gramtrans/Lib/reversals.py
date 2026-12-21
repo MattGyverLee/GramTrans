@@ -848,7 +848,10 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
             reason=f"create failed: {exc}",
         ))
         return None
-    _set_reversal_form_alt(new_sub, target, primary_ws_id, primary_text)
+    _set_reversal_form_alt(
+        new_sub, target, primary_ws_id, primary_text,
+        dropped, decision.source_entry_guid,
+    )
     if first_sense is not None:
         _link_remaining_senses(
             new_sub, [first_sense], dropped=dropped,
