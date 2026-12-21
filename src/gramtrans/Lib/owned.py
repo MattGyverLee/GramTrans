@@ -58,24 +58,30 @@ if __package__:
     from .models import (
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     from . import references as _references
 else:
     from models import (  # type: ignore
         dropped_dedup_key as _dropped_dedup_key,
         DroppedItemRecord,
+        GrammarCategory,
         OwnedCreateKind,
         OwnedObjectSpec,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecisionRecord,
         ReferenceFieldSpec,
+        Skip,
+        SkipReason,
     )
     import references as _references  # type: ignore
 
@@ -365,6 +371,26 @@ def _append_dropped(dropped: list, record) -> None:
         if _dropped_key(existing) == key:
             return
     dropped.append(record)
+
+
+def _append_msenv_drop(dropped, record, ctx=None) -> None:
+    """MsEnv FR-010 report: drop list when wired, else run-report Skip (#406)."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    cat = getattr(ctx, "_closure_category", None) or GrammarCategory.AFFIXES
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=cat,
+        source_guid=guid_for_skip,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {item_label} — {record.reason}",
+    ))
 
 
 def _enrich(record, owner_guid: str, owner_label: str):
@@ -2149,18 +2175,19 @@ def _nested_specs(complex_value) -> list:
     return list(_cast_ifs_feat_struc(nested).FeatureSpecsOC)
 
 
-def _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label) -> None:
+def _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label,
+                            ctx=None) -> None:
     """Report a structure type that did not arrive: flexicon refuses the whole
     write when the target lacks the type, and this leg sets specs only."""
     src_type = getattr(src_fs, "TypeRA", None)
     if src_type is None or getattr(new_fs, "TypeRA", None) is not None:
         return
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_msenv_drop(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
         owner_label=owner_label, field_name="MsEnvFeaturesOA",
         item_name=_references._item_label(src_type),
         item_guid=_references._guid_str(src_type),
-        reason="feature structure copied without its type"))
+        reason="feature structure copied without its type"), ctx)
 
 
 def _existing_msenv_struct(new_allo):
@@ -2292,33 +2319,34 @@ def _msenv_feature_factories(target):
 
 
 def _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
-                     reason=_MSENV_FEATSTRUC_UNRESOLVABLE_REASON):
+                     reason=_MSENV_FEATSTRUC_UNRESOLVABLE_REASON, ctx=None):
     """REPORT_DROPPED for one MsEnv feature-value spec that is unresolvable/
     complex, or (per `reason`) failed to write (never-silent, G1). Item identity
     is the value when present, else the feature (a complex/open spec has no
     value)."""
     item = src_val if src_val is not None else src_feat
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_msenv_drop(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
         owner_label=owner_label, field_name="MsEnvFeaturesOA",
         item_name=_references._item_label(item),
         item_guid=_references._guid_str(item),
         reason=reason,
-    ))
+    ), ctx)
 
 
-def _drop_msenv_field(dropped, owner_guid, owner_label, src_fs, reason) -> None:
+def _drop_msenv_field(dropped, owner_guid, owner_label, src_fs, reason,
+                      ctx=None) -> None:
     """Field-level REPORT_DROPPED for the whole `MsEnvFeaturesOA` (identity =
     the source structure) -- used when the structure is present but cannot be
     reproduced as a unit (specs unreadable, factory unobtainable, or the
     create/assign failed). Keeps the never-silent guarantee (G1) and the cycle-16 rollout backstop."""
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_msenv_drop(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
         owner_label=owner_label, field_name="MsEnvFeaturesOA",
         item_name=_references._item_label(src_fs),
         item_guid=_references._guid_str(src_fs),
         reason=reason,
-    ))
+    ), ctx)
 
 
 def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
@@ -2347,7 +2375,7 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
     specs = _read_msenv_feature_specs(src_fs)
     if specs is None:  # present but unreadable -> never-silent field drop
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
-                          _MSENV_FEATSTRUC_UNREADABLE_REASON)
+                          _MSENV_FEATSTRUC_UNREADABLE_REASON, ctx=ctx)
         return
     if not specs:  # genuinely empty structure -> no-op (never create empty)
         return
@@ -2359,7 +2387,8 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
         return
     resolved, unresolved = _partition_msenv_specs(missing, target)
     for src_feat, src_val in unresolved:
-        _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val)
+        _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
+                         ctx=ctx)
     if not resolved:  # nothing resolvable -> never an empty struct
         if new_fs is not None and not have:
             _clear_msenv_struct(new_allo)
@@ -2371,7 +2400,7 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
         # Every resolvable spec is lost with the (uncreatable) structure -- report
         # the field once rather than silently drop (never-silent, G1).
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
-                          _MSENV_FEATSTRUC_UNCREATABLE_REASON)
+                          _MSENV_FEATSTRUC_UNCREATABLE_REASON, ctx=ctx)
         return
     fs_factory, cv_factory = factories
     if new_fs is None:
@@ -2385,7 +2414,7 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
                 "owned._reproduce_msenv_features_oa: structure create/assign failed "
                 "for allomorph %s: %s", owner_guid, exc, exc_info=True)
             _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
-                              _MSENV_FEATSTRUC_WRITE_FAILED_REASON)
+                              _MSENV_FEATSTRUC_WRITE_FAILED_REASON, ctx=ctx)
             return
     landed = False
     for src_spec, target_feat, target_val in resolved:
@@ -2404,11 +2433,12 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
                 "for allomorph %s: %s", owner_guid, exc, exc_info=True)
             _drop_msenv_spec(dropped, owner_guid, owner_label,
                              target_feat, target_val,
-                             _MSENV_FEATSPEC_WRITE_FAILED_REASON)
+                             _MSENV_FEATSPEC_WRITE_FAILED_REASON, ctx=ctx)
     if not landed and not have:  # every spec failed (each reported)
         _clear_msenv_struct(new_allo)
         return
-    _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label)
+    _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label,
+                            ctx=ctx)
 
 
 def _clear_msenv_struct(new_allo) -> None:
@@ -2469,7 +2499,7 @@ def _plan_msenv_features_oa(src_allo, ctx, dropped) -> list:
     specs = _read_msenv_feature_specs(src_fs)
     if specs is None:  # present but unreadable -> parity with Move's field drop
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
-                          _MSENV_FEATSTRUC_UNREADABLE_REASON)
+                          _MSENV_FEATSTRUC_UNREADABLE_REASON, ctx=ctx)
         return []
     if not specs:  # genuinely empty structure -> no-op
         return []
@@ -2478,10 +2508,11 @@ def _plan_msenv_features_oa(src_allo, ctx, dropped) -> list:
     resolved, unresolved = _partition_msenv_specs(
         [sp for sp in specs if sp not in carried], ctx.target_handle)
     for src_feat, src_val in unresolved:
-        _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val)
+        _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
+                         ctx=ctx)
     if resolved and _msenv_feature_factories(ctx.target_handle) is None:
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
-                          _MSENV_FEATSTRUC_UNCREATABLE_REASON)
+                          _MSENV_FEATSTRUC_UNCREATABLE_REASON, ctx=ctx)
         return []
     records: list = []
     for spec in carried:
