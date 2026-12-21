@@ -10301,7 +10301,8 @@ def _copy_supplemental_scalars(owner_class, src, new, context, ws_map, dropped,
         owner_class, src, new, source=getattr(context, "source_handle", None),
         target=getattr(context, "target_handle", None), ws_map=ws_map,
         dropped=dropped,
-        owner_guid=owner_guid, owner_label=_owner_label_for(owner_class, src))
+        owner_guid=owner_guid, owner_label=_owner_label_for(owner_class, src),
+        ctx=context)
 
 
 def _fill_custom_values(owner_class, src, new, context, dropped, owner_guid):
@@ -10321,12 +10322,9 @@ def _copy_supplemental_scalars_ctx(owner_class, src, new, context, ws_mapping,
     """Issue #135 slice 2: `_copy_supplemental_scalars` for execute-actions
     that have no `dropped` parameter -- failures land on `context._dropped`
     (attached by `transfer.execute`). Never raises."""
-    dropped = getattr(context, "_dropped", None)
-    if dropped is None:
-        dropped = []
     _copy_supplemental_scalars(
-        owner_class, src, new, context, _ws_map_dict(ws_mapping), dropped,
-        owner_guid)
+        owner_class, src, new, context, _ws_map_dict(ws_mapping),
+        getattr(context, "_dropped", None), owner_guid)
 
 
 def _copy_fs_gloss_fields(owner_class, src_obj, new_obj, context, ws_map,
@@ -10335,11 +10333,9 @@ def _copy_fs_gloss_fields(owner_class, src_obj, new_obj, context, ws_map,
     (+ DisplayToRightOfValues on the feature) for an Fs feature definition or
     symbolic value created on the target. Failures land on `context._dropped`.
     Never raises."""
-    dropped = getattr(context, "_dropped", None)
-    if dropped is None:
-        dropped = []
-    _copy_supplemental_scalars(owner_class, src_obj, new_obj, context, ws_map,
-                               dropped, owner_guid)
+    _copy_supplemental_scalars(
+        owner_class, src_obj, new_obj, context, ws_map,
+        getattr(context, "_dropped", None), owner_guid)
 
 
 def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
