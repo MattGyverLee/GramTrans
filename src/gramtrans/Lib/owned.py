@@ -1584,7 +1584,7 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
     owner_guid = _references._guid_str(src_child)
     records = list(_categories._decide_reference_fields(
         owner_class, owner_guid, src_child, ctx.target_handle, resolver_cache,
-        dropped, source=ctx.source_handle,
+        dropped, source=ctx.source_handle, context=ctx,
     ))
     # Issue #136: Preview twin of the three extra calls the Move twin makes
     # (same calls top-level senses get in `_plan_entry_reference_decisions`).
