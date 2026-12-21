@@ -942,8 +942,13 @@ def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, r
             item_name="", item_guid="",
             reason=f"apply_reference failed: {exc}",
         ))
-    except (AttributeError, TypeError):
-        pass
+    except (AttributeError, TypeError) as exc:
+        references.append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="ReversalIndexEntry", owner_guid=entry_guid,
+            owner_label=owner_label, field_name="PartOfSpeechRA",
+            item_name="", item_guid="",
+            reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
+        ))
 
 
 def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_cache,
