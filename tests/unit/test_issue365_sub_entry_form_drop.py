@@ -87,7 +87,7 @@ def test_create_sub_entry_primary_form_failure_silent_without_fix(monkeypatch):
     """Regression guard: omitting `dropped` on the call used to lose the report."""
     recorded = []
 
-    def _spy(entry, target, ws_id, text, dropped=None, entry_guid=""):
+    def _spy(entry, target, ws_id, text, dropped=None, entry_guid="", ctx=None):
         recorded.append(dropped)
 
     monkeypatch.setattr(reversals, "_set_reversal_form_alt", _spy)
