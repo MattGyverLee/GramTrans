@@ -10322,11 +10322,26 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     # MSA owned by ILexEntry.MorphoSyntaxAnalysesOC.
     sense_factory = ILexSenseFactory(target.GetFactory(ILexSenseFactory))
     msa_by_src_guid = {}
+    entry_label = _owner_label_for("LexEntry", src_entry)
     for src_sense in getattr(src_entry, "SensesOS", None) or []:
         s_guid = _guid_str_from(src_sense)
         try:
             new_sense = sense_factory.Create(DotNetGuid.Parse(s_guid), new_entry)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- reported, closure continues
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "_walk_lex_entry_closure: sense Create failed for %s: %s",
+                s_guid, exc, exc_info=True,
+            )
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="LexEntry",
+                owner_guid=src_guid,
+                owner_label=entry_label,
+                field_name="SensesOS",
+                item_name=_owner_label_for("LexSense", src_sense),
+                item_guid=s_guid,
+                reason=f"create failed: {exc}",
+            ))
             continue
         try:
             sprops = context.source_handle.Senses.GetSyncableProperties(src_sense)
@@ -11783,16 +11798,42 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             "MoStemAllomorph": IMoStemAllomorphFactory,
             "MoAffixAllomorph": IMoAffixAllomorphFactory,
         }[subclass]
+        allo_guid = _guid_str_from(src_allo)
+        field_name = "LexemeFormOA" if is_lexeme_form else "AlternateFormsOS"
+        entry_guid = _guid_str_from(src_entry)
+        entry_label = _owner_label_for("LexEntry", src_entry)
         try:
             factory = factory_iface(target.GetFactory(factory_iface))
             # GUID-preserved (033): this used to be a bare Create(), which
             # regenerated the identity of EVERY transferred allomorph (106/106
             # on the Ejagham Mini sweep).
-            new_allo = create_with_guid(
-                factory, _guid_str_from(src_allo), subclass)
-        except Exception:
+            new_allo = create_with_guid(factory, allo_guid, subclass)
+        except Exception as exc:  # noqa: BLE001 -- reported, not raised
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "_walk_entry_allomorphs: allomorph Create failed for %s: %s",
+                allo_guid, exc, exc_info=True,
+            )
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="LexEntry",
+                owner_guid=entry_guid,
+                owner_label=entry_label,
+                field_name=field_name,
+                item_name=_owner_label_for("MoForm", src_allo),
+                item_guid=allo_guid,
+                reason=f"create failed: {exc}",
+            ))
             return
         if new_allo is None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="LexEntry",
+                owner_guid=entry_guid,
+                owner_label=entry_label,
+                field_name=field_name,
+                item_name=_owner_label_for("MoForm", src_allo),
+                item_guid=allo_guid,
+                reason="create failed: factory returned None",
+            ))
             return
         if is_lexeme_form and entry_ie.LexemeFormOA is None:
             entry_ie.LexemeFormOA = new_allo
