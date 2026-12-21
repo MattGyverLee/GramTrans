@@ -5951,8 +5951,11 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
 
     # --- T010: compound owned-MSA wiring -------------------------------------
     elif class_name in ("MoEndoCompound", "MoExoCompound"):
-        _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
-                            IMoStemMsaFactory, IPartOfSpeech, ICmObject)
+        _wire_compound_msas(
+            src_rule, new_rule, class_name, target, cache,
+            IMoStemMsaFactory, IPartOfSpeech, ICmObject,
+            dropped=dropped, ctx=context, rule_guid=src_guid,
+        )
 
     else:
         raise RuntimeError(
@@ -6006,7 +6009,8 @@ def _iter_all_msas(project):
 
 
 def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
-                        IMoStemMsaFactory, IPartOfSpeech, ICmObject):
+                        IMoStemMsaFactory, IPartOfSpeech, ICmObject, *,
+                        dropped=None, ctx=None, rule_guid=""):
     """Create owned IMoStemMsa children for compound rule member/result slots.
 
     For each of LeftMsaOA, RightMsaOA, and (endo) OverridingMsaOA / (exo) ToMsaOA:
@@ -6017,6 +6021,21 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
     Also carries HeadLast (bool) for IMoEndoCompound.
     Also carries LinkerOA if present (both subtypes).
     """
+    def _report_owned_msa_failure(slot_name, msa_guid, exc):
+        """Issue #542: owned MSA slot failures must reach dropped or exec_skips."""
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=class_name,
+            owner_guid=rule_guid or "",
+            owner_label="",
+            field_name=slot_name,
+            item_name=msa_guid or slot_name,
+            item_guid=msa_guid or "",
+            reason=(
+                f"owned IMoStemMsa for {slot_name} could not be created or "
+                f"assigned ({type(exc).__name__}: {exc})"
+            ),
+        ), ctx=ctx)
+
     def _resolve_pos(src_msa):
         """Return target POS for src_msa.PartOfSpeechRA, or None."""
         try:
@@ -6031,7 +6050,7 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
             pass
         return None
 
-    def _create_owned_msa(src_msa, parent_rule, slot_name):
+    def _create_owned_msa(src_msa, slot_name):
         """Create an IMoStemMsa owned by the compound rule and assign to slot."""
         try:
             msa_guid = str(ICmObject(src_msa).Guid).lower()
@@ -6051,30 +6070,21 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
             tgt_pos = _resolve_pos(src_msa)
             if tgt_pos is not None:
                 new_msa.PartOfSpeechRA = tgt_pos
-        except Exception as e:
-            raise RuntimeError(
-                f"Failed to create owned IMoStemMsa for {slot_name} on "
-                f"{class_name} guid={msa_guid}: {e!r}"
-            ) from e
+        except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+            _report_owned_msa_failure(slot_name, msa_guid, exc)
 
     # Left and Right MSAs are on both subclasses
     for slot in ("LeftMsaOA", "RightMsaOA"):
         src_msa = getattr(src_rule, slot, None)
         if src_msa is not None:
-            try:
-                _create_owned_msa(src_msa, new_rule, slot)
-            except Exception:
-                pass  # non-fatal; missing POS logged via apply_carrier_b residue
+            _create_owned_msa(src_msa, slot)
 
     # Subclass-specific slots
     if class_name == "MoEndoCompound":
         # OverridingMsaOA
         src_msa = getattr(src_rule, "OverridingMsaOA", None)
         if src_msa is not None:
-            try:
-                _create_owned_msa(src_msa, new_rule, "OverridingMsaOA")
-            except Exception:
-                pass
+            _create_owned_msa(src_msa, "OverridingMsaOA")
         # HeadLast (bool)
         try:
             new_rule.HeadLast = src_rule.HeadLast
@@ -6084,10 +6094,7 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
         # ToMsaOA
         src_msa = getattr(src_rule, "ToMsaOA", None)
         if src_msa is not None:
-            try:
-                _create_owned_msa(src_msa, new_rule, "ToMsaOA")
-            except Exception:
-                pass
+            _create_owned_msa(src_msa, "ToMsaOA")
 
     # LinkerOA (optional, both subtypes) — carry if present
     try:
