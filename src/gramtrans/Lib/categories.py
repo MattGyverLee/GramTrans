@@ -5848,10 +5848,25 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
 
     elif class_name == "MoMorphAdhocProhib":
         # Wire FirstMorphemeRA (RA -> IMoMorphSynAnalysis)
-        try:
-            first_morph = getattr(src_rule, "FirstMorphemeRA", None)
-            if first_morph is not None:
+        first_morph = getattr(src_rule, "FirstMorphemeRA", None)
+        if first_morph is not None:
+            try:
                 fm_guid = str(ICmObject(first_morph).Guid).lower()
+            except (AttributeError, TypeError) as exc:
+                # Issue #556: populated FirstMorphemeRA must not swallow GUID reads.
+                _report_adhoc_drop(dropped, DroppedItemRecord(
+                    owner_kind="MoMorphAdhocProhib",
+                    owner_guid=src_guid or "",
+                    owner_label="",
+                    field_name="FirstMorphemeRA",
+                    item_name="FirstMorphemeRA",
+                    item_guid="",
+                    reason=(
+                        f"FirstMorphemeRA reference could not be read "
+                        f"({type(exc).__name__}: {exc})"
+                    ),
+                ), ctx=context)
+            else:
                 tgt_msa = _find_target_obj_by_guid(
                     _iter_all_msas(target), fm_guid)
                 if tgt_msa is not None:
@@ -5865,8 +5880,6 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                         rule_guid=src_guid, field_name="FirstMorphemeRA",
                         member_guid=fm_guid, ctx=context,
                     )
-        except (AttributeError, TypeError):
-            pass
         # Wire RestOfMorphsRS
         try:
             rest_morphs = list(getattr(src_rule, "RestOfMorphsRS", None) or [])
