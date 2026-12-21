@@ -15488,13 +15488,16 @@ def affix_templates_plan_action(piece, context, ws_mapping):
 
 
 def _try_add_affix_template_slot_member(tgt_seq, tgt_slot, *, template_guid,
-                                       seq_name, src_slot, dropped):
+                                       seq_name, src_slot, dropped,
+                                       context=None):
     """Issue #132: never-silent ``Add`` on affix-template slot ref sequences.
 
     Create-time wiring used ``except (AttributeError, TypeError): pass``, so a
     resolved slot whose collection rejected the write left an incomplete
     template with no ``DroppedItemRecord`` (same swallow pattern #134's repair
-    pass already reports via ``_repair_template_slot_seqs``).
+    pass already reports via ``_repair_template_slot_seqs``). When ``dropped``
+    is unwired, append a run-report ``Skip`` on ``context._exec_skips`` instead
+    (issue #386 / #138).
     """
     if tgt_seq is None:
         return
@@ -15517,6 +15520,15 @@ def _try_add_affix_template_slot_member(tgt_seq, tgt_slot, *, template_guid,
                 or f"guid={_short_guid(sg)}",
                 item_guid=sg,
                 reason=reason,
+            ))
+            return
+        exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.AFFIX_TEMPLATES,
+                source_guid=template_guid or f"template:{sg}",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(f"{seq_name} slot {sg or '?'}: {reason}"),
             ))
 
 
@@ -15610,7 +15622,7 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
                         _try_add_affix_template_slot_member(
                             tgt_seq, tgt_slot, template_guid=src_guid,
                             seq_name=seq_name, src_slot=src_slot,
-                            dropped=dropped)
+                            dropped=dropped, context=context)
             # Final / Disabled scalars.
             for bool_prop in ("Final", "Disabled"):
                 try:
