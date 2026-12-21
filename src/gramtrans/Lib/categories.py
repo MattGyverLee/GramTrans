@@ -7408,7 +7408,8 @@ def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
     ))
 
 
-def _append_dropped_once_or_exec_skip(dropped, record, context=None) -> None:
+def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
+                                      category=None) -> None:
     """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #466)."""
     if dropped is not None:
         _append_dropped_once(dropped, record)
@@ -7417,10 +7418,10 @@ def _append_dropped_once_or_exec_skip(dropped, record, context=None) -> None:
     if exec_skips is None:
         return
     cat = (
-        getattr(context, "_closure_category", None)
-        if context is not None
-        else None
-    ) or GrammarCategory.STEMS
+        category
+        or (getattr(context, "_closure_category", None) if context is not None else None)
+        or GrammarCategory.STEMS
+    )
     guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
     item_label = record.item_name or (
         str(record.item_guid)[:8] if record.item_guid else "?")
@@ -7435,7 +7436,8 @@ def _append_dropped_once_or_exec_skip(dropped, record, context=None) -> None:
     ))
 
 
-def _append_dropped_once_or_exec_skip(dropped, record, context=None) -> None:
+def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
+                                      category=None) -> None:
     """FR-010 collector when wired; else ``context._exec_skips`` (#138)."""
     if dropped is not None:
         _append_dropped_once(dropped, record)
@@ -7444,10 +7446,10 @@ def _append_dropped_once_or_exec_skip(dropped, record, context=None) -> None:
     if exec_skips is None:
         return
     cat = (
-        getattr(context, "_closure_category", None)
-        if context is not None
-        else None
-    ) or GrammarCategory.STEMS
+        category
+        or (getattr(context, "_closure_category", None) if context is not None else None)
+        or GrammarCategory.STEMS
+    )
     guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
     item_label = record.item_name or (
         str(record.item_guid)[:8] if record.item_guid else "?")
@@ -7462,7 +7464,8 @@ def _append_dropped_once_or_exec_skip(dropped, record, context=None) -> None:
     ))
 
 
-def _append_dropped_once_or_exec_skip(dropped, record, context=None) -> None:
+def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
+                                      category=None) -> None:
     """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #462)."""
     if dropped is not None:
         _append_dropped_once(dropped, record)
@@ -7471,10 +7474,10 @@ def _append_dropped_once_or_exec_skip(dropped, record, context=None) -> None:
     if exec_skips is None:
         return
     cat = (
-        getattr(context, "_closure_category", None)
-        if context is not None
-        else None
-    ) or GrammarCategory.STEMS
+        category
+        or (getattr(context, "_closure_category", None) if context is not None else None)
+        or GrammarCategory.STEMS
+    )
     guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
     item_label = record.item_name or (
         str(record.item_guid)[:8] if record.item_guid else "?")
