@@ -7686,6 +7686,12 @@ def _plan_entry_reference_decisions(src_entry, context, target):
         # CREATE/LINK leg, nothing is ever created either mode), so Move's
         # and Preview's drop sets are identical by construction.
         _report_dropped_entry_refs(src_entry, dropped, context)
+        if __package__:
+            from . import virtual_ordering as _virtual_ordering
+        else:
+            import virtual_ordering as _virtual_ordering  # type: ignore
+        _virtual_ordering.report_dropped_virtual_orderings(
+            "LexEntry", src_entry, context, dropped)
         # Issue #32 (C3 Preview twin): the entry-type decisions Move's
         # `_run_entryref_create_pass` will apply to each ref it creates --
         # surfaced here, read-only, so Preview shows them (and their drops)
@@ -7771,6 +7777,12 @@ def _plan_entry_reference_decisions(src_entry, context, target):
                 src_sense, None, target, resolver_cache, dropped,
                 tag=None, ws_map=None, source=source))
             _report_dropped_sense_scope_gaps(src_sense, dropped)
+            if __package__:
+                from . import virtual_ordering as _virtual_ordering
+            else:
+                import virtual_ordering as _virtual_ordering  # type: ignore
+            _virtual_ordering.report_dropped_virtual_orderings(
+                "LexSense", src_sense, context, dropped)
             # Feature 029 (T006): read-only Preview twin of the Move sense
             # loop's `pictures.reproduce_sense_pictures` call -- emits the
             # ADD/LINK `ReferenceDecisionRecord` per source picture (plus the
@@ -10332,6 +10344,12 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     # still DROP_REPORTED here, never silently dropped. See
     # `_report_dropped_entry_refs`'s own docstring.
     _report_dropped_entry_refs(src_entry, dropped, context)
+    if __package__:
+        from . import virtual_ordering as _virtual_ordering
+    else:
+        import virtual_ordering as _virtual_ordering  # type: ignore
+    _virtual_ordering.report_dropped_virtual_orderings(
+        "LexEntry", src_entry, context, dropped)
 
     # Feature 024 (T031, US3, FR-008): register the entry into
     # `context._copy_set` (same per-run dict `owned.py`'s allomorph-hung-data
@@ -10439,6 +10457,12 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
             src_sense, new_sense, target, resolver_cache, dropped,
             tag=tag, ws_map=ws_map, source=context.source_handle)
         _report_dropped_sense_scope_gaps(src_sense, dropped)
+        if __package__:
+            from . import virtual_ordering as _virtual_ordering
+        else:
+            import virtual_ordering as _virtual_ordering  # type: ignore
+        _virtual_ordering.report_dropped_virtual_orderings(
+            "LexSense", src_sense, context, dropped)
         # Feature 029 (T006): reproduce this sense's pictures -- the CmPicture
         # object graph + each backing image asset into the target LinkedFiles
         # folder (previously a DROP_REPORTED scope-gap; PicturesOS was removed
