@@ -589,7 +589,18 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
 
     try:
         from SIL.LCModel.Core.Text import TsStringUtils  # lazy -- host-only
-    except ImportError:
+    except ImportError as exc:
+        reason = f"ReversalForm write failed: ImportError: {exc}"
+        _log.warning("_set_reversal_form_alt: %s (entry %s)", reason, entry_guid)
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
+            owner_kind="ReversalIndexEntry",
+            owner_guid=entry_guid,
+            owner_label=text,
+            field_name="ReversalForm",
+            item_name=ws_id,
+            item_guid=ws_id,
+            reason=reason,
+        ))
         return
     try:
         ws_handle = target.WSHandle(ws_id)
