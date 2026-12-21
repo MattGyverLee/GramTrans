@@ -400,10 +400,11 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
     since some of these rows (LexExampleSentence's own DoNotPublishInRC/
     PublishIn) are not registered in the global `REFERENCE_FIELD_MAP`.
 
-    Never raises: `UnmappedItemClassError`/`RuntimeError`/`AttributeError`/
-    `TypeError` from `apply_reference`, and `ImportError` from the lazy
-    `categories` import on the collection-Add path, are logged or recorded as a
-    `DroppedItemRecord` (Principle I -- never silent for a real failure)."""
+    Never raises: any exception from `apply_reference` (including .NET
+    failures that are not `RuntimeError`/`AttributeError`/`TypeError`), and
+    `ImportError` from the lazy `categories` import on the collection-Add
+    path, are logged or recorded as a `DroppedItemRecord` (Principle I /
+    #325 / #344)."""
     if not child_refs:
         return
     target = ctx.target_handle
@@ -429,30 +430,25 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
             except _references.UnmappedItemClassError as exc:
                 _append_dropped(dropped, exc.dropped)  # already owned (#285)
                 continue
-            except RuntimeError as exc:
-                _log.error(
-                    "owned._apply_child_refs: apply_reference failed for %s.%s: %s",
-                    spec.owner_class, spec.field_name, exc, exc_info=True,
+            except Exception as exc:  # noqa: BLE001 -- never-silent (#325)
+                item = getattr(decision, "source_item", None)
+                item_guid = _references._guid_str(item)
+                log_fn = _log.error if isinstance(exc, RuntimeError) else _log.warning
+                log_fn(
+                    "owned._apply_child_refs: apply_reference failed for %s.%s "
+                    "(item=%s): %s",
+                    spec.owner_class, spec.field_name, item_guid, exc,
+                    exc_info=True,
                 )
                 _append_dropped(dropped, DroppedItemRecord(
                     owner_kind=spec.owner_class,
                     owner_guid=owner_guid,
                     owner_label=owner_label,
                     field_name=spec.field_name,
-                    item_name="",
-                    item_guid=_references._guid_str(getattr(decision, "source_item", None)),
-                    reason=f"apply_reference failed: {exc}",
-                ))
-                continue
-            except (AttributeError, TypeError) as exc:
-                _append_dropped(dropped, DroppedItemRecord(
-                    owner_kind=spec.owner_class,
-                    owner_guid=owner_guid,
-                    owner_label=owner_label,
-                    field_name=spec.field_name,
-                    item_name="",
-                    item_guid=_references._guid_str(getattr(decision, "source_item", None)),
-                    reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
+                    item_name=_references._item_label(item) if item else "",
+                    item_guid=item_guid,
+                    reason=(
+                        f"apply_reference failed: {type(exc).__name__}: {exc}"),
                 ))
                 continue
             if not atomic and resolved is not None:
@@ -493,6 +489,54 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                         )
 
 
+def _lazy_import_pictures():
+    """Deferred `pictures` import for the sub-sense picture passes (#352)."""
+    if __package__:
+        from . import pictures as _pictures
+    else:
+        import pictures as _pictures  # type: ignore
+    return _pictures
+
+
+def _report_subsense_pictures_import_failed(src_child, owner_class, dropped) -> None:
+    """Never-silent twin for a failed lazy import on sub-sense pictures (#352)."""
+    owner_guid = _references._guid_str(src_child)
+    owner_label = _references._item_label(src_child)
+    _append_dropped(dropped, DroppedItemRecord(
+        owner_kind=owner_class,
+        owner_guid=owner_guid,
+        owner_label=owner_label,
+        field_name="PicturesOS",
+        item_name=owner_label,
+        item_guid=owner_guid,
+        reason="pictures import failed; sub-sense pictures not wired",
+    ))
+
+
+def _lazy_import_categories():
+    """Deferred `categories` import shared by the sub-sense reference passes."""
+    if __package__:
+        from . import categories as _categories
+    else:
+        import categories as _categories  # type: ignore
+    return _categories
+
+
+def _report_subsense_categories_import_failed(src_child, owner_class, dropped) -> None:
+    """Never-silent twin for a failed lazy import on the sub-sense reference pass (#350)."""
+    owner_guid = _references._guid_str(src_child)
+    owner_label = _references._item_label(src_child)
+    _append_dropped(dropped, DroppedItemRecord(
+        owner_kind=owner_class,
+        owner_guid=owner_guid,
+        owner_label=owner_label,
+        field_name="(reference fields)",
+        item_name=owner_label,
+        item_guid=owner_guid,
+        reason="categories import failed; sub-sense reference fields not wired",
+    ))
+
+
 def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, tag,
                                         resolver_cache, dropped) -> None:
     """Recursive sub-sense leg (`OwnedObjectSpec.recurse`): give the newly
@@ -512,17 +556,15 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
     the reverse (categories -> owned) call and makes the dependency
     genuinely mutual at runtime."""
     try:
-        if __package__:
-            from . import categories as _categories
-        else:
-            import categories as _categories  # type: ignore
-    except ImportError:  # pragma: no cover -- categories.py is always present
+        _categories = _lazy_import_categories()
+    except ImportError as exc:  # pragma: no cover -- categories.py is always present
         _log.warning(
             "owned._apply_full_sense_reference_fields: could not import "
             "categories.py -- skipping the full %s reference-field pass for "
             "a recursively-copied sub-sense (only its own child_refs, if "
-            "any, were applied).", owner_class,
+            "any, were applied): %s", owner_class, exc,
         )
+        _report_subsense_categories_import_failed(src_child, owner_class, dropped)
         return
     ws_map = getattr(ctx, "_ws_map", None)
     owner_guid = _references._guid_str(src_child)
@@ -542,11 +584,14 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
         tag=tag, ws_map=ws_map, source=ctx.source_handle)
     _categories._report_dropped_sense_scope_gaps(src_child, dropped)
     try:
-        if __package__:
-            from . import pictures as _pictures
-        else:
-            import pictures as _pictures  # type: ignore
-    except ImportError:  # pragma: no cover
+        _pictures = _lazy_import_pictures()
+    except ImportError as exc:  # pragma: no cover
+        _log.warning(
+            "owned._apply_full_sense_reference_fields: could not import "
+            "pictures.py -- skipping sense pictures for a recursively-copied "
+            "sub-sense (%s): %s", owner_class, exc,
+        )
+        _report_subsense_pictures_import_failed(src_child, owner_class, dropped)
         return
     _pictures.reproduce_sense_pictures(
         src_child, new_child, ctx, tag, resolver_cache, dropped)
@@ -649,14 +694,29 @@ def _create_owner_plus_type_child(spec, src_child, new_owner, ctx, tag, resolver
                 )
             except _references.UnmappedItemClassError as exc:
                 _append_dropped(dropped, exc.dropped)  # already owned (#285)
-            except RuntimeError as exc:
-                _log.error(
+            except Exception as exc:  # noqa: BLE001 -- never-silent (#346 / #325)
+                log_fn = _log.error if isinstance(exc, RuntimeError) else _log.warning
+                log_fn(
                     "owned._create_owner_plus_type_child: apply_reference "
                     "failed for %s.%s: %s",
                     spec.owner_class, spec.type_ref_field, exc, exc_info=True,
                 )
-            except (AttributeError, TypeError):
-                pass
+                _append_dropped(dropped, DroppedItemRecord(
+                    owner_kind=spec.owner_class,
+                    owner_guid=owner_guid,
+                    owner_label=owner_label,
+                    field_name=spec.type_ref_field or "TypeRA",
+                    item_name=(
+                        _references._item_label(source_type_item)
+                        if source_type_item is not None else ""
+                    ),
+                    item_guid=(
+                        _references._guid_str(source_type_item)
+                        if source_type_item is not None else ""
+                    ),
+                    reason=(
+                        f"apply_reference failed: {type(exc).__name__}: {exc}"),
+                ))
 
     if resolved_type is None:
         fallback = _first_available_item(
@@ -1047,6 +1107,13 @@ def walk_owned_children(src_owner, new_owner, ctx, tag, resolver_cache, dropped,
                         reason="cyclic owned-object reference",
                     ))
                     continue
+                if spec.owner_class == "LexSense":
+                    if __package__:
+                        from . import virtual_ordering as _virtual_ordering
+                    else:
+                        import virtual_ordering as _virtual_ordering  # type: ignore
+                    _virtual_ordering.report_dropped_virtual_orderings(
+                        "LexSense", src_child, ctx, dropped)
                 new_child = _copy_one_owned_child(
                     spec, src_child, new_owner, ctx, tag, resolver_cache, dropped)
                 if new_child is not None:
@@ -1121,16 +1188,14 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
     call time for T030's wiring, so this reverse (owned -> categories) import
     must stay deferred to call time to avoid a module-load-order cycle."""
     try:
-        if __package__:
-            from . import categories as _categories
-        else:
-            import categories as _categories  # type: ignore
-    except ImportError:  # pragma: no cover -- categories.py is always present
+        _categories = _lazy_import_categories()
+    except ImportError as exc:  # pragma: no cover -- categories.py is always present
         _log.warning(
             "owned._plan_full_sense_reference_decisions: could not import "
             "categories.py -- skipping the full %s reference-decision "
-            "preview for a recursively-planned sub-sense.", owner_class,
+            "preview for a recursively-planned sub-sense: %s", owner_class, exc,
         )
+        _report_subsense_categories_import_failed(src_child, owner_class, dropped)
         return ()
     owner_guid = _references._guid_str(src_child)
     records = list(_categories._decide_reference_fields(
@@ -1146,11 +1211,14 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
         tag=None, ws_map=None, source=ctx.source_handle))
     _categories._report_dropped_sense_scope_gaps(src_child, dropped)
     try:
-        if __package__:
-            from . import pictures as _pictures
-        else:
-            import pictures as _pictures  # type: ignore
-    except ImportError:  # pragma: no cover
+        _pictures = _lazy_import_pictures()
+    except ImportError as exc:  # pragma: no cover
+        _log.warning(
+            "owned._plan_full_sense_reference_decisions: could not import "
+            "pictures.py -- skipping sense-picture preview for a "
+            "recursively-planned sub-sense (%s): %s", owner_class, exc,
+        )
+        _report_subsense_pictures_import_failed(src_child, owner_class, dropped)
         return tuple(records)
     records.extend(_pictures.plan_sense_picture_decisions(
         src_child, ctx, resolver_cache, dropped))
@@ -1216,6 +1284,13 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
                         reason="cyclic owned-object reference",
                     ))
                     continue
+                if spec.owner_class == "LexSense":
+                    if __package__:
+                        from . import virtual_ordering as _virtual_ordering
+                    else:
+                        import virtual_ordering as _virtual_ordering  # type: ignore
+                    _virtual_ordering.report_dropped_virtual_orderings(
+                        "LexSense", src_child, ctx, dropped)
                 records.append(ReferenceDecisionRecord(
                     owner_kind=spec.owner_class,
                     owner_guid=owner_guid,
