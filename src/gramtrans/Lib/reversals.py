@@ -947,7 +947,8 @@ def _link_remaining_senses(
 
 
 def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, resolver_cache,
-                         tag, ws_map, source, dropped, entry_guid: str, owner_label: str) -> None:
+                         tag, ws_map, source, dropped, entry_guid: str, owner_label: str,
+                         ctx=None) -> None:
     """T026 (US2) -- apply one entry's `PartOfSpeechRA` `ReferenceDecision`
     (built at plan time by `_decide_reversal_category`) via the SAME 024
     `references.apply_reference` executor every other reference field in
@@ -1021,20 +1022,31 @@ def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, r
             owner_guid=entry_guid, owner_label=owner_label,
         )
     except references.UnmappedItemClassError as exc:
-        references.append_dropped_once(dropped, exc.dropped)  # already owned
+        if exc.dropped is not None:
+            _report_reversal_drop(dropped, ctx, exc.dropped)  # already owned (#285)
     except RuntimeError as exc:
         _log.warning(
             "reversals._apply_pos_decision: RuntimeError applying "
             "PartOfSpeechRA for entry=%s: %s", entry_guid, exc, exc_info=True,
         )
-        references.append_dropped_once(dropped, DroppedItemRecord(
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
             owner_kind="ReversalIndexEntry", owner_guid=entry_guid,
             owner_label=owner_label, field_name="PartOfSpeechRA",
             item_name="", item_guid="",
             reason=f"apply_reference failed: {exc}",
         ))
-    except (AttributeError, TypeError):
-        pass
+    except (AttributeError, TypeError) as exc:
+        _log.warning(
+            "reversals._apply_pos_decision: %s applying PartOfSpeechRA "
+            "for entry=%s: %s",
+            type(exc).__name__, entry_guid, exc, exc_info=True,
+        )
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
+            owner_kind="ReversalIndexEntry", owner_guid=entry_guid,
+            owner_label=owner_label, field_name="PartOfSpeechRA",
+            item_name="", item_guid="",
+            reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
+        ))
 
 
 def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_cache,
@@ -1113,7 +1125,7 @@ def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_ca
     _apply_pos_decision(
         decision.pos_decision, target, target_index, new_entry, resolver_cache, tag,
         getattr(ctx, "_ws_map", None), getattr(ctx, "source_handle", None), dropped,
-        decision.source_entry_guid, entry_label,
+        decision.source_entry_guid, entry_label, ctx,
     )
 
     if residue.has_residue_carrier("ReversalIndexEntry"):
