@@ -449,7 +449,11 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     # ``etu``) are SILENTLY DROPPED and the field lands empty. Computed once;
     # threaded to the create path via exec_ctx._ws_map and to the
     # overwrite/update path via the ws_map= parameter.
-    ws_map = to_ws_map_dict(getattr(plan, "ws_mapping", None))
+    _selection = getattr(plan, "selection", None)
+    ws_map = to_ws_map_dict(
+        getattr(plan, "ws_mapping", None),
+        getattr(_selection, "ws_mapping_choices", ()) if _selection else (),
+    )
 
     # Feature 024 (T010/T016, FR-010/FR-012): per-run dropped-item collector
     # and resolver cache, created HERE (rather than alongside exec_ctx below)
@@ -2821,7 +2825,12 @@ def _create_allomorph_with_guid(target, new_entry, src_guid: str, src_allo, sour
     # flexicon's BaseOperations.ApplySyncableProperties now handles ITsString
     # wrapping for raw-str scalars (landed 2026-06-19).
     src_props = source.Allomorphs.GetSyncableProperties(src_allo)
-    target.Allomorphs.ApplySyncableProperties(new_allo, src_props)
+    if __package__:
+        from . import categories as _cats
+    else:
+        import categories as _cats  # type: ignore
+    _cats._apply_allomorph_syncable_props_split_msenv(
+        target, new_allo, src_props, src_guid)
 
     # MorphTypeRA is an object reference to a global FW morph-type list item
     # — same GUID across every FW project. ApplySyncableProperties dropped
@@ -5064,7 +5073,12 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
                 src_props, tgt_pre_props, tag, log,
                 GrammarCategory.ALLOMORPH, overwrite.target_guid, tag.run_id,
             )
-            target.Allomorphs.ApplySyncableProperties(tgt_allo, src_props, ws_map=ws_map)
+            if __package__:
+                from . import categories as _cats_ow
+            else:
+                import categories as _cats_ow  # type: ignore
+            _cats_ow._apply_allomorph_syncable_props_split_msenv(
+                target, tgt_allo, src_props, src_guid, ws_map=ws_map)
         if value_filler is not None and src_allo is not None:
             value_filler.fill(
                 "MoForm", src_allo, tgt_allo, dropped, src_guid,

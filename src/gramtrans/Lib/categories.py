@@ -1584,7 +1584,7 @@ def inflection_features_plan_action(piece, context: RunContext, ws_mapping: WSMa
     )
 
 
-def _ws_map_dict(ws_mapping):
+def _ws_map_dict(ws_mapping, ws_choices=()):
     """Normalize the execute-time `ws_mapping` arg into a
     ``{source_ws_id: target_ws_id}`` dict.
 
@@ -1600,8 +1600,21 @@ def _ws_map_dict(ws_mapping):
             from .ws_mapping import to_ws_map_dict
         else:
             from ws_mapping import to_ws_map_dict  # type: ignore
-        return to_ws_map_dict(ws_mapping)
+        return to_ws_map_dict(ws_mapping, ws_choices)
     return {}
+
+
+def _ws_map_dict_from_plan(plan):
+    """Flatten a run plan's mapping, honouring operator SKIP choices (#324)."""
+    if plan is None:
+        return {}
+    ws_mapping = getattr(plan, "ws_mapping", None)
+    if isinstance(ws_mapping, dict):
+        return ws_mapping
+    selection = getattr(plan, "selection", None)
+    choices = (getattr(selection, "ws_mapping_choices", ())
+               if selection is not None else ())
+    return _ws_map_dict(ws_mapping, choices)
 
 
 def _is_dotnet(obj) -> bool:
@@ -2355,11 +2368,16 @@ class _CustomFieldRecord:
     list_root_guid : str | None
         GUID of the possibility-list root for ReferenceAtomic /
         ReferenceCollection fields; ``None`` for all other types.
+    destination_class : int
+        LCM destination class id (``GetDstClsId``) for object-typed custom
+        fields: ``StText`` for multiparagraph (OwningAtomic), list-item class
+        for ReferenceAtomic/Collection (``CmPossibility``, ``CmLocation``, …).
+        0 for basic value types (ignored by AddCustomField) or when unknown.
     """
 
     __slots__ = (
         "guid", "Guid", "owner_class", "name", "field_id",
-        "field_type", "list_root_guid", "ws_selector",
+        "field_type", "list_root_guid", "ws_selector", "destination_class",
     )
 
     def __init__(
@@ -2370,6 +2388,7 @@ class _CustomFieldRecord:
         field_type: int = 0,
         list_root_guid: str = "",
         ws_selector: int = 0,
+        destination_class: int = 0,
     ):
         # Synthetic identity: custom fields have no LCM Guid.  Use
         # "cf:<owner>:<name>" as the canonical key.
@@ -2381,6 +2400,7 @@ class _CustomFieldRecord:
         self.field_type = field_type
         self.list_root_guid = list_root_guid
         self.ws_selector = ws_selector
+        self.destination_class = destination_class
 
     @property
     def concrete(self):
@@ -2446,7 +2466,7 @@ def _harvest_field_shape(project, flid):
     deadlocking every subsequent Save/Close. Diagnosed live from managed
     stacks; see specs/016-custom-fields-wizard-tab/probe-results.md addendum.
 
-    Returns (0, 0, "") when the MDC is unreachable (host-free unit tests).
+    Returns (0, 0, "", 0) when the MDC is unreachable (host-free unit tests).
     """
     try:
         from SIL.LCModel.Infrastructure import IFwMetaDataCacheManaged  # noqa: PLC0415
@@ -2462,9 +2482,14 @@ def _harvest_field_shape(project, flid):
                 list_root_guid = root
         except Exception:  # noqa: BLE001 -- non-list fields may throw
             pass
-        return field_type, ws_selector, list_root_guid
+        destination_class = 0
+        try:
+            destination_class = int(mdc.GetDstClsId(flid))
+        except Exception:  # noqa: BLE001 -- host-free fakes may omit this
+            pass
+        return field_type, ws_selector, list_root_guid, destination_class
     except Exception:  # noqa: BLE001 -- no live LCM (unit tests) / bad flid
-        return 0, 0, ""
+        return 0, 0, "", 0
 
 
 def _enumerate_custom_fields(project):
@@ -2486,22 +2511,28 @@ def _enumerate_custom_fields(project):
         try:
             for row in cf_ops.GetAllFields(cls):
                 ws_selector = 0
+                destination_class = 0
                 if len(row) >= 4:
                     field_id, label, field_type, list_root_guid = (
                         row[0], row[1], row[2], row[3]
                     )
                     list_root_guid = list_root_guid or ""
+                    if field_id:
+                        _harvested = _harvest_field_shape(project, field_id)
+                        ws_selector = _harvested[1]
+                        destination_class = _harvested[3]
                 else:
                     # Shipping-flexicon 2-tuple path: enrich from the MDC.
                     field_id, label = row[0], row[1]
-                    field_type, ws_selector, list_root_guid = (
-                        _harvest_field_shape(project, field_id)
-                    )
+                    (field_type, ws_selector, list_root_guid,
+                     destination_class) = _harvest_field_shape(
+                        project, field_id)
                 yield _CustomFieldRecord(
                     cls, label, field_id,
                     field_type=field_type,
                     list_root_guid=list_root_guid,
                     ws_selector=ws_selector,
+                    destination_class=destination_class,
                 )
         except Exception:
             # Class missing or read error -- continue with other classes.
@@ -2666,6 +2697,7 @@ def custom_fields_plan_action(piece, context, ws_mapping):
             f"(type {piece.field_type}) in target via MDC AddCustomField."
         ),
         field_ws=getattr(piece, "ws_selector", 0),
+        destination_class=getattr(piece, "destination_class", 0),
     )
 
 
@@ -4349,11 +4381,16 @@ def exception_features_execute_action(action: PlannedAction, context: RunContext
     cache = getattr(target, "Cache")
     feature_system = cache.LangProject.MsFeatureSystemOA
     target_val = None
+    if __package__:
+        from . import owned as _owned_mod
+    else:
+        import owned as _owned_mod  # type: ignore
     for feat in feature_system.FeaturesOC:
-        if not hasattr(feat, "ValuesOC"):
+        values = getattr(_owned_mod._cast_ifs_closed_feature(feat), "ValuesOC", None)
+        if not values:
             continue
         try:
-            for v in feat.ValuesOC:
+            for v in values:
                 if _guid_str_from(v) == val_guid:
                     target_val = v
                     break
@@ -8203,8 +8240,7 @@ def _create_target_lex_ref_type(source_type, ctx, dropped, *, record_failure=Tru
                 ("Name", "Abbreviation", "Description",
                  "ReverseName", "ReverseAbbreviation"),
                 source=source, target=target,
-                ws_map=_ws_map_dict(getattr(
-                    getattr(ctx, "_run_plan", None), "ws_mapping", None)),
+                ws_map=_ws_map_dict_from_plan(getattr(ctx, "_run_plan", None)),
             )
         except (AttributeError, TypeError):
             pass
@@ -9582,6 +9618,38 @@ _SENSE_SCOPE_GAP_FIELDS = (
 )
 
 
+def _report_dropped_sense_create_failure(dropped, src_entry, src_sense, reason) -> None:
+    """Issue #331: a top-level sense that failed ``ILexSenseFactory.Create``."""
+    if dropped is None:
+        return
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=_guid_str_from(src_entry),
+        owner_label=_owner_label_for("LexEntry", src_entry),
+        field_name="SensesOS",
+        item_name=_owner_label_for("LexSense", src_sense),
+        item_guid=_guid_str_from(src_sense),
+        reason=reason,
+    ))
+
+
+def _report_dropped_allomorph_create_failure(dropped, src_entry, src_allo,
+                                             is_lexeme_form, reason) -> None:
+    """Issue #331: lexeme form or alternate allomorph create returned / raised."""
+    if dropped is None:
+        return
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=_guid_str_from(src_entry),
+        owner_label=_owner_label_for("LexEntry", src_entry),
+        field_name=("LexemeFormOA" if is_lexeme_form
+                    else "AlternateFormsOS"),
+        item_name=_class_name_of(src_allo) or "(allomorph)",
+        item_guid=_guid_str_from(src_allo),
+        reason=reason,
+    ))
+
+
 def _report_dropped_sense_scope_gaps(src_sense, dropped) -> None:
     """Emit one `DroppedItemRecord` per item referenced by the remaining
     unconditional sense-scope-gap fields (`_SENSE_SCOPE_GAP_FIELDS`, now just
@@ -10309,7 +10377,10 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         s_guid = _guid_str_from(src_sense)
         try:
             new_sense = sense_factory.Create(DotNetGuid.Parse(s_guid), new_entry)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- never silent (#331)
+            _report_dropped_sense_create_failure(
+                dropped, src_entry, src_sense,
+                f"sense create failed: {type(exc).__name__}: {exc}")
             continue
         try:
             sprops = context.source_handle.Senses.GetSyncableProperties(src_sense)
@@ -11638,6 +11709,17 @@ def _reproduce_affix_process(src_rule, src_entry, entry_ie, is_lexeme_form,
 _MSENV_STRUCT_PROPS = ("MsEnvFeatures", "MsEnvFeaturesGuid")
 
 
+def _apply_allomorph_syncable_props_split_msenv(target, new_allo, props, src_guid, *,
+                                                ws_map=None) -> None:
+    """Apply allomorph syncable props except MsEnv, which flexicon may refuse
+    part-way (#317/#326); residue and hung-data legs still run after."""
+    props = dict(props)
+    msenv_props = {k: props.pop(k) for k in _MSENV_STRUCT_PROPS if k in props}
+    target.Allomorphs.ApplySyncableProperties(new_allo, props, ws_map=ws_map)
+    if msenv_props:
+        _apply_msenv_struct(target, new_allo, msenv_props, src_guid)
+
+
 def _apply_msenv_struct(target, new_allo, msenv_props, src_guid) -> None:
     """flexicon's `MsEnvFeaturesOA` write, on its own so its refusal stays
     local. It raises `FP_ParameterError` for a feature/value the target lacks;
@@ -11762,9 +11844,15 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             # on the Ejagham Mini sweep).
             new_allo = create_with_guid(
                 factory, _guid_str_from(src_allo), subclass)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- never silent (#331)
+            _report_dropped_allomorph_create_failure(
+                dropped, src_entry, src_allo, is_lexeme_form,
+                f"allomorph create failed: {type(exc).__name__}: {exc}")
             return
         if new_allo is None:
+            _report_dropped_allomorph_create_failure(
+                dropped, src_entry, src_allo, is_lexeme_form,
+                "allomorph create failed (factory returned None)")
             return
         if is_lexeme_form and entry_ie.LexemeFormOA is None:
             entry_ie.LexemeFormOA = new_allo
@@ -12855,8 +12943,7 @@ def _wire_prod_restrictions(context, target):
         _copy_multistrings_ws_mapped(
             src_item, new_item, ("Name", "Abbreviation", "Description"),
             source=source, target=target,
-            ws_map=_ws_map_dict(getattr(
-                getattr(context, "_run_plan", None), "ws_mapping", None)),
+            ws_map=_ws_map_dict_from_plan(getattr(context, "_run_plan", None)),
         )
     return skips
 
@@ -16357,7 +16444,7 @@ def _wire_phoneme_codes(context, target, tag):
     # handle written into the target throws inside XMLBackendProvider.Commit and
     # discards the ENTIRE unit of work). `_copy_multistrings_ws_mapped` maps by
     # WS *Id* and skips a source WS with no target counterpart.
-    ws_map = _ws_map_dict(getattr(plan, "ws_mapping", None))
+    ws_map = _ws_map_dict_from_plan(plan)
     _vern_scope = _matcher._census.WS_SCOPE_VERNACULAR
     src_vern = _matcher.ws_handles_for(source).get(_vern_scope)
     tgt_vern = _matcher.ws_handles_for(target).get(_vern_scope)
@@ -16537,7 +16624,7 @@ def _wire_phoneme_features(context, target, tag):
     # WS-FIDELITY: narrowed props carry no multistring today, but `ws_map` is
     # threaded anyway so a future `GetSyncableProperties` addition cannot
     # reach LCM with an unmapped source WS handle (T024g).
-    ws_map = _ws_map_dict(getattr(plan, "ws_mapping", None))
+    ws_map = _ws_map_dict_from_plan(plan)
 
     filled = 0
     already = 0
@@ -21154,7 +21241,7 @@ def _repair_rule_input_poses(context, target, picks, dropped, skips):
 
 
 def _insert_missing_in_order(tgt_seq, src_items, by_guid, on_absent,
-                             on_insert_failed=None):
+                             on_insert_failed=None, on_member_landed=None):
     """Insert-only sequence repair shared by the #134 late passes.
 
     The target's members must be an in-order subsequence of the source's,
@@ -21189,23 +21276,25 @@ def _insert_missing_in_order(tgt_seq, src_items, by_guid, on_absent,
                 raise
         chain = _late_ref_guid_chain(tgt_seq)
         confirmed = idx < len(chain) and chain[idx] == g
-        if write_error and confirmed:
-            import logging as _logging
-            _logging.getLogger("gramtrans.Lib.categories").warning(
-                "insert_missing_in_order: Insert(%s) raised but read-back "
-                "shows member at index %s (%s)",
-                g, idx, write_error,
-            )
+        if confirmed:
+            if on_member_landed is not None:
+                on_member_landed(src_obj, g)
+            if write_error:
+                import logging as _logging
+                _logging.getLogger("gramtrans.Lib.categories").warning(
+                    "insert_missing_in_order: Insert(%s) raised but read-back "
+                    "shows member at index %s (%s)",
+                    g, idx, write_error,
+                )
             idx += 1
+            if write_error is None:
+                writes += 1
             continue
-        if write_error or not confirmed:
-            detail = write_error or (
-                "Insert returned but member absent on read-back")
-            if on_insert_failed is not None:
-                on_insert_failed(src_obj, g, detail)
-            continue
-        idx += 1
-        writes += 1
+        detail = write_error or (
+            "Insert returned but member absent on read-back")
+        if on_insert_failed is not None:
+            on_insert_failed(src_obj, g, detail)
+        continue
     return writes
 
 
@@ -21361,6 +21450,16 @@ def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
     return writes
 
 
+def _retract_moform_member_drop(dropped, owner_guid, field_name, item_guid):
+    """Issue #332: drop records from an earlier create-time pass for the same
+    (allomorph, field, item) are stale once the #134 late repair pass lands the
+    member. Mirrors ``_repair_rule_input_poses``'s per-item stale-key removal."""
+    if not dropped or not owner_guid or not field_name:
+        return
+    key = (owner_guid, field_name, item_guid or "")
+    dropped[:] = [r for r in dropped if _dropped_key(r) != key]
+
+
 def _repair_allomorph_refs(context, target, picks, dropped, skips):
     """#134 MED: `PhoneEnvRC`, `PositionRS`, `StemNameRA` on allomorphs that
     are ALREADY in the target (create-time wiring never revisits them, so an
@@ -21489,17 +21588,17 @@ def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips):
                 add_error = f"{type(exc).__name__}: {exc}"
             confirmed, readback_error = _infl_feat_in_collection(
                 tgt_envs, found, eg)
-            if confirmed and add_error is None:
+            if confirmed:
+                _retract_moform_member_drop(dropped, g, "PhoneEnvRC", eg)
                 have.add(eg)
-                writes += 1
-                continue
-            if confirmed and add_error:
-                import logging as _logging
-                _logging.getLogger("gramtrans.Lib.categories").warning(
-                    "late allomorph repair: allomorph %s PhoneEnvRC Add(%s) "
-                    "raised but read-back shows member present (%s)",
-                    g, eg, add_error)
-                have.add(eg)
+                if add_error is None:
+                    writes += 1
+                else:
+                    import logging as _logging
+                    _logging.getLogger("gramtrans.Lib.categories").warning(
+                        "late allomorph repair: allomorph %s PhoneEnvRC Add(%s) "
+                        "raised but read-back shows member present (%s)",
+                        g, eg, add_error)
                 continue
             reason = add_error or readback_error or (
                 "Add returned normally but environment is absent from "
@@ -21516,6 +21615,8 @@ def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips):
             lambda o, og, detail: _drop(
                 "PositionRS", o, og,
                 f"PositionRS Insert failed during late repair ({detail})"),
+            on_member_landed=lambda _o, og: _retract_moform_member_drop(
+                dropped, g, "PositionRS", og),
         )
         if n is None:
             skips.append(Skip(
@@ -21545,6 +21646,7 @@ def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips):
             if _try_wire_allomorph_stem_name_ra(
                     tgt_c, found, sg, owner_guid=g, src_allo=src_form,
                     dropped=dropped):
+                _retract_moform_member_drop(dropped, g, "StemNameRA", sg)
                 writes += 1
         else:
             _drop("StemNameRA", src_sn, sg,

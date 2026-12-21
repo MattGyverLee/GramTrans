@@ -7,7 +7,7 @@
       "verdict_produced": "HARNESS_ERROR",
       "verdict_expected": "HARNESS_ERROR",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "ARTIFACT-INTEGRITY",
@@ -15,7 +15,7 @@
       "verdict_produced": "INCOMPLETE",
       "verdict_expected": "INCOMPLETE",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "BASELINE-DELTA",
@@ -23,7 +23,7 @@
       "verdict_produced": "VACUOUS",
       "verdict_expected": "VACUOUS",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "CATEGORY-COVERAGE",
@@ -31,7 +31,7 @@
       "verdict_produced": "COVERAGE_REDUCED",
       "verdict_expected": "COVERAGE_REDUCED",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "CLEAN-CLOSE",
@@ -39,7 +39,7 @@
       "verdict_produced": "HARNESS_ERROR",
       "verdict_expected": "HARNESS_ERROR",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "COMPARISONS-PERFORMED",
@@ -47,7 +47,7 @@
       "verdict_produced": "VACUOUS",
       "verdict_expected": "VACUOUS",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "EMPTY-CORROBORATION",
@@ -55,39 +55,39 @@
       "verdict_produced": "VACUOUS",
       "verdict_expected": "VACUOUS",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "FIELD-PLANE:link",
       "seeded_defect": "a set source reference arriving unset, with no drop or skip record for it",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:18a72de5c95ac5a99c57adcbd47e3d4880417d8960e13228eee09608da698455",
-      "recorded_at": "2026-12-14"
+      "guard_module_hash": "sha256:f5addd9c63b7ef638b62f421eb12f4886242d47f6735370c535c0c53d1b9d486",
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "FIELD-PLANE:order",
       "seeded_defect": "an order-critical owned sequence arriving scrambled with identical membership",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:18a72de5c95ac5a99c57adcbd47e3d4880417d8960e13228eee09608da698455",
-      "recorded_at": "2026-12-14"
+      "guard_module_hash": "sha256:f5addd9c63b7ef638b62f421eb12f4886242d47f6735370c535c0c53d1b9d486",
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "FIELD-PLANE:text",
       "seeded_defect": "a text value arriving with trailing whitespace added",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:18a72de5c95ac5a99c57adcbd47e3d4880417d8960e13228eee09608da698455",
-      "recorded_at": "2026-12-14"
+      "guard_module_hash": "sha256:f5addd9c63b7ef638b62f421eb12f4886242d47f6735370c535c0c53d1b9d486",
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "FIELD-PLANE:ws-alternatives",
       "seeded_defect": "a source writing system the run declared it would create, resolving to nothing in the target",
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
-      "guard_module_hash": "sha256:18a72de5c95ac5a99c57adcbd47e3d4880417d8960e13228eee09608da698455",
-      "recorded_at": "2026-12-14"
+      "guard_module_hash": "sha256:f5addd9c63b7ef638b62f421eb12f4886242d47f6735370c535c0c53d1b9d486",
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "HANDLE-INTEGRITY",
@@ -95,7 +95,7 @@
       "verdict_produced": "HARNESS_ERROR",
       "verdict_expected": "HARNESS_ERROR",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "IDEMPOTENCY-IN-WRITTEN-CLASSES",
@@ -103,7 +103,7 @@
       "verdict_produced": "NON_IDEMPOTENT",
       "verdict_expected": "NON_IDEMPOTENT",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "NO-ENGINE-BUG-AS-LOSS",
@@ -111,7 +111,7 @@
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "NO-EXTRA",
@@ -119,7 +119,7 @@
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "NO-TRUNCATION",
@@ -127,7 +127,7 @@
       "verdict_produced": "HARNESS_ERROR",
       "verdict_expected": "HARNESS_ERROR",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "PLAN-CONSERVATION",
@@ -135,7 +135,7 @@
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "TOTAL-ACCOUNTING",
@@ -143,7 +143,7 @@
       "verdict_produced": "UNEXPLAINED_LOSS",
       "verdict_expected": "UNEXPLAINED_LOSS",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     },
     {
       "guard": "UNHANDLED-SUBTYPE",
@@ -151,7 +151,7 @@
       "verdict_produced": "HARNESS_ERROR",
       "verdict_expected": "HARNESS_ERROR",
       "guard_module_hash": "sha256:9f2d1a662fe661386e5e64d2d097603a3ea9f5d555a5f07118745d2f8a376758",
-      "recorded_at": "2026-12-14"
+      "recorded_at": "2026-12-16"
     }
   ]
 }

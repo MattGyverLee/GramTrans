@@ -79,7 +79,23 @@ def required_ws_set(pairs: Iterable[Tuple[str, WSKind]]) -> FrozenSet[Tuple[str,
     return frozenset(pairs)
 
 
-def to_ws_map_dict(ws_mapping) -> dict:
+#: Mapped target Id for a source writing system the operator skipped on the
+# Writing Systems page. flexicon drops values whose mapped Id is absent from
+# the target -- unlike an unmapped Id, which would write by identity (#324).
+_SKIPPED_WS_TARGET_ID = "__gramtrans:skipped-writing-system__"
+
+
+def operator_skipped_ws_tags(ws_choices=()) -> frozenset:
+    """Source writing-system Ids the user chose to SKIP in the WS wizard."""
+    out = set()
+    for c in ws_choices or ():
+        choice = getattr(c, "choice", c)
+        if getattr(choice, "value", choice) == WSChoice.SKIP.value:
+            out.add(c.source_ws_id)
+    return frozenset(out)
+
+
+def to_ws_map_dict(ws_mapping, ws_choices=()) -> dict:
     """Flatten a `WSMapping` into the ``{source_ws_id: target_ws_id}`` dict that
     flexicon's ``BaseOperations.ApplySyncableProperties(item, props, ws_map=...)``
     expects.
@@ -93,12 +109,20 @@ def to_ws_map_dict(ws_mapping) -> dict:
     produces that dict once so the execute layer can pass it to every
     ApplySyncableProperties call.
 
+    Per FR-211 / issue #324, each operator SKIP choice is also mapped to
+    ``_SKIPPED_WS_TARGET_ID`` so flexicon does not write that tag by identity
+    when the target already has a writing system with the same Id.
+
     Returns ``{}`` for a None / empty mapping (identity behavior downstream).
     """
     if ws_mapping is None:
-        return {}
-    entries = getattr(ws_mapping, "entries", None) or ()
-    return {e.source_ws_id: e.target_ws_id for e in entries if e.target_ws_id}
+        out: dict = {}
+    else:
+        entries = getattr(ws_mapping, "entries", None) or ()
+        out = {e.source_ws_id: e.target_ws_id for e in entries if e.target_ws_id}
+    for tag in operator_skipped_ws_tags(ws_choices):
+        out.setdefault(tag, _SKIPPED_WS_TARGET_ID)
+    return out
 
 
 def validate(ws_mapping: WSMapping,
@@ -822,19 +846,143 @@ class SourceWSUsage:
     kind: WSKind
     alternatives: int   # multistring alternatives in the whole project
     active: bool        # listed among the project's current writing systems
+    # Built-in (non-custom-field) alternatives; equals `alternatives` when custom
+    # field names could not be read from the source handle (#335).
+    builtin_alternatives: int = 0
 
 
 #: One multilingual alternative in a `.fwdata` file.
 _ALTERNATIVE_RE = re.compile(rb'<A(?:Uni|Str) ws="([^"]+)"')
+#: Element opens/closes that carry field structure (not `AUni` / `AStr` leaves).
+_FWDATA_TAG_RE = re.compile(rb'<(/?)([A-Za-z][\w.-]*)')
+_FWDATA_CUSTOM_OPEN_RE = re.compile(rb'<Custom\b')
+_FWDATA_CUSTOM_CLOSE_RE = re.compile(rb'</Custom\b')
+_FWDATA_STRUCT_TAGS = frozenset({b"AUni", b"AStr", b"Run", b"Uni"})
+
+_CUSTOM_FIELD_OWNER_CLASSES = (
+    "LexEntry", "LexSense", "LexExampleSentence", "MoForm",
+)
 
 
-@lru_cache(maxsize=4)
-def _count_alternatives(path: str, _mtime_ns: int, _size: int) -> tuple:
-    counts: Counter = Counter()
+def _custom_field_label(rec) -> Optional[str]:
+    if isinstance(rec, str):
+        return rec or None
+    if isinstance(rec, (tuple, list)):
+        if len(rec) >= 2 and isinstance(rec[1], str):
+            return rec[1] or None
+        rec = rec[-1] if rec else None
+    if rec is None:
+        return None
+    if isinstance(rec, str):
+        return rec or None
+    return getattr(rec, "Label", None) or getattr(rec, "Name", None) or getattr(rec, "name", None)
+
+
+def _source_custom_field_labels(source) -> Optional[FrozenSet[str]]:
+    """Custom-field element names in the source `.fwdata`, or None when unreadable."""
+    try:
+        proj = source if getattr(source, "CustomFields", None) else getattr(source, "project", source)
+    except Exception:  # noqa: BLE001
+        return None
+    cf_ops = getattr(proj, "CustomFields", None)
+    if cf_ops is None:
+        return None
+    names: Set[str] = set()
+    any_class_ok = False
+    for cls in _CUSTOM_FIELD_OWNER_CLASSES:
+        try:
+            rows = list(cf_ops.GetAllFields(cls))
+        except Exception:  # noqa: BLE001
+            continue
+        any_class_ok = True
+        for rec in rows:
+            label = _custom_field_label(rec)
+            if label:
+                names.add(label)
+    return frozenset(names) if any_class_ok else None
+
+
+def _mapped_source_ws_tags(ws_mapping) -> Set[str]:
+    if ws_mapping is None:
+        return set()
+    return {e.source_ws_id for e in (getattr(ws_mapping, "entries", None) or ())}
+
+
+@lru_cache(maxsize=8)
+def _count_alternatives(
+    path: str,
+    custom_labels_key: tuple,
+    _mtime_ns: int,
+    _size: int,
+) -> tuple:
+    """Per-tag totals from `.fwdata`: (tag, alternatives, builtin_alternatives).
+
+    ``builtin`` excludes alternatives inside ``<Custom>`` wrappers (and, when the
+    source field catalog is readable, legacy element-named custom fields).
+    """
+    custom_labels = frozenset(custom_labels_key) if custom_labels_key else None
+    custom_b = ({lbl.encode("utf-8") for lbl in custom_labels}
+                if custom_labels is not None else None)
+    total: Counter = Counter()
+    builtin: Counter = Counter()
+    stack: list[bytes] = []
+    custom_depth = 0
+
+    def _in_custom_field() -> bool:
+        if custom_depth > 0 or b"Custom" in stack:
+            return True
+        if not custom_b:
+            return False
+        return any(frame in custom_b for frame in stack)
+
     with open(path, "rb") as f:
         for line in f:
-            counts.update(_ALTERNATIVE_RE.findall(line))
-    return tuple((t.decode("utf-8"), n) for t, n in counts.items())
+            pos = 0
+            while pos < len(line):
+                alt = _ALTERNATIVE_RE.search(line, pos)
+                custom_open = _FWDATA_CUSTOM_OPEN_RE.search(line, pos)
+                custom_close = _FWDATA_CUSTOM_CLOSE_RE.search(line, pos)
+                tag = _FWDATA_TAG_RE.search(line, pos)
+                candidates = [(m.start(), "alt", m) for m in (alt,) if m]
+                for m in (custom_open, custom_close, tag):
+                    if m is not None:
+                        kind = "custom_open" if m is custom_open else (
+                            "custom_close" if m is custom_close else "tag")
+                        candidates.append((m.start(), kind, m))
+                if not candidates:
+                    break
+                candidates.sort(key=lambda t: t[0])
+                _, kind, match = candidates[0]
+                if kind == "custom_open":
+                    custom_depth += 1
+                    pos = match.end()
+                    continue
+                if kind == "custom_close":
+                    custom_depth = max(0, custom_depth - 1)
+                    pos = match.end()
+                    continue
+                if kind == "tag":
+                    close, raw = match.groups()
+                    name = raw.split(b":")[-1]
+                    pos = match.end()
+                    if name in _FWDATA_STRUCT_TAGS:
+                        continue
+                    if close:
+                        if stack and stack[-1] == name:
+                            stack.pop()
+                    else:
+                        stack.append(name)
+                    continue
+                ws = match.group(1)
+                total[ws] += 1
+                if not _in_custom_field():
+                    builtin[ws] += 1
+                pos = match.end()
+    rows = []
+    for ws_b, n in total.items():
+        tag = ws_b.decode("utf-8")
+        rows.append((tag, n, builtin[ws_b]))
+    return tuple(rows)
 
 
 def _loadable_tags(source) -> Optional[Set[str]]:
@@ -868,7 +1016,9 @@ def source_ws_usage(source) -> Tuple[SourceWSUsage, ...]:
     try:
         path = str(source.project.ProjectId.Path)
         st = os.stat(path)
-        counts = _count_alternatives(path, st.st_mtime_ns, st.st_size)
+        labels = _source_custom_field_labels(source)
+        label_key = tuple(sorted(labels)) if labels is not None else ()
+        counts = _count_alternatives(path, label_key, st.st_mtime_ns, st.st_size)
     except Exception:  # noqa: BLE001 -- no file behind this handle
         _log.debug("source_ws_usage: no readable project file", exc_info=True)
         return ()
@@ -877,7 +1027,7 @@ def source_ws_usage(source) -> Tuple[SourceWSUsage, ...]:
     vern_bases = {t.split("-", 1)[0] for t, k in active.items()
                   if k == WSKind.VERNACULAR}
     out = []
-    for tag, n in counts:
+    for tag, n, n_builtin in counts:
         if loadable is not None and tag not in loadable:
             _log.warning("source_ws_usage: %d alternative(s) in %r are in the "
                          "project file but were not loaded by FieldWorks", n, tag)
@@ -886,7 +1036,7 @@ def source_ws_usage(source) -> Tuple[SourceWSUsage, ...]:
         if kind is None:
             kind = (WSKind.VERNACULAR if tag.split("-", 1)[0] in vern_bases
                     else WSKind.ANALYSIS)
-        out.append(SourceWSUsage(tag, kind, n, tag in active))
+        out.append(SourceWSUsage(tag, kind, n, tag in active, n_builtin))
     return tuple(sorted(out, key=lambda u: (-u.alternatives, u.tag)))
 
 
@@ -902,35 +1052,44 @@ def ws_usage_losses(source, target, ws_mapping, ws_choices=()) -> list:
 
     * Not mapped, and the target has no active writing system with that tag:
       skipped by the operator when `ws_choices` says so, else simply unmapped.
-    * Inactive in the source: lost whatever the mapping says, because flexicon
-      reads source text in active writing systems only. Reported even for a
+    * Inactive in the source: built-in field text is lost (flexicon reads
+      active writing systems only). Custom-field values may still transfer
+      (#306) and are excluded from the count (#335). Reported even for a
       MAP/CREATE row, so creating the target writing system cannot look like a
       transfer of its content."""
     usage = source_ws_usage(source)
     if not usage:
         return []
-    mapped = to_ws_map_dict(ws_mapping)
-    skipped = {c.source_ws_id for c in ws_choices or ()
-               if getattr(c.choice, "value", c.choice) == WSChoice.SKIP.value}
+    mapped = _mapped_source_ws_tags(ws_mapping)
+    skipped = operator_skipped_ws_tags(ws_choices)
     target_ids = {w["id"].lower() for w in _enumerate_ws(target)}
     out = []
     for u in usage:
         unmapped = u.tag not in mapped
-        if u.active and (not unmapped or u.tag.lower() in target_ids):
-            # Carried. Unmapped means identity to flexicon, so a SKIP row whose
-            # tag the target has is written anyway: claiming a loss would be false.
-            continue
         if unmapped and u.tag in skipped:
             code, severity = SkipReason.UNMAPPED_WS_USER_CHOSE_SKIP, "info"
             why = "skipped on the Writing Systems page"
+            alt_count = u.alternatives
+            field_phrase = "text"
         elif not u.active:
+            n_builtin = u.builtin_alternatives
+            if n_builtin <= 0:
+                continue
             code, severity = SkipReason.UNMAPPED_WS, "warning"
-            why = ("inactive in the source project, and only active writing "
-                   "systems can be read; to transfer this text, add the writing "
-                   "system to the source project's active list in FieldWorks")
+            why = ("inactive in the source project; built-in field text in "
+                   "inactive writing systems cannot be read by the transfer "
+                   "engine (custom-field values may still transfer); to "
+                   "transfer built-in text, add the writing system to the "
+                   "source project's active list in FieldWorks")
+            alt_count = n_builtin
+            field_phrase = "built-in field text"
+        elif u.active and (not unmapped or u.tag.lower() in target_ids):
+            continue
         else:
             code, severity = SkipReason.UNMAPPED_WS, "warning"
             why = "not mapped, and the target has no such writing system"
+            alt_count = u.alternatives
+            field_phrase = "text"
         out.append(DroppedItemRecord(
             owner_kind="WritingSystem",
             owner_guid="",
@@ -938,9 +1097,11 @@ def ws_usage_losses(source, target, ws_mapping, ws_choices=()) -> list:
             field_name="source_alternatives",
             item_name=u.tag,
             item_guid="",
-            reason=(f"{code.value}: text in writing system '{u.tag}' is not "
-                    f"transferred ({why}); the source project holds "
-                    f"{u.alternatives} alternative(s) in it"),
+            reason=(f"{code.value}: {field_phrase} in writing system "
+                    f"'{u.tag}' is not transferred ({why}); the source "
+                    f"project holds {alt_count} "
+                    f"{'built-in alternative(s)' if field_phrase != 'text' else 'alternative(s)'} "
+                    f"in it"),
             severity=severity,
             origin=DROP_ORIGIN_WS_USAGE,
         ))

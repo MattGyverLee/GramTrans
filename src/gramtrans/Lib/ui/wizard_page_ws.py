@@ -266,7 +266,8 @@ class _PageWritingSystems(_FlowPage):
             self._fill_table(
                 self._vern_table if is_vern else self._anal_table, [u.tag],
                 kind_value=u.kind.value, is_vernacular=is_vern, append=True,
-                label=f"{u.tag} (inactive in source, {u.alternatives} values)",
+                label=(f"{u.tag} (inactive in source, "
+                       f"{u.builtin_alternatives} built-in values)"),
                 default=(self._CHOICE_MAP if free else self._CHOICE_SKIP, u.tag),
             )
 

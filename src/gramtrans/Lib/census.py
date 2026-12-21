@@ -317,14 +317,14 @@ NOT_EVALUATED_CLASS_REASONS: dict = {
     "CmAnthroItem": "OUT_OF_SCOPE_CLASS",
 }
 
-#: CP-1's arithmetic: `in_scope_classes` (78) + `census_additions` (0). Held as
+#: CP-1's arithmetic: `in_scope_classes` (79) + `census_additions` (0). Held as
 #: a constant so a change in either truth source has to be a deliberate edit
 #: here as well as there.
 #:
 #: NOTE ON THE TWO COUNTS. This is the REQUIRED class count of
 #: fidelity-census.md 3.2 (72 when written; 80 since T045h/T069, which put 11
 #: classes in the floor and emptied the 3-entry additions ledger:
-#: 69 + 11 + 0; 78 since T073, 2026-12-09, which moved `CmPerson` and `CmDomainQ`
+#: 69 + 11 + 0; 79 since #309 (`FsOpenFeature` promoted); 78 since T073 moved `CmPerson` and `CmDomainQ`
 #: to the floor's `excluded_template_furniture_natural_key` list -- stock template
 #: furniture the engine has no create site for, measured by a natural key by the
 #: 035 harness rather than by GUID accounting; see
@@ -335,7 +335,7 @@ NOT_EVALUATED_CLASS_REASONS: dict = {
 #: they got in. The artifact's `required_class_count` is therefore emitted as
 #: the ROW count (invariant 1 is `len(classes) == required_class_count` and is
 #: what the validator enforces); `REQUIRED_CLASS_COUNT` stays the CP-1 figure.
-REQUIRED_CLASS_COUNT: int = 78
+REQUIRED_CLASS_COUNT: int = 79
 
 
 # ---------------------------------------------------------------------------
