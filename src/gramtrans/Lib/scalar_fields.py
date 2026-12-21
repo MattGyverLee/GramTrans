@@ -22,9 +22,11 @@ and etymologies, `texts.apply_texts` for IText.Source). Rules:
 from __future__ import annotations
 
 if __package__:
-    from .models import DroppedItemRecord
+    from .models import DroppedItemRecord, GrammarCategory, Skip, SkipReason
 else:  # pragma: no cover - script-mode import shim
-    from models import DroppedItemRecord  # type: ignore
+    from models import (  # type: ignore
+        DroppedItemRecord, GrammarCategory, Skip, SkipReason,
+    )
 
 #: owner class -> (LCM interface used to cast, IMultiString field names)
 MULTISTRING_FIELDS: dict = {
@@ -70,8 +72,41 @@ def _typed(c, obj, iface):
         return obj
 
 
+def _skip_category_for_scalar(owner_class, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if owner_class == "Text":
+        return GrammarCategory.TEXTS
+    if owner_class in ("FsFeatDefn", "FsSymFeatVal"):
+        return GrammarCategory.PHONOLOGICAL_FEATURES
+    if owner_class in ("MoAlloAdhocProhib", "MoMorphAdhocProhib"):
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    if owner_class == "LexEntryInflType":
+        return GrammarCategory.VARIANT_TYPES
+    return GrammarCategory.ENTRY
+
+
+def _report_scalar_drop(c, dropped, record, ctx=None) -> None:
+    """Drop list when wired, else one run-report Skip (#414 / #138)."""
+    if dropped is not None:
+        c._append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or "").lower()
+    exec_skips.append(Skip(
+        category=_skip_category_for_scalar(record.owner_kind, ctx),
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
+
+
 def copy_supplemental_fields(owner_class, src_obj, new_obj, *, source, target,
-                             ws_map, dropped, owner_guid="", owner_label=""):
+                             ws_map, dropped, owner_guid="", owner_label="",
+                             ctx=None):
     """Copy the issue #135 fields for `owner_class` from `src_obj` onto the
     freshly created `new_obj`. Returns the list of field labels written.
     Never raises; failures become DroppedItemRecords."""
@@ -88,10 +123,10 @@ def copy_supplemental_fields(owner_class, src_obj, new_obj, *, source, target,
     tgt_handle_by_id = {i: h for h, i in tgt_ids.items()}
 
     def _drop(field, item, reason):
-        c._append_dropped_once(dropped, DroppedItemRecord(
+        _report_scalar_drop(c, dropped, DroppedItemRecord(
             owner_kind=owner_class, owner_guid=owner_guid,
             owner_label=owner_label, field_name=field, item_name=item,
-            item_guid="", reason=reason))
+            item_guid="", reason=reason), ctx)
 
     if ms_spec is not None:
         iface, names = ms_spec

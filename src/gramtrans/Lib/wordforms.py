@@ -1372,10 +1372,10 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
         # wired by `SetMorph`. It used to go through `SetMorphType`, which
         # flexicon retired (it always raises), so no bundle ever got its
         # allomorph link and `_safe` hid that.
-        _wire_ref(mb_ops, "SetSense", bundle, plan.sense_ref, plan, dropped)
-        _wire_ref(mb_ops, "SetMSA", bundle, plan.msa_ref, plan, dropped)
-        _wire_ref(mb_ops, "SetMorph", bundle, plan.morph_ref, plan, dropped)
-        _wire_ref(mb_ops, "SetInflType", bundle, plan.infl_type_ref, plan, dropped)
+        _wire_ref(mb_ops, "SetSense", bundle, plan.sense_ref, plan, dropped, ctx)
+        _wire_ref(mb_ops, "SetMSA", bundle, plan.msa_ref, plan, dropped, ctx)
+        _wire_ref(mb_ops, "SetMorph", bundle, plan.morph_ref, plan, dropped, ctx)
+        _wire_ref(mb_ops, "SetInflType", bundle, plan.infl_type_ref, plan, dropped, ctx)
     return None
 
 
@@ -1383,7 +1383,36 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
 BUNDLE_REF_SET_FAILED_REASON = "reference set failed in target"
 
 
-def _wire_ref(mb_ops, setter_name, bundle, ref, plan=None, dropped=None):
+def _report_bundle_ref_set_failure(dropped, ctx, plan, ref, exc) -> None:
+    """Issue #380 / #138: never discard a morph-bundle reference set failure."""
+    owner_guid = getattr(plan, "source_guid", "") or "?"
+    reason = BUNDLE_REF_SET_FAILED_REASON
+    if dropped is not None:
+        dropped.append(DroppedItemRecord(
+            owner_kind="WfiMorphBundle", owner_guid=owner_guid,
+            owner_label="", field_name=ref.field_name,
+            item_name=_first_text(getattr(plan, "form", None) or {}),
+            item_guid=ref.source_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    if __package__:
+        from .models import GrammarCategory, Skip, SkipReason
+    else:
+        from models import GrammarCategory, Skip, SkipReason  # type: ignore
+    exec_skips.append(Skip(
+        category=GrammarCategory.TEXTS,
+        source_guid=owner_guid,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(f"WfiMorphBundle {owner_guid} {ref.field_name}: "
+                f"{reason} ({type(exc).__name__}: {exc})"),
+    ))
+
+
+def _wire_ref(mb_ops, setter_name, bundle, ref, plan=None, dropped=None, ctx=None):
     """Wire one RESOLVED bundle reference. A setter that raises is reported
     as a Move-time drop (issue #168), never swallowed."""
     if ref is None or not ref.resolved or ref.target_obj is None:
@@ -1399,14 +1428,7 @@ def _wire_ref(mb_ops, setter_name, bundle, ref, plan=None, dropped=None):
             "apply_morph_bundles: %s failed for bundle %s (%s: %s) -- %s left "
             "unset", setter_name, owner_guid, type(exc).__name__, exc,
             ref.field_name)
-        if dropped is not None:
-            dropped.append(DroppedItemRecord(
-                owner_kind="WfiMorphBundle", owner_guid=owner_guid,
-                owner_label="", field_name=ref.field_name,
-                item_name=_first_text(getattr(plan, "form", None) or {}),
-                item_guid=ref.source_guid or "",
-                reason=BUNDLE_REF_SET_FAILED_REASON,
-            ))
+        _report_bundle_ref_set_failure(dropped, ctx, plan, ref, exc)
 
 
 # ===========================================================================
