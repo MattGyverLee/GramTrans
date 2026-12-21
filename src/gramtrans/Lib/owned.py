@@ -474,6 +474,30 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                         )
 
 
+def _lazy_import_pictures():
+    """Deferred `pictures` import for the sub-sense picture passes (#352)."""
+    if __package__:
+        from . import pictures as _pictures
+    else:
+        import pictures as _pictures  # type: ignore
+    return _pictures
+
+
+def _report_subsense_pictures_import_failed(src_child, owner_class, dropped) -> None:
+    """Never-silent twin for a failed lazy import on sub-sense pictures (#352)."""
+    owner_guid = _references._guid_str(src_child)
+    owner_label = _references._item_label(src_child)
+    _append_dropped(dropped, DroppedItemRecord(
+        owner_kind=owner_class,
+        owner_guid=owner_guid,
+        owner_label=owner_label,
+        field_name="PicturesOS",
+        item_name=owner_label,
+        item_guid=owner_guid,
+        reason="pictures import failed; sub-sense pictures not wired",
+    ))
+
+
 def _lazy_import_categories():
     """Deferred `categories` import shared by the sub-sense reference passes."""
     if __package__:
@@ -545,11 +569,14 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
         tag=tag, ws_map=ws_map, source=ctx.source_handle)
     _categories._report_dropped_sense_scope_gaps(src_child, dropped)
     try:
-        if __package__:
-            from . import pictures as _pictures
-        else:
-            import pictures as _pictures  # type: ignore
-    except ImportError:  # pragma: no cover
+        _pictures = _lazy_import_pictures()
+    except ImportError as exc:  # pragma: no cover
+        _log.warning(
+            "owned._apply_full_sense_reference_fields: could not import "
+            "pictures.py -- skipping sense pictures for a recursively-copied "
+            "sub-sense (%s): %s", owner_class, exc,
+        )
+        _report_subsense_pictures_import_failed(src_child, owner_class, dropped)
         return
     _pictures.reproduce_sense_pictures(
         src_child, new_child, ctx, tag, resolver_cache, dropped)
@@ -1169,11 +1196,14 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
         tag=None, ws_map=None, source=ctx.source_handle))
     _categories._report_dropped_sense_scope_gaps(src_child, dropped)
     try:
-        if __package__:
-            from . import pictures as _pictures
-        else:
-            import pictures as _pictures  # type: ignore
-    except ImportError:  # pragma: no cover
+        _pictures = _lazy_import_pictures()
+    except ImportError as exc:  # pragma: no cover
+        _log.warning(
+            "owned._plan_full_sense_reference_decisions: could not import "
+            "pictures.py -- skipping sense-picture preview for a "
+            "recursively-planned sub-sense (%s): %s", owner_class, exc,
+        )
+        _report_subsense_pictures_import_failed(src_child, owner_class, dropped)
         return tuple(records)
     records.extend(_pictures.plan_sense_picture_decisions(
         src_child, ctx, resolver_cache, dropped))
