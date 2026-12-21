@@ -9687,6 +9687,23 @@ def _entry_ref_is_reproducible(ref, selection=None, target=None) -> bool:
 
 
 def _report_entry_ref_drop(dropped, record, context=None) -> None:
+    """Entry-ref reporting: drop list when wired, else run-report Skip (#426/#430)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
+
+
+def _report_entry_ref_drop(dropped, record, context=None) -> None:
     """Entry-ref reporting: drop list when wired, else run-report Skip (#426)."""
     if dropped is not None:
         _append_dropped_once(dropped, record)
@@ -14381,16 +14398,20 @@ def _run_entryref_create_pass(context, target, tag=None):
                         "LexEntryRef could not be created (degraded, "
                         "not crashed -- Principle II)"
                     )
-                _append_dropped_once(dropped, DroppedItemRecord(
-                    owner_kind="LexEntry",
-                    owner_guid=src_entry_guid,
-                    owner_label="",
-                    field_name="EntryRefsOS",
-                    item_name=_LEX_ENTRY_REF_KIND_BY_TYPE.get(
-                        ref_type, f"RefType={ref_type!r}"),
-                    item_guid=ref_guid,
-                    reason=_reason,
-                ))
+                _report_entry_ref_drop(
+                    getattr(context, "_dropped", None),
+                    DroppedItemRecord(
+                        owner_kind="LexEntry",
+                        owner_guid=src_entry_guid,
+                        owner_label="",
+                        field_name="EntryRefsOS",
+                        item_name=_LEX_ENTRY_REF_KIND_BY_TYPE.get(
+                            ref_type, f"RefType={ref_type!r}"),
+                        item_guid=ref_guid,
+                        reason=_reason,
+                    ),
+                    context,
+                )
                 continue
             _safe_add_to_owner(new_ref, entry_refs, "ILexEntryRefFactory", ref_guid)
             new_ref_typed = _cast_lcm(new_ref, "ILexEntryRef")
