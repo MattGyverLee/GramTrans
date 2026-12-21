@@ -388,6 +388,9 @@ def _skip_category_for_owned_plan(record, ctx=None):
 def _report_owned_plan_drop(dropped, record, ctx=None) -> None:
     """Preview owned/hung plan loss: ``context._dropped``, then
     ``context._exec_skips``, else closure-local ``dropped`` (#458, #454)."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         _append_dropped(wired_dropped, record)
@@ -422,6 +425,9 @@ def _skip_category_for_owned_plan(record, ctx=None):
 def _report_owned_plan_drop(dropped, record, ctx=None) -> None:
     """Preview owned/msenv plan loss: ``context._dropped``, then
     ``context._exec_skips``, else closure-local ``dropped`` (#454, #452)."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         _append_dropped(wired_dropped, record)
@@ -448,6 +454,8 @@ def _skip_category_for_owned_plan(record, ctx=None):
         return cat
     if record.owner_kind == "CmTranslation":
         return GrammarCategory.SENSE
+    if record.field_name == "StemNameRA":
+        return GrammarCategory.AFFIXES
     if record.field_name in ("PhoneEnvRC", "PositionRS"):
         return GrammarCategory.PH_ENVIRONMENT
     if record.owner_kind == "MoAlloAdhocProhib":
@@ -458,6 +466,9 @@ def _skip_category_for_owned_plan(record, ctx=None):
 def _report_owned_plan_drop(dropped, record, ctx=None) -> None:
     """Preview owned-walk loss: ``context._dropped`` when wired, else
     ``context._exec_skips``, else the closure local ``dropped`` list (#452)."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         _append_dropped(wired_dropped, record)
@@ -484,6 +495,8 @@ def _skip_category_for_owned(record, ctx=None):
         return cat
     if record.owner_kind == "CmTranslation":
         return GrammarCategory.SENSE
+    if record.field_name == "StemNameRA":
+        return GrammarCategory.AFFIXES
     if record.field_name in ("PhoneEnvRC", "PositionRS"):
         return GrammarCategory.PH_ENVIRONMENT
     if record.owner_kind == "MoAlloAdhocProhib":
@@ -507,6 +520,9 @@ def _skip_category_for_owned(record, ctx=None):
 def _report_owned_child_ref_drop(dropped, record, ctx=None) -> None:
     """Issue #448: owned child-ref loss -- ``context._dropped`` when wired,
     else ``context._exec_skips``, else the closure local ``dropped`` list."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         _append_dropped(wired_dropped, record)
@@ -541,6 +557,9 @@ def _skip_category_for_owned(record, ctx=None):
 def _report_owned_drop(dropped, record, ctx=None) -> None:
     """Issue #446: owned-child loss -- ``context._dropped`` when wired, else
   ``context._exec_skips``, else the closure's local ``dropped`` list."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         _append_dropped(wired_dropped, record)
@@ -646,6 +665,8 @@ def _skip_category_for_owned(record, ctx=None):
         return cat
     if record.owner_kind == "CmTranslation":
         return GrammarCategory.SENSE
+    if record.field_name == "StemNameRA":
+        return GrammarCategory.AFFIXES
     if record.field_name in ("PhoneEnvRC", "PositionRS"):
         return GrammarCategory.PH_ENVIRONMENT
     if record.owner_kind == "MoAlloAdhocProhib":
