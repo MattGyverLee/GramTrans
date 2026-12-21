@@ -540,6 +540,8 @@ def _skip_category_for_owned(record, ctx=None):
     cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
     if cat is not None:
         return cat
+    if record.owner_kind == "CmTranslation":
+        return GrammarCategory.SENSE
     if record.field_name in ("PhoneEnvRC", "PositionRS"):
         return GrammarCategory.PH_ENVIRONMENT
     if record.owner_kind == "MoAlloAdhocProhib":
