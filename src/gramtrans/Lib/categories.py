@@ -17250,6 +17250,23 @@ def _count_feature_specs(feat_struct) -> int:
         return 0
 
 
+def _report_phncfeatures_fidelity_loss(context, record) -> None:
+    """Issue #132 / #442: PhNCFeatures partial or guard loss — drop or Skip."""
+    dropped = getattr(context, "_dropped", None)
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "?").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.NATURAL_CLASSES,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name} {record.item_name}: {record.reason}",
+        ))
+
+
 def _report_nc_features_guard_violation(context, record) -> None:
     """Issue #132 / #440: PhNCFeatures guard loss — drop list or Skip."""
     dropped = getattr(context, "_dropped", None)
@@ -17490,28 +17507,26 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
                 src_spec_count = _count_feature_specs(src_features_oa)
                 tgt_spec_count = _count_feature_specs(tgt_features_oa)
                 if tgt_spec_count < src_spec_count:
-                    _dropped_for_nc = getattr(context, "_dropped", None)
-                    if _dropped_for_nc is not None:
-                        nc_label = f"guid={_short_guid(src_guid)}"
-                        try:
-                            nm = str(getattr(src_nc, "Name", "")) or ""
-                            if nm:
-                                nc_label = nm
-                        except Exception:
-                            pass
-                        _append_dropped_once(_dropped_for_nc, DroppedItemRecord(
-                            owner_kind="PhNCFeatures",
-                            owner_guid=src_guid,
-                            owner_label=nc_label,
-                            field_name="FeaturesOA.FeatureSpecsOC",
-                            item_name=nc_label,
-                            item_guid=src_guid,
-                            reason=(
-                                f"target has {tgt_spec_count} of "
-                                f"{src_spec_count} source feature spec(s) -- "
-                                f"partial feature-structure loss"
-                            ),
-                        ))
+                    nc_label = f"guid={_short_guid(src_guid)}"
+                    try:
+                        nm = str(getattr(src_nc, "Name", "")) or ""
+                        if nm:
+                            nc_label = nm
+                    except Exception:
+                        pass
+                    _report_phncfeatures_fidelity_loss(context, DroppedItemRecord(
+                        owner_kind="PhNCFeatures",
+                        owner_guid=src_guid,
+                        owner_label=nc_label,
+                        field_name="FeaturesOA.FeatureSpecsOC",
+                        item_name=nc_label,
+                        item_guid=src_guid,
+                        reason=(
+                            f"target has {tgt_spec_count} of "
+                            f"{src_spec_count} source feature spec(s) -- "
+                            f"partial feature-structure loss"
+                        ),
+                    ))
         else:
             # PhNCSegments: wire SegmentsRC to target-side phonemes by GUID.
             try:
