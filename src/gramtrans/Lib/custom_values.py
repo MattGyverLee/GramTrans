@@ -32,9 +32,13 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 if __package__:
-    from .models import CustomFieldFill, DroppedItemRecord, GrammarCategory
+    from .models import (
+        CustomFieldFill, DroppedItemRecord, GrammarCategory, Skip, SkipReason,
+    )
 else:  # pragma: no cover - script-mode import shim
-    from models import CustomFieldFill, DroppedItemRecord, GrammarCategory  # type: ignore
+    from models import (  # type: ignore
+        CustomFieldFill, DroppedItemRecord, GrammarCategory, Skip, SkipReason,
+    )
 
 _log = logging.getLogger("gramtrans.Lib.custom_values")
 
@@ -56,6 +60,32 @@ def _cats():
     else:  # pragma: no cover
         import categories as c  # type: ignore
     return c
+
+
+def _skip_category_for_custom(owner_class, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if owner_class in ("MoAffixProcess", "MoMorphAdhocProhib", "MoAlloAdhocProhib"):
+        return GrammarCategory.AFFIX_TEMPLATES
+    return GrammarCategory.ENTRY
+
+
+def _report_custom_field_drop(dropped, record, ctx=None) -> None:
+    """Drop list when wired, else one run-report Skip (#416 / #138)."""
+    if dropped is not None:
+        _cats()._append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or "").lower()
+    exec_skips.append(Skip(
+        category=_skip_category_for_custom(record.owner_kind, ctx),
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
 
 
 def _sda(project):
@@ -180,7 +210,7 @@ class ValueFiller:
 
     # -- public ------------------------------------------------------------
     def fill(self, owner_class, src_obj, new_obj, dropped, owner_guid="",
-             owner_label=None, only_if_empty=False) -> None:
+             owner_label=None, only_if_empty=False, ctx=None) -> None:
         """Copy every selected custom field of `owner_class` from `src_obj` to
         `new_obj` (None in Preview). Never raises. `only_if_empty` keeps a
         target value that is already set (fill-gaps merge)."""
@@ -191,13 +221,13 @@ class ValueFiller:
                      lost=lost):
                 if not relocated:
                     lost.append(item)
-                _cats()._append_dropped_once(dropped, DroppedItemRecord(
+                _report_custom_field_drop(dropped, DroppedItemRecord(
                     owner_kind=owner_class, owner_guid=owner_guid,
                     owner_label=(_cats()._owner_label_for(owner_class, src_obj)
                                  if owner_label is None else owner_label),
                     field_name="custom field %s.%s" % _f.key,
                     item_name=item, item_guid=item_guid, reason=reason,
-                    relocated=relocated))
+                    relocated=relocated), ctx)
             try:
                 landed = self._fill_one(field, src_obj, new_obj, drop,
                                         only_if_empty)
@@ -247,6 +277,8 @@ class ValueFiller:
             return self._scalar(*args)
         if kind == _REF_ATOMIC or kind in _REF_VECTOR:
             return self._references(*args)
+        if kind == _OWNING_ATOMIC:
+            return self._owning_st_text(*args)
         if self._unsupported_has_value(kind, hvo, flid):
             drop("value", field.blocked or "values of type %r are not supported"
                  % _cats().custom_field_type_label(kind))
@@ -394,6 +426,42 @@ class ValueFiller:
         return self._verify(drop, order(wanted), order(self._items(
             self._tgt, field.type, tgt_hvo, field.tgt_flid)))
 
+    def _owning_st_text(self, field, hvo, flid, tgt_hvo, drop, only_if_empty):
+        """Issue #319: Multiparagraph Text custom fields own an ``StText``."""
+        src_hvo = self._src.get_ObjectProp(hvo, flid)
+        if not src_hvo:
+            return None
+        src_st = self._object(self.source, int(src_hvo))
+        if not self._is_st_text(src_st):
+            drop("value", field.blocked or (
+                "values of type %r are not supported"
+                % _cats().custom_field_type_label(_OWNING_ATOMIC)))
+            return False
+        src_texts = self._st_text_paragraph_texts(src_st)
+        if not src_texts:
+            return None
+        if field.blocked:
+            drop("value", field.blocked)
+            return False
+        if not self.write:
+            return True
+        try:
+            tgt_st = self._ensure_target_st_text(tgt_hvo, field.tgt_flid)
+        except Exception as exc:  # noqa: BLE001 -- factory / SetObjProp failures
+            _log.warning(
+                "custom field %s.%s: target StText not created: %s",
+                field.owner_class, field.name, exc, exc_info=True,
+            )
+            drop("value", "multiparagraph value not transferred (%s: %s)"
+                 % (type(exc).__name__, exc))
+            return False
+        if only_if_empty and self._st_text_paragraph_texts(tgt_st):
+            return True
+        if not self._copy_st_text_paragraphs(src_st, tgt_st, drop):
+            return False
+        return self._verify(
+            drop, src_texts, self._st_text_paragraph_texts(tgt_st))
+
     # -- helpers -----------------------------------------------------------
     def _has_target_ws(self, ws_id) -> bool:
         return ws_id in self._tgt_handles or ws_id in self.pending_ws
@@ -438,6 +506,105 @@ class ValueFiller:
     @staticmethod
     def _object(project, hvo):
         return project.Cache.ServiceLocator.ObjectRepository.GetObject(hvo)
+
+    @staticmethod
+    def _is_st_text(obj) -> bool:
+        if obj is None:
+            return False
+        if getattr(obj, "ClassName", "") == "StText":
+            return True
+        if hasattr(obj, "paragraphs"):
+            return True
+        if hasattr(obj, "ParagraphsOS"):
+            return True
+        if _cats()._is_dotnet(obj):
+            try:
+                from SIL.LCModel import IStText  # lazy -- host-only
+                IStText(obj)
+                return True
+            except Exception:  # noqa: BLE001 -- not an StText
+                return False
+        return False
+
+    def _st_text_paragraph_texts(self, st_text) -> list:
+        """Whitespace-stripped paragraph bodies in order (read-back helper)."""
+        c = _cats()
+        out = []
+        if hasattr(st_text, "paragraphs"):
+            for text in st_text.paragraphs:
+                snippet = " ".join(str(text).split())
+                if snippet:
+                    out.append(snippet)
+            return out
+        paras = getattr(st_text, "ParagraphsOS", None) or []
+        for para in paras:
+            try:
+                from .categories import _as_st_txt_para
+            except ImportError:  # pragma: no cover
+                from categories import _as_st_txt_para  # type: ignore
+            txt_para = _as_st_txt_para(para)
+            tss = getattr(txt_para, "Contents", None)
+            text = c._tss_read_text(tss) if tss is not None else ""
+            snippet = " ".join(str(text or "").split())
+            if snippet:
+                out.append(snippet)
+        return out
+
+    def _ensure_target_st_text(self, tgt_hvo, tgt_flid):
+        hvo = self._tgt.get_ObjectProp(tgt_hvo, tgt_flid)
+        if hvo:
+            return self._object(self.target, int(hvo))
+        if __package__:
+            from . import owned as _owned
+        else:  # pragma: no cover
+            import owned as _owned  # type: ignore
+        factory = _owned._get_owned_factory(self.target, "IStTextFactory")
+        new_st = factory.Create()
+        self._tgt.SetObjProp(tgt_hvo, tgt_flid, int(new_st.Hvo))
+        return new_st
+
+    def _copy_st_text_paragraphs(self, src_st, tgt_st, drop) -> bool:
+        c = _cats()
+        if hasattr(src_st, "paragraphs"):
+            texts = [str(t) for t in src_st.paragraphs if str(t).strip()]
+            tgt_st.paragraphs = list(texts)
+            return bool(texts)
+        try:
+            from SIL.LCModel import IStText  # lazy -- host-only
+            from SIL.LCModel.Core.Text import TsStringUtils
+        except ImportError:
+            drop("value", "multiparagraph copy unavailable without a live host")
+            return False
+        if __package__:
+            from . import owned as _owned
+        else:  # pragma: no cover
+            import owned as _owned  # type: ignore
+        try:
+            from .categories import _as_st_txt_para
+        except ImportError:  # pragma: no cover
+            from categories import _as_st_txt_para  # type: ignore
+        tgt_iface = IStText(tgt_st)
+        para_factory = _owned._get_owned_factory(
+            self.target, "IStTxtParaFactory")
+        default_ws = getattr(self.target.Cache, "DefaultAnalWs", None)
+        coll = tgt_iface.ParagraphsOS
+        while len(list(coll)) > 0:
+            coll.RemoveAt(0)
+        landed = False
+        for para in list(getattr(src_st, "ParagraphsOS", None) or []):
+            txt_para = _as_st_txt_para(para)
+            tss = getattr(txt_para, "Contents", None)
+            text = c._tss_read_text(tss) if tss is not None else ""
+            if not str(text or "").strip():
+                continue
+            new_para = para_factory.Create()
+            tgt_iface.ParagraphsOS.Add(new_para)
+            if tss is not None and c._is_dotnet(tss):
+                new_para.Contents = self._localize(tss, default_ws)
+            else:
+                new_para.Contents = TsStringUtils.MakeString(text, default_ws)
+            landed = True
+        return landed
 
     def _unsupported_has_value(self, kind, hvo, flid) -> bool:
         if kind == _OWNING_ATOMIC:
@@ -509,7 +676,7 @@ def fill(context, owner_class, src_obj, new_obj, dropped, owner_guid="",
     filler = getattr(context, "_custom_values", None)
     if filler is not None:
         filler.fill(owner_class, src_obj, new_obj, dropped, owner_guid,
-                    owner_label)
+                    owner_label, ctx=context)
 
 
 # ---------------------------------------------------------------------------

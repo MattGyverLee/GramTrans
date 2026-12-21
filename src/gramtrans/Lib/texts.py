@@ -852,7 +852,8 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
         # Non-string container props (FR-002).
         _set_if(text_ops, "SetAbbreviation", target_text, plan.abbreviation)
         if _created:
-            _copy_text_source(plan, source, target, target_text, ws_map, dropped)
+            _copy_text_source(plan, source, target, target_text, ws_map, dropped,
+                              ctx)
         if plan.is_translated is not None:
             _safe(lambda: text_ops.SetIsTranslated(target_text, plan.is_translated))
         # Genres (FR-005) via the shared resolver.
@@ -879,7 +880,8 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
             "skips": _skips}
 
 
-def _copy_text_source(plan, source, target, target_text, ws_map, dropped):
+def _copy_text_source(plan, source, target, target_text, ws_map, dropped,
+                       ctx=None):
     """Issue #135: IText.Source (IMultiString) -- flexicon's TextOperations has
     no Get/SetSource, so `plan.source_text` was always empty. Copied only onto
     a text THIS run created (an existing target text is never overwritten).
@@ -899,7 +901,7 @@ def _copy_text_source(plan, source, target, target_text, ws_map, dropped):
     copy_supplemental_fields(
         "Text", src_text, target_text, source=source, target=target,
         ws_map=ws_map, dropped=dropped, owner_guid=plan.source_guid or "",
-        owner_label=plan.title or UNTITLED_LABEL)
+        owner_label=plan.title or UNTITLED_LABEL, ctx=ctx)
 
 
 def _default_vern_handle(project):
