@@ -5959,25 +5959,38 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                         member_guid=fm_guid, ctx=context,
                     )
         # Wire RestOfMorphsRS
-        try:
-            rest_morphs = list(getattr(src_rule, "RestOfMorphsRS", None) or [])
-            for src_msa in rest_morphs:
-                m_guid = _guid_str_from(src_msa)
-                tgt_msa = _find_target_obj_by_guid(
-                    _iter_all_msas(target), m_guid)
-                if tgt_msa is not None:
-                    _try_add_adhoc_rest_rs_member(
-                        new_rule, "RestOfMorphsRS", tgt_msa, src_guid, dropped,
-                        owner_kind="MoMorphAdhocProhib", ctx=context,
-                    )
-                else:
-                    _report_adhoc_unresolved_member(
-                        dropped, owner_kind="MoMorphAdhocProhib",
-                        rule_guid=src_guid, field_name="RestOfMorphsRS",
-                        member_guid=m_guid, ctx=context,
-                    )
-        except (AttributeError, TypeError):
-            pass
+        rest_morphs = list(getattr(src_rule, "RestOfMorphsRS", None) or [])
+        for src_msa in rest_morphs:
+            try:
+                m_guid = str(ICmObject(src_msa).Guid).lower()
+            except (AttributeError, TypeError) as exc:
+                # Issue #558: RestOfMorphsRS members must not vanish on GUID read.
+                _report_adhoc_drop(dropped, DroppedItemRecord(
+                    owner_kind="MoMorphAdhocProhib",
+                    owner_guid=src_guid or "",
+                    owner_label="",
+                    field_name="RestOfMorphsRS",
+                    item_name="RestOfMorphsRS",
+                    item_guid="",
+                    reason=(
+                        f"RestOfMorphsRS member reference could not be read "
+                        f"({type(exc).__name__}: {exc})"
+                    ),
+                ), ctx=context)
+                continue
+            tgt_msa = _find_target_obj_by_guid(
+                _iter_all_msas(target), m_guid)
+            if tgt_msa is not None:
+                _try_add_adhoc_rest_rs_member(
+                    new_rule, "RestOfMorphsRS", tgt_msa, src_guid, dropped,
+                    owner_kind="MoMorphAdhocProhib", ctx=context,
+                )
+            else:
+                _report_adhoc_unresolved_member(
+                    dropped, owner_kind="MoMorphAdhocProhib",
+                    rule_guid=src_guid, field_name="RestOfMorphsRS",
+                    member_guid=m_guid, ctx=context,
+                )
 
     # --- T011: IMoAdhocProhibGr group re-parenting ----------------------------
     elif class_name == "MoAdhocProhibGr":
