@@ -17250,6 +17250,23 @@ def _count_feature_specs(feat_struct) -> int:
         return 0
 
 
+def _report_nc_features_guard_violation(context, record) -> None:
+    """Issue #132 / #440: PhNCFeatures guard loss — drop list or Skip."""
+    dropped = getattr(context, "_dropped", None)
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "?").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.NATURAL_CLASSES,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name} {record.item_name}: {record.reason}",
+        ))
+
+
 def _guard_nc_features_transferred(context, target, tag):
     """Tail-block (task 4, feature 037): after every NATURAL_CLASSES action in
     this run has executed, re-verify that every PhNCFeatures natural class
@@ -17280,14 +17297,11 @@ def _guard_nc_features_transferred(context, target, tag):
     natural_classes_execute_action is the fail-loud leg; this sweep is the
     catch-stragglers leg and always reports, never raises).
 
-    Returns `[]` always (nothing belongs in `context._exec_skips`; violations
-    go to `context._dropped` instead).
+    Returns `[]` always (violations go to `context._dropped` when wired, else
+    `Skip(DEPENDENCY_UNRESOLVED)` on `context._exec_skips` — issue #440).
     """
     guids = getattr(context, "_nc_features_guids", None)
     if not guids:
-        return []
-    dropped = getattr(context, "_dropped", None)
-    if dropped is None:
         return []
     try:
         tgt_by_guid = {
@@ -17322,7 +17336,7 @@ def _guard_nc_features_transferred(context, target, tag):
             pass
         label = name or f"guid={_short_guid(guid)}"
         if tgt_features_oa is None:
-            _append_dropped_once(dropped, DroppedItemRecord(
+            _report_nc_features_guard_violation(context, DroppedItemRecord(
                 owner_kind="PhNCFeatures",
                 owner_guid=guid,
                 owner_label=label,
@@ -17340,7 +17354,7 @@ def _guard_nc_features_transferred(context, target, tag):
         src_spec_count = _count_feature_specs(src_features_oa)
         tgt_spec_count = _count_feature_specs(tgt_features_oa)
         if tgt_spec_count < src_spec_count:
-            _append_dropped_once(dropped, DroppedItemRecord(
+            _report_nc_features_guard_violation(context, DroppedItemRecord(
                 owner_kind="PhNCFeatures",
                 owner_guid=guid,
                 owner_label=label,
