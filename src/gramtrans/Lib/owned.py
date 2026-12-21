@@ -385,6 +385,36 @@ def _skip_category_for_owned(record, ctx=None):
 
 
 def _append_owned_drop(dropped, record, ctx=None) -> None:
+    """FR-010 owned report: drop list when wired, else run-report Skip (#412)."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=_skip_category_for_owned(record, ctx),
+        source_guid=guid_for_skip,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {item_label} — {record.reason}",
+    ))
+
+
+def _skip_category_for_owned(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.AFFIXES
+
+
+def _append_owned_drop(dropped, record, ctx=None) -> None:
     """FR-010 owned report: drop list when wired, else run-report Skip (#410)."""
     if dropped is not None:
         _append_dropped(dropped, record)
@@ -1729,7 +1759,7 @@ def _wipe_stale_apr_dropped_records(dropped, apr_guid) -> None:
     `apr_guid` whose `field_name` is one of `_APR_MEMBER_FIELD_NAMES` are
     removed; genuine still-true drops are re-appended by the caller
     immediately afterward."""
-    if not apr_guid:
+    if not apr_guid or dropped is None:
         return
     dropped[:] = [
         r for r in dropped
@@ -1751,7 +1781,7 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
         all_present = False
         if m_guid and m_guid not in missing_seen:
             missing_seen.add(m_guid)
-            _append_dropped(dropped, DroppedItemRecord(
+            _append_owned_drop(dropped, DroppedItemRecord(
                 owner_kind="MoAlloAdhocProhib",
                 owner_guid=apr_guid,
                 owner_label="",
@@ -1759,7 +1789,7 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
                 item_name=_references._item_label(member),
                 item_guid=m_guid,
                 reason="member not in copy set",
-            ))
+            ), ctx)
     if not all_present:
         return
 
@@ -1773,7 +1803,7 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
             "owned._reproduce_one_apr: create/add failed for APR %s: %s",
             apr_guid, exc, exc_info=True,
         )
-        _append_dropped(dropped, DroppedItemRecord(
+        _append_owned_drop(dropped, DroppedItemRecord(
             owner_kind="MoAlloAdhocProhib",
             owner_guid=apr_guid,
             owner_label="",
@@ -1781,7 +1811,7 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
             item_name="",
             item_guid=apr_guid,
             reason=f"create failed: {exc}",
-        ))
+        ), ctx)
         return
 
     first = getattr(src_apr, "FirstAllomorphRA", None)
@@ -2865,11 +2895,11 @@ def _plan_aprs_for_allomorph_decisions(src_allo, ctx, resolver_cache, dropped) -
             all_present = False
             if m_guid and m_guid not in missing_seen:
                 missing_seen.add(m_guid)
-                _append_dropped(dropped, DroppedItemRecord(
+                _append_owned_drop(dropped, DroppedItemRecord(
                     owner_kind="MoAlloAdhocProhib", owner_guid=apr_guid, owner_label="",
                     field_name=field_name, item_name=_references._item_label(member),
                     item_guid=m_guid, reason="member not in copy set",
-                ))
+                ), ctx)
         if not all_present:
             continue
         planned_guids.add(apr_guid)
