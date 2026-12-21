@@ -768,7 +768,7 @@ def _report_reversal_drop(dropped, ctx, record: DroppedItemRecord) -> None:
         ))
         return
     if dropped is not None:
-        references.append_dropped_once(dropped, record)
+        dropped.append(record)
 
 
 def _formless_drop_record(decision: "ReversalDecision", *, sub_entry: bool) -> DroppedItemRecord:
