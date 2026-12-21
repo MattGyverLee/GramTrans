@@ -9790,6 +9790,69 @@ def _report_dropped_allomorph_sync_failure(dropped, src_allo, exc) -> None:
     ))
 
 
+def _report_entry_closure_create_failure(dropped, record, context=None) -> None:
+    """Issue #331 / #434: sense or allomorph create failure -- drop list, else
+    run-report Skip when only ``context._exec_skips`` is wired."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        category = (
+            getattr(context, "_closure_category", None) or GrammarCategory.STEMS
+        )
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        exec_skips.append(Skip(
+            category=category,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name} {record.item_name}: {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+
+def _report_dropped_sense_create_failure(
+    dropped, src_entry, src_sense, reason, context=None,
+) -> None:
+    """Issue #331: a top-level sense that failed ``ILexSenseFactory.Create``."""
+    _report_entry_closure_create_failure(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexEntry",
+            owner_guid=_guid_str_from(src_entry),
+            owner_label=_owner_label_for("LexEntry", src_entry),
+            field_name="SensesOS",
+            item_name=_owner_label_for("LexSense", src_sense),
+            item_guid=_guid_str_from(src_sense),
+            reason=reason,
+        ),
+        context,
+    )
+
+
+def _report_dropped_allomorph_create_failure(
+    dropped, src_entry, src_allo, is_lexeme_form, reason, context=None,
+) -> None:
+    """Issue #331: lexeme form or alternate allomorph create returned / raised."""
+    _report_entry_closure_create_failure(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexEntry",
+            owner_guid=_guid_str_from(src_entry),
+            owner_label=_owner_label_for("LexEntry", src_entry),
+            field_name=("LexemeFormOA" if is_lexeme_form
+                          else "AlternateFormsOS"),
+            item_name=_class_name_of(src_allo) or "(allomorph)",
+            item_guid=_guid_str_from(src_allo),
+            reason=reason,
+        ),
+        context,
+    )
+
+
 # ----------------------------------------------------------------------------
 # LexSense sense-scope-gap fields -- never-silent DROP_REPORTED.
 #
@@ -9830,36 +9893,8 @@ def _report_dropped_sense_sync_failure(dropped, src_sense, exc) -> None:
     ))
 
 
-def _report_dropped_sense_create_failure(dropped, src_entry, src_sense, reason) -> None:
-    """Issue #331: a top-level sense that failed ``ILexSenseFactory.Create``."""
-    if dropped is None:
-        return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="LexEntry",
-        owner_guid=_guid_str_from(src_entry),
-        owner_label=_owner_label_for("LexEntry", src_entry),
-        field_name="SensesOS",
-        item_name=_owner_label_for("LexSense", src_sense),
-        item_guid=_guid_str_from(src_sense),
-        reason=reason,
-    ))
 
 
-def _report_dropped_allomorph_create_failure(dropped, src_entry, src_allo,
-                                             is_lexeme_form, reason) -> None:
-    """Issue #331: lexeme form or alternate allomorph create returned / raised."""
-    if dropped is None:
-        return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="LexEntry",
-        owner_guid=_guid_str_from(src_entry),
-        owner_label=_owner_label_for("LexEntry", src_entry),
-        field_name=("LexemeFormOA" if is_lexeme_form
-                    else "AlternateFormsOS"),
-        item_name=_class_name_of(src_allo) or "(allomorph)",
-        item_guid=_guid_str_from(src_allo),
-        reason=reason,
-    ))
 
 
 def _report_dropped_sense_scope_gaps(src_sense, dropped) -> None:
@@ -10615,10 +10650,11 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         s_guid = _guid_str_from(src_sense)
         try:
             new_sense = sense_factory.Create(DotNetGuid.Parse(s_guid), new_entry)
-        except Exception as exc:  # noqa: BLE001 -- never silent (#331)
+        except Exception as exc:  # noqa: BLE001
             _report_dropped_sense_create_failure(
                 dropped, src_entry, src_sense,
-                f"sense create failed: {type(exc).__name__}: {exc}")
+                f"sense create failed: {type(exc).__name__}: {exc}",
+                context)
             continue
         try:
             sprops = context.source_handle.Senses.GetSyncableProperties(src_sense)
@@ -12090,15 +12126,17 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             # on the Ejagham Mini sweep).
             new_allo = create_with_guid(
                 factory, _guid_str_from(src_allo), subclass)
-        except Exception as exc:  # noqa: BLE001 -- never silent (#331)
+        except Exception as exc:  # noqa: BLE001
             _report_dropped_allomorph_create_failure(
                 dropped, src_entry, src_allo, is_lexeme_form,
-                f"allomorph create failed: {type(exc).__name__}: {exc}")
+                f"allomorph create failed: {type(exc).__name__}: {exc}",
+                context)
             return
         if new_allo is None:
             _report_dropped_allomorph_create_failure(
                 dropped, src_entry, src_allo, is_lexeme_form,
-                "allomorph create failed (factory returned None)")
+                "allomorph create failed (factory returned None)",
+                context)
             return
         if is_lexeme_form and entry_ie.LexemeFormOA is None:
             entry_ie.LexemeFormOA = new_allo
