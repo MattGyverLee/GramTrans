@@ -1683,6 +1683,12 @@ def build_run_plan(
         getattr(selection, "ws_mapping_choices", ())))
 
     if __package__:
+        from .styles import report_missing_user_styles as _report_missing_user_styles
+    else:
+        from styles import report_missing_user_styles as _report_missing_user_styles  # type: ignore
+    _report_missing_user_styles(source, target, _dropped, context=context)
+
+    if __package__:
         from .categories import plan_reversal_decisions
     else:
         from categories import plan_reversal_decisions  # type: ignore
@@ -2403,6 +2409,13 @@ def render_struct_type_features_rs(plan: RunPlan) -> Tuple[str, ...]:
                              f"{_cats.FEATURES_RS_REORDERED_NOTE}")
         elif outcome == _cats.FEATURES_RS_CREATE_WIRED:
             tail = f" -> {list(desired)} (source order)"
+        elif outcome == _cats.FEATURES_RS_COMPLETE:
+            # Issue #138: never print the target sequence on COMPLETE rows;
+            # linguists need the source member order Preview/Move agree on.
+            unresolved_guids = {g for g, _ in unresolved}
+            source_resolvable = [
+                g for g, _ in ref["members"] if g not in unresolved_guids]
+            tail = f" -> {source_resolvable} (source order)"
         else:
             tail = ""
         if outcome == _cats.FEATURES_RS_REORDERED:

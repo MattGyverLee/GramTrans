@@ -555,8 +555,8 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
         dominant fake shape in this suite -- was handed a REAL .NET
         `ITsString` built by `TsStringUtils.MakeString`, which succeeds for
         a plain `str` and so poisons a pure-Python object; and
-      * host-free, the `except ImportError: return` dropped that same write
-        on the floor SILENTLY, losing the alt with no report.
+      * host-free, `TsStringUtils` import failure (issue #372) now reports a
+        `ReversalForm` drop instead of returning silently.
 
     Three shapes, in order: this module's own Id-keyed fake
     (`set_string(ws_id, text)`, lowercase); any other duck-typed
@@ -577,13 +577,38 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
         if callable(lcm_shaped):
             try:
                 lcm_shaped(ws_id, text)
-            except (AttributeError, TypeError):
-                pass
+            except (AttributeError, TypeError) as exc:
+                reason = f"ReversalForm write failed: {type(exc).__name__}: {exc}"
+                _log.warning(
+                    "_set_reversal_form_alt: %s (entry %s)", reason, entry_guid,
+                )
+                if dropped is not None:
+                    dropped.append(DroppedItemRecord(
+                        owner_kind="ReversalIndexEntry",
+                        owner_guid=entry_guid,
+                        owner_label=text,
+                        field_name="ReversalForm",
+                        item_name=ws_id,
+                        item_guid=ws_id,
+                        reason=reason,
+                    ))
         return
 
     try:
         from SIL.LCModel.Core.Text import TsStringUtils  # lazy -- host-only
-    except ImportError:
+    except ImportError as exc:
+        reason = f"ReversalForm write failed: ImportError: {exc}"
+        _log.warning("_set_reversal_form_alt: %s (entry %s)", reason, entry_guid)
+        if dropped is not None:
+            dropped.append(DroppedItemRecord(
+                owner_kind="ReversalIndexEntry",
+                owner_guid=entry_guid,
+                owner_label=text,
+                field_name="ReversalForm",
+                item_name=ws_id,
+                item_guid=ws_id,
+                reason=reason,
+            ))
         return
     try:
         ws_handle = target.WSHandle(ws_id)
@@ -729,7 +754,11 @@ def _create_top_level_entry(target, target_index, primary_ws_id, primary_text, f
         getattr(target_index, "EntriesOC", None) or [], target, primary_ws_id, primary_text)
     if existing is not None:
         if first_sense is not None:
-            _link_remaining_senses(existing, [first_sense])
+            _link_remaining_senses(
+                existing, [first_sense], dropped=dropped,
+                owner_guid=decision.source_entry_guid,
+                owner_label=_entry_label_from_form_alts(decision.reversal_form_alts),
+            )
         return existing
     try:
         return target.ReversalEntries.Create(target_index, primary_text, first_sense)
@@ -800,7 +829,11 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
         getattr(parent_entry, "SubentriesOS", None) or [], target, primary_ws_id, primary_text)
     if existing is not None:
         if first_sense is not None:
-            _link_remaining_senses(existing, [first_sense])
+            _link_remaining_senses(
+                existing, [first_sense], dropped=dropped,
+                owner_guid=decision.source_entry_guid,
+                owner_label=_entry_label_from_form_alts(decision.reversal_form_alts),
+            )
         return existing
     try:
         factory = owned._get_owned_factory(target, "IReversalIndexEntryFactory")
@@ -827,21 +860,60 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
             reason=f"create failed: {exc}",
         ))
         return None
-    _set_reversal_form_alt(new_sub, target, primary_ws_id, primary_text)
+    _set_reversal_form_alt(
+        new_sub, target, primary_ws_id, primary_text,
+        dropped, decision.source_entry_guid,
+    )
     if first_sense is not None:
-        _link_remaining_senses(new_sub, [first_sense])
+        _link_remaining_senses(
+            new_sub, [first_sense], dropped=dropped,
+            owner_guid=decision.source_entry_guid,
+            owner_label=_entry_label_from_form_alts(decision.reversal_form_alts),
+        )
     return new_sub
 
 
-def _link_remaining_senses(entry, senses) -> None:
+def _link_remaining_senses(
+    entry,
+    senses,
+    *,
+    dropped=None,
+    owner_guid: str = "",
+    owner_label: str = "",
+) -> None:
     """`.Add()` every sense in `senses` onto `entry.SensesRS` (the first
     copied sense was already linked via `Create(..., sense=...)` for a
     top-level entry, or needs an explicit first Add for a sub-entry --
     either way this covers "every remaining copied sense"). Never raises;
     tolerates a collection lacking `__contains__` by falling through to a
-    bare `.Add()`."""
+    bare `.Add()`.
+
+    Issue #361: failed `.Add()` calls emit a `DroppedItemRecord` when
+    `dropped` is wired (Move path); bare `pass` left sense links missing
+    with no run-report line.
+
+    Issue #367: a missing `SensesRS` collection used to return silently
+    even when senses were pending; mirror `owned._link_resolved_item`."""
     coll = getattr(entry, "SensesRS", None)
     if coll is None:
+        if dropped is None or not senses:
+            return
+        for sense in senses:
+            _log.warning(
+                "reversals._link_remaining_senses: SensesRS unavailable "
+                "for entry=%s sense=%s",
+                owner_guid or references._guid_str(entry),
+                references._guid_str(sense),
+            )
+            references.append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="ReversalIndexEntry",
+                owner_guid=owner_guid or references._guid_str(entry),
+                owner_label=owner_label,
+                field_name="SensesRS",
+                item_name=references._item_label(sense),
+                item_guid=references._guid_str(sense),
+                reason="SensesRS unavailable on entry",
+            ))
         return
     for sense in senses:
         try:
@@ -851,8 +923,24 @@ def _link_remaining_senses(entry, senses) -> None:
             pass
         try:
             coll.Add(sense)
-        except (AttributeError, TypeError):
-            pass
+        except (AttributeError, TypeError) as exc:
+            _log.warning(
+                "reversals._link_remaining_senses: SensesRS.Add failed "
+                "for entry=%s sense=%s: %s",
+                owner_guid or references._guid_str(entry),
+                references._guid_str(sense), exc, exc_info=True,
+            )
+            if dropped is None:
+                continue
+            references.append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="ReversalIndexEntry",
+                owner_guid=owner_guid or references._guid_str(entry),
+                owner_label=owner_label,
+                field_name="SensesRS",
+                item_name=references._item_label(sense),
+                item_guid=references._guid_str(sense),
+                reason=f"SensesRS link failed: {type(exc).__name__}: {exc}",
+            ))
 
 
 def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, resolver_cache,
@@ -942,8 +1030,13 @@ def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, r
             item_name="", item_guid="",
             reason=f"apply_reference failed: {exc}",
         ))
-    except (AttributeError, TypeError):
-        pass
+    except (AttributeError, TypeError) as exc:
+        references.append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="ReversalIndexEntry", owner_guid=entry_guid,
+            owner_label=owner_label, field_name="PartOfSpeechRA",
+            item_name="", item_guid="",
+            reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
+        ))
 
 
 def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_cache,
@@ -1012,12 +1105,16 @@ def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_ca
                                dropped, decision.source_entry_guid)
 
     remaining_senses = target_senses[1:] if first_sense is not None else target_senses
-    _link_remaining_senses(new_entry, remaining_senses)
+    entry_label = _entry_label_from_form_alts(decision.reversal_form_alts)
+    _link_remaining_senses(
+        new_entry, remaining_senses, dropped=dropped,
+        owner_guid=decision.source_entry_guid, owner_label=entry_label,
+    )
 
     _apply_pos_decision(
         decision.pos_decision, target, target_index, new_entry, resolver_cache, tag,
         getattr(ctx, "_ws_map", None), getattr(ctx, "source_handle", None), dropped,
-        decision.source_entry_guid, _entry_label_from_form_alts(decision.reversal_form_alts),
+        decision.source_entry_guid, entry_label,
     )
 
     if residue.has_residue_carrier("ReversalIndexEntry"):

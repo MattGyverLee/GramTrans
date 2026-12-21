@@ -60,6 +60,7 @@ import re
 import pytest
 
 from gramtrans.Lib import categories
+from gramtrans.Lib.models import GrammarCategory, SkipReason
 
 
 # --------------------------------------------------------------------------
@@ -127,6 +128,21 @@ def test_report_dropped_rhs_tolerates_no_sink():
     """`_dropped_list` is None on paths with no report sink. Reporting must
     never itself become the thing that aborts the loop."""
     categories._report_dropped_rhs(None, "r", "rhs", TypeError("x"))
+
+
+def test_report_dropped_rhs_emits_exec_skip_without_drop_collector():
+    """Issue #394: RHS build failure reaches exec_skips when dropped is unwired."""
+    exec_skips = []
+    ctx = type("Ctx", (), {"_exec_skips": exec_skips})()
+    categories._report_dropped_rhs(
+        None, "rule-guid-1", "rhs-guid-1", TypeError("bad cast"), context=ctx)
+    assert len(exec_skips) == 1
+    skip = exec_skips[0]
+    assert skip.category == GrammarCategory.PHONOLOGICAL_RULES
+    assert skip.reason == SkipReason.DEPENDENCY_UNRESOLVED
+    assert skip.source_guid == "rule-guid-1"
+    assert "rhs-guid-1" in skip.detail
+    assert "TypeError" in skip.detail
 
 
 def test_report_dropped_rhs_is_deduped():
