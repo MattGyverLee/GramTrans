@@ -2368,11 +2368,16 @@ class _CustomFieldRecord:
     list_root_guid : str | None
         GUID of the possibility-list root for ReferenceAtomic /
         ReferenceCollection fields; ``None`` for all other types.
+    destination_class : int
+        LCM destination class id (``GetDstClsId``) for object-typed custom
+        fields: ``StText`` for multiparagraph (OwningAtomic), list-item class
+        for ReferenceAtomic/Collection (``CmPossibility``, ``CmLocation``, …).
+        0 for basic value types (ignored by AddCustomField) or when unknown.
     """
 
     __slots__ = (
         "guid", "Guid", "owner_class", "name", "field_id",
-        "field_type", "list_root_guid", "ws_selector",
+        "field_type", "list_root_guid", "ws_selector", "destination_class",
     )
 
     def __init__(
@@ -2383,6 +2388,7 @@ class _CustomFieldRecord:
         field_type: int = 0,
         list_root_guid: str = "",
         ws_selector: int = 0,
+        destination_class: int = 0,
     ):
         # Synthetic identity: custom fields have no LCM Guid.  Use
         # "cf:<owner>:<name>" as the canonical key.
@@ -2394,6 +2400,7 @@ class _CustomFieldRecord:
         self.field_type = field_type
         self.list_root_guid = list_root_guid
         self.ws_selector = ws_selector
+        self.destination_class = destination_class
 
     @property
     def concrete(self):
@@ -2459,7 +2466,7 @@ def _harvest_field_shape(project, flid):
     deadlocking every subsequent Save/Close. Diagnosed live from managed
     stacks; see specs/016-custom-fields-wizard-tab/probe-results.md addendum.
 
-    Returns (0, 0, "") when the MDC is unreachable (host-free unit tests).
+    Returns (0, 0, "", 0) when the MDC is unreachable (host-free unit tests).
     """
     try:
         from SIL.LCModel.Infrastructure import IFwMetaDataCacheManaged  # noqa: PLC0415
@@ -2475,9 +2482,14 @@ def _harvest_field_shape(project, flid):
                 list_root_guid = root
         except Exception:  # noqa: BLE001 -- non-list fields may throw
             pass
-        return field_type, ws_selector, list_root_guid
+        destination_class = 0
+        try:
+            destination_class = int(mdc.GetDstClsId(flid))
+        except Exception:  # noqa: BLE001 -- host-free fakes may omit this
+            pass
+        return field_type, ws_selector, list_root_guid, destination_class
     except Exception:  # noqa: BLE001 -- no live LCM (unit tests) / bad flid
-        return 0, 0, ""
+        return 0, 0, "", 0
 
 
 def _enumerate_custom_fields(project):
@@ -2499,22 +2511,28 @@ def _enumerate_custom_fields(project):
         try:
             for row in cf_ops.GetAllFields(cls):
                 ws_selector = 0
+                destination_class = 0
                 if len(row) >= 4:
                     field_id, label, field_type, list_root_guid = (
                         row[0], row[1], row[2], row[3]
                     )
                     list_root_guid = list_root_guid or ""
+                    if field_id:
+                        _harvested = _harvest_field_shape(project, field_id)
+                        ws_selector = _harvested[1]
+                        destination_class = _harvested[3]
                 else:
                     # Shipping-flexicon 2-tuple path: enrich from the MDC.
                     field_id, label = row[0], row[1]
-                    field_type, ws_selector, list_root_guid = (
-                        _harvest_field_shape(project, field_id)
-                    )
+                    (field_type, ws_selector, list_root_guid,
+                     destination_class) = _harvest_field_shape(
+                        project, field_id)
                 yield _CustomFieldRecord(
                     cls, label, field_id,
                     field_type=field_type,
                     list_root_guid=list_root_guid,
                     ws_selector=ws_selector,
+                    destination_class=destination_class,
                 )
         except Exception:
             # Class missing or read error -- continue with other classes.
@@ -2679,6 +2697,7 @@ def custom_fields_plan_action(piece, context, ws_mapping):
             f"(type {piece.field_type}) in target via MDC AddCustomField."
         ),
         field_ws=getattr(piece, "ws_selector", 0),
+        destination_class=getattr(piece, "destination_class", 0),
     )
 
 
@@ -7667,6 +7686,12 @@ def _plan_entry_reference_decisions(src_entry, context, target):
         # CREATE/LINK leg, nothing is ever created either mode), so Move's
         # and Preview's drop sets are identical by construction.
         _report_dropped_entry_refs(src_entry, dropped, context)
+        if __package__:
+            from . import virtual_ordering as _virtual_ordering
+        else:
+            import virtual_ordering as _virtual_ordering  # type: ignore
+        _virtual_ordering.report_dropped_virtual_orderings(
+            "LexEntry", src_entry, context, dropped)
         # Issue #32 (C3 Preview twin): the entry-type decisions Move's
         # `_run_entryref_create_pass` will apply to each ref it creates --
         # surfaced here, read-only, so Preview shows them (and their drops)
@@ -7752,6 +7777,12 @@ def _plan_entry_reference_decisions(src_entry, context, target):
                 src_sense, None, target, resolver_cache, dropped,
                 tag=None, ws_map=None, source=source))
             _report_dropped_sense_scope_gaps(src_sense, dropped)
+            if __package__:
+                from . import virtual_ordering as _virtual_ordering
+            else:
+                import virtual_ordering as _virtual_ordering  # type: ignore
+            _virtual_ordering.report_dropped_virtual_orderings(
+                "LexSense", src_sense, context, dropped)
             # Feature 029 (T006): read-only Preview twin of the Move sense
             # loop's `pictures.reproduce_sense_pictures` call -- emits the
             # ADD/LINK `ReferenceDecisionRecord` per source picture (plus the
@@ -9599,6 +9630,38 @@ _SENSE_SCOPE_GAP_FIELDS = (
 )
 
 
+def _report_dropped_sense_create_failure(dropped, src_entry, src_sense, reason) -> None:
+    """Issue #331: a top-level sense that failed ``ILexSenseFactory.Create``."""
+    if dropped is None:
+        return
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=_guid_str_from(src_entry),
+        owner_label=_owner_label_for("LexEntry", src_entry),
+        field_name="SensesOS",
+        item_name=_owner_label_for("LexSense", src_sense),
+        item_guid=_guid_str_from(src_sense),
+        reason=reason,
+    ))
+
+
+def _report_dropped_allomorph_create_failure(dropped, src_entry, src_allo,
+                                             is_lexeme_form, reason) -> None:
+    """Issue #331: lexeme form or alternate allomorph create returned / raised."""
+    if dropped is None:
+        return
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=_guid_str_from(src_entry),
+        owner_label=_owner_label_for("LexEntry", src_entry),
+        field_name=("LexemeFormOA" if is_lexeme_form
+                    else "AlternateFormsOS"),
+        item_name=_class_name_of(src_allo) or "(allomorph)",
+        item_guid=_guid_str_from(src_allo),
+        reason=reason,
+    ))
+
+
 def _report_dropped_sense_scope_gaps(src_sense, dropped) -> None:
     """Emit one `DroppedItemRecord` per item referenced by the remaining
     unconditional sense-scope-gap fields (`_SENSE_SCOPE_GAP_FIELDS`, now just
@@ -10281,6 +10344,12 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     # still DROP_REPORTED here, never silently dropped. See
     # `_report_dropped_entry_refs`'s own docstring.
     _report_dropped_entry_refs(src_entry, dropped, context)
+    if __package__:
+        from . import virtual_ordering as _virtual_ordering
+    else:
+        import virtual_ordering as _virtual_ordering  # type: ignore
+    _virtual_ordering.report_dropped_virtual_orderings(
+        "LexEntry", src_entry, context, dropped)
 
     # Feature 024 (T031, US3, FR-008): register the entry into
     # `context._copy_set` (same per-run dict `owned.py`'s allomorph-hung-data
@@ -10326,7 +10395,10 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         s_guid = _guid_str_from(src_sense)
         try:
             new_sense = sense_factory.Create(DotNetGuid.Parse(s_guid), new_entry)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- never silent (#331)
+            _report_dropped_sense_create_failure(
+                dropped, src_entry, src_sense,
+                f"sense create failed: {type(exc).__name__}: {exc}")
             continue
         try:
             sprops = context.source_handle.Senses.GetSyncableProperties(src_sense)
@@ -10385,6 +10457,12 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
             src_sense, new_sense, target, resolver_cache, dropped,
             tag=tag, ws_map=ws_map, source=context.source_handle)
         _report_dropped_sense_scope_gaps(src_sense, dropped)
+        if __package__:
+            from . import virtual_ordering as _virtual_ordering
+        else:
+            import virtual_ordering as _virtual_ordering  # type: ignore
+        _virtual_ordering.report_dropped_virtual_orderings(
+            "LexSense", src_sense, context, dropped)
         # Feature 029 (T006): reproduce this sense's pictures -- the CmPicture
         # object graph + each backing image asset into the target LinkedFiles
         # folder (previously a DROP_REPORTED scope-gap; PicturesOS was removed
@@ -11790,9 +11868,15 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             # on the Ejagham Mini sweep).
             new_allo = create_with_guid(
                 factory, _guid_str_from(src_allo), subclass)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- never silent (#331)
+            _report_dropped_allomorph_create_failure(
+                dropped, src_entry, src_allo, is_lexeme_form,
+                f"allomorph create failed: {type(exc).__name__}: {exc}")
             return
         if new_allo is None:
+            _report_dropped_allomorph_create_failure(
+                dropped, src_entry, src_allo, is_lexeme_form,
+                "allomorph create failed (factory returned None)")
             return
         if is_lexeme_form and entry_ie.LexemeFormOA is None:
             entry_ie.LexemeFormOA = new_allo
@@ -13816,6 +13900,23 @@ def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
                 new_tss = None
                 src_tss = src_tss_by_id.get(src_ws)
                 if src_tss is not None and _is_dotnet(tgt_ms):
+                    if dropped is not None:
+                        if __package__:
+                            from .styles import (
+                                report_missing_named_styles_in_tss as _style_tss_drop,
+                            )
+                        else:
+                            from styles import (  # type: ignore
+                                report_missing_named_styles_in_tss as _style_tss_drop,
+                            )
+                        _style_tss_drop(
+                            src_tss, target,
+                            owner_kind="LexEntryRef",
+                            owner_guid=ref_guid,
+                            owner_label=label,
+                            field_name="Summary",
+                            dropped=dropped,
+                        )
                     # Issue #128: runs preserved, WS-mapped per run.
                     new_tss = _tss_remap_ws_runs(
                         src_tss, handle, src_id_by_handle, tgt_handle_by_id,
