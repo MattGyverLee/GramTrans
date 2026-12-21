@@ -9107,7 +9107,36 @@ def _iter_lex_ref_types(ref_list):
     return list(_walk(getattr(ref_list, "PossibilitiesOS", None) or []))
 
 
-def _iter_relations_touching_copy_set(source, copy_set, dropped=None):
+def _report_lex_ref_type_members_unreadable(dropped, context, lex_ref_type) -> None:
+    """Issue #378 / #138: never discard a MembersOC-unreadable relation type."""
+    type_guid = _guid_str_from(lex_ref_type)
+    reason = (
+        "MembersOC unreadable on this relation type -- the member could not be "
+        "cast to ILexRefType, so its relations cannot be enumerated"
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="LexRefType",
+            owner_guid=type_guid,
+            owner_label="",
+            field_name="MembersOC",
+            item_name="",
+            item_guid="",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=type_guid or "lexref-type:unreadable",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=reason,
+    ))
+
+
+def _iter_relations_touching_copy_set(source, copy_set, dropped=None, context=None):
     """Every source `ILexReference` at least one of whose `TargetsRS`
     members has a GUID present in `copy_set`, each yielded EXACTLY ONCE
     (deduped by the relation's own GUID) regardless of how many of its
@@ -9139,20 +9168,7 @@ def _iter_relations_touching_copy_set(source, copy_set, dropped=None):
             # one -- it is the base-typed-proxy read that made this whole pass
             # a no-op (see `_as_lex_ref_type`). An EMPTY collection still
             # arrives as `[]` and is correctly not reported here.
-            _append_dropped_once(dropped if dropped is not None else [],
-                                 DroppedItemRecord(
-                                     owner_kind="LexRefType",
-                                     owner_guid=_guid_str_from(lex_ref_type),
-                                     owner_label="",
-                                     field_name="MembersOC",
-                                     item_name="",
-                                     item_guid="",
-                                     reason=("MembersOC unreadable on this "
-                                             "relation type -- the member "
-                                             "could not be cast to "
-                                             "ILexRefType, so its relations "
-                                             "cannot be enumerated"),
-                                 ))
+            _report_lex_ref_type_members_unreadable(dropped, context, lex_ref_type)
             continue
         for rel in members:
             rel_guid = _guid_str_from(rel)
@@ -9196,7 +9212,7 @@ def reproduce_all_lexical_relations(context, tag, resolver_cache, dropped):
     copy_set = getattr(context, "_copy_set", None) or {}
     try:
         for src_relation in _iter_relations_touching_copy_set(
-                source, copy_set, dropped):
+                source, copy_set, dropped, context):
             reproduce_lexical_relation(
                 src_relation, context, tag, resolver_cache, dropped)
     finally:
@@ -9256,7 +9272,7 @@ def plan_all_lexical_relations(context, resolver_cache, dropped) -> list:
     announced = set()
     records = []
     for src_relation in _iter_relations_touching_copy_set(
-            source, copy_set, dropped):
+            source, copy_set, dropped, context):
         record = plan_lexical_relation_decision(
             src_relation, context, resolver_cache, dropped)
         src_type = _relation_type_of(src_relation)
