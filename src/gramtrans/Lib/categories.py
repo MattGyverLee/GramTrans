@@ -2368,11 +2368,16 @@ class _CustomFieldRecord:
     list_root_guid : str | None
         GUID of the possibility-list root for ReferenceAtomic /
         ReferenceCollection fields; ``None`` for all other types.
+    destination_class : int
+        LCM destination class id (``GetDstClsId``) for object-typed custom
+        fields: ``StText`` for multiparagraph (OwningAtomic), list-item class
+        for ReferenceAtomic/Collection (``CmPossibility``, ``CmLocation``, …).
+        0 for basic value types (ignored by AddCustomField) or when unknown.
     """
 
     __slots__ = (
         "guid", "Guid", "owner_class", "name", "field_id",
-        "field_type", "list_root_guid", "ws_selector",
+        "field_type", "list_root_guid", "ws_selector", "destination_class",
     )
 
     def __init__(
@@ -2383,6 +2388,7 @@ class _CustomFieldRecord:
         field_type: int = 0,
         list_root_guid: str = "",
         ws_selector: int = 0,
+        destination_class: int = 0,
     ):
         # Synthetic identity: custom fields have no LCM Guid.  Use
         # "cf:<owner>:<name>" as the canonical key.
@@ -2394,6 +2400,7 @@ class _CustomFieldRecord:
         self.field_type = field_type
         self.list_root_guid = list_root_guid
         self.ws_selector = ws_selector
+        self.destination_class = destination_class
 
     @property
     def concrete(self):
@@ -2459,7 +2466,7 @@ def _harvest_field_shape(project, flid):
     deadlocking every subsequent Save/Close. Diagnosed live from managed
     stacks; see specs/016-custom-fields-wizard-tab/probe-results.md addendum.
 
-    Returns (0, 0, "") when the MDC is unreachable (host-free unit tests).
+    Returns (0, 0, "", 0) when the MDC is unreachable (host-free unit tests).
     """
     try:
         from SIL.LCModel.Infrastructure import IFwMetaDataCacheManaged  # noqa: PLC0415
@@ -2475,9 +2482,30 @@ def _harvest_field_shape(project, flid):
                 list_root_guid = root
         except Exception:  # noqa: BLE001 -- non-list fields may throw
             pass
-        return field_type, ws_selector, list_root_guid
+        destination_class = 0
+        try:
+            destination_class = int(mdc.GetDstClsId(flid))
+        except Exception:  # noqa: BLE001 -- host-free fakes may omit this
+            pass
+        return field_type, ws_selector, list_root_guid, destination_class
     except Exception:  # noqa: BLE001 -- no live LCM (unit tests) / bad flid
-        return 0, 0, ""
+        return 0, 0, "", 0
+
+
+def _harvest_destination_class(project, flid):
+    """Return AddCustomField's destinationClass for a source custom field flid.
+
+    LibLCM stores this as ``m_dstClsid`` on the field record
+    (``LcmMetaDataCache.GetDstClsId``). List-backed fields may name
+    ``CmLocation`` (12) rather than ``CmPossibility`` (7); owning fields
+    such as multiparagraph text name ``StText`` rather than 0.
+    """
+    try:
+        from SIL.LCModel.Infrastructure import IFwMetaDataCacheManaged  # noqa: PLC0415
+        mdc = IFwMetaDataCacheManaged(project.Cache.MetaDataCacheAccessor)
+        return int(mdc.GetDstClsId(flid))
+    except Exception:  # noqa: BLE001 -- host-free tests / old bindings
+        return 0
 
 
 def _enumerate_custom_fields(project):
@@ -2499,22 +2527,31 @@ def _enumerate_custom_fields(project):
         try:
             for row in cf_ops.GetAllFields(cls):
                 ws_selector = 0
+                destination_class = 0
                 if len(row) >= 4:
                     field_id, label, field_type, list_root_guid = (
                         row[0], row[1], row[2], row[3]
                     )
                     list_root_guid = list_root_guid or ""
+                    if field_id:
+                        _harvested = _harvest_field_shape(project, field_id)
+                        ws_selector = _harvested[1]
+                        destination_class = _harvested[3]
+                        if not destination_class:
+                            destination_class = _harvest_destination_class(
+                                project, field_id)
                 else:
                     # Shipping-flexicon 2-tuple path: enrich from the MDC.
                     field_id, label = row[0], row[1]
-                    field_type, ws_selector, list_root_guid = (
-                        _harvest_field_shape(project, field_id)
-                    )
+                    (field_type, ws_selector, list_root_guid,
+                     destination_class) = _harvest_field_shape(
+                        project, field_id)
                 yield _CustomFieldRecord(
                     cls, label, field_id,
                     field_type=field_type,
                     list_root_guid=list_root_guid,
                     ws_selector=ws_selector,
+                    destination_class=destination_class,
                 )
         except Exception:
             # Class missing or read error -- continue with other classes.
@@ -2679,6 +2716,7 @@ def custom_fields_plan_action(piece, context, ws_mapping):
             f"(type {piece.field_type}) in target via MDC AddCustomField."
         ),
         field_ws=getattr(piece, "ws_selector", 0),
+        destination_class=getattr(piece, "destination_class", 0),
     )
 
 
@@ -3109,7 +3147,9 @@ def feature_struct_types_execute_action(
                         defn_guid, src_guid, add_err,
                     )
                     _record_features_rs_add_failure(
-                        context, type_guid=src_guid, type_label=type_label,
+                        context,
+                        category=GrammarCategory.FEATURE_STRUCT_TYPES,
+                        type_guid=src_guid, type_label=type_label,
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
                         exc=add_err,
@@ -3366,7 +3406,9 @@ def phon_feat_types_execute_action(
                         defn_guid, src_guid, add_err,
                     )
                     _record_features_rs_add_failure(
-                        context, type_guid=src_guid, type_label=type_label,
+                        context,
+                        category=GrammarCategory.PHON_FEAT_TYPES,
+                        type_guid=src_guid, type_label=type_label,
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
                         exc=add_err,
@@ -3678,15 +3720,35 @@ def _features_rs_add_failed_drop(type_guid, type_label, member_guid,
 
 
 def _record_features_rs_add_failure(context, *, type_guid, type_label,
-                                    member_guid, member_label, exc):
+                                    member_guid, member_label, exc,
+                                    category=None):
+    """Issue #132 / #384: never log-only when FeaturesRS.Add fails at create."""
+    drop = _features_rs_add_failed_drop(
+        type_guid, type_label, member_guid, member_label, exc)
     dropped = getattr(context, "_dropped", None)
-    if dropped is None:
+    if dropped is not None:
+        _append_dropped_once(dropped, drop)
         return
-    _append_dropped_once(
-        dropped,
-        _features_rs_add_failed_drop(
-            type_guid, type_label, member_guid, member_label, exc),
-    )
+    # Issue #138 / #384: without a drop collector a log line alone lets
+    # Preview show losses the Move report never mentions -- mirror the
+    # repair-pass Skip in exec_skips.
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    cat = category
+    if cat is None and context is not None:
+        cat = getattr(context, "_closure_category", None)
+    if cat is None:
+        cat = GrammarCategory.FEATURE_STRUCT_TYPES
+    reason = drop.reason
+    exec_skips.append(Skip(
+        category=cat,
+        source_guid=type_guid or f"struct-type:{member_guid}",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"FeaturesRS member {member_guid or member_label}: {reason}"
+        ),
+    ))
 
 
 def plan_struct_type_features_rs_drops(refs, target, actions, dropped) -> None:
@@ -3737,6 +3799,7 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
         ref = refs[type_guid]
         types_cat = GrammarCategory.FEATURE_STRUCT_TYPES
         inserted: list = []
+        wrote_features_rs = False
         try:
             system = ref["system"]
             attr, types_cat, _feats_cat = STRUCT_TYPE_FEATURE_SYSTEMS[system]
@@ -3766,6 +3829,11 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
                     log.warning("struct-type %s: FeaturesRS repair failed "
                                 "after inserting %s: %r", type_guid,
                                 inserted, exc)
+                    # Issue #138: count the mutation before reporting Skip;
+                    # a failed Skip append must not under-count partial repairs.
+                    if inserted:
+                        writes += 1
+                        wrote_features_rs = True
                     skips.append(Skip(
                         category=types_cat, source_guid=type_guid,
                         reason=SkipReason.DEPENDENCY_UNRESOLVED,
@@ -3775,13 +3843,9 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
                                 f"{inserted if inserted else 'nothing'}; no "
                                 "existing member was moved or removed"),
                     ))
-                    # Issue #138: a partial repair still mutated the target;
-                    # the live gate counts writes from this tally, not from
-                    # the Skip alone.
-                    if inserted:
-                        writes += 1
                 else:
                     writes += 1
+                    wrote_features_rs = True
                     reorder_note = (
                         f"; shared members already {FEATURES_RS_REORDERED_NOTE}"
                         if shared_reordered else "")
@@ -3838,6 +3902,8 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
         except Exception as exc:  # noqa: BLE001 -- one bad type must not abort
             log.warning("struct-type %s: FeaturesRS pass failed: %r",
                         type_guid, exc)
+            if inserted and not wrote_features_rs:
+                writes += 1
             skips.append(Skip(
                 category=types_cat, source_guid=type_guid,
                 reason=SkipReason.DEPENDENCY_UNRESOLVED,
@@ -4288,13 +4354,14 @@ def exception_features_plan_action(piece, context: RunContext, ws_mapping: WSMap
 
 
 def _try_add_exception_features_oc_member(exc_oc, target_val, *, pos_guid, val_guid,
-                                          dropped):
+                                          dropped, context=None):
     """Issue #132: never-silent `ExceptionFeaturesOC.Add` on POS wiring.
 
     Read-back confirms membership (#111/#133 model). Returns True only when
     the value is present after a clean Add; False when the link failed or
     Add raised (even if read-back shows a partial apply -- reported, not
-    counted as added by the caller)."""
+    counted as added by the caller). When ``dropped`` is unwired, append a
+    run-report ``Skip`` on ``context._exec_skips`` instead (issue #382 / #138)."""
     import logging as _logging
 
     log = _logging.getLogger("gramtrans.Lib.categories")
@@ -4323,6 +4390,7 @@ def _try_add_exception_features_oc_member(exc_oc, target_val, *, pos_guid, val_g
         "ExceptionFeaturesOC link POS %s value %s failed: %s",
         pos_guid, val_guid, detail,
     )
+    reason = f"WRITE_FAILED: {detail}"
     if dropped is not None:
         _append_dropped_once(dropped, DroppedItemRecord(
             owner_kind="PartOfSpeech",
@@ -4331,7 +4399,16 @@ def _try_add_exception_features_oc_member(exc_oc, target_val, *, pos_guid, val_g
             field_name="ExceptionFeaturesOC",
             item_name="",
             item_guid=val_guid,
-            reason=f"WRITE_FAILED: {detail}",
+            reason=reason,
+        ))
+        return False
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.GRAM_CATEGORIES,
+            source_guid=pos_guid or f"pos:{val_guid}",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(f"ExceptionFeaturesOC value {val_guid}: {reason}"),
         ))
     return False
 
@@ -4400,12 +4477,13 @@ def exception_features_execute_action(action: PlannedAction, context: RunContext
     dropped = getattr(context, "_dropped", None)
     if _try_add_exception_features_oc_member(
             exc_oc, target_val, pos_guid=pos_guid, val_guid=val_guid,
-            dropped=dropped):
+            dropped=dropped, context=context):
         return target_val
+    reported = dropped is not None or getattr(context, "_exec_skips", None) is not None
     return ActionOutcome.skipped(
         "ExceptionFeaturesOC link pos=%s val=%s not confirmed on read-back"
         % (pos_guid, val_guid),
-        recorded=dropped is not None,
+        recorded=reported,
     )
 
 
@@ -5594,16 +5672,50 @@ def adhoc_compound_rules_plan_action(piece, context, ws_mapping):
 # --- T008-T011 --------------------------------------------------------------
 
 
+def _report_adhoc_drop(dropped, record, ctx=None) -> None:
+    """Adhoc rule reporting: drop list when wired, else run-report Skip (#418/#420)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.ADHOC_COMPOUND_RULES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name or record.item_guid} — {record.reason}",
+    ))
+
+
+def _report_adhoc_drop(dropped, record, ctx=None) -> None:
+    """Adhoc rule reporting: drop list when wired, else run-report Skip (#418)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.ADHOC_COMPOUND_RULES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
+
+
 def _report_adhoc_unresolved_member(dropped, *, owner_kind, rule_guid, field_name,
-                                    member_guid):
+                                    member_guid, ctx=None):
     """Issue #132: source named a member GUID with no target object — report it.
 
     Preview may already surface the same gap via ``_rules_missing_ref_warnings``;
     Move must not finish quietly when ``context._dropped`` is wired."""
-    if dropped is None or not member_guid:
+    if not member_guid:
         return
     g = str(member_guid).lower()
-    _append_dropped_once(dropped, DroppedItemRecord(
+    _report_adhoc_drop(dropped, DroppedItemRecord(
         owner_kind=owner_kind,
         owner_guid=rule_guid,
         owner_label="",
@@ -5612,11 +5724,11 @@ def _report_adhoc_unresolved_member(dropped, *, owner_kind, rule_guid, field_nam
         item_guid=g,
         reason=(f"{field_name} member {g} not in target after transfer "
                 "(dependency unresolved)"),
-    ))
+    ), ctx)
 
 
 def _try_wire_adhoc_first_ra(new_rule, field_name, tgt_member, rule_guid, dropped,
-                             *, owner_kind: str) -> bool:
+                             *, owner_kind: str, ctx=None) -> bool:
     """Issue #132: never-silent ``FirstAllomorphRA`` / ``FirstMorphemeRA`` assign.
 
     After GUID resolution succeeds, a rejected owning-atomic write must not
@@ -5631,21 +5743,20 @@ def _try_wire_adhoc_first_ra(new_rule, field_name, tgt_member, rule_guid, droppe
             "adhoc rule %s: %s assignment failed for member %s: %s",
             rule_guid, field_name, m_guid, exc, exc_info=True,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind=owner_kind,
-                owner_guid=rule_guid,
-                owner_label="",
-                field_name=field_name,
-                item_name=m_guid or field_name,
-                item_guid=m_guid or "",
-                reason=f"{field_name} assignment failed: {exc}",
-            ))
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=owner_kind,
+            owner_guid=rule_guid,
+            owner_label="",
+            field_name=field_name,
+            item_name=m_guid or field_name,
+            item_guid=m_guid or "",
+            reason=f"{field_name} assignment failed: {exc}",
+        ), ctx)
         return False
 
 
 def _try_add_adhoc_rest_rs_member(rule, field_name, member, rule_guid, dropped,
-                                  *, owner_kind: str):
+                                  *, owner_kind: str, ctx=None):
     """Issue #132: never-silent ``RestOfAllosRS`` / ``RestOfMorphsRS`` Add.
 
     After GUID resolution succeeds, a pythonnet/LCM ``Add`` failure must not
@@ -5658,19 +5769,18 @@ def _try_add_adhoc_rest_rs_member(rule, field_name, member, rule_guid, dropped,
             "adhoc rule %s: %s missing on target rule; member %s not wired",
             rule_guid, field_name, m_guid,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind=owner_kind,
-                owner_guid=rule_guid,
-                owner_label="",
-                field_name=field_name,
-                item_name=m_guid or field_name,
-                item_guid=m_guid or "",
-                reason=(
-                    f"{field_name} collection missing on target rule; "
-                    "reference resolved in target but link not written"
-                ),
-            ))
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=owner_kind,
+            owner_guid=rule_guid,
+            owner_label="",
+            field_name=field_name,
+            item_name=m_guid or field_name,
+            item_guid=m_guid or "",
+            reason=(
+                f"{field_name} collection missing on target rule; "
+                "reference resolved in target but link not written"
+            ),
+        ), ctx)
         return False
     try:
         coll.Add(member)
@@ -5681,16 +5791,15 @@ def _try_add_adhoc_rest_rs_member(rule, field_name, member, rule_guid, dropped,
             "adhoc rule %s %s.Add failed for member %s: %s",
             rule_guid, field_name, m_guid, exc, exc_info=True,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind=owner_kind,
-                owner_guid=rule_guid,
-                owner_label="",
-                field_name=field_name,
-                item_name=m_guid or field_name,
-                item_guid=m_guid or "",
-                reason=f"{field_name}.Add failed: {exc}",
-            ))
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=owner_kind,
+            owner_guid=rule_guid,
+            owner_label="",
+            field_name=field_name,
+            item_name=m_guid or field_name,
+            item_guid=m_guid or "",
+            reason=f"{field_name}.Add failed: {exc}",
+        ), ctx)
         return False
 
 
@@ -5786,13 +5895,13 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 if tgt_allo is not None:
                     _try_wire_adhoc_first_ra(
                         new_rule, "FirstAllomorphRA", tgt_allo, src_guid, dropped,
-                        owner_kind="MoAlloAdhocProhib",
+                        owner_kind="MoAlloAdhocProhib", ctx=context,
                     )
                 else:
                     _report_adhoc_unresolved_member(
                         dropped, owner_kind="MoAlloAdhocProhib",
                         rule_guid=src_guid, field_name="FirstAllomorphRA",
-                        member_guid=fa_guid,
+                        member_guid=fa_guid, ctx=context,
                     )
         except (AttributeError, TypeError):
             pass
@@ -5808,13 +5917,13 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 if tgt_allo is not None:
                     _try_add_adhoc_rest_rs_member(
                         new_rule, "RestOfAllosRS", tgt_allo, src_guid, dropped,
-                        owner_kind="MoAlloAdhocProhib",
+                        owner_kind="MoAlloAdhocProhib", ctx=context,
                     )
                 else:
                     _report_adhoc_unresolved_member(
                         dropped, owner_kind="MoAlloAdhocProhib",
                         rule_guid=src_guid, field_name="RestOfAllosRS",
-                        member_guid=a_guid,
+                        member_guid=a_guid, ctx=context,
                     )
         except (AttributeError, TypeError):
             pass
@@ -5830,13 +5939,13 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 if tgt_msa is not None:
                     _try_wire_adhoc_first_ra(
                         new_rule, "FirstMorphemeRA", tgt_msa, src_guid, dropped,
-                        owner_kind="MoMorphAdhocProhib",
+                        owner_kind="MoMorphAdhocProhib", ctx=context,
                     )
                 else:
                     _report_adhoc_unresolved_member(
                         dropped, owner_kind="MoMorphAdhocProhib",
                         rule_guid=src_guid, field_name="FirstMorphemeRA",
-                        member_guid=fm_guid,
+                        member_guid=fm_guid, ctx=context,
                     )
         except (AttributeError, TypeError):
             pass
@@ -5850,13 +5959,13 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                 if tgt_msa is not None:
                     _try_add_adhoc_rest_rs_member(
                         new_rule, "RestOfMorphsRS", tgt_msa, src_guid, dropped,
-                        owner_kind="MoMorphAdhocProhib",
+                        owner_kind="MoMorphAdhocProhib", ctx=context,
                     )
                 else:
                     _report_adhoc_unresolved_member(
                         dropped, owner_kind="MoMorphAdhocProhib",
                         rule_guid=src_guid, field_name="RestOfMorphsRS",
-                        member_guid=m_guid,
+                        member_guid=m_guid, ctx=context,
                     )
         except (AttributeError, TypeError):
             pass
@@ -5916,23 +6025,22 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                         # Owning-collection Add MOVES; never Remove() first.
                         new_rule.MembersOC.Add(tgt_child)
                     except Exception as exc:  # noqa: BLE001 -- see above
-                        if dropped is not None:
-                            _append_dropped_once(dropped, DroppedItemRecord(
-                                owner_kind="MoAdhocProhibGr",
-                                owner_guid=src_guid or "",
-                                owner_label="",
-                                field_name="MembersOC",
-                                item_name="",
-                                item_guid=child_guid or "",
-                                reason=(
-                                    "ad-hoc prohibition could not be "
-                                    "re-parented into its group ("
-                                    + type(exc).__name__ + ") -- the rule "
-                                    "exists in the target but hangs off "
-                                    "MoMorphData instead of its group, which "
-                                    "no class count can show"
-                                ),
-                            ))
+                        _report_adhoc_drop(dropped, DroppedItemRecord(
+                            owner_kind="MoAdhocProhibGr",
+                            owner_guid=src_guid or "",
+                            owner_label="",
+                            field_name="MembersOC",
+                            item_name=child_guid or "",
+                            item_guid=child_guid or "",
+                            reason=(
+                                "ad-hoc prohibition could not be "
+                                "re-parented into its group ("
+                                + type(exc).__name__ + ") -- the rule "
+                                "exists in the target but hangs off "
+                                "MoMorphData instead of its group, which "
+                                "no class count can show"
+                            ),
+                        ), ctx=context)
         except (AttributeError, TypeError):
             pass
 
@@ -7442,9 +7550,31 @@ def _collection_already_has(owner_coll, resolved) -> bool:
         return False
 
 
+def _report_ref_collection_add_drop(dropped, record, context=None) -> None:
+    """Reference-collection Add loss: drop list, else run-report Skip (#448)."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=GrammarCategory.STEMS,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+
 def _add_resolved_to_reference_collection(
     owner_coll, resolved, *, dropped, owner_class, owner_guid, src_obj,
-    field_name, source_item=None,
+    field_name, source_item=None, context=None,
 ):
     """Issue #132 batch 2 (#161 GenresRC pattern): after `apply_reference`
     resolves an item, `.Add` it onto the owner's reference collection.
@@ -7465,7 +7595,7 @@ def _add_resolved_to_reference_collection(
             type(exc).__name__, owner_class, field_name, item_guid, exc,
             exc_info=True,
         )
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_ref_collection_add_drop(dropped, DroppedItemRecord(
             owner_kind=owner_class,
             owner_guid=owner_guid,
             owner_label=_owner_label_for(owner_class, src_obj),
@@ -7476,7 +7606,7 @@ def _add_resolved_to_reference_collection(
                 f"reference collection Add failed: "
                 f"{type(exc).__name__}: {exc}"
             ),
-        ))
+        ), context)
 
 
 def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
@@ -7671,6 +7801,12 @@ def _plan_entry_reference_decisions(src_entry, context, target):
         # CREATE/LINK leg, nothing is ever created either mode), so Move's
         # and Preview's drop sets are identical by construction.
         _report_dropped_entry_refs(src_entry, dropped, context)
+        if __package__:
+            from . import virtual_ordering as _virtual_ordering
+        else:
+            import virtual_ordering as _virtual_ordering  # type: ignore
+        _virtual_ordering.report_dropped_virtual_orderings(
+            "LexEntry", src_entry, context, dropped)
         # Issue #32 (C3 Preview twin): the entry-type decisions Move's
         # `_run_entryref_create_pass` will apply to each ref it creates --
         # surfaced here, read-only, so Preview shows them (and their drops)
@@ -7756,6 +7892,12 @@ def _plan_entry_reference_decisions(src_entry, context, target):
                 src_sense, None, target, resolver_cache, dropped,
                 tag=None, ws_map=None, source=source))
             _report_dropped_sense_scope_gaps(src_sense, dropped)
+            if __package__:
+                from . import virtual_ordering as _virtual_ordering
+            else:
+                import virtual_ordering as _virtual_ordering  # type: ignore
+            _virtual_ordering.report_dropped_virtual_orderings(
+                "LexSense", src_sense, context, dropped)
             # Feature 029 (T006): read-only Preview twin of the Move sense
             # loop's `pictures.reproduce_sense_pictures` call -- emits the
             # ADD/LINK `ReferenceDecisionRecord` per source picture (plus the
@@ -8384,7 +8526,26 @@ def _resolve_target_lex_ref_type(target, type_guid: str, *, source_type=None,
     return None
 
 
-def _append_type_not_found(dropped, source_type, type_guid, rel_guid):
+def _report_lex_rel_drop(dropped, record, ctx=None) -> None:
+    """Lexical-relation reporting: drop list when wired, else run-report Skip.
+
+    Issue #422 (TargetsRS.Add) and #424 (evaluation/type-not-found gates)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
+
+
+def _append_type_not_found(dropped, source_type, type_guid, rel_guid, ctx=None):
     """Report one relation lost because its `LexRefType` is absent from the
     target and could not be resolved or created. Shared by the resolution
     miss and (issue #163) the lazy post-guard create failing in Move."""
@@ -8406,7 +8567,7 @@ def _append_type_not_found(dropped, source_type, type_guid, rel_guid):
     # Both are intentional: a type genuinely absent from the target loses
     # every relation of that type individually and each is worth its own
     # record, whereas an ambiguous type is one unresolved fact, not N.
-    _append_dropped_once(dropped, DroppedItemRecord(
+    _report_lex_rel_drop(dropped, DroppedItemRecord(
         owner_kind="LexRefType",
         owner_guid=type_guid,
         owner_label=_lex_ref_type_label(source_type),
@@ -8418,7 +8579,7 @@ def _append_type_not_found(dropped, source_type, type_guid, rel_guid):
             "identity_remap or by (Name, MappingType), and could not be "
             "created; no relation of this type can be reproduced"
         ),
-    ))
+    ), ctx)
 
 
 def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
@@ -8499,7 +8660,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
     # it matters only when a caller re-invokes the final pass more than once
     # over a growing copy_set (this module's own regression tests simulate
     # that to prove convergence still holds without incremental discovery).
-    if rel_guid:
+    if dropped is not None and rel_guid:
         dropped[:] = [
             r for r in dropped
             if not (r.owner_guid == rel_guid and r.field_name == "TargetsRS")
@@ -8524,7 +8685,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
         plan_time=True, dropped=dropped,
     )
     if target_type is None:
-        _append_type_not_found(dropped, source_type, type_guid, rel_guid)
+        _append_type_not_found(dropped, source_type, type_guid, rel_guid, ctx)
         return None
 
     mapping_type = _lex_ref_type_mapping_type(target_type)
@@ -8548,7 +8709,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
         # -- never create a degenerate one-sided "pair". Reported once,
         # keyed to the RELATION itself (not one member) -- one record, not
         # a per-member report, since the whole relation is being dropped.
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_lex_rel_drop(dropped, DroppedItemRecord(
             owner_kind="LexReference",
             owner_guid=rel_guid,
             owner_label="",
@@ -8560,7 +8721,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
                 f"required); not reproduced ({len(copied_members)} of "
                 f"{len(src_targets)} members copied)"
             ),
-        ))
+        ), ctx)
         return None
 
     if mapping_type in _LEXICAL_RELATION_TREE_TYPES:
@@ -8569,7 +8730,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
         root_member = src_targets[0] if src_targets else None
         root_guid = _guid_str_from(root_member) if root_member is not None else ""
         if not root_guid or root_guid not in copy_set:
-            _append_dropped_once(dropped, DroppedItemRecord(
+            _report_lex_rel_drop(dropped, DroppedItemRecord(
                 owner_kind="LexReference",
                 owner_guid=rel_guid,
                 owner_label="",
@@ -8577,14 +8738,14 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
                 item_name="",
                 item_guid=rel_guid,
                 reason="tree relation root member not copied; not reproduced",
-            ))
+            ), ctx)
             return None
 
     if not copied_members:
         # COLLECTION/SEQUENCE/UNIDIRECTIONAL with ZERO copied members --
         # nothing to reproduce; an empty LexReference would misrepresent
         # the relation just as badly as a one-sided pair.
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_lex_rel_drop(dropped, DroppedItemRecord(
             owner_kind="LexReference",
             owner_guid=rel_guid,
             owner_label="",
@@ -8592,7 +8753,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
             item_name="",
             item_guid=rel_guid,
             reason="relation reduced to zero copied members; not reproduced",
-        ))
+        ), ctx)
         return None
 
     # Feature 024 (single-final-pass redesign): every structural-minimum
@@ -8618,7 +8779,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
                 # `_append_type_not_found` (per-relation key). The create
                 # helper must not also append its type-keyed record.
                 _append_type_not_found(dropped, source_type, type_guid,
-                                       rel_guid)
+                                       rel_guid, ctx)
                 return None
             if created_types is not None and type_guid:
                 created_types[type_guid] = target_type
@@ -8627,7 +8788,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
     # include or drop) -- the relation itself IS still reproduced, just
     # with only the copied subset.
     for m_guid, member in missing:
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_lex_rel_drop(dropped, DroppedItemRecord(
             owner_kind="LexReference",
             owner_guid=rel_guid,
             owner_label="",
@@ -8635,12 +8796,29 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
             item_name=_references._item_label(member),
             item_guid=m_guid,
             reason="lexical-relation member not in copy set",
-        ))
+        ), ctx)
 
     return (rel_guid, target_type, copied_members)
 
 
-def _try_add_lex_rel_targets_rs_member(rel, member, rel_guid, dropped):
+def _report_lex_rel_drop(dropped, record, ctx=None) -> None:
+    """Lexical-relation reporting: drop list when wired, else run-report Skip (#422)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
+
+
+def _try_add_lex_rel_targets_rs_member(rel, member, rel_guid, dropped, ctx=None):
     """Issue #132: never-silent `TargetsRS.Add` on lexical-relation reproduce.
 
     When ``apply_reference``-style resolution has already succeeded but the
@@ -8661,21 +8839,21 @@ def _try_add_lex_rel_targets_rs_member(rel, member, rel_guid, dropped):
             "LexReference %s TargetsRS.Add failed for member %s: %s",
             rel_guid, m_guid, exc, exc_info=True,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="LexReference",
-                owner_guid=rel_guid,
-                owner_label="",
-                field_name="TargetsRS",
-                item_name=_references._item_label(member),
-                item_guid=m_guid,
-                reason=f"TargetsRS.Add failed: {exc}",
-            ))
+        _report_lex_rel_drop(dropped, DroppedItemRecord(
+            owner_kind="LexReference",
+            owner_guid=rel_guid,
+            owner_label="",
+            field_name="TargetsRS",
+            item_name=_references._item_label(member),
+            item_guid=m_guid,
+            reason=f"TargetsRS.Add failed: {exc}",
+        ), ctx)
         return False
 
 
 def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
-                                        dropped=None, rel_guid="") -> None:
+                                        dropped=None, rel_guid="",
+                                        ctx=None) -> None:
     """Make `existing.TargetsRS` match `copied_members` (already source-
     ordered by `_evaluate_lexical_relation`) exactly, in place -- used ONLY
     by `reproduce_lexical_relation`'s cache-hit branch, which (per that
@@ -8695,7 +8873,7 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
             clear()
             for member in copied_members:
                 _try_add_lex_rel_targets_rs_member(
-                    existing, member, rel_guid, dropped)
+                    existing, member, rel_guid, dropped, ctx)
             return
         except (AttributeError, TypeError) as exc:
             import logging as _logging
@@ -8703,8 +8881,8 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
                 "LexReference %s TargetsRS rebuild (clear path) failed: %s",
                 rel_guid, exc, exc_info=True,
             )
-            if dropped is not None and rel_guid:
-                _append_dropped_once(dropped, DroppedItemRecord(
+            if rel_guid:
+                _report_lex_rel_drop(dropped, DroppedItemRecord(
                     owner_kind="LexReference",
                     owner_guid=rel_guid,
                     owner_label="",
@@ -8712,7 +8890,7 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
                     item_name="",
                     item_guid=rel_guid,
                     reason=f"TargetsRS rebuild failed: {exc}",
-                ))
+                ), ctx)
     try:
         fresh = type(existing.TargetsRS)()
         for member in copied_members:
@@ -8724,8 +8902,8 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
             "LexReference %s TargetsRS rebuild (replace path) failed: %s",
             rel_guid, exc, exc_info=True,
         )
-        if dropped is not None and rel_guid:
-            _append_dropped_once(dropped, DroppedItemRecord(
+        if rel_guid:
+            _report_lex_rel_drop(dropped, DroppedItemRecord(
                 owner_kind="LexReference",
                 owner_guid=rel_guid,
                 owner_label="",
@@ -8733,7 +8911,7 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
                 item_name="",
                 item_guid=rel_guid,
                 reason=f"TargetsRS rebuild failed: {exc}",
-            ))
+            ), ctx)
 
 
 def _discard_empty_lazy_lex_ref_type(target, target_type, created_types,
@@ -8872,7 +9050,8 @@ def reproduce_lexical_relation(src_relation, ctx, tag, resolver_cache, dropped):
     existing = reproduced.get(rel_guid) if rel_guid else None
     if existing is not None:
         _rebuild_targets_rs_in_source_order(
-            existing, copied_members, dropped=dropped, rel_guid=rel_guid)
+            existing, copied_members, dropped=dropped, rel_guid=rel_guid,
+            ctx=ctx)
         _copy_supplemental_scalars(
             "LexReference", src_relation, existing, ctx,
             getattr(ctx, "_ws_map", None), dropped, rel_guid)
@@ -8912,7 +9091,8 @@ def reproduce_lexical_relation(src_relation, ctx, tag, resolver_cache, dropped):
         return None
 
     for member in copied_members:
-        _try_add_lex_rel_targets_rs_member(new_rel, member, rel_guid, dropped)
+        _try_add_lex_rel_targets_rs_member(
+            new_rel, member, rel_guid, dropped, ctx)
 
     # Issue #135: LexReference.Name / Comment (flexicon never carries them).
     _copy_supplemental_scalars(
@@ -9061,7 +9241,36 @@ def _iter_lex_ref_types(ref_list):
     return list(_walk(getattr(ref_list, "PossibilitiesOS", None) or []))
 
 
-def _iter_relations_touching_copy_set(source, copy_set, dropped=None):
+def _report_lex_ref_type_members_unreadable(dropped, context, lex_ref_type) -> None:
+    """Issue #378 / #138: never discard a MembersOC-unreadable relation type."""
+    type_guid = _guid_str_from(lex_ref_type)
+    reason = (
+        "MembersOC unreadable on this relation type -- the member could not be "
+        "cast to ILexRefType, so its relations cannot be enumerated"
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="LexRefType",
+            owner_guid=type_guid,
+            owner_label="",
+            field_name="MembersOC",
+            item_name="",
+            item_guid="",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=type_guid or "lexref-type:unreadable",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=reason,
+    ))
+
+
+def _iter_relations_touching_copy_set(source, copy_set, dropped=None, context=None):
     """Every source `ILexReference` at least one of whose `TargetsRS`
     members has a GUID present in `copy_set`, each yielded EXACTLY ONCE
     (deduped by the relation's own GUID) regardless of how many of its
@@ -9093,20 +9302,7 @@ def _iter_relations_touching_copy_set(source, copy_set, dropped=None):
             # one -- it is the base-typed-proxy read that made this whole pass
             # a no-op (see `_as_lex_ref_type`). An EMPTY collection still
             # arrives as `[]` and is correctly not reported here.
-            _append_dropped_once(dropped if dropped is not None else [],
-                                 DroppedItemRecord(
-                                     owner_kind="LexRefType",
-                                     owner_guid=_guid_str_from(lex_ref_type),
-                                     owner_label="",
-                                     field_name="MembersOC",
-                                     item_name="",
-                                     item_guid="",
-                                     reason=("MembersOC unreadable on this "
-                                             "relation type -- the member "
-                                             "could not be cast to "
-                                             "ILexRefType, so its relations "
-                                             "cannot be enumerated"),
-                                 ))
+            _report_lex_ref_type_members_unreadable(dropped, context, lex_ref_type)
             continue
         for rel in members:
             rel_guid = _guid_str_from(rel)
@@ -9150,7 +9346,7 @@ def reproduce_all_lexical_relations(context, tag, resolver_cache, dropped):
     copy_set = getattr(context, "_copy_set", None) or {}
     try:
         for src_relation in _iter_relations_touching_copy_set(
-                source, copy_set, dropped):
+                source, copy_set, dropped, context):
             reproduce_lexical_relation(
                 src_relation, context, tag, resolver_cache, dropped)
     finally:
@@ -9210,7 +9406,7 @@ def plan_all_lexical_relations(context, resolver_cache, dropped) -> list:
     announced = set()
     records = []
     for src_relation in _iter_relations_touching_copy_set(
-            source, copy_set, dropped):
+            source, copy_set, dropped, context):
         record = plan_lexical_relation_decision(
             src_relation, context, resolver_cache, dropped)
         src_type = _relation_type_of(src_relation)
@@ -9535,6 +9731,40 @@ def _entry_ref_is_reproducible(ref, selection=None, target=None) -> bool:
                for m in members)
 
 
+def _report_entry_ref_drop(dropped, record, context=None) -> None:
+    """Entry-ref reporting: drop list when wired, else run-report Skip (#426/#430)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
+
+
+def _report_entry_ref_drop(dropped, record, context=None) -> None:
+    """Entry-ref reporting: drop list when wired, else run-report Skip (#426)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
+
+
 def _report_dropped_entry_refs(src_entry, dropped, context=None) -> None:
     """Emit one `DroppedItemRecord` per NOT-reproduced `LexEntryRef` owned
     by `src_entry.EntryRefsOS` (027 contract C4 -- see the policy comment
@@ -9561,7 +9791,7 @@ def _report_dropped_entry_refs(src_entry, dropped, context=None) -> None:
         if _entry_ref_is_reproducible(ref, selection, target):
             continue
         kind = _lex_entry_ref_kind(ref)
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_entry_ref_drop(dropped, DroppedItemRecord(
             owner_kind="LexEntry",
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -9574,7 +9804,98 @@ def _report_dropped_entry_refs(src_entry, dropped, context=None) -> None:
                 "-eligible, or not selected for this run and absent from "
                 "the target) -- not reproduced (027-complex-forms-variants)"
             ),
+        ), context)
+
+
+def _report_dropped_entry_sync_failure(dropped, src_entry, exc) -> None:
+    """Issue #376: never-silent flexicon sync for a created lex entry."""
+    owner_guid = _guid_str_from(src_entry)
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for("LexEntry", src_entry),
+        field_name="SyncableProperties",
+        item_name=owner_guid,
+        item_guid=owner_guid,
+        reason=f"entry sync failed: {type(exc).__name__}: {exc}",
+    ))
+
+
+def _report_dropped_allomorph_sync_failure(dropped, src_allo, exc) -> None:
+    """Issue #376: never-silent flexicon sync for a created allomorph."""
+    owner_guid = _guid_str_from(src_allo)
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="MoForm",
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for("MoForm", src_allo),
+        field_name="SyncableProperties",
+        item_name=owner_guid,
+        item_guid=owner_guid,
+        reason=f"allomorph sync failed: {type(exc).__name__}: {exc}",
+    ))
+
+
+def _report_entry_closure_create_failure(dropped, record, context=None) -> None:
+    """Issue #331 / #434: sense or allomorph create failure -- drop list, else
+    run-report Skip when only ``context._exec_skips`` is wired."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        category = (
+            getattr(context, "_closure_category", None) or GrammarCategory.STEMS
+        )
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        exec_skips.append(Skip(
+            category=category,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name} {record.item_name}: {record.reason}",
         ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+
+def _report_dropped_sense_create_failure(
+    dropped, src_entry, src_sense, reason, context=None,
+) -> None:
+    """Issue #331: a top-level sense that failed ``ILexSenseFactory.Create``."""
+    _report_entry_closure_create_failure(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexEntry",
+            owner_guid=_guid_str_from(src_entry),
+            owner_label=_owner_label_for("LexEntry", src_entry),
+            field_name="SensesOS",
+            item_name=_owner_label_for("LexSense", src_sense),
+            item_guid=_guid_str_from(src_sense),
+            reason=reason,
+        ),
+        context,
+    )
+
+
+def _report_dropped_allomorph_create_failure(
+    dropped, src_entry, src_allo, is_lexeme_form, reason, context=None,
+) -> None:
+    """Issue #331: lexeme form or alternate allomorph create returned / raised."""
+    _report_entry_closure_create_failure(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexEntry",
+            owner_guid=_guid_str_from(src_entry),
+            owner_label=_owner_label_for("LexEntry", src_entry),
+            field_name=("LexemeFormOA" if is_lexeme_form
+                          else "AlternateFormsOS"),
+            item_name=_class_name_of(src_allo) or "(allomorph)",
+            item_guid=_guid_str_from(src_allo),
+            reason=reason,
+        ),
+        context,
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -9601,6 +9922,24 @@ _SENSE_SCOPE_GAP_FIELDS = (
     # (`_plan_entry_reference_decisions`), so no field remains an unconditional
     # scope-gap drop here.
 )
+
+
+def _report_dropped_sense_sync_failure(dropped, src_sense, exc) -> None:
+    """Issue #374: never-silent flexicon sync for a created top-level sense."""
+    owner_guid = _guid_str_from(src_sense)
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexSense",
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for("LexSense", src_sense),
+        field_name="SyncableProperties",
+        item_name=owner_guid,
+        item_guid=owner_guid,
+        reason=f"sense sync failed: {type(exc).__name__}: {exc}",
+    ))
+
+
+
+
 
 
 def _report_dropped_sense_scope_gaps(src_sense, dropped) -> None:
@@ -9775,9 +10114,13 @@ def _report_sense_list_add_failure(
     item_name: str,
     item_guid: str,
     exc: Optional[BaseException] = None,
+    context=None,
 ) -> None:
     """Issue #132: LINK-by-GUID / thesaurus LINK with a failed `.Add()` used to
-    swallow `AttributeError`/`TypeError` and leave a LINK row with no drop."""
+    swallow `AttributeError`/`TypeError` and leave a LINK row with no drop.
+
+    Issue #432 / #138: when `context._dropped` is unwired and callers pass a
+    throwaway local list, route to `context._exec_skips` instead."""
     if exc is None:
         reason = (
             f"{field_name} collection missing on target sense; "
@@ -9788,21 +10131,38 @@ def _report_sense_list_add_failure(
             f"{field_name} item present in target but could not be added "
             f"({type(exc).__name__}: {exc})"
         )
-    _append_dropped_once(
-        dropped,
-        DroppedItemRecord(
-            owner_kind="LexSense",
-            owner_guid=owner_guid,
-            owner_label=owner_label,
-            field_name=field_name,
-            item_name=item_name,
-            item_guid=item_guid,
-            reason=reason,
-        ),
+    record = DroppedItemRecord(
+        owner_kind="LexSense",
+        owner_guid=owner_guid,
+        owner_label=owner_label,
+        field_name=field_name,
+        item_name=item_name,
+        item_guid=item_guid,
+        reason=reason,
     )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        category = (
+            getattr(context, "_closure_category", None) or GrammarCategory.STEMS
+        )
+        exec_skips.append(Skip(
+            category=category,
+            source_guid=owner_guid or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{field_name} {item_name}: {reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
-def _resolve_sense_appendixes(src_sense, new_sense, target, dropped) -> tuple:
+def _resolve_sense_appendixes(
+    src_sense, new_sense, target, dropped, context=None,
+) -> tuple:
     """030 Section A (contracts/appendix-link-by-guid.md): link each source
     `AppendixesRC` reference to a target-owned `LexAppendix` by GUID; if the
     target does not own it, emit a `DroppedItemRecord` (never create it, never
@@ -9855,7 +10215,7 @@ def _resolve_sense_appendixes(src_sense, new_sense, target, dropped) -> tuple:
         if coll is None:
             _report_sense_list_add_failure(
                 dropped, owner_guid, owner_label, "AppendixesRC",
-                label, guid)
+                label, guid, context=context)
             continue
         if _collection_already_has(coll, tgt_ap):
             continue
@@ -9864,7 +10224,7 @@ def _resolve_sense_appendixes(src_sense, new_sense, target, dropped) -> tuple:
         except Exception as exc:  # noqa: BLE001 -- never silent (#132)
             _report_sense_list_add_failure(
                 dropped, owner_guid, owner_label, "AppendixesRC",
-                label, guid, exc)
+                label, guid, exc, context=context)
     return tuple(records)
 
 
@@ -9922,7 +10282,8 @@ def _thesaurus_new_ancestors(decision, spec, target, resolver_cache) -> tuple:
 
 
 def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
-                                   dropped, tag, ws_map=None, source=None) -> tuple:
+                                   dropped, tag, ws_map=None, source=None,
+                                   context=None) -> tuple:
     """030 Section B (contracts/thesaurus-dynamic-owner.md): resolve each
     source `ThesaurusItemsRC` `CmPossibility` via the dynamic-owner resolver
     (`references.resolve_thesaurus_item`) and, in Move mode (`new_sense` set),
@@ -9982,7 +10343,7 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
         if coll is None:
             _report_sense_list_add_failure(
                 dropped, owner_guid, owner_label, "ThesaurusItemsRC",
-                item_name, item_guid)
+                item_name, item_guid, context=context)
             continue
         if _collection_already_has(coll, resolved):
             continue
@@ -9991,7 +10352,7 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
         except Exception as exc:  # noqa: BLE001 -- never silent (#132)
             _report_sense_list_add_failure(
                 dropped, owner_guid, owner_label, "ThesaurusItemsRC",
-                item_name, item_guid, exc)
+                item_name, item_guid, exc, context=context)
     return tuple(records)
 
 
@@ -10052,7 +10413,8 @@ def _create_and_wire_sense_msa(src_sense, new_sense, src_entry, new_entry, conte
                 dropped, src_entry, src_msa,
                 kind or _class_name_of(src_msa),
                 f"MSA create raised {type(exc).__name__}: {exc} -- "
-                "MSA not transferred")
+                "MSA not transferred",
+                **_msa_skip_report_kw(context))
             new_msa = None
         if new_msa is not None and m_guid:
             msa_by_src_guid[m_guid] = new_msa
@@ -10076,7 +10438,8 @@ def _create_and_wire_sense_msa(src_sense, new_sense, src_entry, new_entry, conte
                 kind or _class_name_of(src_msa),
                 f"MSA was created/reused but the referring sense "
                 f"could not be wired to it ({type(exc).__name__}: "
-                f"{exc}) -- MSA not transferred")
+                f"{exc}) -- MSA not transferred",
+                **_msa_skip_report_kw(context))
 
 
 def _wire_subsense_msas(src_parent_sense, src_entry, new_entry, context, tag,
@@ -10142,7 +10505,8 @@ def _copy_supplemental_scalars(owner_class, src, new, context, ws_map, dropped,
         owner_class, src, new, source=getattr(context, "source_handle", None),
         target=getattr(context, "target_handle", None), ws_map=ws_map,
         dropped=dropped,
-        owner_guid=owner_guid, owner_label=_owner_label_for(owner_class, src))
+        owner_guid=owner_guid, owner_label=_owner_label_for(owner_class, src),
+        ctx=context)
 
 
 def _fill_custom_values(owner_class, src, new, context, dropped, owner_guid):
@@ -10162,12 +10526,9 @@ def _copy_supplemental_scalars_ctx(owner_class, src, new, context, ws_mapping,
     """Issue #135 slice 2: `_copy_supplemental_scalars` for execute-actions
     that have no `dropped` parameter -- failures land on `context._dropped`
     (attached by `transfer.execute`). Never raises."""
-    dropped = getattr(context, "_dropped", None)
-    if dropped is None:
-        dropped = []
     _copy_supplemental_scalars(
-        owner_class, src, new, context, _ws_map_dict(ws_mapping), dropped,
-        owner_guid)
+        owner_class, src, new, context, _ws_map_dict(ws_mapping),
+        getattr(context, "_dropped", None), owner_guid)
 
 
 def _copy_fs_gloss_fields(owner_class, src_obj, new_obj, context, ws_map,
@@ -10176,11 +10537,9 @@ def _copy_fs_gloss_fields(owner_class, src_obj, new_obj, context, ws_map,
     (+ DisplayToRightOfValues on the feature) for an Fs feature definition or
     symbolic value created on the target. Failures land on `context._dropped`.
     Never raises."""
-    dropped = getattr(context, "_dropped", None)
-    if dropped is None:
-        dropped = []
-    _copy_supplemental_scalars(owner_class, src_obj, new_obj, context, ws_map,
-                               dropped, owner_guid)
+    _copy_supplemental_scalars(
+        owner_class, src_obj, new_obj, context, ws_map,
+        getattr(context, "_dropped", None), owner_guid)
 
 
 def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
@@ -10255,8 +10614,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     try:
         props = context.source_handle.LexEntry.GetSyncableProperties(src_entry)
         target.LexEntry.ApplySyncableProperties(new_entry, props, ws_map=ws_map)
-    except (AttributeError, TypeError):
-        pass
+    except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
+        _report_dropped_entry_sync_failure(dropped, src_entry, exc)
     _copy_supplemental_scalars(
         "LexEntry", src_entry, new_entry, context, ws_map, dropped, src_guid)
     _fill_custom_values(
@@ -10285,6 +10644,12 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     # still DROP_REPORTED here, never silently dropped. See
     # `_report_dropped_entry_refs`'s own docstring.
     _report_dropped_entry_refs(src_entry, dropped, context)
+    if __package__:
+        from . import virtual_ordering as _virtual_ordering
+    else:
+        import virtual_ordering as _virtual_ordering  # type: ignore
+    _virtual_ordering.report_dropped_virtual_orderings(
+        "LexEntry", src_entry, context, dropped)
 
     # Feature 024 (T031, US3, FR-008): register the entry into
     # `context._copy_set` (same per-run dict `owned.py`'s allomorph-hung-data
@@ -10330,13 +10695,17 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         s_guid = _guid_str_from(src_sense)
         try:
             new_sense = sense_factory.Create(DotNetGuid.Parse(s_guid), new_entry)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            _report_dropped_sense_create_failure(
+                dropped, src_entry, src_sense,
+                f"sense create failed: {type(exc).__name__}: {exc}",
+                context)
             continue
         try:
             sprops = context.source_handle.Senses.GetSyncableProperties(src_sense)
             target.Senses.ApplySyncableProperties(new_sense, sprops, ws_map=ws_map)
-        except (AttributeError, TypeError):
-            pass
+        except Exception as exc:  # noqa: BLE001 -- reported, never silent (#374)
+            _report_dropped_sense_sync_failure(dropped, src_sense, exc)
         _copy_supplemental_scalars(
             "LexSense", src_sense, new_sense, context, ws_map, dropped, s_guid)
         _fill_custom_values(
@@ -10384,11 +10753,19 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         # never silent). Feature 029 reproduces PicturesOS via the seam below.
         # Called from the identical point in the Preview sense loop above with
         # new_sense=None (FR-008 parity).
-        _resolve_sense_appendixes(src_sense, new_sense, target, dropped)
+        _resolve_sense_appendixes(
+            src_sense, new_sense, target, dropped, context=context)
         _resolve_sense_thesaurus_items(
             src_sense, new_sense, target, resolver_cache, dropped,
-            tag=tag, ws_map=ws_map, source=context.source_handle)
+            tag=tag, ws_map=ws_map, source=context.source_handle,
+            context=context)
         _report_dropped_sense_scope_gaps(src_sense, dropped)
+        if __package__:
+            from . import virtual_ordering as _virtual_ordering
+        else:
+            import virtual_ordering as _virtual_ordering  # type: ignore
+        _virtual_ordering.report_dropped_virtual_orderings(
+            "LexSense", src_sense, context, dropped)
         # Feature 029 (T006): reproduce this sense's pictures -- the CmPicture
         # object graph + each backing image asset into the target LinkedFiles
         # folder (previously a DROP_REPORTED scope-gap; PicturesOS was removed
@@ -11794,9 +12171,17 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             # on the Ejagham Mini sweep).
             new_allo = create_with_guid(
                 factory, _guid_str_from(src_allo), subclass)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            _report_dropped_allomorph_create_failure(
+                dropped, src_entry, src_allo, is_lexeme_form,
+                f"allomorph create failed: {type(exc).__name__}: {exc}",
+                context)
             return
         if new_allo is None:
+            _report_dropped_allomorph_create_failure(
+                dropped, src_entry, src_allo, is_lexeme_form,
+                "allomorph create failed (factory returned None)",
+                context)
             return
         if is_lexeme_form and entry_ie.LexemeFormOA is None:
             entry_ie.LexemeFormOA = new_allo
@@ -11816,8 +12201,8 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             target.Allomorphs.ApplySyncableProperties(new_allo, aprops, ws_map=ws_map)
             if msenv_props:
                 _apply_msenv_struct(target, new_allo, msenv_props, src_g)
-        except (AttributeError, TypeError):
-            pass
+        except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
+            _report_dropped_allomorph_sync_failure(dropped, src_allo, exc)
         _fill_custom_values(
             "MoForm", src_allo, new_allo, context, dropped, src_g)
         # Feature 024 (T016): MorphTypeRA via the generic resolver -- subsumes
@@ -11980,23 +12365,51 @@ def _create_msa_with_guid(target, new_entry, new_sense, subclass, src_guid, pos_
     return new_msa
 
 
-def _report_dropped_msa(dropped, src_entry, src_msa, kind, reason):
+def _msa_skip_report_kw(context):
+    """Keyword args for `_report_dropped_msa` from a closure `ProcessContextSpec`."""
+    if context is None:
+        return {}
+    return {
+        "exec_skips": getattr(context, "_exec_skips", None),
+        "category": getattr(context, "_closure_category", None),
+    }
+
+
+def _report_dropped_msa(dropped, src_entry, src_msa, kind, reason, *,
+                        exec_skips=None, category=None):
     """Emit the FR-010 report line for an MSA that will not be reproduced.
 
-    No-ops when the caller has no `dropped` collector (duck-typed unit fakes
-    that call `_create_msa_for_closure` directly); the report is a backstop,
-    never a precondition for the transfer itself."""
-    if dropped is None:
+    When ``dropped`` is unwired, append a run-report ``Skip`` on ``exec_skips``
+    instead (issue #402 / #138). No-ops when neither collector is wired
+    (duck-typed unit fakes that call `_create_msa_for_closure` directly); the
+    report is a backstop, never a precondition for the transfer itself."""
+    entry_guid = (_guid_str_from(src_entry) if src_entry is not None else "")
+    msa_guid = _guid_str_from(src_msa)
+    kind_label = kind or "(unknown MSA subclass)"
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="LexEntry",
+            owner_guid=entry_guid,
+            owner_label=(_owner_label_for("LexEntry", src_entry)
+                         if src_entry is not None else ""),
+            field_name="MorphoSyntaxAnalysesOC",
+            item_name=kind_label,
+            item_guid=msa_guid,
+            reason=reason,
+        ))
         return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="LexEntry",
-        owner_guid=_guid_str_from(src_entry) if src_entry is not None else "",
-        owner_label=(_owner_label_for("LexEntry", src_entry)
-                     if src_entry is not None else ""),
-        field_name="MorphoSyntaxAnalysesOC",
-        item_name=kind or "(unknown MSA subclass)",
-        item_guid=_guid_str_from(src_msa),
-        reason=reason,
+    if exec_skips is None:
+        return
+    cat = category or GrammarCategory.STEMS
+    guid_for_skip = entry_guid or msa_guid or ""
+    exec_skips.append(Skip(
+        category=cat,
+        source_guid=guid_for_skip.lower() if guid_for_skip else "",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"MorphoSyntaxAnalysesOC: {kind_label} "
+            f"(msa={msa_guid[:8] if msa_guid else '?'}) — {reason}"
+        ),
     ))
 
 
@@ -12048,7 +12461,8 @@ def _find_reusable_target_msa(new_entry, subclass, pos_fields):
 
 
 def _create_via_wrapper_or_reuse(create_fn, new_entry, subclass, pos_fields,
-                                 src_msa, dropped, src_entry, new_sense=None):
+                                 src_msa, dropped, src_entry, new_sense=None,
+                                 *, context=None):
     """Call a flexicon MSA-wrapper create function; turn a raised exception
     into REUSE-or-REPORT instead of an uncaught crash (T123(a)).
 
@@ -12109,7 +12523,8 @@ def _create_via_wrapper_or_reuse(create_fn, new_entry, subclass, pos_fields,
                 dropped, src_entry, src_msa, subclass,
                 f"{subclass} create wrapper raised {type(exc).__name__}: {exc} "
                 "-- the GUID-preserving path was also unavailable and no "
-                "matching MSA exists on the entry to reuse; MSA not transferred")
+                "matching MSA exists on the entry to reuse; MSA not transferred",
+                **_msa_skip_report_kw(context))
             return None
 
     if new_sense is not None:
@@ -12120,7 +12535,8 @@ def _create_via_wrapper_or_reuse(create_fn, new_entry, subclass, pos_fields,
                 dropped, src_entry, src_msa, subclass,
                 f"{subclass} MSA was created/reused but the referring sense "
                 f"could not be wired to it ({type(wire_exc).__name__}: "
-                f"{wire_exc}) -- MSA not transferred")
+                f"{wire_exc}) -- MSA not transferred",
+                **_msa_skip_report_kw(context))
             return None
     return new_msa
 
@@ -12169,7 +12585,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
         _report_dropped_msa(
             dropped, src_entry, src_msa, class_name,
             f"MSA subclass {class_name or 'unknown'} is not reproducible by "
-            "this engine (NEEDS_MANUAL) -- sense left without an MSA")
+            "this engine (NEEDS_MANUAL) -- sense left without an MSA",
+            **_msa_skip_report_kw(context))
         return None
 
     # Cast to the concrete MSA subclass so PartOfSpeechRA / From/ToPartOfSpeechRA
@@ -12252,7 +12669,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
                 dropped, src_entry, src_msa, subclass,
                 f"{subclass}.{which} (POS guid={pg or 'empty'}) {why} -- MSA "
                 "not transferred; the sense keeps its entry and allomorphs "
-                "but loses its part-of-speech analysis")
+                "but loses its part-of-speech analysis",
+                **_msa_skip_report_kw(context))
         return tp
 
     def _null_pos_fallback_blocked(which):
@@ -12274,7 +12692,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
             f"{subclass}.{which} is empty on source (legal in FLEx -- Category "
             "= <Not Sure>) but the GUID-preserving create path was unavailable "
             "and the flexicon wrapper fallback rejects a null part of speech "
-            "-- MSA not transferred")
+            "-- MSA not transferred",
+            **_msa_skip_report_kw(context))
 
     if subclass == "MoInflAffMsa":
         tgt_pos = _resolve_or_none("PartOfSpeechRA", "PartOfSpeechRA")
@@ -12287,7 +12706,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
         if new_msa is None:
             new_msa = _create_via_wrapper_or_reuse(
                 lambda: target.MSA.CreateInflAff(new_sense, tgt_pos, slots=None),
-                new_entry, subclass, pos_fields, src_msa, dropped, src_entry, new_sense=new_sense)
+                new_entry, subclass, pos_fields, src_msa, dropped, src_entry,
+                new_sense=new_sense, context=context)
     elif subclass == "MoStemMsa":
         # A stem MSA may legally carry NO part of speech (Category =
         # <Not Sure>), so an empty source POS is reproduced, not dropped.
@@ -12305,7 +12725,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
                 return None
             new_msa = _create_via_wrapper_or_reuse(
                 lambda: target.MSA.CreateStem(new_sense, tgt_pos),
-                new_entry, subclass, pos_fields, src_msa, dropped, src_entry, new_sense=new_sense)
+                new_entry, subclass, pos_fields, src_msa, dropped, src_entry,
+                new_sense=new_sense, context=context)
         _wire_stratum(src_msa, new_msa, target, context, source_guid=src_g)
     elif subclass == "MoDerivAffMsa":
         from_pos = _resolve_or_none("FromPartOfSpeechRA", "FromPartOfSpeechRA")
@@ -12318,7 +12739,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
         if new_msa is None:
             new_msa = _create_via_wrapper_or_reuse(
                 lambda: target.MSA.CreateDerivAff(new_sense, from_pos, to_pos),
-                new_entry, subclass, pos_fields, src_msa, dropped, src_entry, new_sense=new_sense)
+                new_entry, subclass, pos_fields, src_msa, dropped, src_entry,
+                new_sense=new_sense, context=context)
     elif subclass == "MoUnclassifiedAffixMsa":
         # "Unclassified" affix: an unspecified category is the whole point of
         # the subclass, so a null POS is legal here for the same reason it is
@@ -12339,7 +12761,8 @@ def _create_msa_for_closure(src_msa, new_sense, new_entry, context, tag,
                 return None
             new_msa = _create_via_wrapper_or_reuse(
                 lambda: target.MSA.CreateUnclassifiedAffix(new_sense, tgt_pos),
-                new_entry, subclass, pos_fields, src_msa, dropped, src_entry, new_sense=new_sense)
+                new_entry, subclass, pos_fields, src_msa, dropped, src_entry,
+                new_sense=new_sense, context=context)
 
     if new_msa is None:
         return None
@@ -12474,7 +12897,8 @@ def _create_entry_owned_msas_without_sense(src_entry, new_entry, context, tag,
                 "MSA is sense-reachable but reached the no-referencing-"
                 "sense hardening backstop unclaimed (T123(a) defect shape "
                 "recurring) -- created parentless; referring sense's "
-                "MorphoSyntaxAnalysisRA left null")
+                "MorphoSyntaxAnalysisRA left null",
+                **_msa_skip_report_kw(context))
         try:
             new_msa = _create_msa_for_closure(
                 src_msa, None, new_entry, context, tag, identity_remap,
@@ -12492,7 +12916,8 @@ def _create_entry_owned_msas_without_sense(src_entry, new_entry, context, tag,
             _report_dropped_msa(
                 dropped, src_entry, src_msa, kind or _class_name_of(src_msa),
                 f"entry-owned MSA with no referencing sense: create raised "
-                f"{type(exc).__name__}: {exc} -- MSA not transferred")
+                f"{type(exc).__name__}: {exc} -- MSA not transferred",
+                **_msa_skip_report_kw(context))
             new_msa = None
         if new_msa is not None and m_guid:
             msa_by_src_guid[m_guid] = new_msa
@@ -13820,6 +14245,23 @@ def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
                 new_tss = None
                 src_tss = src_tss_by_id.get(src_ws)
                 if src_tss is not None and _is_dotnet(tgt_ms):
+                    if dropped is not None:
+                        if __package__:
+                            from .styles import (
+                                report_missing_named_styles_in_tss as _style_tss_drop,
+                            )
+                        else:
+                            from styles import (  # type: ignore
+                                report_missing_named_styles_in_tss as _style_tss_drop,
+                            )
+                        _style_tss_drop(
+                            src_tss, target,
+                            owner_kind="LexEntryRef",
+                            owner_guid=ref_guid,
+                            owner_label=label,
+                            field_name="Summary",
+                            dropped=dropped,
+                        )
                     # Issue #128: runs preserved, WS-mapped per run.
                     new_tss = _tss_remap_ws_runs(
                         src_tss, handle, src_id_by_handle, tgt_handle_by_id,
@@ -14063,16 +14505,20 @@ def _run_entryref_create_pass(context, target, tag=None):
                         "LexEntryRef could not be created (degraded, "
                         "not crashed -- Principle II)"
                     )
-                _append_dropped_once(dropped, DroppedItemRecord(
-                    owner_kind="LexEntry",
-                    owner_guid=src_entry_guid,
-                    owner_label="",
-                    field_name="EntryRefsOS",
-                    item_name=_LEX_ENTRY_REF_KIND_BY_TYPE.get(
-                        ref_type, f"RefType={ref_type!r}"),
-                    item_guid=ref_guid,
-                    reason=_reason,
-                ))
+                _report_entry_ref_drop(
+                    getattr(context, "_dropped", None),
+                    DroppedItemRecord(
+                        owner_kind="LexEntry",
+                        owner_guid=src_entry_guid,
+                        owner_label="",
+                        field_name="EntryRefsOS",
+                        item_name=_LEX_ENTRY_REF_KIND_BY_TYPE.get(
+                            ref_type, f"RefType={ref_type!r}"),
+                        item_guid=ref_guid,
+                        reason=_reason,
+                    ),
+                    context,
+                )
                 continue
             _safe_add_to_owner(new_ref, entry_refs, "ILexEntryRefFactory", ref_guid)
             new_ref_typed = _cast_lcm(new_ref, "ILexEntryRef")
@@ -14567,6 +15013,27 @@ def _infl_pair_key(pos_guid, feature_guid):
     return (str(pos_guid or "").lower(), str(feature_guid or "").lower())
 
 
+def _report_infl_reconcile_drop(dropped, record, context=None) -> bool:
+    """Deferred-pair reconcile: drop list when wired, else run-report Skip (#428)."""
+    if dropped is not None:
+        before = len(dropped)
+        _append_dropped_once(dropped, record)
+        return len(dropped) > before
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return False
+    pos_guid = (record.owner_guid or "").lower()
+    feature_guid = (record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.POS_INFLECTABLE_FEATS,
+        source_guid=pos_guid or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"InflectableFeatsRC feature={feature_guid}: {record.reason}"),
+    ))
+    return True
+
+
 def _reconcile_deferred_infl_pairs(context, cause=None):
     """Issue #133: no deferred POS->feature pair may vanish without a record.
 
@@ -14576,12 +15043,16 @@ def _reconcile_deferred_infl_pairs(context, cause=None):
     raised -- `cause` says which) every deferred pair that the pass did not
     settle (`context._infl_pairs_settled`: linked, already linked, or dropped
     with a record) becomes a `DroppedItemRecord` whose reason names the cause.
-    Idempotent (`_append_dropped_once`). Returns the records it added."""
+    Idempotent (`_append_dropped_once` or reconcile Skip dedupe via settled).
+    Returns the records it added."""
     deferred = getattr(context, "_deferred_infl_pairs", None) or ()
-    dropped = getattr(context, "_dropped", None)
-    if not deferred or dropped is None:
+    dropped = getattr(context, "_dropped", None) if context is not None else None
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if not deferred or (dropped is None and exec_skips is None):
         return []
-    settled = getattr(context, "_infl_pairs_settled", None) or set()
+    settled = getattr(context, "_infl_pairs_settled", None)
+    if settled is None:
+        settled = set()
     plan = getattr(context, "_run_plan", None)
     bindings = (getattr(plan, "feature_category_links", None) or {}) \
         if plan is not None else {}
@@ -14607,10 +15078,14 @@ def _reconcile_deferred_infl_pairs(context, cause=None):
                       "but could not resolve the target part of speech (or its "
                       "InflectableFeatsRC), so it attempted no write")
         rec = _infl_link_drop(pos_guid, feature_guid, reason)
-        before = len(dropped)
-        _append_dropped_once(dropped, rec)
-        if len(dropped) > before:
+        if _report_infl_reconcile_drop(dropped, rec, context):
             added.append(rec)
+            settled.add(key)
+    if context is not None:
+        try:
+            object.__setattr__(context, "_infl_pairs_settled", settled)
+        except (AttributeError, TypeError):
+            pass
     return added
 
 
@@ -15293,13 +15768,16 @@ def affix_templates_plan_action(piece, context, ws_mapping):
 
 
 def _try_add_affix_template_slot_member(tgt_seq, tgt_slot, *, template_guid,
-                                       seq_name, src_slot, dropped):
+                                       seq_name, src_slot, dropped,
+                                       context=None):
     """Issue #132: never-silent ``Add`` on affix-template slot ref sequences.
 
     Create-time wiring used ``except (AttributeError, TypeError): pass``, so a
     resolved slot whose collection rejected the write left an incomplete
     template with no ``DroppedItemRecord`` (same swallow pattern #134's repair
-    pass already reports via ``_repair_template_slot_seqs``).
+    pass already reports via ``_repair_template_slot_seqs``). When ``dropped``
+    is unwired, append a run-report ``Skip`` on ``context._exec_skips`` instead
+    (issue #386 / #138).
     """
     if tgt_seq is None:
         return
@@ -15322,6 +15800,15 @@ def _try_add_affix_template_slot_member(tgt_seq, tgt_slot, *, template_guid,
                 or f"guid={_short_guid(sg)}",
                 item_guid=sg,
                 reason=reason,
+            ))
+            return
+        exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.AFFIX_TEMPLATES,
+                source_guid=template_guid or f"template:{sg}",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(f"{seq_name} slot {sg or '?'}: {reason}"),
             ))
 
 
@@ -15415,7 +15902,7 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
                         _try_add_affix_template_slot_member(
                             tgt_seq, tgt_slot, template_guid=src_guid,
                             seq_name=seq_name, src_slot=src_slot,
-                            dropped=dropped)
+                            dropped=dropped, context=context)
             # Final / Disabled scalars.
             for bool_prop in ("Final", "Disabled"):
                 try:
@@ -16808,6 +17295,40 @@ def _count_feature_specs(feat_struct) -> int:
         return 0
 
 
+def _report_phncfeatures_fidelity_loss(context, record) -> None:
+    """Issue #132 / #442: PhNCFeatures partial or guard loss — drop or Skip."""
+    dropped = getattr(context, "_dropped", None)
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "?").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.NATURAL_CLASSES,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name} {record.item_name}: {record.reason}",
+        ))
+
+
+def _report_nc_features_guard_violation(context, record) -> None:
+    """Issue #132 / #440: PhNCFeatures guard loss — drop list or Skip."""
+    dropped = getattr(context, "_dropped", None)
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "?").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.NATURAL_CLASSES,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name} {record.item_name}: {record.reason}",
+        ))
+
+
 def _guard_nc_features_transferred(context, target, tag):
     """Tail-block (task 4, feature 037): after every NATURAL_CLASSES action in
     this run has executed, re-verify that every PhNCFeatures natural class
@@ -16838,14 +17359,11 @@ def _guard_nc_features_transferred(context, target, tag):
     natural_classes_execute_action is the fail-loud leg; this sweep is the
     catch-stragglers leg and always reports, never raises).
 
-    Returns `[]` always (nothing belongs in `context._exec_skips`; violations
-    go to `context._dropped` instead).
+    Returns `[]` always (violations go to `context._dropped` when wired, else
+    `Skip(DEPENDENCY_UNRESOLVED)` on `context._exec_skips` — issue #440).
     """
     guids = getattr(context, "_nc_features_guids", None)
     if not guids:
-        return []
-    dropped = getattr(context, "_dropped", None)
-    if dropped is None:
         return []
     try:
         tgt_by_guid = {
@@ -16880,7 +17398,7 @@ def _guard_nc_features_transferred(context, target, tag):
             pass
         label = name or f"guid={_short_guid(guid)}"
         if tgt_features_oa is None:
-            _append_dropped_once(dropped, DroppedItemRecord(
+            _report_nc_features_guard_violation(context, DroppedItemRecord(
                 owner_kind="PhNCFeatures",
                 owner_guid=guid,
                 owner_label=label,
@@ -16898,7 +17416,7 @@ def _guard_nc_features_transferred(context, target, tag):
         src_spec_count = _count_feature_specs(src_features_oa)
         tgt_spec_count = _count_feature_specs(tgt_features_oa)
         if tgt_spec_count < src_spec_count:
-            _append_dropped_once(dropped, DroppedItemRecord(
+            _report_nc_features_guard_violation(context, DroppedItemRecord(
                 owner_kind="PhNCFeatures",
                 owner_guid=guid,
                 owner_label=label,
@@ -17034,28 +17552,26 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
                 src_spec_count = _count_feature_specs(src_features_oa)
                 tgt_spec_count = _count_feature_specs(tgt_features_oa)
                 if tgt_spec_count < src_spec_count:
-                    _dropped_for_nc = getattr(context, "_dropped", None)
-                    if _dropped_for_nc is not None:
-                        nc_label = f"guid={_short_guid(src_guid)}"
-                        try:
-                            nm = str(getattr(src_nc, "Name", "")) or ""
-                            if nm:
-                                nc_label = nm
-                        except Exception:
-                            pass
-                        _append_dropped_once(_dropped_for_nc, DroppedItemRecord(
-                            owner_kind="PhNCFeatures",
-                            owner_guid=src_guid,
-                            owner_label=nc_label,
-                            field_name="FeaturesOA.FeatureSpecsOC",
-                            item_name=nc_label,
-                            item_guid=src_guid,
-                            reason=(
-                                f"target has {tgt_spec_count} of "
-                                f"{src_spec_count} source feature spec(s) -- "
-                                f"partial feature-structure loss"
-                            ),
-                        ))
+                    nc_label = f"guid={_short_guid(src_guid)}"
+                    try:
+                        nm = str(getattr(src_nc, "Name", "")) or ""
+                        if nm:
+                            nc_label = nm
+                    except Exception:
+                        pass
+                    _report_phncfeatures_fidelity_loss(context, DroppedItemRecord(
+                        owner_kind="PhNCFeatures",
+                        owner_guid=src_guid,
+                        owner_label=nc_label,
+                        field_name="FeaturesOA.FeatureSpecsOC",
+                        item_name=nc_label,
+                        item_guid=src_guid,
+                        reason=(
+                            f"target has {tgt_spec_count} of "
+                            f"{src_spec_count} source feature spec(s) -- "
+                            f"partial feature-structure loss"
+                        ),
+                    ))
         else:
             # PhNCSegments: wire SegmentsRC to target-side phonemes by GUID.
             try:
@@ -17118,12 +17634,33 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
         )
 
 
-def _try_add_nc_segments_rc_member(tgt_segs, tgt_phon, *, owner_guid, dropped):
+def _report_nc_segments_drop(dropped, record, context=None) -> None:
+    """Issue #132 / #438: key-matched PhNCSegments loss — drop list or Skip."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "?").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.NATURAL_CLASSES,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name} {record.item_name}: {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+
+def _try_add_nc_segments_rc_member(tgt_segs, tgt_phon, *, owner_guid, dropped,
+                                   context=None):
     """Issue #132: never-silent `SegmentsRC.Add` on key-matched PhNCSegments.
 
     Returns True when the member is present after Add (including idempotent
-    membership), False when Add failed and a drop was recorded (or only logged
-    when ``dropped`` is None).
+    membership), False when Add failed and a drop/skip was recorded (or only
+    logged when no sink is wired).
     """
     if tgt_segs is None or tgt_phon is None:
         return False
@@ -17140,21 +17677,19 @@ def _try_add_nc_segments_rc_member(tgt_segs, tgt_phon, *, owner_guid, dropped):
             owner_guid, tgt_guid, exc,
             exc_info=True,
         )
-        if dropped is not None:
-            _append_dropped_once(
-                dropped,
-                DroppedItemRecord(
-                    owner_kind="PhNCSegments",
-                    owner_guid=owner_guid,
-                    owner_label="guid=%s" % _short_guid(owner_guid),
-                    field_name="SegmentsRC",
-                    item_name="guid=%s" % _short_guid(tgt_guid),
-                    item_guid=tgt_guid,
-                    reason=(
-                        f"SegmentsRC.Add failed: {type(exc).__name__}: {exc}"
-                    ),
-                ),
-            )
+        _report_nc_segments_drop(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="PhNCSegments",
+                owner_guid=owner_guid,
+                owner_label="guid=%s" % _short_guid(owner_guid),
+                field_name="SegmentsRC",
+                item_name="guid=%s" % _short_guid(tgt_guid),
+                item_guid=tgt_guid,
+                reason=f"SegmentsRC.Add failed: {type(exc).__name__}: {exc}",
+            ),
+            context,
+        )
         return False
     if not _collection_already_has(tgt_segs, tgt_phon):
         return False
@@ -17193,7 +17728,7 @@ def _wire_matched_nc_segments(context, target, plan):
     wiring.
 
     Returns a list of Skip (always empty; unresolved members are reported via
-    `context._dropped`).
+    `context._dropped`, else `context._exec_skips`, issue #438).
     """
     skips = []
     if plan is None or target is None:
@@ -17230,8 +17765,9 @@ def _wire_matched_nc_segments(context, target, plan):
             tgt_phon, _basis = _resolve_scoped_referent(
                 context, src_phon, tgt_phoneme_by_guid, "PhPhoneme")
             if tgt_phon is None:
-                if dropped is not None:
-                    _append_dropped_once(dropped, DroppedItemRecord(
+                _report_nc_segments_drop(
+                    dropped,
+                    DroppedItemRecord(
                         owner_kind="PhNCSegments",
                         owner_guid=ov.target_guid,
                         owner_label="guid=%s" % _short_guid(ov.target_guid),
@@ -17245,7 +17781,9 @@ def _wire_matched_nc_segments(context, target, plan):
                             "remap, or roster name); not added to the "
                             "key-matched class"
                         ),
-                    ))
+                    ),
+                    context,
+                )
                 continue
             tgt_guid = _guid_str_from(tgt_phon)
             if tgt_guid in present:
@@ -17253,7 +17791,8 @@ def _wire_matched_nc_segments(context, target, plan):
             if _try_add_nc_segments_rc_member(
                     tgt_segs, tgt_phon,
                     owner_guid=ov.target_guid,
-                    dropped=dropped):
+                    dropped=dropped,
+                    context=context):
                 present.add(tgt_guid)
                 added_total += 1
     if added_total:
@@ -18659,25 +19198,40 @@ def _phon_rule_guid_preflight(src_rule, target, rule_guid):
     return problems
 
 
-def _report_guid_collision_blocked(dropped, rule_guid, problems):
+def _report_guid_collision_blocked(dropped, rule_guid, problems, *,
+                                    category=None):
     """DroppedItemRecord for a rule left untouched because the issue #47
-    preflight found an unreusable GUID collision."""
-    if dropped is None:
-        return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="PhRegularRule",
-        owner_guid=rule_guid or "",
-        owner_label=f"rule={_short_guid(rule_guid)}",
-        field_name="StrucDescOS/RightHandSidesOS",
-        item_name=f"rule={_short_guid(rule_guid)}",
-        item_guid=rule_guid or "",
-        reason=(
-            "rule left unchanged: its rebuild would collide with an existing "
-            "target object that cannot be reused (issue #47): "
-            + "; ".join(problems[:5])
-            + (f" (+{len(problems) - 5} more)" if len(problems) > 5 else "")
+    preflight found an unreusable GUID collision.
+
+    When ``dropped`` is unwired, return a run-report ``Skip`` for the UPDATE
+  loop to fold into ``extra_skips`` (issue #398 / #138)."""
+    reason = (
+        "rule left unchanged: its rebuild would collide with an existing "
+        "target object that cannot be reused (issue #47): "
+        + "; ".join(problems[:5])
+        + (f" (+{len(problems) - 5} more)" if len(problems) > 5 else "")
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhRegularRule",
+            owner_guid=rule_guid or "",
+            owner_label=f"rule={_short_guid(rule_guid)}",
+            field_name="StrucDescOS/RightHandSidesOS",
+            item_name=f"rule={_short_guid(rule_guid)}",
+            item_guid=rule_guid or "",
+            reason=reason,
+        ))
+        return None
+    cat = category if category is not None else GrammarCategory.PHONOLOGICAL_RULES
+    return Skip(
+        category=cat,
+        source_guid=rule_guid or "",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"PhRegularRule {rule_guid or '?'} structural_rebuild refused: "
+            f"{reason}"
         ),
-    ))
+    )
 
 
 def phonological_rules_execute_action(action, context, ws_mapping, tag):
@@ -18747,7 +19301,7 @@ def _short_guid(guid) -> str:
     return str(guid)[:8]
 
 
-def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc):
+def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc, *, context=None):
     """DroppedItemRecord for a whole `IPhSegRuleRHS` that could not be built
     (feature 038 T120).
 
@@ -18771,49 +19325,81 @@ def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc):
     `_report_dropped_struc_desc_cell` below; this one now also catches
     `Exception`, so a raise from `_copy_context_cell` inside the RHS loop
     costs one right-hand side instead of the rest of the rule.
-    """
-    if dropped is None:
+
+    When ``dropped`` is unwired, append a run-report ``Skip`` on
+    ``context._exec_skips`` instead (issue #394 / #138)."""
+    reason = (
+        f"right-hand side could not be built ({type(exc).__name__}: {exc}); "
+        f"its StrucChange/LeftContext/RightContext children are lost with "
+        f"it. Remaining right-hand sides of this rule were still attempted."
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhSegRuleRHS",
+            owner_guid=rhs_guid or "",
+            owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
+            field_name="RightHandSidesOS",
+            item_name=f"rhs={_short_guid(rhs_guid)}",
+            item_guid=rhs_guid or "",
+            reason=reason,
+        ))
         return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="PhSegRuleRHS",
-        owner_guid=rhs_guid or "",
-        owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
-        field_name="RightHandSidesOS",
-        item_name=f"rhs={_short_guid(rhs_guid)}",
-        item_guid=rhs_guid or "",
-        reason=(
-            f"right-hand side could not be built ({type(exc).__name__}: {exc}); "
-            f"its StrucChange/LeftContext/RightContext children are lost with "
-            f"it. Remaining right-hand sides of this rule were still attempted."
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONOLOGICAL_RULES,
+        source_guid=rule_guid or f"rhs:{rhs_guid}",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"PhSegRuleRHS {rhs_guid or '?'} (RightHandSidesOS): {reason}"
         ),
     ))
 
 
 def _report_dropped_nc_constraint_rs(
-    dropped, rule_guid, cell_guid, rs_attr, constr_guid, exc,
+    dropped, rule_guid, cell_guid, rs_attr, constr_guid, exc, *,
+    context=None,
 ):
     """Issue #132: ``PhSimpleContextNC.PlusConstrRS`` / ``MinusConstrRS`` Add
-    failures must not vanish behind ``except (AttributeError, TypeError): pass``."""
-    if dropped is None:
+    failures must not vanish behind ``except (AttributeError, TypeError): pass``.
+
+    When ``dropped`` is unwired, append a run-report ``Skip`` on
+    ``context._exec_skips`` instead (issue #390 / #138)."""
+    reason = (
+        f"{rs_attr} constraint could not be wired "
+        f"({type(exc).__name__}: {exc})"
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhSimpleContextNC",
+            owner_guid=cell_guid or "",
+            owner_label=(
+                f"rule={_short_guid(rule_guid)} "
+                f"cell={_short_guid(cell_guid)}"
+            ),
+            field_name=rs_attr,
+            item_name=f"constraint={_short_guid(constr_guid)}",
+            item_guid=constr_guid or "",
+            reason=reason,
+        ))
         return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="PhSimpleContextNC",
-        owner_guid=cell_guid or "",
-        owner_label=(
-            f"rule={_short_guid(rule_guid)} "
-            f"cell={_short_guid(cell_guid)}"
-        ),
-        field_name=rs_attr,
-        item_name=f"constraint={_short_guid(constr_guid)}",
-        item_guid=constr_guid or "",
-        reason=(
-            f"{rs_attr} constraint could not be wired "
-            f"({type(exc).__name__}: {exc})"
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONOLOGICAL_RULES,
+        source_guid=rule_guid or f"nc-cell:{cell_guid}",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"PhSimpleContextNC {rs_attr} constraint {constr_guid or '?'}: "
+            f"{reason}"
         ),
     ))
 
 
-def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc):
+def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc, *,
+                                    context=None):
     """DroppedItemRecord for ONE `StrucDescOS` context cell of a
     `PhRegularRule` that could not be built (feature 038, T120 second entry).
 
@@ -18844,22 +19430,37 @@ def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc):
     record exists for the residue that resolution genuinely cannot save, so
     that a rule which loses a context cell says so instead of arriving as a
     silent MATCHED shell.
-    """
-    if dropped is None:
+
+    When ``dropped`` is unwired, append a run-report ``Skip`` on
+    ``context._exec_skips`` instead (issue #396 / #138)."""
+    reason = (
+        f"StrucDescOS context cell could not be built "
+        f"({type(exc).__name__}: {exc}). The rule shell was already "
+        f"created, so the census reads this rule MATCHED; without this "
+        f"record the loss is invisible. Remaining StrucDescOS cells and "
+        f"the rule's right-hand sides were still attempted."
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhRegularRule",
+            owner_guid=rule_guid or "",
+            owner_label=f"rule={_short_guid(rule_guid)}",
+            field_name="StrucDescOS",
+            item_name=f"cell={_short_guid(cell_guid)}",
+            item_guid=cell_guid or "",
+            reason=reason,
+        ))
         return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="PhRegularRule",
-        owner_guid=rule_guid or "",
-        owner_label=f"rule={_short_guid(rule_guid)}",
-        field_name="StrucDescOS",
-        item_name=f"cell={_short_guid(cell_guid)}",
-        item_guid=cell_guid or "",
-        reason=(
-            f"StrucDescOS context cell could not be built "
-            f"({type(exc).__name__}: {exc}). The rule shell was already "
-            f"created, so the census reads this rule MATCHED; without this "
-            f"record the loss is invisible. Remaining StrucDescOS cells and "
-            f"the rule's right-hand sides were still attempted."
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONOLOGICAL_RULES,
+        source_guid=rule_guid or f"cell:{cell_guid}",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"PhRegularRule {rule_guid or '?'} StrucDescOS cell "
+            f"{cell_guid or '?'}: {reason}"
         ),
     ))
 
@@ -18888,27 +19489,44 @@ def _rule_ref_display_name(src_item):
 
 
 def _report_dropped_rule_ref(dropped, rule_guid, rhs_guid, field_name, item_guid, src_item,
-                             reason=None):
+                             reason=None, *, context=None):
     """DroppedItemRecord for an RHS reference-collection item
     (InputPOSesRC/ReqRuleFeatsRC/ExclRuleFeatsRC) absent from the target
     (coordinator live-run defect B, feature 037). Replaces the previous bare
     `[WARN] print`, which vanished on an export-mode report sink exactly like
     the FeaturesOA finding (task 4) -- the rule silently lost this
-    conditioning feature/POS restriction with no trace in the run report."""
-    if dropped is None:
-        return
+    conditioning feature/POS restriction with no trace in the run report.
+
+    When ``dropped`` is unwired, append a run-report ``Skip`` on
+    ``context._exec_skips`` instead (issue #392 / #138)."""
+    default_reason = (
+        f"{field_name} item absent from target -- rule silently lost "
+        f"this conditioning feature/POS restriction"
+    )
+    full_reason = reason or default_reason
     item_name = _rule_ref_display_name(src_item)
     label = item_name or f"guid={_short_guid(item_guid)}"
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="PhSegRuleRHS",
-        owner_guid=rhs_guid or "",
-        owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
-        field_name=field_name,
-        item_name=label,
-        item_guid=item_guid or "",
-        reason=reason or (
-            f"{field_name} item absent from target -- rule silently lost "
-            f"this conditioning feature/POS restriction"
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhSegRuleRHS",
+            owner_guid=rhs_guid or "",
+            owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
+            field_name=field_name,
+            item_name=label,
+            item_guid=item_guid or "",
+            reason=full_reason,
+        ))
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONOLOGICAL_RULES,
+        source_guid=rule_guid or f"rhs:{rhs_guid}",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"PhSegRuleRHS {field_name} {item_guid or '?'} ({label}): "
+            f"{full_reason}"
         ),
     ))
 
@@ -19403,7 +20021,7 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                         except (AttributeError, TypeError) as add_exc:
                             _report_dropped_nc_constraint_rs(
                                 _dropped_list, src_guid, cell_guid,
-                                rs_attr, cg, add_exc,
+                                rs_attr, cg, add_exc, context=context,
                             )
                 except RuntimeError:
                     raise
@@ -19498,7 +20116,9 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             pass
         except Exception as exc:  # noqa: BLE001 -- reported, never hidden
             _report_dropped_struc_desc_cell(
-                _dropped_list, src_guid, _guid_str_from(src_cell), exc)
+                _dropped_list, src_guid, _guid_str_from(src_cell), exc,
+                context=context,
+            )
             continue
 
     # -----------------------------------------------------------------------
@@ -19632,12 +20252,14 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                                     f"failed ({rf_exc}) -- rule lost this "
                                     f"conditioning feature/POS restriction"
                                 ),
+                                context=context,
                             )
                             continue
                         if tgt_item is None:
                             _report_dropped_rule_ref(
                                 _dropped_list, src_guid, rhs_guid, rc_attr,
                                 ig, src_item,
+                                context=context,
                             )
                             continue
                         try:
@@ -19657,6 +20279,7 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                                     f"-- rule lost this conditioning "
                                     f"feature/POS restriction"
                                 ),
+                                context=context,
                             )
                 except (AttributeError, TypeError):
                     pass
@@ -19673,8 +20296,10 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             # loop, where the `PhSegRuleRHS` object already exists and only
             # its contexts are lost -- which is why ejagham reads 6/6 MATCHED
             # and still loses content a counts-only gate cannot see.
-            _report_dropped_rhs(_dropped_list, src_guid,
-                                _guid_str_from(src_rhs), exc)
+            _report_dropped_rhs(
+                _dropped_list, src_guid, _guid_str_from(src_rhs), exc,
+                context=context,
+            )
             continue
 
     # -----------------------------------------------------------------------
@@ -19946,10 +20571,9 @@ def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
     `_phon_rule_apply_body` for its InputPOSesRC/ReqRuleFeatsRC/
     ExclRuleFeatsRC unresolved-reference reporting.
 
-    Returns [] always -- this is a raw update, not a Skip-producing step;
-    outcome is reported via `report_sink` (Info on success, Warning on any
-    refusal/failure) so it is visible the same way every other UPDATE/
-    OVERWRITE outcome is.
+    Return value: ``Skip`` instances when a refusal cannot be recorded on
+    ``dropped`` (issue #398). Otherwise ``[]``. Outcomes are also reported via
+    ``report_sink`` (Info on success, Warning on refusal/failure).
     """
     try:
         from SIL.LCModel import ICmObject
@@ -20022,8 +20646,11 @@ def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
                 f"existing target objects that cannot be reused (issue #47): "
                 + "; ".join(problems[:5])
             )
-            _report_guid_collision_blocked(dropped, src_guid, problems)
-            return []
+            skip = _report_guid_collision_blocked(
+                dropped, src_guid, problems,
+                category=overwrite.category,
+            )
+            return [skip] if skip is not None else []
         walked = list(_walk_phon_rule_tree(src_rule))
         keep = {g for g, _cn, _pooled in walked}
         pooled = {g for g, _cn, p in walked if p}
