@@ -4326,13 +4326,14 @@ def exception_features_plan_action(piece, context: RunContext, ws_mapping: WSMap
 
 
 def _try_add_exception_features_oc_member(exc_oc, target_val, *, pos_guid, val_guid,
-                                          dropped):
+                                          dropped, context=None):
     """Issue #132: never-silent `ExceptionFeaturesOC.Add` on POS wiring.
 
     Read-back confirms membership (#111/#133 model). Returns True only when
     the value is present after a clean Add; False when the link failed or
     Add raised (even if read-back shows a partial apply -- reported, not
-    counted as added by the caller)."""
+    counted as added by the caller). When ``dropped`` is unwired, append a
+    run-report ``Skip`` on ``context._exec_skips`` instead (issue #382 / #138)."""
     import logging as _logging
 
     log = _logging.getLogger("gramtrans.Lib.categories")
@@ -4361,6 +4362,7 @@ def _try_add_exception_features_oc_member(exc_oc, target_val, *, pos_guid, val_g
         "ExceptionFeaturesOC link POS %s value %s failed: %s",
         pos_guid, val_guid, detail,
     )
+    reason = f"WRITE_FAILED: {detail}"
     if dropped is not None:
         _append_dropped_once(dropped, DroppedItemRecord(
             owner_kind="PartOfSpeech",
@@ -4369,7 +4371,16 @@ def _try_add_exception_features_oc_member(exc_oc, target_val, *, pos_guid, val_g
             field_name="ExceptionFeaturesOC",
             item_name="",
             item_guid=val_guid,
-            reason=f"WRITE_FAILED: {detail}",
+            reason=reason,
+        ))
+        return False
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.GRAM_CATEGORIES,
+            source_guid=pos_guid or f"pos:{val_guid}",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(f"ExceptionFeaturesOC value {val_guid}: {reason}"),
         ))
     return False
 
@@ -4438,12 +4449,13 @@ def exception_features_execute_action(action: PlannedAction, context: RunContext
     dropped = getattr(context, "_dropped", None)
     if _try_add_exception_features_oc_member(
             exc_oc, target_val, pos_guid=pos_guid, val_guid=val_guid,
-            dropped=dropped):
+            dropped=dropped, context=context):
         return target_val
+    reported = dropped is not None or getattr(context, "_exec_skips", None) is not None
     return ActionOutcome.skipped(
         "ExceptionFeaturesOC link pos=%s val=%s not confirmed on read-back"
         % (pos_guid, val_guid),
-        recorded=dropped is not None,
+        recorded=reported,
     )
 
 
