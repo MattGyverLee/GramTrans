@@ -264,7 +264,7 @@ def _entry_label_from_form_alts(form_alts: dict) -> str:
 
 
 def _decide_reversal_category(src_entry, entry_guid: str, target_index_ref, form_alts: dict,
-                               resolver_cache, dropped):
+                               resolver_cache, dropped, ctx=None):
     """T025 (US2) -- resolve `src_entry.PartOfSpeechRA` against the TARGET
     REVERSAL INDEX's OWN `PartsOfSpeechOA` (never `LangProject.
     PartsOfSpeechOA`) via the full 024 three-way resolver (`references.
@@ -338,7 +338,7 @@ def _decide_reversal_category(src_entry, entry_guid: str, target_index_ref, form
             item_guid=references._guid_str(src_pos),
             reason="target reversal category list absent",
         )
-        references.append_dropped_once(dropped, record)
+        _report_reversal_drop(dropped, ctx, record)
         return ReferenceDecision(
             action=ReferenceAction.REPORT_DROPPED, source_item=src_pos, dropped=record,
         )
@@ -408,7 +408,7 @@ def _build_entry_decision(src_entry, target_ws_id: str, target_index_ref, src_pr
     # real source resolver alongside it breaks identical-content detection
     # entirely rather than improving it).
     pos_decision = _decide_reversal_category(
-        src_entry, entry_guid, target_index_ref, form_alts, resolver_cache, dropped,
+        src_entry, entry_guid, target_index_ref, form_alts, resolver_cache, dropped, ctx,
     )
     sub_decisions = tuple(
         _build_entry_decision(
