@@ -49,6 +49,7 @@ if __package__:
         ReferenceDecision,
         ReferenceFieldSpec,
     )
+    from . import categories as _categories_mod
     from . import references as _references
     from . import texts as _texts
     from .lcm_unwrap import unwrap as _unwrap
@@ -70,6 +71,7 @@ else:  # pragma: no cover
         ReferenceDecision,
         ReferenceFieldSpec,
     )
+    import categories as _categories_mod  # type: ignore
     import references as _references  # type: ignore
     import texts as _texts  # type: ignore
     from lcm_unwrap import unwrap as _unwrap  # type: ignore
@@ -1011,7 +1013,8 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
         if plan.source_guid and plan.source_guid in analysis_map:
             continue
 
-        wordform = _find_or_create_wordform(plan, wf_ops, ws_map, tgt_id2h, dropped)
+        wordform = _find_or_create_wordform(
+            plan, wf_ops, ws_map, tgt_id2h, dropped, ctx=ctx)
         if wordform is None:
             continue
         wordform_map[plan.source_guid] = wordform  # keyed by SOURCE analysis guid's wordform
@@ -1228,17 +1231,20 @@ def _apply_spelling(plan, wf_ops, wordform):
         _texts._safe(lambda: setter(wordform, plan.spelling_status))
 
 
-def _find_or_create_wordform(plan, wf_ops, ws_map, tgt_id2h, dropped):
+def _find_or_create_wordform(plan, wf_ops, ws_map, tgt_id2h, dropped, *, ctx=None):
     """Find-or-create the target wordform by form+WS (global identity, R7)."""
     if wf_ops is None:
         return None
     form, handle = _first_form_and_handle(plan.wordform_form, ws_map, tgt_id2h)
+    wf_owner = getattr(plan, "wordform_guid", "") or plan.source_guid or "?"
     if not form:
-        dropped.append(DroppedItemRecord(
-            owner_kind="WfiWordform", owner_guid=plan.source_guid or "?",
+        drop = DroppedItemRecord(
+            owner_kind="WfiWordform", owner_guid=wf_owner,
             owner_label="", field_name="Form", item_name="",
             item_guid="", reason="wordform form has no mappable writing system",
-        ))
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
         return None
     found = _texts._safe(lambda: wf_ops.Find(form, handle))
     if found is not None:
@@ -1247,9 +1253,19 @@ def _find_or_create_wordform(plan, wf_ops, ws_map, tgt_id2h, dropped):
     # surface form, so an existing target wordform is the same wordform even
     # under a different GUID, and reusing it is correct.
     # NOTE: the WORDFORM's own guid, never plan.source_guid (the ANALYSIS's).
-    return _texts._safe(
+    created = _texts._safe(
         lambda: wf_ops.Create(
             form, handle, guid=getattr(plan, "wordform_guid", "") or None))
+    if created is None:
+        drop = DroppedItemRecord(
+            owner_kind="WfiWordform", owner_guid=wf_owner,
+            owner_label="", field_name="Create", item_name=form or "",
+            item_guid=getattr(plan, "wordform_guid", "") or "",
+            reason="wordform create failed",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
+    return created
 
 
 def _first_form_and_handle(ws_dict, ws_map, tgt_id2h):
