@@ -373,6 +373,40 @@ def _append_dropped(dropped: list, record) -> None:
     dropped.append(record)
 
 
+def _skip_category_for_owned(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.STEMS
+
+
+def _report_owned_drop(dropped, record, ctx=None) -> None:
+    """Issue #446: owned-child loss -- ``context._dropped`` when wired, else
+  ``context._exec_skips``, else the closure's local ``dropped`` list."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped(wired_dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=_skip_category_for_owned(record, ctx),
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped(dropped, record)
+
+
 def _append_owned_report(dropped, record, ctx=None) -> None:
     """FR-010 owned report: drop list when wired, else run-report Skip (#444)."""
     if dropped is not None:
@@ -1040,7 +1074,7 @@ def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, 
             "owned._copy_one_owned_child: create failed for %s.%s (guid=%s): %s",
             spec.owner_class, spec.owning_field, guid, exc, exc_info=True,
         )
-        _append_dropped(dropped, DroppedItemRecord(
+        _report_owned_drop(dropped, DroppedItemRecord(
             owner_kind=spec.owner_class,
             owner_guid=guid,
             owner_label=_references._item_label(src_child),
@@ -1048,7 +1082,7 @@ def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, 
             item_name=_references._item_label(src_child),
             item_guid=guid,
             reason=f"create failed: {exc}",
-        ))
+        ), ctx)
         return None
 
     if new_child is None:
@@ -1086,7 +1120,7 @@ def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, 
             "owned._copy_one_owned_child: syncable-property copy failed for "
             "%s.%s (guid=%s): %s", spec.owner_class, spec.owning_field, guid, exc,
         )
-        _append_dropped(dropped, DroppedItemRecord(
+        _report_owned_drop(dropped, DroppedItemRecord(
             owner_kind=spec.owner_class,
             owner_guid=guid,
             owner_label=_references._item_label(src_child),
@@ -1094,7 +1128,7 @@ def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, 
             item_name=_references._item_label(src_child),
             item_guid=guid,
             reason=f"child content not copied: {exc}",
-        ))
+        ), ctx)
 
     # Issue #135: text fields GetSyncableProperties omits (sub-senses,
     # pronunciations, etymologies).
