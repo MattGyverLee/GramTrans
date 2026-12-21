@@ -349,7 +349,7 @@ def _decide_reversal_category(src_entry, entry_guid: str, target_index_ref, form
         owner_guid=entry_guid, owner_label=owner_label, dropped=dropped)
 
 
-def _gate_form_alts(form_alts: dict, target_ws_ids, entry_guid: str, dropped) -> dict:
+def _gate_form_alts(form_alts: dict, target_ws_ids, entry_guid: str, dropped, ctx=None) -> dict:
     """Issue #46: apply the SAME target-WS membership test the index's own
     writing system gets (`plan_reversals`) to every `ReversalForm` alt.
 
@@ -374,7 +374,7 @@ def _gate_form_alts(form_alts: dict, target_ws_ids, entry_guid: str, dropped) ->
         # An alt has no GUID of its own; its WS id stands in for the item
         # identity so two discarded alts on one entry stay two records
         # under the `(owner_guid, field_name, item_guid)` dedup key.
-        dropped.append(DroppedItemRecord(
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
             owner_kind="ReversalIndexEntry",
             owner_guid=entry_guid,
             owner_label=text,
@@ -400,7 +400,7 @@ def _build_entry_decision(src_entry, target_ws_id: str, target_index_ref, src_pr
         src_entry, copied_senses, entry_guid, dropped)
     form_alts = _gate_form_alts(
         _reversal_form_alts(src_entry, src_project, ctx), target_ws_ids,
-        entry_guid, dropped)
+        entry_guid, dropped, ctx=ctx)
     # US2 (T025): `_decide_reversal_category` deliberately does NOT thread a
     # `source` project handle into `decide_reference` -- see its own
     # docstring's "DEVIATION" note for why (an index-shaped `target` has no
@@ -498,7 +498,7 @@ def plan_reversals(copied_senses, src_project, target, ctx, resolver_cache, drop
 
         target_ws_id = ws_map.get(src_ws_id, src_ws_id) if src_ws_id else ""
         if not target_ws_id or target_ws_id not in target_ws_ids:
-            dropped.append(DroppedItemRecord(
+            _report_reversal_drop(dropped, ctx, DroppedItemRecord(
                 owner_kind="ReversalIndex",
                 owner_guid=references._guid_str(src_index),
                 owner_label=references._item_label(src_index) or src_ws_id,
