@@ -14885,6 +14885,27 @@ def _infl_pair_key(pos_guid, feature_guid):
     return (str(pos_guid or "").lower(), str(feature_guid or "").lower())
 
 
+def _report_infl_reconcile_drop(dropped, record, context=None) -> bool:
+    """Deferred-pair reconcile: drop list when wired, else run-report Skip (#428)."""
+    if dropped is not None:
+        before = len(dropped)
+        _append_dropped_once(dropped, record)
+        return len(dropped) > before
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return False
+    pos_guid = (record.owner_guid or "").lower()
+    feature_guid = (record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.POS_INFLECTABLE_FEATS,
+        source_guid=pos_guid or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"InflectableFeatsRC feature={feature_guid}: {record.reason}"),
+    ))
+    return True
+
+
 def _reconcile_deferred_infl_pairs(context, cause=None):
     """Issue #133: no deferred POS->feature pair may vanish without a record.
 
@@ -14894,12 +14915,16 @@ def _reconcile_deferred_infl_pairs(context, cause=None):
     raised -- `cause` says which) every deferred pair that the pass did not
     settle (`context._infl_pairs_settled`: linked, already linked, or dropped
     with a record) becomes a `DroppedItemRecord` whose reason names the cause.
-    Idempotent (`_append_dropped_once`). Returns the records it added."""
+    Idempotent (`_append_dropped_once` or reconcile Skip dedupe via settled).
+    Returns the records it added."""
     deferred = getattr(context, "_deferred_infl_pairs", None) or ()
-    dropped = getattr(context, "_dropped", None)
-    if not deferred or dropped is None:
+    dropped = getattr(context, "_dropped", None) if context is not None else None
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if not deferred or (dropped is None and exec_skips is None):
         return []
-    settled = getattr(context, "_infl_pairs_settled", None) or set()
+    settled = getattr(context, "_infl_pairs_settled", None)
+    if settled is None:
+        settled = set()
     plan = getattr(context, "_run_plan", None)
     bindings = (getattr(plan, "feature_category_links", None) or {}) \
         if plan is not None else {}
@@ -14925,10 +14950,14 @@ def _reconcile_deferred_infl_pairs(context, cause=None):
                       "but could not resolve the target part of speech (or its "
                       "InflectableFeatsRC), so it attempted no write")
         rec = _infl_link_drop(pos_guid, feature_guid, reason)
-        before = len(dropped)
-        _append_dropped_once(dropped, rec)
-        if len(dropped) > before:
+        if _report_infl_reconcile_drop(dropped, rec, context):
             added.append(rec)
+            settled.add(key)
+    if context is not None:
+        try:
+            object.__setattr__(context, "_infl_pairs_settled", settled)
+        except (AttributeError, TypeError):
+            pass
     return added
 
 
