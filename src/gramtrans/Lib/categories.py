@@ -2537,6 +2537,9 @@ def _enumerate_custom_fields(project):
                         _harvested = _harvest_field_shape(project, field_id)
                         ws_selector = _harvested[1]
                         destination_class = _harvested[3]
+                        if not destination_class:
+                            destination_class = _harvest_destination_class(
+                                project, field_id)
                 else:
                     # Shipping-flexicon 2-tuple path: enrich from the MDC.
                     field_id, label = row[0], row[1]
