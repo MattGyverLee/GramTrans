@@ -976,9 +976,11 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
         # contents object is created under the SAME identity (read-only here).
         src_contents_guid = ""
         try:
-            if text.ContentsOA is not None:
-                src_contents_guid = _guid_str(text.ContentsOA)
-        except Exception as e:  # noqa: BLE001 -- absent/duck fake
+            _contents = text.ContentsOA
+        except AttributeError:
+            _contents = None  # duck fake without the attribute: not a loss
+        except Exception as e:  # noqa: BLE001 -- unreadable contents (#516)
+            _contents = None
             _log.warning(
                 "texts.plan: ContentsOA of text %s could not be read: %s: %s",
                 src_guid, type(e).__name__, e)
@@ -987,6 +989,18 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
                 reason=("text contents GUID could not be read from the source: "
                         f"{type(e).__name__}: {e}"),
                 dropped=dropped, ctx=ctx)
+        if _contents is not None:
+            try:
+                src_contents_guid = _guid_str(_contents)
+            except Exception as e:  # noqa: BLE001 -- unreadable contents (#516)
+                _log.warning(
+                    "texts.plan: ContentsOA of text %s could not be read: %s: %s",
+                    src_guid, type(e).__name__, e)
+                _report_plan_scalar_failure(
+                    field_name="ContentsOA", text_guid=src_guid, text_label="",
+                    reason=("text contents GUID could not be read from the source: "
+                            f"{type(e).__name__}: {e}"),
+                    dropped=dropped, ctx=ctx)
 
         title = _plan_best_str(
             text_ops, text, "GetName", field_name="Name",
