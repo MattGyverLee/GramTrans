@@ -6105,7 +6105,35 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
             tgt_linker = _find_target_obj_by_guid(
                 _iter_all_allomorphs(target), linker_guid)
             if tgt_linker is not None:
-                new_rule.LinkerOA = tgt_linker
+                try:
+                    new_rule.LinkerOA = tgt_linker
+                except Exception as exc:  # noqa: BLE001 -- LCM/COM assign
+                    _report_adhoc_drop(dropped, DroppedItemRecord(
+                        owner_kind=class_name,
+                        owner_guid=rule_guid or "",
+                        owner_label="",
+                        field_name="LinkerOA",
+                        item_name=linker_guid,
+                        item_guid=linker_guid,
+                        reason=(
+                            f"LinkerOA assignment failed "
+                            f"({type(exc).__name__}: {exc})"
+                        ),
+                    ), ctx=ctx)
+            else:
+                # Issue #544: unresolved linker must reach dropped or exec_skips.
+                _report_adhoc_drop(dropped, DroppedItemRecord(
+                    owner_kind=class_name,
+                    owner_guid=rule_guid or "",
+                    owner_label="",
+                    field_name="LinkerOA",
+                    item_name=linker_guid,
+                    item_guid=linker_guid,
+                    reason=(
+                        "LinkerOA allomorph not in target after transfer "
+                        "(dependency unresolved)"
+                    ),
+                ), ctx=ctx)
     except (AttributeError, TypeError):
         pass
 
