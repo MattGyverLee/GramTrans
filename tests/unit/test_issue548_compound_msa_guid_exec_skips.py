@@ -24,6 +24,7 @@ def _run_wire_unreadable_guid(*, dropped, ctx, rule_guid):
         RightMsaOA=None,
         OverridingMsaOA=None,
         LinkerOA=None,
+        HeadLast=False,
     )
     new_rule = SimpleNamespace()
     target = SimpleNamespace(Cache=SimpleNamespace())

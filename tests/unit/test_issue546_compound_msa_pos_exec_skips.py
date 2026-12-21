@@ -31,6 +31,7 @@ def _run_wire_left_msa(*, dropped, ctx, rule_guid):
         RightMsaOA=None,
         OverridingMsaOA=None,
         LinkerOA=None,
+        HeadLast=False,
     )
     new_rule = SimpleNamespace(LeftMsaOA=None)
     created_msa = SimpleNamespace(PartOfSpeechRA=None)

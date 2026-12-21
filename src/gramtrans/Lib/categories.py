@@ -6113,9 +6113,38 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
             _create_owned_msa(src_msa, "OverridingMsaOA")
         # HeadLast (bool)
         try:
-            new_rule.HeadLast = src_rule.HeadLast
-        except (AttributeError, TypeError):
-            pass
+            head_last = src_rule.HeadLast
+        except (AttributeError, TypeError) as exc:
+            # Issue #550: populated MoEndoCompound should expose HeadLast.
+            _report_adhoc_drop(dropped, DroppedItemRecord(
+                owner_kind=class_name,
+                owner_guid=rule_guid or "",
+                owner_label="",
+                field_name="HeadLast",
+                item_name="HeadLast",
+                item_guid="",
+                reason=(
+                    f"source HeadLast could not be read "
+                    f"({type(exc).__name__}: {exc})"
+                ),
+            ), ctx=ctx)
+        else:
+            try:
+                new_rule.HeadLast = head_last
+            except (AttributeError, TypeError) as exc:
+                # Issue #550: HeadLast copy must reach dropped or exec_skips.
+                _report_adhoc_drop(dropped, DroppedItemRecord(
+                    owner_kind=class_name,
+                    owner_guid=rule_guid or "",
+                    owner_label="",
+                    field_name="HeadLast",
+                    item_name=str(head_last),
+                    item_guid="",
+                    reason=(
+                        f"HeadLast could not be copied to target rule "
+                        f"({type(exc).__name__}: {exc})"
+                    ),
+                ), ctx=ctx)
     elif class_name == "MoExoCompound":
         # ToMsaOA
         src_msa = getattr(src_rule, "ToMsaOA", None)

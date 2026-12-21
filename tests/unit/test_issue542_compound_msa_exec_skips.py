@@ -37,6 +37,7 @@ def _run_wire(*, dropped, ctx, rule_guid, class_name="MoEndoCompound"):
     src_rule = SimpleNamespace(
         LeftMsaOA=_FakeOwnedMsa("msa-left-01"),
         RightMsaOA=None,
+        HeadLast=False,
     )
     new_rule = SimpleNamespace()
     target = _minimal_target(_BoomFactory())
