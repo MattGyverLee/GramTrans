@@ -10034,9 +10034,13 @@ def _report_sense_list_add_failure(
     item_name: str,
     item_guid: str,
     exc: Optional[BaseException] = None,
+    context=None,
 ) -> None:
     """Issue #132: LINK-by-GUID / thesaurus LINK with a failed `.Add()` used to
-    swallow `AttributeError`/`TypeError` and leave a LINK row with no drop."""
+    swallow `AttributeError`/`TypeError` and leave a LINK row with no drop.
+
+    Issue #432 / #138: when `context._dropped` is unwired and callers pass a
+    throwaway local list, route to `context._exec_skips` instead."""
     if exc is None:
         reason = (
             f"{field_name} collection missing on target sense; "
@@ -10047,21 +10051,38 @@ def _report_sense_list_add_failure(
             f"{field_name} item present in target but could not be added "
             f"({type(exc).__name__}: {exc})"
         )
-    _append_dropped_once(
-        dropped,
-        DroppedItemRecord(
-            owner_kind="LexSense",
-            owner_guid=owner_guid,
-            owner_label=owner_label,
-            field_name=field_name,
-            item_name=item_name,
-            item_guid=item_guid,
-            reason=reason,
-        ),
+    record = DroppedItemRecord(
+        owner_kind="LexSense",
+        owner_guid=owner_guid,
+        owner_label=owner_label,
+        field_name=field_name,
+        item_name=item_name,
+        item_guid=item_guid,
+        reason=reason,
     )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        category = (
+            getattr(context, "_closure_category", None) or GrammarCategory.STEMS
+        )
+        exec_skips.append(Skip(
+            category=category,
+            source_guid=owner_guid or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{field_name} {item_name}: {reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
-def _resolve_sense_appendixes(src_sense, new_sense, target, dropped) -> tuple:
+def _resolve_sense_appendixes(
+    src_sense, new_sense, target, dropped, context=None,
+) -> tuple:
     """030 Section A (contracts/appendix-link-by-guid.md): link each source
     `AppendixesRC` reference to a target-owned `LexAppendix` by GUID; if the
     target does not own it, emit a `DroppedItemRecord` (never create it, never
@@ -10114,7 +10135,7 @@ def _resolve_sense_appendixes(src_sense, new_sense, target, dropped) -> tuple:
         if coll is None:
             _report_sense_list_add_failure(
                 dropped, owner_guid, owner_label, "AppendixesRC",
-                label, guid)
+                label, guid, context=context)
             continue
         if _collection_already_has(coll, tgt_ap):
             continue
@@ -10123,7 +10144,7 @@ def _resolve_sense_appendixes(src_sense, new_sense, target, dropped) -> tuple:
         except Exception as exc:  # noqa: BLE001 -- never silent (#132)
             _report_sense_list_add_failure(
                 dropped, owner_guid, owner_label, "AppendixesRC",
-                label, guid, exc)
+                label, guid, exc, context=context)
     return tuple(records)
 
 
@@ -10181,7 +10202,8 @@ def _thesaurus_new_ancestors(decision, spec, target, resolver_cache) -> tuple:
 
 
 def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
-                                   dropped, tag, ws_map=None, source=None) -> tuple:
+                                   dropped, tag, ws_map=None, source=None,
+                                   context=None) -> tuple:
     """030 Section B (contracts/thesaurus-dynamic-owner.md): resolve each
     source `ThesaurusItemsRC` `CmPossibility` via the dynamic-owner resolver
     (`references.resolve_thesaurus_item`) and, in Move mode (`new_sense` set),
@@ -10241,7 +10263,7 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
         if coll is None:
             _report_sense_list_add_failure(
                 dropped, owner_guid, owner_label, "ThesaurusItemsRC",
-                item_name, item_guid)
+                item_name, item_guid, context=context)
             continue
         if _collection_already_has(coll, resolved):
             continue
@@ -10250,7 +10272,7 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
         except Exception as exc:  # noqa: BLE001 -- never silent (#132)
             _report_sense_list_add_failure(
                 dropped, owner_guid, owner_label, "ThesaurusItemsRC",
-                item_name, item_guid, exc)
+                item_name, item_guid, exc, context=context)
     return tuple(records)
 
 
@@ -10650,10 +10672,12 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         # never silent). Feature 029 reproduces PicturesOS via the seam below.
         # Called from the identical point in the Preview sense loop above with
         # new_sense=None (FR-008 parity).
-        _resolve_sense_appendixes(src_sense, new_sense, target, dropped)
+        _resolve_sense_appendixes(
+            src_sense, new_sense, target, dropped, context=context)
         _resolve_sense_thesaurus_items(
             src_sense, new_sense, target, resolver_cache, dropped,
-            tag=tag, ws_map=ws_map, source=context.source_handle)
+            tag=tag, ws_map=ws_map, source=context.source_handle,
+            context=context)
         _report_dropped_sense_scope_gaps(src_sense, dropped)
         if __package__:
             from . import virtual_ordering as _virtual_ordering
