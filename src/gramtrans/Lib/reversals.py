@@ -194,13 +194,13 @@ def _gather_in_scope_entries(src_index, copied_senses) -> list:
     return [e for e in top_level if _entry_has_scope(e, copied_senses)]
 
 
-def _resolve_sense_links(src_entry, copied_senses, entry_guid: str, dropped) -> tuple:
+def _resolve_sense_links(src_entry, copied_senses, entry_guid: str, dropped, ctx=None) -> tuple:
     """Split `src_entry.SensesRS` into (linked_guids, dropped_records) per
     the FR-008 partial-member policy (024 / R3): copied members are linked,
     every non-copied member produces exactly one `DroppedItemRecord`
     (owner_kind 'ReversalIndexEntry', reason 'member not in copy set'),
-    appended to BOTH the run's `dropped` collector and the returned tuple
-    (mirrored onto `ReversalDecision.dropped_sense_members`)."""
+    routed through `_report_reversal_drop` (issue #531) and mirrored on the
+    returned tuple (`ReversalDecision.dropped_sense_members`)."""
     linked: list = []
     records: list = []
     for sense in getattr(src_entry, "SensesRS", None) or []:
@@ -218,7 +218,7 @@ def _resolve_sense_links(src_entry, copied_senses, entry_guid: str, dropped) -> 
             reason="member not in copy set",
         )
         records.append(record)
-        dropped.append(record)
+        _report_reversal_drop(dropped, ctx, record)
     return tuple(linked), tuple(records)
 
 
@@ -264,7 +264,7 @@ def _entry_label_from_form_alts(form_alts: dict) -> str:
 
 
 def _decide_reversal_category(src_entry, entry_guid: str, target_index_ref, form_alts: dict,
-                               resolver_cache, dropped):
+                               resolver_cache, dropped, ctx=None):
     """T025 (US2) -- resolve `src_entry.PartOfSpeechRA` against the TARGET
     REVERSAL INDEX's OWN `PartsOfSpeechOA` (never `LangProject.
     PartsOfSpeechOA`) via the full 024 three-way resolver (`references.
@@ -338,18 +338,28 @@ def _decide_reversal_category(src_entry, entry_guid: str, target_index_ref, form
             item_guid=references._guid_str(src_pos),
             reason="target reversal category list absent",
         )
-        references.append_dropped_once(dropped, record)
+        _report_reversal_drop(dropped, ctx, record)
         return ReferenceDecision(
             action=ReferenceAction.REPORT_DROPPED, source_item=src_pos, dropped=record,
         )
 
     spec = REVERSAL_FIELD_MAP["PartOfSpeechRA"].reference_spec
-    return references.decide_reference(
+    decision = references.decide_reference(
         src_pos, target_index_ref, spec, resolver_cache, source=None,
         owner_guid=entry_guid, owner_label=owner_label, dropped=dropped)
+    # Issue #539: decide_reference only appends to the per-call dropped list;
+    # exec_skips / ctx._dropped hosts pass dropped=None (same hole as #533).
+    if (
+        decision is not None
+        and decision.action == ReferenceAction.REPORT_DROPPED
+        and decision.dropped is not None
+        and dropped is None
+    ):
+        _report_reversal_drop(None, ctx, decision.dropped)
+    return decision
 
 
-def _gate_form_alts(form_alts: dict, target_ws_ids, entry_guid: str, dropped) -> dict:
+def _gate_form_alts(form_alts: dict, target_ws_ids, entry_guid: str, dropped, ctx=None) -> dict:
     """Issue #46: apply the SAME target-WS membership test the index's own
     writing system gets (`plan_reversals`) to every `ReversalForm` alt.
 
@@ -374,7 +384,7 @@ def _gate_form_alts(form_alts: dict, target_ws_ids, entry_guid: str, dropped) ->
         # An alt has no GUID of its own; its WS id stands in for the item
         # identity so two discarded alts on one entry stay two records
         # under the `(owner_guid, field_name, item_guid)` dedup key.
-        dropped.append(DroppedItemRecord(
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
             owner_kind="ReversalIndexEntry",
             owner_guid=entry_guid,
             owner_label=text,
@@ -397,10 +407,10 @@ def _build_entry_decision(src_entry, target_ws_id: str, target_index_ref, src_pr
     `linked_sense_guids`)."""
     entry_guid = references._guid_str(src_entry)
     linked, dropped_members = _resolve_sense_links(
-        src_entry, copied_senses, entry_guid, dropped)
+        src_entry, copied_senses, entry_guid, dropped, ctx)
     form_alts = _gate_form_alts(
         _reversal_form_alts(src_entry, src_project, ctx), target_ws_ids,
-        entry_guid, dropped)
+        entry_guid, dropped, ctx=ctx)
     # US2 (T025): `_decide_reversal_category` deliberately does NOT thread a
     # `source` project handle into `decide_reference` -- see its own
     # docstring's "DEVIATION" note for why (an index-shaped `target` has no
@@ -408,7 +418,7 @@ def _build_entry_decision(src_entry, target_ws_id: str, target_index_ref, src_pr
     # real source resolver alongside it breaks identical-content detection
     # entirely rather than improving it).
     pos_decision = _decide_reversal_category(
-        src_entry, entry_guid, target_index_ref, form_alts, resolver_cache, dropped,
+        src_entry, entry_guid, target_index_ref, form_alts, resolver_cache, dropped, ctx,
     )
     sub_decisions = tuple(
         _build_entry_decision(
@@ -498,7 +508,7 @@ def plan_reversals(copied_senses, src_project, target, ctx, resolver_cache, drop
 
         target_ws_id = ws_map.get(src_ws_id, src_ws_id) if src_ws_id else ""
         if not target_ws_id or target_ws_id not in target_ws_ids:
-            dropped.append(DroppedItemRecord(
+            _report_reversal_drop(dropped, ctx, DroppedItemRecord(
                 owner_kind="ReversalIndex",
                 owner_guid=references._guid_str(src_index),
                 owner_label=references._item_label(src_index) or src_ws_id,
@@ -739,7 +749,7 @@ def _find_existing_entry_by_form(entries, target, ws_id, text):
 
 
 def _report_reversal_drop(dropped, ctx, record: DroppedItemRecord) -> None:
-    """Issue #521 / #523 / #138: prefer ctx collectors, else the per-call dropped list."""
+    """Issue #525 / #523 / #138: prefer ctx collectors, else the per-call dropped list."""
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         references.append_dropped_once(wired_dropped, record)
@@ -758,7 +768,7 @@ def _report_reversal_drop(dropped, ctx, record: DroppedItemRecord) -> None:
         ))
         return
     if dropped is not None:
-        dropped.append(record)
+        references.append_dropped_once(dropped, record)
 
 
 def _formless_drop_record(decision: "ReversalDecision", *, sub_entry: bool) -> DroppedItemRecord:
@@ -810,7 +820,7 @@ def _create_top_level_entry(target, target_index, primary_ws_id, primary_text, f
     if existing is not None:
         if first_sense is not None:
             _link_remaining_senses(
-                existing, [first_sense], dropped=dropped,
+                existing, [first_sense], dropped=dropped, ctx=ctx,
                 owner_guid=decision.source_entry_guid,
                 owner_label=_entry_label_from_form_alts(decision.reversal_form_alts),
             )
@@ -878,7 +888,7 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
     if existing is not None:
         if first_sense is not None:
             _link_remaining_senses(
-                existing, [first_sense], dropped=dropped,
+                existing, [first_sense], dropped=dropped, ctx=ctx,
                 owner_guid=decision.source_entry_guid,
                 owner_label=_entry_label_from_form_alts(decision.reversal_form_alts),
             )
@@ -913,7 +923,7 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
         dropped, decision.source_entry_guid, ctx)
     if first_sense is not None:
         _link_remaining_senses(
-            new_sub, [first_sense], dropped=dropped,
+            new_sub, [first_sense], dropped=dropped, ctx=ctx,
             owner_guid=decision.source_entry_guid,
             owner_label=_entry_label_from_form_alts(decision.reversal_form_alts),
         )
@@ -925,6 +935,7 @@ def _link_remaining_senses(
     senses,
     *,
     dropped=None,
+    ctx=None,
     owner_guid: str = "",
     owner_label: str = "",
 ) -> None:
@@ -940,10 +951,13 @@ def _link_remaining_senses(
     with no run-report line.
 
     Issue #367: a missing `SensesRS` collection used to return silently
-    even when senses were pending; mirror `owned._link_resolved_item`."""
+    even when senses were pending; mirror `owned._link_resolved_item`.
+
+    Issue #525: route every drop through `_report_reversal_drop` so
+    `ctx._exec_skips` harnesses see failures without a `dropped` list."""
     coll = getattr(entry, "SensesRS", None)
     if coll is None:
-        if dropped is None or not senses:
+        if not senses:
             return
         for sense in senses:
             _log.warning(
@@ -952,7 +966,7 @@ def _link_remaining_senses(
                 owner_guid or references._guid_str(entry),
                 references._guid_str(sense),
             )
-            references.append_dropped_once(dropped, DroppedItemRecord(
+            _report_reversal_drop(dropped, ctx, DroppedItemRecord(
                 owner_kind="ReversalIndexEntry",
                 owner_guid=owner_guid or references._guid_str(entry),
                 owner_label=owner_label,
@@ -977,9 +991,7 @@ def _link_remaining_senses(
                 owner_guid or references._guid_str(entry),
                 references._guid_str(sense), exc, exc_info=True,
             )
-            if dropped is None:
-                continue
-            references.append_dropped_once(dropped, DroppedItemRecord(
+            _report_reversal_drop(dropped, ctx, DroppedItemRecord(
                 owner_kind="ReversalIndexEntry",
                 owner_guid=owner_guid or references._guid_str(entry),
                 owner_label=owner_label,
@@ -991,7 +1003,8 @@ def _link_remaining_senses(
 
 
 def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, resolver_cache,
-                         tag, ws_map, source, dropped, entry_guid: str, owner_label: str) -> None:
+                         tag, ws_map, source, dropped, entry_guid: str, owner_label: str,
+                         ctx=None) -> None:
     """T026 (US2) -- apply one entry's `PartOfSpeechRA` `ReferenceDecision`
     (built at plan time by `_decide_reversal_category`) via the SAME 024
     `references.apply_reference` executor every other reference field in
@@ -1065,20 +1078,26 @@ def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, r
             owner_guid=entry_guid, owner_label=owner_label,
         )
     except references.UnmappedItemClassError as exc:
-        references.append_dropped_once(dropped, exc.dropped)  # already owned
+        if exc.dropped is not None:
+            _report_reversal_drop(dropped, ctx, exc.dropped)  # already owned (#285)
     except RuntimeError as exc:
         _log.warning(
             "reversals._apply_pos_decision: RuntimeError applying "
             "PartOfSpeechRA for entry=%s: %s", entry_guid, exc, exc_info=True,
         )
-        references.append_dropped_once(dropped, DroppedItemRecord(
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
             owner_kind="ReversalIndexEntry", owner_guid=entry_guid,
             owner_label=owner_label, field_name="PartOfSpeechRA",
             item_name="", item_guid="",
             reason=f"apply_reference failed: {exc}",
         ))
     except (AttributeError, TypeError) as exc:
-        references.append_dropped_once(dropped, DroppedItemRecord(
+        _log.warning(
+            "reversals._apply_pos_decision: %s applying PartOfSpeechRA "
+            "for entry=%s: %s",
+            type(exc).__name__, entry_guid, exc, exc_info=True,
+        )
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
             owner_kind="ReversalIndexEntry", owner_guid=entry_guid,
             owner_label=owner_label, field_name="PartOfSpeechRA",
             item_name="", item_guid="",
@@ -1157,14 +1176,14 @@ def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_ca
     remaining_senses = target_senses[1:] if first_sense is not None else target_senses
     entry_label = _entry_label_from_form_alts(decision.reversal_form_alts)
     _link_remaining_senses(
-        new_entry, remaining_senses, dropped=dropped,
+        new_entry, remaining_senses, dropped=dropped, ctx=ctx,
         owner_guid=decision.source_entry_guid, owner_label=entry_label,
     )
 
     _apply_pos_decision(
         decision.pos_decision, target, target_index, new_entry, resolver_cache, tag,
         getattr(ctx, "_ws_map", None), getattr(ctx, "source_handle", None), dropped,
-        decision.source_entry_guid, entry_label,
+        decision.source_entry_guid, entry_label, ctx,
     )
 
     if residue.has_residue_carrier("ReversalIndexEntry"):
