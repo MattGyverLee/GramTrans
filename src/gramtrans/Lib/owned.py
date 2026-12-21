@@ -378,6 +378,21 @@ def _skip_category_for_owned(record, ctx=None):
     cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
     if cat is not None:
         return cat
+    if record.owner_kind == "CmTranslation":
+        return GrammarCategory.SENSE
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.STEMS
+
+
+
+
+def _skip_category_for_owned(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
     if record.field_name in ("PhoneEnvRC", "PositionRS"):
         return GrammarCategory.PH_ENVIRONMENT
     if record.owner_kind == "MoAlloAdhocProhib":
@@ -525,6 +540,8 @@ def _skip_category_for_owned(record, ctx=None):
     cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
     if cat is not None:
         return cat
+    if record.owner_kind == "CmTranslation":
+        return GrammarCategory.SENSE
     if record.field_name in ("PhoneEnvRC", "PositionRS"):
         return GrammarCategory.PH_ENVIRONMENT
     if record.owner_kind == "MoAlloAdhocProhib":
@@ -898,7 +915,7 @@ def _create_owner_plus_type_child(spec, src_child, new_owner, ctx, tag, resolver
                     owner_guid=owner_guid, owner_label=owner_label,
                 )
             except _references.UnmappedItemClassError as exc:
-                _append_dropped(dropped, exc.dropped)  # already owned (#285)
+                _report_owned_drop(dropped, exc.dropped, ctx)  # already owned (#285)
             except Exception as exc:  # noqa: BLE001 -- never-silent (#346 / #325)
                 log_fn = _log.error if isinstance(exc, RuntimeError) else _log.warning
                 log_fn(
@@ -929,7 +946,7 @@ def _create_owner_plus_type_child(spec, src_child, new_owner, ctx, tag, resolver
         if fallback is not None:
             resolved_type = fallback
             fallback_label = _references._item_label(fallback) or repr(fallback)
-            _append_dropped(dropped, DroppedItemRecord(
+            _report_owned_drop(dropped, DroppedItemRecord(
                 owner_kind="CmTranslation",
                 owner_guid=guid,
                 owner_label=owner_label,
@@ -943,9 +960,9 @@ def _create_owner_plus_type_child(spec, src_child, new_owner, ctx, tag, resolver
                     if source_type_item is not None else ""
                 ),
                 reason=f"translation type unresolved; substituted {fallback_label}",
-            ))
+            ), ctx)
         else:
-            _append_dropped(dropped, DroppedItemRecord(
+            _report_owned_drop(dropped, DroppedItemRecord(
                 owner_kind=spec.owner_class,
                 owner_guid=owner_guid,
                 owner_label=owner_label,
@@ -953,7 +970,7 @@ def _create_owner_plus_type_child(spec, src_child, new_owner, ctx, tag, resolver
                 item_name=owner_label,
                 item_guid=guid,
                 reason="no translation type available in target",
-            ))
+            ), ctx)
             return None
 
     return factory.Create(new_owner, resolved_type, parsed_guid)
