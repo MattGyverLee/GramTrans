@@ -5930,23 +5930,22 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                         # Owning-collection Add MOVES; never Remove() first.
                         new_rule.MembersOC.Add(tgt_child)
                     except Exception as exc:  # noqa: BLE001 -- see above
-                        if dropped is not None:
-                            _append_dropped_once(dropped, DroppedItemRecord(
-                                owner_kind="MoAdhocProhibGr",
-                                owner_guid=src_guid or "",
-                                owner_label="",
-                                field_name="MembersOC",
-                                item_name="",
-                                item_guid=child_guid or "",
-                                reason=(
-                                    "ad-hoc prohibition could not be "
-                                    "re-parented into its group ("
-                                    + type(exc).__name__ + ") -- the rule "
-                                    "exists in the target but hangs off "
-                                    "MoMorphData instead of its group, which "
-                                    "no class count can show"
-                                ),
-                            ))
+                        _report_adhoc_drop(dropped, DroppedItemRecord(
+                            owner_kind="MoAdhocProhibGr",
+                            owner_guid=src_guid or "",
+                            owner_label="",
+                            field_name="MembersOC",
+                            item_name="",
+                            item_guid=child_guid or "",
+                            reason=(
+                                "ad-hoc prohibition could not be "
+                                "re-parented into its group ("
+                                + type(exc).__name__ + ") -- the rule "
+                                "exists in the target but hangs off "
+                                "MoMorphData instead of its group, which "
+                                "no class count can show"
+                            ),
+                        ), ctx=context)
         except (AttributeError, TypeError):
             pass
 
