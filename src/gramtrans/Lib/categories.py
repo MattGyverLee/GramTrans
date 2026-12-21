@@ -6050,12 +6050,34 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
             pass
         return None
 
+    def _report_unresolved_owned_msa_pos(slot_name, msa_guid, pos_guid):
+        """Issue #546: source POS missing in target must reach dropped or exec_skips."""
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=class_name,
+            owner_guid=rule_guid or "",
+            owner_label="",
+            field_name=f"{slot_name}.PartOfSpeechRA",
+            item_name=pos_guid or f"{slot_name}.PartOfSpeechRA",
+            item_guid=pos_guid or "",
+            reason=(
+                f"owned IMoStemMsa PartOfSpeechRA {pos_guid} not in target "
+                "after transfer (dependency unresolved)"
+            ),
+        ), ctx=ctx)
+
     def _create_owned_msa(src_msa, slot_name):
         """Create an IMoStemMsa owned by the compound rule and assign to slot."""
         try:
             msa_guid = str(ICmObject(src_msa).Guid).lower()
         except (AttributeError, TypeError):
             return
+        src_pos_guid = None
+        try:
+            src_pos = src_msa.PartOfSpeechRA
+            if src_pos is not None:
+                src_pos_guid = str(ICmObject(src_pos).Guid).lower()
+        except (AttributeError, TypeError):
+            src_pos_guid = None
         try:
             # Owner for the factory is the rule itself (owned MSA)
             # _create_with_guid uses owner.Add(); for OA we set directly after Create.
@@ -6070,6 +6092,8 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
             tgt_pos = _resolve_pos(src_msa)
             if tgt_pos is not None:
                 new_msa.PartOfSpeechRA = tgt_pos
+            elif src_pos_guid:
+                _report_unresolved_owned_msa_pos(slot_name, msa_guid, src_pos_guid)
         except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
             _report_owned_msa_failure(slot_name, msa_guid, exc)
 
