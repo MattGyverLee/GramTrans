@@ -285,9 +285,9 @@ def _persist_without_close(proj, what: str) -> None:
 # See probe-results.md §"destinationClass / list-field ruling".
 _LIST_FIELD_TYPES: frozenset = frozenset((24, 26))
 
-# CmPossibility.ClassID in LCM — used as destinationClass for list-backed
-# reference fields in the 7-arg AddCustomField overload.
-# See probe-results.md §"Corrected API facts" and LCM class registry.
+# CmPossibility.ClassID in LCM — legacy default when the source MDC does not
+# yield a destination class for a list-backed reference field (#320).
+# Prefer the source's ``GetDstClsId`` (``CreateDefinitionAction.destination_class``).
 _CM_POSSIBILITY_CLASS_ID: int = 7  # CmPossibility
 
 # CellarPropertyType values LibLCM's commit serializer can actually write
@@ -780,23 +780,26 @@ def _ensure_custom_fields(proj, create_actions: list) -> list:
         from System import Guid as DotNetGuid  # noqa: PLC0415
         field_type_enum = CellarPropertyType(act.field_type)
         field_ws = getattr(act, "field_ws", 0)
+        destination_class = int(getattr(act, "destination_class", 0) or 0)
         if act.field_type in _LIST_FIELD_TYPES:
+            if not destination_class:
+                destination_class = _CM_POSSIBILITY_CLASS_ID
             # 7-arg overload for list-backed reference fields:
-            #   (className, fieldName, fieldType, destinationClass=CmPossibility,
+            #   (className, fieldName, fieldType, destinationClass,
             #    fieldHelp, fieldWs, fieldListRoot: Guid)
             list_root_guid = DotNetGuid.Parse(act.list_root_guid)
             flid = mdc_managed.AddCustomField(
                 act.owner_class, act.field_name, field_type_enum,
-                _CM_POSSIBILITY_CLASS_ID, "", field_ws, list_root_guid,
+                destination_class, "", field_ws, list_root_guid,
             )
         else:
             # 7-arg overload so the source's wsSelector carries over
-            # (String/MultiUnicode fields need it for FLEx display):
-            #   (className, fieldName, fieldType, destinationClass=0,
-            #    fieldHelp, fieldWs, fieldListRoot=Guid.Empty)
+            # (String/MultiUnicode fields need it for FLEx display).
+            # OwningAtomic/multiparagraph fields need the source destination
+            # class (e.g. StText), not 0 (#319).
             flid = mdc_managed.AddCustomField(
-                act.owner_class, act.field_name, field_type_enum, 0,
-                "", field_ws, DotNetGuid.Empty,
+                act.owner_class, act.field_name, field_type_enum,
+                destination_class, "", field_ws, DotNetGuid.Empty,
             )
         if not flid:
             raise RuntimeError(

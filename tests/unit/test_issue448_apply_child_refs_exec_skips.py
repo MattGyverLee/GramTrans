@@ -108,6 +108,7 @@ def test_cyclic_drop_record_routes_to_exec_skips():
         DroppedItemRecord(
             owner_kind="LexSense",
             owner_guid="parent-1",
+            owner_label="parent",
             field_name="SensesOS",
             item_name="child",
             item_guid="child-1",
