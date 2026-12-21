@@ -194,13 +194,13 @@ def _gather_in_scope_entries(src_index, copied_senses) -> list:
     return [e for e in top_level if _entry_has_scope(e, copied_senses)]
 
 
-def _resolve_sense_links(src_entry, copied_senses, entry_guid: str, dropped) -> tuple:
+def _resolve_sense_links(src_entry, copied_senses, entry_guid: str, dropped, ctx=None) -> tuple:
     """Split `src_entry.SensesRS` into (linked_guids, dropped_records) per
     the FR-008 partial-member policy (024 / R3): copied members are linked,
     every non-copied member produces exactly one `DroppedItemRecord`
     (owner_kind 'ReversalIndexEntry', reason 'member not in copy set'),
-    appended to BOTH the run's `dropped` collector and the returned tuple
-    (mirrored onto `ReversalDecision.dropped_sense_members`)."""
+    routed through `_report_reversal_drop` (issue #531) and mirrored on the
+    returned tuple (`ReversalDecision.dropped_sense_members`)."""
     linked: list = []
     records: list = []
     for sense in getattr(src_entry, "SensesRS", None) or []:
@@ -218,7 +218,7 @@ def _resolve_sense_links(src_entry, copied_senses, entry_guid: str, dropped) -> 
             reason="member not in copy set",
         )
         records.append(record)
-        dropped.append(record)
+        _report_reversal_drop(dropped, ctx, record)
     return tuple(linked), tuple(records)
 
 
@@ -397,7 +397,7 @@ def _build_entry_decision(src_entry, target_ws_id: str, target_index_ref, src_pr
     `linked_sense_guids`)."""
     entry_guid = references._guid_str(src_entry)
     linked, dropped_members = _resolve_sense_links(
-        src_entry, copied_senses, entry_guid, dropped)
+        src_entry, copied_senses, entry_guid, dropped, ctx)
     form_alts = _gate_form_alts(
         _reversal_form_alts(src_entry, src_project, ctx), target_ws_ids,
         entry_guid, dropped, ctx=ctx)
