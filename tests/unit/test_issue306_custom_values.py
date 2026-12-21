@@ -297,7 +297,7 @@ def test_an_item_of_another_list_is_not_written_into_the_field(monkeypatch):
     for root, filled in (("list-b", 0), ("list-a", 1)):
         monkeypatch.setattr(
             custom_values._cats(), "_harvest_field_shape",
-            lambda project, flid, r=root: (REF, 0, r))
+            lambda project, flid, r=root: (REF, 0, r, 0))
         (count,), dropped = run(source, target, "LexSense", src, new)
         assert count.filled == filled
         assert ["different list" in d.reason for d in dropped] \
