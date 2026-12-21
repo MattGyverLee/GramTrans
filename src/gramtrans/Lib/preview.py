@@ -339,7 +339,8 @@ _OVERWRITE_ENTRY_REF_FIELDS = frozenset(
 
 
 def _overwrite_reference_decisions(owner_class, owner_guid, src_obj, target,
-                                    keep_fields, source=None, resolver_cache=None):
+                                    keep_fields, source=None, resolver_cache=None,
+                                    context=None):
     """Read-only `decide_reference` pass over `keep_fields` only (the
     OVERWRITE-path resolver's actual scope, see `_OVERWRITE_*_REF_FIELDS`
     above) for a single ENTRY/SENSE `PlannedOverwrite` -- populates
@@ -348,28 +349,48 @@ def _overwrite_reference_decisions(owner_class, owner_guid, src_obj, target,
     guarantee `PlannedAction.reference_decisions` gives the ADD path.
 
     Uses the caller's run-wide `resolver_cache` when given (issue #165; else a
-    call-local one) and a call-local `dropped` (this function has no
-    `RunContext` to read a per-run collector from -- the verb-vertical
-    planner functions that call this predate the context-based leaf-category
-    plan_action functions). Never raises: any resolver failure yields an
-    empty tuple, matching `categories._plan_entry_reference_decisions`'s own
-    fail-soft posture for the identical duck-typing-gap class of failure.
+    call-local one). Drop reporting prefers ``context._dropped``, else flushes
+    to ``context._exec_skips`` (#464), else a call-local list. Never raises: any
+    resolver failure yields an empty tuple, matching
+    `categories._plan_entry_reference_decisions`'s own fail-soft posture for
+    the identical duck-typing-gap class of failure.
     """
     if __package__:
-        from .categories import _decide_reference_fields
+        from .categories import (
+            _append_dropped_once_or_exec_skip,
+            _decide_reference_fields,
+        )
         from . import references as _references
     else:
-        from categories import _decide_reference_fields  # type: ignore
+        from categories import (  # type: ignore
+            _append_dropped_once_or_exec_skip,
+            _decide_reference_fields,
+        )
         import references as _references  # type: ignore
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if wired_dropped is not None:
+        dropped = wired_dropped
+        flush_exec_skips = False
+    elif exec_skips is not None:
+        dropped = []
+        flush_exec_skips = True
+    else:
+        dropped = []
+        flush_exec_skips = False
     try:
         skip_fields = frozenset(
             spec.field_name for spec in _references.field_specs_for(owner_class)
         ) - keep_fields
-        return _decide_reference_fields(
+        records = _decide_reference_fields(
             owner_class, owner_guid, src_obj, target,
             resolver_cache=resolver_cache if resolver_cache is not None else {},
-            dropped=[], skip_fields=skip_fields, source=source,
+            dropped=dropped, skip_fields=skip_fields, source=source,
         )
+        if flush_exec_skips and dropped:
+            for rec in dropped:
+                _append_dropped_once_or_exec_skip(None, rec, context=context)
+        return records
     except (AttributeError, TypeError, KeyError):
         return ()
 
@@ -1341,8 +1362,11 @@ def build_run_plan(
         for src_pos in _select_source_poses(source, selection):
             _pos_count += 1
             _plan_pos_closure(source, target, src_pos, selection, actions, skips, overwrites)
-            _plan_layer3_for_pos(source, target, src_pos, selection, actions, skips, overwrites, excluded_lossy, identity_remap=identity_remap,
-                                  resolver_cache=_resolver_cache)
+            _plan_layer3_for_pos(
+                source, target, src_pos, selection, actions, skips, overwrites,
+                excluded_lossy, identity_remap=identity_remap,
+                resolver_cache=_resolver_cache, context=context,
+            )
     _log.debug(
         "build_run_plan: verb-vertical closure enabled=%s over %d source POS(es); "
         "actions so far=%d", _VERB_VERTICAL_ENABLED, _pos_count, len(actions),
@@ -3978,6 +4002,7 @@ def _plan_layer3_for_pos(
     excluded_lossy: Optional[List[ExcludedLossy]] = None,
     identity_remap: dict = None,
     resolver_cache: Optional[dict] = None,
+    context=None,
 ) -> None:
     """Layer 3 (LexEntry / Sense / MSA / Allomorph / PhEnvironment) walk for
     affix entries whose IMoInflAffMsa.PartOfSpeechRA points at `src_pos`."""
@@ -3986,6 +4011,7 @@ def _plan_layer3_for_pos(
         excluded_lossy=excluded_lossy,
         identity_remap=identity_remap if identity_remap is not None else {},
         resolver_cache=resolver_cache,
+        context=context,
     )
 
 
@@ -4166,6 +4192,7 @@ def _plan_layer3_verb_affixes_inner(
     excluded_lossy: Optional[List[ExcludedLossy]] = None,
     identity_remap: dict = None,
     resolver_cache: Optional[dict] = None,
+    context=None,
 ) -> None:
     """Walk Layer 3 for a single source POS: every source LexEntry whose
     Sense's MSA is an IMoInflAffMsa pointing at this POS. Each yields
@@ -4312,7 +4339,7 @@ def _plan_layer3_verb_affixes_inner(
                     reference_decisions=_overwrite_reference_decisions(
                         "LexEntry", entry_guid, entry, target,
                         _OVERWRITE_ENTRY_REF_FIELDS, source=source,
-                    resolver_cache=resolver_cache,
+                        resolver_cache=resolver_cache, context=context,
                     ),
                 ))
                 identity_remap[entry_guid] = resolution.target_guid
@@ -4337,7 +4364,7 @@ def _plan_layer3_verb_affixes_inner(
                 reference_decisions=_overwrite_reference_decisions(
                     "LexEntry", entry_guid, entry, target,
                     _OVERWRITE_ENTRY_REF_FIELDS, source=source,
-                resolver_cache=resolver_cache,
+                    resolver_cache=resolver_cache, context=context,
                 ),
             ))
             for _sense, sense_guid in sense_actions:
@@ -4352,7 +4379,7 @@ def _plan_layer3_verb_affixes_inner(
                     reference_decisions=_overwrite_reference_decisions(
                         "LexSense", sense_guid, _sense, target,
                         _OVERWRITE_SENSE_REF_FIELDS, source=source,
-                    resolver_cache=resolver_cache,
+                        resolver_cache=resolver_cache, context=context,
                     ),
                 ))
             # Phase 1.2 (FR-104): MSAs and Allomorphs are matched by
