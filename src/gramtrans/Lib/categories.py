@@ -6152,10 +6152,25 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
             _create_owned_msa(src_msa, "ToMsaOA")
 
     # LinkerOA (optional, both subtypes) — carry if present
-    try:
-        linker = getattr(src_rule, "LinkerOA", None)
-        if linker is not None:
+    linker = getattr(src_rule, "LinkerOA", None)
+    if linker is not None:
+        try:
             linker_guid = str(ICmObject(linker).Guid).lower()
+        except (AttributeError, TypeError) as exc:
+            # Issue #552: populated LinkerOA must not swallow GUID read failures.
+            _report_adhoc_drop(dropped, DroppedItemRecord(
+                owner_kind=class_name,
+                owner_guid=rule_guid or "",
+                owner_label="",
+                field_name="LinkerOA",
+                item_name="LinkerOA",
+                item_guid="",
+                reason=(
+                    f"LinkerOA reference could not be read "
+                    f"({type(exc).__name__}: {exc})"
+                ),
+            ), ctx=ctx)
+        else:
             # LinkerOA is an owned IMoAffixForm; find in target by GUID
             tgt_linker = _find_target_obj_by_guid(
                 _iter_all_allomorphs(target), linker_guid)
@@ -6189,8 +6204,6 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
                         "(dependency unresolved)"
                     ),
                 ), ctx=ctx)
-    except (AttributeError, TypeError):
-        pass
 
 
 def _iter_all_pos(project):

@@ -22,6 +22,8 @@ def _run_wire_linker(*, dropped, ctx, rule_guid, class_name="MoEndoCompound"):
     src_rule = SimpleNamespace(
         LeftMsaOA=None,
         RightMsaOA=None,
+        OverridingMsaOA=None,
+        HeadLast=False,
         LinkerOA=_FakeLinker("linker-aa-01"),
     )
     new_rule = SimpleNamespace()
