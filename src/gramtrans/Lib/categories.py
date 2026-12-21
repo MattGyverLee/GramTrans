@@ -2368,11 +2368,16 @@ class _CustomFieldRecord:
     list_root_guid : str | None
         GUID of the possibility-list root for ReferenceAtomic /
         ReferenceCollection fields; ``None`` for all other types.
+    destination_class : int
+        LCM destination class id (``GetDstClsId``) for object-typed custom
+        fields: ``StText`` for multiparagraph (OwningAtomic), list-item class
+        for ReferenceAtomic/Collection (``CmPossibility``, ``CmLocation``, …).
+        0 for basic value types (ignored by AddCustomField) or when unknown.
     """
 
     __slots__ = (
         "guid", "Guid", "owner_class", "name", "field_id",
-        "field_type", "list_root_guid", "ws_selector",
+        "field_type", "list_root_guid", "ws_selector", "destination_class",
     )
 
     def __init__(
@@ -2383,6 +2388,7 @@ class _CustomFieldRecord:
         field_type: int = 0,
         list_root_guid: str = "",
         ws_selector: int = 0,
+        destination_class: int = 0,
     ):
         # Synthetic identity: custom fields have no LCM Guid.  Use
         # "cf:<owner>:<name>" as the canonical key.
@@ -2394,6 +2400,7 @@ class _CustomFieldRecord:
         self.field_type = field_type
         self.list_root_guid = list_root_guid
         self.ws_selector = ws_selector
+        self.destination_class = destination_class
 
     @property
     def concrete(self):
@@ -2459,7 +2466,7 @@ def _harvest_field_shape(project, flid):
     deadlocking every subsequent Save/Close. Diagnosed live from managed
     stacks; see specs/016-custom-fields-wizard-tab/probe-results.md addendum.
 
-    Returns (0, 0, "") when the MDC is unreachable (host-free unit tests).
+    Returns (0, 0, "", 0) when the MDC is unreachable (host-free unit tests).
     """
     try:
         from SIL.LCModel.Infrastructure import IFwMetaDataCacheManaged  # noqa: PLC0415
@@ -2475,9 +2482,14 @@ def _harvest_field_shape(project, flid):
                 list_root_guid = root
         except Exception:  # noqa: BLE001 -- non-list fields may throw
             pass
-        return field_type, ws_selector, list_root_guid
+        destination_class = 0
+        try:
+            destination_class = int(mdc.GetDstClsId(flid))
+        except Exception:  # noqa: BLE001 -- host-free fakes may omit this
+            pass
+        return field_type, ws_selector, list_root_guid, destination_class
     except Exception:  # noqa: BLE001 -- no live LCM (unit tests) / bad flid
-        return 0, 0, ""
+        return 0, 0, "", 0
 
 
 def _enumerate_custom_fields(project):
@@ -2499,22 +2511,28 @@ def _enumerate_custom_fields(project):
         try:
             for row in cf_ops.GetAllFields(cls):
                 ws_selector = 0
+                destination_class = 0
                 if len(row) >= 4:
                     field_id, label, field_type, list_root_guid = (
                         row[0], row[1], row[2], row[3]
                     )
                     list_root_guid = list_root_guid or ""
+                    if field_id:
+                        _harvested = _harvest_field_shape(project, field_id)
+                        ws_selector = _harvested[1]
+                        destination_class = _harvested[3]
                 else:
                     # Shipping-flexicon 2-tuple path: enrich from the MDC.
                     field_id, label = row[0], row[1]
-                    field_type, ws_selector, list_root_guid = (
-                        _harvest_field_shape(project, field_id)
-                    )
+                    (field_type, ws_selector, list_root_guid,
+                     destination_class) = _harvest_field_shape(
+                        project, field_id)
                 yield _CustomFieldRecord(
                     cls, label, field_id,
                     field_type=field_type,
                     list_root_guid=list_root_guid,
                     ws_selector=ws_selector,
+                    destination_class=destination_class,
                 )
         except Exception:
             # Class missing or read error -- continue with other classes.
@@ -2679,6 +2697,7 @@ def custom_fields_plan_action(piece, context, ws_mapping):
             f"(type {piece.field_type}) in target via MDC AddCustomField."
         ),
         field_ws=getattr(piece, "ws_selector", 0),
+        destination_class=getattr(piece, "destination_class", 0),
     )
 
 
@@ -3109,7 +3128,9 @@ def feature_struct_types_execute_action(
                         defn_guid, src_guid, add_err,
                     )
                     _record_features_rs_add_failure(
-                        context, type_guid=src_guid, type_label=type_label,
+                        context,
+                        category=GrammarCategory.FEATURE_STRUCT_TYPES,
+                        type_guid=src_guid, type_label=type_label,
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
                         exc=add_err,
@@ -3367,7 +3388,9 @@ def phon_feat_types_execute_action(
                         defn_guid, src_guid, add_err,
                     )
                     _record_features_rs_add_failure(
-                        context, type_guid=src_guid, type_label=type_label,
+                        context,
+                        category=GrammarCategory.PHON_FEAT_TYPES,
+                        type_guid=src_guid, type_label=type_label,
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
                         exc=add_err,
@@ -3689,6 +3712,9 @@ def _record_features_rs_add_failure(context, *, type_guid, type_label,
     if dropped is not None:
         _append_dropped_once(dropped, drop)
         return
+    # Issue #138 / #384: without a drop collector a log line alone lets
+    # Preview show losses the Move report never mentions -- mirror the
+    # repair-pass Skip in exec_skips.
     exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
     if exec_skips is None:
         return
@@ -3756,6 +3782,7 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
         ref = refs[type_guid]
         types_cat = GrammarCategory.FEATURE_STRUCT_TYPES
         inserted: list = []
+        wrote_features_rs = False
         try:
             system = ref["system"]
             attr, types_cat, _feats_cat = STRUCT_TYPE_FEATURE_SYSTEMS[system]
@@ -3785,6 +3812,11 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
                     log.warning("struct-type %s: FeaturesRS repair failed "
                                 "after inserting %s: %r", type_guid,
                                 inserted, exc)
+                    # Issue #138: count the mutation before reporting Skip;
+                    # a failed Skip append must not under-count partial repairs.
+                    if inserted:
+                        writes += 1
+                        wrote_features_rs = True
                     skips.append(Skip(
                         category=types_cat, source_guid=type_guid,
                         reason=SkipReason.DEPENDENCY_UNRESOLVED,
@@ -3794,13 +3826,9 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
                                 f"{inserted if inserted else 'nothing'}; no "
                                 "existing member was moved or removed"),
                     ))
-                    # Issue #138: a partial repair still mutated the target;
-                    # the live gate counts writes from this tally, not from
-                    # the Skip alone.
-                    if inserted:
-                        writes += 1
                 else:
                     writes += 1
+                    wrote_features_rs = True
                     reorder_note = (
                         f"; shared members already {FEATURES_RS_REORDERED_NOTE}"
                         if shared_reordered else "")
@@ -3857,6 +3885,8 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
         except Exception as exc:  # noqa: BLE001 -- one bad type must not abort
             log.warning("struct-type %s: FeaturesRS pass failed: %r",
                         type_guid, exc)
+            if inserted and not wrote_features_rs:
+                writes += 1
             skips.append(Skip(
                 category=types_cat, source_guid=type_guid,
                 reason=SkipReason.DEPENDENCY_UNRESOLVED,
@@ -4307,13 +4337,14 @@ def exception_features_plan_action(piece, context: RunContext, ws_mapping: WSMap
 
 
 def _try_add_exception_features_oc_member(exc_oc, target_val, *, pos_guid, val_guid,
-                                          dropped):
+                                          dropped, context=None):
     """Issue #132: never-silent `ExceptionFeaturesOC.Add` on POS wiring.
 
     Read-back confirms membership (#111/#133 model). Returns True only when
     the value is present after a clean Add; False when the link failed or
     Add raised (even if read-back shows a partial apply -- reported, not
-    counted as added by the caller)."""
+    counted as added by the caller). When ``dropped`` is unwired, append a
+    run-report ``Skip`` on ``context._exec_skips`` instead (issue #382 / #138)."""
     import logging as _logging
 
     log = _logging.getLogger("gramtrans.Lib.categories")
@@ -4342,6 +4373,7 @@ def _try_add_exception_features_oc_member(exc_oc, target_val, *, pos_guid, val_g
         "ExceptionFeaturesOC link POS %s value %s failed: %s",
         pos_guid, val_guid, detail,
     )
+    reason = f"WRITE_FAILED: {detail}"
     if dropped is not None:
         _append_dropped_once(dropped, DroppedItemRecord(
             owner_kind="PartOfSpeech",
@@ -4350,7 +4382,16 @@ def _try_add_exception_features_oc_member(exc_oc, target_val, *, pos_guid, val_g
             field_name="ExceptionFeaturesOC",
             item_name="",
             item_guid=val_guid,
-            reason=f"WRITE_FAILED: {detail}",
+            reason=reason,
+        ))
+        return False
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.GRAM_CATEGORIES,
+            source_guid=pos_guid or f"pos:{val_guid}",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(f"ExceptionFeaturesOC value {val_guid}: {reason}"),
         ))
     return False
 
@@ -4419,12 +4460,13 @@ def exception_features_execute_action(action: PlannedAction, context: RunContext
     dropped = getattr(context, "_dropped", None)
     if _try_add_exception_features_oc_member(
             exc_oc, target_val, pos_guid=pos_guid, val_guid=val_guid,
-            dropped=dropped):
+            dropped=dropped, context=context):
         return target_val
+    reported = dropped is not None or getattr(context, "_exec_skips", None) is not None
     return ActionOutcome.skipped(
         "ExceptionFeaturesOC link pos=%s val=%s not confirmed on read-back"
         % (pos_guid, val_guid),
-        recorded=dropped is not None,
+        recorded=reported,
     )
 
 
@@ -7686,6 +7728,12 @@ def _plan_entry_reference_decisions(src_entry, context, target):
         # CREATE/LINK leg, nothing is ever created either mode), so Move's
         # and Preview's drop sets are identical by construction.
         _report_dropped_entry_refs(src_entry, dropped, context)
+        if __package__:
+            from . import virtual_ordering as _virtual_ordering
+        else:
+            import virtual_ordering as _virtual_ordering  # type: ignore
+        _virtual_ordering.report_dropped_virtual_orderings(
+            "LexEntry", src_entry, context, dropped)
         # Issue #32 (C3 Preview twin): the entry-type decisions Move's
         # `_run_entryref_create_pass` will apply to each ref it creates --
         # surfaced here, read-only, so Preview shows them (and their drops)
@@ -7771,6 +7819,12 @@ def _plan_entry_reference_decisions(src_entry, context, target):
                 src_sense, None, target, resolver_cache, dropped,
                 tag=None, ws_map=None, source=source))
             _report_dropped_sense_scope_gaps(src_sense, dropped)
+            if __package__:
+                from . import virtual_ordering as _virtual_ordering
+            else:
+                import virtual_ordering as _virtual_ordering  # type: ignore
+            _virtual_ordering.report_dropped_virtual_orderings(
+                "LexSense", src_sense, context, dropped)
             # Feature 029 (T006): read-only Preview twin of the Move sense
             # loop's `pictures.reproduce_sense_pictures` call -- emits the
             # ADD/LINK `ReferenceDecisionRecord` per source picture (plus the
@@ -9076,7 +9130,36 @@ def _iter_lex_ref_types(ref_list):
     return list(_walk(getattr(ref_list, "PossibilitiesOS", None) or []))
 
 
-def _iter_relations_touching_copy_set(source, copy_set, dropped=None):
+def _report_lex_ref_type_members_unreadable(dropped, context, lex_ref_type) -> None:
+    """Issue #378 / #138: never discard a MembersOC-unreadable relation type."""
+    type_guid = _guid_str_from(lex_ref_type)
+    reason = (
+        "MembersOC unreadable on this relation type -- the member could not be "
+        "cast to ILexRefType, so its relations cannot be enumerated"
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="LexRefType",
+            owner_guid=type_guid,
+            owner_label="",
+            field_name="MembersOC",
+            item_name="",
+            item_guid="",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=type_guid or "lexref-type:unreadable",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=reason,
+    ))
+
+
+def _iter_relations_touching_copy_set(source, copy_set, dropped=None, context=None):
     """Every source `ILexReference` at least one of whose `TargetsRS`
     members has a GUID present in `copy_set`, each yielded EXACTLY ONCE
     (deduped by the relation's own GUID) regardless of how many of its
@@ -9108,20 +9191,7 @@ def _iter_relations_touching_copy_set(source, copy_set, dropped=None):
             # one -- it is the base-typed-proxy read that made this whole pass
             # a no-op (see `_as_lex_ref_type`). An EMPTY collection still
             # arrives as `[]` and is correctly not reported here.
-            _append_dropped_once(dropped if dropped is not None else [],
-                                 DroppedItemRecord(
-                                     owner_kind="LexRefType",
-                                     owner_guid=_guid_str_from(lex_ref_type),
-                                     owner_label="",
-                                     field_name="MembersOC",
-                                     item_name="",
-                                     item_guid="",
-                                     reason=("MembersOC unreadable on this "
-                                             "relation type -- the member "
-                                             "could not be cast to "
-                                             "ILexRefType, so its relations "
-                                             "cannot be enumerated"),
-                                 ))
+            _report_lex_ref_type_members_unreadable(dropped, context, lex_ref_type)
             continue
         for rel in members:
             rel_guid = _guid_str_from(rel)
@@ -9165,7 +9235,7 @@ def reproduce_all_lexical_relations(context, tag, resolver_cache, dropped):
     copy_set = getattr(context, "_copy_set", None) or {}
     try:
         for src_relation in _iter_relations_touching_copy_set(
-                source, copy_set, dropped):
+                source, copy_set, dropped, context):
             reproduce_lexical_relation(
                 src_relation, context, tag, resolver_cache, dropped)
     finally:
@@ -9225,7 +9295,7 @@ def plan_all_lexical_relations(context, resolver_cache, dropped) -> list:
     announced = set()
     records = []
     for src_relation in _iter_relations_touching_copy_set(
-            source, copy_set, dropped):
+            source, copy_set, dropped, context):
         record = plan_lexical_relation_decision(
             src_relation, context, resolver_cache, dropped)
         src_type = _relation_type_of(src_relation)
@@ -9592,6 +9662,34 @@ def _report_dropped_entry_refs(src_entry, dropped, context=None) -> None:
         ))
 
 
+def _report_dropped_entry_sync_failure(dropped, src_entry, exc) -> None:
+    """Issue #376: never-silent flexicon sync for a created lex entry."""
+    owner_guid = _guid_str_from(src_entry)
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for("LexEntry", src_entry),
+        field_name="SyncableProperties",
+        item_name=owner_guid,
+        item_guid=owner_guid,
+        reason=f"entry sync failed: {type(exc).__name__}: {exc}",
+    ))
+
+
+def _report_dropped_allomorph_sync_failure(dropped, src_allo, exc) -> None:
+    """Issue #376: never-silent flexicon sync for a created allomorph."""
+    owner_guid = _guid_str_from(src_allo)
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="MoForm",
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for("MoForm", src_allo),
+        field_name="SyncableProperties",
+        item_name=owner_guid,
+        item_guid=owner_guid,
+        reason=f"allomorph sync failed: {type(exc).__name__}: {exc}",
+    ))
+
+
 # ----------------------------------------------------------------------------
 # LexSense sense-scope-gap fields -- never-silent DROP_REPORTED.
 #
@@ -9616,6 +9714,52 @@ _SENSE_SCOPE_GAP_FIELDS = (
     # (`_plan_entry_reference_decisions`), so no field remains an unconditional
     # scope-gap drop here.
 )
+
+
+def _report_dropped_sense_sync_failure(dropped, src_sense, exc) -> None:
+    """Issue #374: never-silent flexicon sync for a created top-level sense."""
+    owner_guid = _guid_str_from(src_sense)
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexSense",
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for("LexSense", src_sense),
+        field_name="SyncableProperties",
+        item_name=owner_guid,
+        item_guid=owner_guid,
+        reason=f"sense sync failed: {type(exc).__name__}: {exc}",
+    ))
+
+
+def _report_dropped_sense_create_failure(dropped, src_entry, src_sense, reason) -> None:
+    """Issue #331: a top-level sense that failed ``ILexSenseFactory.Create``."""
+    if dropped is None:
+        return
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=_guid_str_from(src_entry),
+        owner_label=_owner_label_for("LexEntry", src_entry),
+        field_name="SensesOS",
+        item_name=_owner_label_for("LexSense", src_sense),
+        item_guid=_guid_str_from(src_sense),
+        reason=reason,
+    ))
+
+
+def _report_dropped_allomorph_create_failure(dropped, src_entry, src_allo,
+                                             is_lexeme_form, reason) -> None:
+    """Issue #331: lexeme form or alternate allomorph create returned / raised."""
+    if dropped is None:
+        return
+    _append_dropped_once(dropped, DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=_guid_str_from(src_entry),
+        owner_label=_owner_label_for("LexEntry", src_entry),
+        field_name=("LexemeFormOA" if is_lexeme_form
+                    else "AlternateFormsOS"),
+        item_name=_class_name_of(src_allo) or "(allomorph)",
+        item_guid=_guid_str_from(src_allo),
+        reason=reason,
+    ))
 
 
 def _report_dropped_sense_scope_gaps(src_sense, dropped) -> None:
@@ -10270,8 +10414,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     try:
         props = context.source_handle.LexEntry.GetSyncableProperties(src_entry)
         target.LexEntry.ApplySyncableProperties(new_entry, props, ws_map=ws_map)
-    except (AttributeError, TypeError):
-        pass
+    except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
+        _report_dropped_entry_sync_failure(dropped, src_entry, exc)
     _copy_supplemental_scalars(
         "LexEntry", src_entry, new_entry, context, ws_map, dropped, src_guid)
     _fill_custom_values(
@@ -10300,6 +10444,12 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     # still DROP_REPORTED here, never silently dropped. See
     # `_report_dropped_entry_refs`'s own docstring.
     _report_dropped_entry_refs(src_entry, dropped, context)
+    if __package__:
+        from . import virtual_ordering as _virtual_ordering
+    else:
+        import virtual_ordering as _virtual_ordering  # type: ignore
+    _virtual_ordering.report_dropped_virtual_orderings(
+        "LexEntry", src_entry, context, dropped)
 
     # Feature 024 (T031, US3, FR-008): register the entry into
     # `context._copy_set` (same per-run dict `owned.py`'s allomorph-hung-data
@@ -10345,13 +10495,16 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         s_guid = _guid_str_from(src_sense)
         try:
             new_sense = sense_factory.Create(DotNetGuid.Parse(s_guid), new_entry)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- never silent (#331)
+            _report_dropped_sense_create_failure(
+                dropped, src_entry, src_sense,
+                f"sense create failed: {type(exc).__name__}: {exc}")
             continue
         try:
             sprops = context.source_handle.Senses.GetSyncableProperties(src_sense)
             target.Senses.ApplySyncableProperties(new_sense, sprops, ws_map=ws_map)
-        except (AttributeError, TypeError):
-            pass
+        except Exception as exc:  # noqa: BLE001 -- reported, never silent (#374)
+            _report_dropped_sense_sync_failure(dropped, src_sense, exc)
         _copy_supplemental_scalars(
             "LexSense", src_sense, new_sense, context, ws_map, dropped, s_guid)
         _fill_custom_values(
@@ -10404,6 +10557,12 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
             src_sense, new_sense, target, resolver_cache, dropped,
             tag=tag, ws_map=ws_map, source=context.source_handle)
         _report_dropped_sense_scope_gaps(src_sense, dropped)
+        if __package__:
+            from . import virtual_ordering as _virtual_ordering
+        else:
+            import virtual_ordering as _virtual_ordering  # type: ignore
+        _virtual_ordering.report_dropped_virtual_orderings(
+            "LexSense", src_sense, context, dropped)
         # Feature 029 (T006): reproduce this sense's pictures -- the CmPicture
         # object graph + each backing image asset into the target LinkedFiles
         # folder (previously a DROP_REPORTED scope-gap; PicturesOS was removed
@@ -11809,9 +11968,15 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             # on the Ejagham Mini sweep).
             new_allo = create_with_guid(
                 factory, _guid_str_from(src_allo), subclass)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- never silent (#331)
+            _report_dropped_allomorph_create_failure(
+                dropped, src_entry, src_allo, is_lexeme_form,
+                f"allomorph create failed: {type(exc).__name__}: {exc}")
             return
         if new_allo is None:
+            _report_dropped_allomorph_create_failure(
+                dropped, src_entry, src_allo, is_lexeme_form,
+                "allomorph create failed (factory returned None)")
             return
         if is_lexeme_form and entry_ie.LexemeFormOA is None:
             entry_ie.LexemeFormOA = new_allo
@@ -11831,8 +11996,8 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             target.Allomorphs.ApplySyncableProperties(new_allo, aprops, ws_map=ws_map)
             if msenv_props:
                 _apply_msenv_struct(target, new_allo, msenv_props, src_g)
-        except (AttributeError, TypeError):
-            pass
+        except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
+            _report_dropped_allomorph_sync_failure(dropped, src_allo, exc)
         _fill_custom_values(
             "MoForm", src_allo, new_allo, context, dropped, src_g)
         # Feature 024 (T016): MorphTypeRA via the generic resolver -- subsumes
@@ -13835,6 +14000,23 @@ def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
                 new_tss = None
                 src_tss = src_tss_by_id.get(src_ws)
                 if src_tss is not None and _is_dotnet(tgt_ms):
+                    if dropped is not None:
+                        if __package__:
+                            from .styles import (
+                                report_missing_named_styles_in_tss as _style_tss_drop,
+                            )
+                        else:
+                            from styles import (  # type: ignore
+                                report_missing_named_styles_in_tss as _style_tss_drop,
+                            )
+                        _style_tss_drop(
+                            src_tss, target,
+                            owner_kind="LexEntryRef",
+                            owner_guid=ref_guid,
+                            owner_label=label,
+                            field_name="Summary",
+                            dropped=dropped,
+                        )
                     # Issue #128: runs preserved, WS-mapped per run.
                     new_tss = _tss_remap_ws_runs(
                         src_tss, handle, src_id_by_handle, tgt_handle_by_id,
