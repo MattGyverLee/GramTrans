@@ -6069,7 +6069,9 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
         """Create an IMoStemMsa owned by the compound rule and assign to slot."""
         try:
             msa_guid = str(ICmObject(src_msa).Guid).lower()
-        except (AttributeError, TypeError):
+        except (AttributeError, TypeError) as exc:
+            # Issue #548: source slot populated but GUID unreadable — dual sink.
+            _report_owned_msa_failure(slot_name, "", exc)
             return
         src_pos_guid = None
         try:
