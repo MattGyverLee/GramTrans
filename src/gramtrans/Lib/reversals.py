@@ -878,9 +878,30 @@ def _link_remaining_senses(
 
     Issue #361: failed `.Add()` calls emit a `DroppedItemRecord` when
     `dropped` is wired (Move path); bare `pass` left sense links missing
-    with no run-report line."""
+    with no run-report line.
+
+    Issue #367: a missing `SensesRS` collection used to return silently
+    even when senses were pending; mirror `owned._link_resolved_item`."""
     coll = getattr(entry, "SensesRS", None)
     if coll is None:
+        if dropped is None or not senses:
+            return
+        for sense in senses:
+            _log.warning(
+                "reversals._link_remaining_senses: SensesRS unavailable "
+                "for entry=%s sense=%s",
+                owner_guid or references._guid_str(entry),
+                references._guid_str(sense),
+            )
+            references.append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="ReversalIndexEntry",
+                owner_guid=owner_guid or references._guid_str(entry),
+                owner_label=owner_label,
+                field_name="SensesRS",
+                item_name=references._item_label(sense),
+                item_guid=references._guid_str(sense),
+                reason="SensesRS unavailable on entry",
+            ))
         return
     for sense in senses:
         try:
