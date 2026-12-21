@@ -3134,7 +3134,6 @@ def feature_struct_types_execute_action(
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
                         exc=add_err,
-                        category=GrammarCategory.FEATURE_STRUCT_TYPES,
                     )
     except Exception as e:
         log.warning(
@@ -3394,7 +3393,6 @@ def phon_feat_types_execute_action(
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
                         exc=add_err,
-                        category=GrammarCategory.PHON_FEAT_TYPES,
                     )
     except Exception as e:
         log.warning(
