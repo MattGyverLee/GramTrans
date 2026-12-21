@@ -3700,26 +3700,35 @@ def _features_rs_add_failed_drop(type_guid, type_label, member_guid,
     )
 
 
-def _record_features_rs_add_failure(context, *, category, type_guid,
-                                    type_label, member_guid, member_label,
-                                    exc):
+def _record_features_rs_add_failure(context, *, type_guid, type_label,
+                                    member_guid, member_label, exc,
+                                    category=None):
+    """Issue #132 / #384: never log-only when FeaturesRS.Add fails at create."""
     drop = _features_rs_add_failed_drop(
         type_guid, type_label, member_guid, member_label, exc)
     dropped = getattr(context, "_dropped", None)
     if dropped is not None:
         _append_dropped_once(dropped, drop)
         return
-    # Issue #138: without a drop collector a log line alone lets Preview show
-    # losses the Move report never mentions -- mirror the repair-pass Skip.
-    exec_skips = getattr(context, "_exec_skips", None)
+    # Issue #138 / #384: without a drop collector a log line alone lets
+    # Preview show losses the Move report never mentions -- mirror the
+    # repair-pass Skip in exec_skips.
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
     if exec_skips is None:
         return
+    cat = category
+    if cat is None and context is not None:
+        cat = getattr(context, "_closure_category", None)
+    if cat is None:
+        cat = GrammarCategory.FEATURE_STRUCT_TYPES
+    reason = drop.reason
     exec_skips.append(Skip(
-        category=category,
-        source_guid=type_guid,
+        category=cat,
+        source_guid=type_guid or f"struct-type:{member_guid}",
         reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(f"struct-type {type_guid} FeaturesRS member "
-                f"{member_guid or member_label}: {drop.reason}"),
+        detail=(
+            f"FeaturesRS member {member_guid or member_label}: {reason}"
+        ),
     ))
 
 
