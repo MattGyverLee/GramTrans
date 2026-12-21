@@ -62,7 +62,7 @@ def test_plan_texts_stamps_text_guid(monkeypatch):
     monkeypatch.setattr(texts, "target_ws_ids", lambda t: set())
     monkeypatch.setattr(texts, "_best_str", lambda *a: "")
     monkeypatch.setattr(texts, "_text_disposition", lambda *a, **k: (None, ""))
-    monkeypatch.setattr(texts, "_decide_genres", lambda *a: ())
+    monkeypatch.setattr(texts, "_decide_genres", lambda *a, **k: ())
     monkeypatch.setattr(texts, "_tags_by_begin_segment", lambda *a: {})
 
     def _walk(text, source, target, ctx, ws_map, tw, rc, dropped, g, title, **k):
