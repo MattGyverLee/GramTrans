@@ -3128,7 +3128,9 @@ def feature_struct_types_execute_action(
                         defn_guid, src_guid, add_err,
                     )
                     _record_features_rs_add_failure(
-                        context, type_guid=src_guid, type_label=type_label,
+                        context,
+                        category=GrammarCategory.FEATURE_STRUCT_TYPES,
+                        type_guid=src_guid, type_label=type_label,
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
                         exc=add_err,
@@ -3385,7 +3387,9 @@ def phon_feat_types_execute_action(
                         defn_guid, src_guid, add_err,
                     )
                     _record_features_rs_add_failure(
-                        context, type_guid=src_guid, type_label=type_label,
+                        context,
+                        category=GrammarCategory.PHON_FEAT_TYPES,
+                        type_guid=src_guid, type_label=type_label,
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
                         exc=add_err,
@@ -3696,16 +3700,27 @@ def _features_rs_add_failed_drop(type_guid, type_label, member_guid,
     )
 
 
-def _record_features_rs_add_failure(context, *, type_guid, type_label,
-                                    member_guid, member_label, exc):
+def _record_features_rs_add_failure(context, *, category, type_guid,
+                                    type_label, member_guid, member_label,
+                                    exc):
+    drop = _features_rs_add_failed_drop(
+        type_guid, type_label, member_guid, member_label, exc)
     dropped = getattr(context, "_dropped", None)
-    if dropped is None:
+    if dropped is not None:
+        _append_dropped_once(dropped, drop)
         return
-    _append_dropped_once(
-        dropped,
-        _features_rs_add_failed_drop(
-            type_guid, type_label, member_guid, member_label, exc),
-    )
+    # Issue #138: without a drop collector a log line alone lets Preview show
+    # losses the Move report never mentions -- mirror the repair-pass Skip.
+    exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is None:
+        return
+    exec_skips.append(Skip(
+        category=category,
+        source_guid=type_guid,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(f"struct-type {type_guid} FeaturesRS member "
+                f"{member_guid or member_label}: {drop.reason}"),
+    ))
 
 
 def plan_struct_type_features_rs_drops(refs, target, actions, dropped) -> None:
