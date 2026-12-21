@@ -5904,25 +5904,38 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
         # Wire AllomorphsRS (read-only seq; use RestOfAllosRS add pattern)
         # AllomorphsRS is computed from FirstAllomorphRA + RestOfAllosRS.
         # We wire RestOfAllosRS by adding each resolved target allomorph.
-        try:
-            rest_allos = list(getattr(src_rule, "RestOfAllosRS", None) or [])
-            for src_allo in rest_allos:
+        rest_allos = list(getattr(src_rule, "RestOfAllosRS", None) or [])
+        for src_allo in rest_allos:
+            try:
                 a_guid = str(ICmObject(src_allo).Guid).lower()
-                tgt_allo = _find_target_obj_by_guid(
-                    _iter_all_allomorphs(target), a_guid)
-                if tgt_allo is not None:
-                    _try_add_adhoc_rest_rs_member(
-                        new_rule, "RestOfAllosRS", tgt_allo, src_guid, dropped,
-                        owner_kind="MoAlloAdhocProhib", ctx=context,
-                    )
-                else:
-                    _report_adhoc_unresolved_member(
-                        dropped, owner_kind="MoAlloAdhocProhib",
-                        rule_guid=src_guid, field_name="RestOfAllosRS",
-                        member_guid=a_guid, ctx=context,
-                    )
-        except (AttributeError, TypeError):
-            pass
+            except (AttributeError, TypeError) as exc:
+                # Issue #560: RestOfAllosRS members must not vanish on GUID read.
+                _report_adhoc_drop(dropped, DroppedItemRecord(
+                    owner_kind="MoAlloAdhocProhib",
+                    owner_guid=src_guid or "",
+                    owner_label="",
+                    field_name="RestOfAllosRS",
+                    item_name="RestOfAllosRS",
+                    item_guid="",
+                    reason=(
+                        f"RestOfAllosRS member reference could not be read "
+                        f"({type(exc).__name__}: {exc})"
+                    ),
+                ), ctx=context)
+                continue
+            tgt_allo = _find_target_obj_by_guid(
+                _iter_all_allomorphs(target), a_guid)
+            if tgt_allo is not None:
+                _try_add_adhoc_rest_rs_member(
+                    new_rule, "RestOfAllosRS", tgt_allo, src_guid, dropped,
+                    owner_kind="MoAlloAdhocProhib", ctx=context,
+                )
+            else:
+                _report_adhoc_unresolved_member(
+                    dropped, owner_kind="MoAlloAdhocProhib",
+                    rule_guid=src_guid, field_name="RestOfAllosRS",
+                    member_guid=a_guid, ctx=context,
+                )
 
     elif class_name == "MoMorphAdhocProhib":
         # Wire FirstMorphemeRA (RA -> IMoMorphSynAnalysis)
