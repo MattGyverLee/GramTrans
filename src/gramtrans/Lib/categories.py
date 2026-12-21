@@ -18866,25 +18866,40 @@ def _phon_rule_guid_preflight(src_rule, target, rule_guid):
     return problems
 
 
-def _report_guid_collision_blocked(dropped, rule_guid, problems):
+def _report_guid_collision_blocked(dropped, rule_guid, problems, *,
+                                    category=None):
     """DroppedItemRecord for a rule left untouched because the issue #47
-    preflight found an unreusable GUID collision."""
-    if dropped is None:
-        return
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="PhRegularRule",
-        owner_guid=rule_guid or "",
-        owner_label=f"rule={_short_guid(rule_guid)}",
-        field_name="StrucDescOS/RightHandSidesOS",
-        item_name=f"rule={_short_guid(rule_guid)}",
-        item_guid=rule_guid or "",
-        reason=(
-            "rule left unchanged: its rebuild would collide with an existing "
-            "target object that cannot be reused (issue #47): "
-            + "; ".join(problems[:5])
-            + (f" (+{len(problems) - 5} more)" if len(problems) > 5 else "")
+    preflight found an unreusable GUID collision.
+
+    When ``dropped`` is unwired, return a run-report ``Skip`` for the UPDATE
+  loop to fold into ``extra_skips`` (issue #398 / #138)."""
+    reason = (
+        "rule left unchanged: its rebuild would collide with an existing "
+        "target object that cannot be reused (issue #47): "
+        + "; ".join(problems[:5])
+        + (f" (+{len(problems) - 5} more)" if len(problems) > 5 else "")
+    )
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhRegularRule",
+            owner_guid=rule_guid or "",
+            owner_label=f"rule={_short_guid(rule_guid)}",
+            field_name="StrucDescOS/RightHandSidesOS",
+            item_name=f"rule={_short_guid(rule_guid)}",
+            item_guid=rule_guid or "",
+            reason=reason,
+        ))
+        return None
+    cat = category if category is not None else GrammarCategory.PHONOLOGICAL_RULES
+    return Skip(
+        category=cat,
+        source_guid=rule_guid or "",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"PhRegularRule {rule_guid or '?'} structural_rebuild refused: "
+            f"{reason}"
         ),
-    ))
+    )
 
 
 def phonological_rules_execute_action(action, context, ws_mapping, tag):
@@ -20224,10 +20239,9 @@ def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
     `_phon_rule_apply_body` for its InputPOSesRC/ReqRuleFeatsRC/
     ExclRuleFeatsRC unresolved-reference reporting.
 
-    Returns [] always -- this is a raw update, not a Skip-producing step;
-    outcome is reported via `report_sink` (Info on success, Warning on any
-    refusal/failure) so it is visible the same way every other UPDATE/
-    OVERWRITE outcome is.
+    Return value: ``Skip`` instances when a refusal cannot be recorded on
+    ``dropped`` (issue #398). Otherwise ``[]``. Outcomes are also reported via
+    ``report_sink`` (Info on success, Warning on refusal/failure).
     """
     try:
         from SIL.LCModel import ICmObject
@@ -20300,8 +20314,11 @@ def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
                 f"existing target objects that cannot be reused (issue #47): "
                 + "; ".join(problems[:5])
             )
-            _report_guid_collision_blocked(dropped, src_guid, problems)
-            return []
+            skip = _report_guid_collision_blocked(
+                dropped, src_guid, problems,
+                category=overwrite.category,
+            )
+            return [skip] if skip is not None else []
         walked = list(_walk_phon_rule_tree(src_rule))
         keep = {g for g, _cn, _pooled in walked}
         pooled = {g for g, _cn, p in walked if p}
