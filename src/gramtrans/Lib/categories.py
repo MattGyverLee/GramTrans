@@ -7776,7 +7776,11 @@ def _plan_entry_reference_decisions(src_entry, context, target):
     try:
         dropped = getattr(context, "_dropped", None)
         if dropped is None:
-            dropped = []
+            # Host-free harnesses wire `context._exec_skips` without
+            # `context._dropped`; pass `None` so ctx-aware reporters route to
+            # extra_skips instead of a throwaway list (#460).
+            if getattr(context, "_exec_skips", None) is None:
+                dropped = []
         resolver_cache = _get_resolver_cache(context)
         # WS-keying structural fix (this cycle): thread the SOURCE project
         # handle through so `decide_reference` can compare each item's OWN

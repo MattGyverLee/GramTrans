@@ -386,6 +386,40 @@ def _skip_category_for_owned_plan(record, ctx=None):
 
 
 def _report_owned_plan_drop(dropped, record, ctx=None) -> None:
+    """Preview owned-object plan loss: ``context._dropped``, then
+    ``context._exec_skips``, else closure-local ``dropped`` (#452, #460)."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped(wired_dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=_skip_category_for_owned_plan(record, ctx),
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped(dropped, record)
+
+
+def _skip_category_for_owned_plan(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.AFFIXES
+
+
+def _report_owned_plan_drop(dropped, record, ctx=None) -> None:
     """Preview owned/hung plan loss: ``context._dropped``, then
     ``context._exec_skips``, else closure-local ``dropped`` (#458, #454)."""
     if dropped is not None:
@@ -1576,7 +1610,7 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
 
 
 def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
-                                 owning_fields=None) -> tuple:
+                                owning_fields=None) -> tuple:
     """T030 (US3, Principle III) -- read-only twin of `walk_owned_children`:
     for every `OWNED_OBJECT_MAP` spec applicable to `src_owner` (same
     `owning_fields` filter semantics as `walk_owned_children` -- see its
