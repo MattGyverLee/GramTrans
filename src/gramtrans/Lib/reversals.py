@@ -344,9 +344,19 @@ def _decide_reversal_category(src_entry, entry_guid: str, target_index_ref, form
         )
 
     spec = REVERSAL_FIELD_MAP["PartOfSpeechRA"].reference_spec
-    return references.decide_reference(
+    decision = references.decide_reference(
         src_pos, target_index_ref, spec, resolver_cache, source=None,
         owner_guid=entry_guid, owner_label=owner_label, dropped=dropped)
+    # Issue #539: decide_reference only appends to the per-call dropped list;
+    # exec_skips / ctx._dropped hosts pass dropped=None (same hole as #533).
+    if (
+        decision is not None
+        and decision.action == ReferenceAction.REPORT_DROPPED
+        and decision.dropped is not None
+        and dropped is None
+    ):
+        _report_reversal_drop(None, ctx, decision.dropped)
+    return decision
 
 
 def _gate_form_alts(form_alts: dict, target_ws_ids, entry_guid: str, dropped, ctx=None) -> dict:
