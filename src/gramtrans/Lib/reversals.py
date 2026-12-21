@@ -542,7 +542,7 @@ _INDEX_CREATED_KEY = "__reversals_index_created__"
 
 
 def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
-                           dropped=None, entry_guid: str = "") -> None:
+                           dropped=None, entry_guid: str = "", ctx=None) -> None:
     """Best-effort per-WS `ReversalForm` write. Never raises.
 
     Issue #46: a live write whose `WSHandle` lookup misses (returns `None`)
@@ -601,16 +601,15 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
     except Exception as exc:  # noqa: BLE001 -- .NET exceptions are not TypeError
         reason = f"ReversalForm write failed: {type(exc).__name__}: {exc}"
     _log.warning("_set_reversal_form_alt: %s (entry %s)", reason, entry_guid)
-    if dropped is not None:
-        dropped.append(DroppedItemRecord(
-            owner_kind="ReversalIndexEntry",
-            owner_guid=entry_guid,
-            owner_label=text,
-            field_name="ReversalForm",
-            item_name=ws_id,
-            item_guid=ws_id,
-            reason=reason,
-        ))
+    _report_reversal_drop(dropped, ctx, DroppedItemRecord(
+        owner_kind="ReversalIndexEntry",
+        owner_guid=entry_guid,
+        owner_label=text,
+        field_name="ReversalForm",
+        item_name=ws_id,
+        item_guid=ws_id,
+        reason=reason,
+    ))
 
 
 def _primary_form(decision: "ReversalDecision"):
@@ -629,7 +628,8 @@ def _primary_form(decision: "ReversalDecision"):
     return ws_id, alts[ws_id]
 
 
-def _ensure_target_index(decision: "ReversalDecision", target, tag, resolver_cache, dropped):
+def _ensure_target_index(decision: "ReversalDecision", target, tag, resolver_cache, dropped,
+                          ctx=None):
     """Resolve (or create) the target `IReversalIndex` for `decision`.
     Per-run cache (`resolver_cache[_INDEX_CREATED_KEY]`, keyed by
     `target_ws_id`) so multiple top-level decisions targeting the SAME
@@ -653,7 +653,7 @@ def _ensure_target_index(decision: "ReversalDecision", target, tag, resolver_cac
             "reversals._ensure_target_index: Create failed for ws=%s: %s",
             decision.target_ws_id, exc, exc_info=True,
         )
-        dropped.append(DroppedItemRecord(
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
             owner_kind="ReversalIndex",
             owner_guid="",
             owner_label=decision.target_ws_id,
@@ -719,19 +719,28 @@ def _report_reversal_drop(dropped, ctx, record: DroppedItemRecord) -> None:
         references.append_dropped_once(dropped, record)
 
 
-def _report_formless_entry(decision: "ReversalDecision", dropped) -> None:
-    """Report a top-level entry with no populated form alt (nothing to
-    create it from). Shared by `_apply_one_entry`'s pre-index guard and
-    `_create_top_level_entry`'s defensive one."""
-    dropped.append(DroppedItemRecord(
+def _formless_drop_record(decision: "ReversalDecision", *, sub_entry: bool) -> DroppedItemRecord:
+    reason = (
+        "no reversal form alt to create sub-entry from"
+        if sub_entry
+        else "no reversal form alt to create entry from"
+    )
+    return DroppedItemRecord(
         owner_kind="ReversalIndexEntry",
         owner_guid=decision.source_entry_guid,
         owner_label="",
         field_name="ReversalForm",
         item_name="",
         item_guid=decision.source_entry_guid,
-        reason="no reversal form alt to create entry from",
-    ))
+        reason=reason,
+    )
+
+
+def _report_formless_entry(decision: "ReversalDecision", dropped, ctx=None) -> None:
+    """Report a top-level entry with no populated form alt (nothing to
+    create it from). Shared by `_apply_one_entry`'s pre-index guard and
+    `_create_top_level_entry`'s defensive one."""
+    _report_reversal_drop(dropped, ctx, _formless_drop_record(decision, sub_entry=False))
 
 
 def _create_top_level_entry(target, target_index, primary_ws_id, primary_text, first_sense,
@@ -752,7 +761,7 @@ def _create_top_level_entry(target, target_index, primary_ws_id, primary_text, f
     afterwards via `_link_remaining_senses`, so both the create and reuse
     paths leave `first_sense` linked before returning."""
     if not primary_text:
-        _report_formless_entry(decision, dropped)
+        _report_formless_entry(decision, dropped, ctx)
         return None
     existing = _find_existing_entry_by_form(
         getattr(target_index, "EntriesOC", None) or [], target, primary_ws_id, primary_text)
@@ -771,7 +780,7 @@ def _create_top_level_entry(target, target_index, primary_ws_id, primary_text, f
             "reversals._create_top_level_entry: Create failed for %s: %s",
             decision.source_entry_guid, exc, exc_info=True,
         )
-        dropped.append(DroppedItemRecord(
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
             owner_kind="ReversalIndexEntry",
             owner_guid=decision.source_entry_guid,
             owner_label="",
@@ -819,15 +828,8 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
     reuse path does so here) so the caller's `remaining_senses` slice stays
     correct either way."""
     if not primary_text:
-        dropped.append(DroppedItemRecord(
-            owner_kind="ReversalIndexEntry",
-            owner_guid=decision.source_entry_guid,
-            owner_label="",
-            field_name="ReversalForm",
-            item_name="",
-            item_guid=decision.source_entry_guid,
-            reason="no reversal form alt to create sub-entry from",
-        ))
+        _report_reversal_drop(
+            dropped, ctx, _formless_drop_record(decision, sub_entry=True))
         return None
     existing = _find_existing_entry_by_form(
         getattr(parent_entry, "SubentriesOS", None) or [], target, primary_ws_id, primary_text)
@@ -854,7 +856,7 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
             "reversals._create_sub_entry: create failed for %s: %s",
             decision.source_entry_guid, exc, exc_info=True,
         )
-        dropped.append(DroppedItemRecord(
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
             owner_kind="ReversalIndexEntry",
             owner_guid=decision.source_entry_guid,
             owner_label="",
@@ -864,7 +866,8 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
             reason=f"create failed: {exc}",
         ))
         return None
-    _set_reversal_form_alt(new_sub, target, primary_ws_id, primary_text)
+    _set_reversal_form_alt(
+        new_sub, target, primary_ws_id, primary_text, dropped, decision.source_entry_guid, ctx)
     if first_sense is not None:
         _link_remaining_senses(
             new_sub, [first_sense], dropped=dropped, ctx=ctx,
@@ -1091,10 +1094,11 @@ def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_ca
     # the target. Drop it BEFORE `_ensure_target_index`. (Sub-entries reuse
     # the index their surviving parent already made.)
     if parent_target_entry is None and not primary_text:
-        _report_formless_entry(decision, dropped)
+        _report_formless_entry(decision, dropped, ctx)
         return None
 
-    target_index = _ensure_target_index(decision, target, tag, resolver_cache, dropped)
+    target_index = _ensure_target_index(
+        decision, target, tag, resolver_cache, dropped, ctx)
 
     if parent_target_entry is None:
         if target_index is None:
@@ -1112,8 +1116,8 @@ def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_ca
     for ws_id, text in decision.reversal_form_alts.items():
         if ws_id == primary_ws_id:
             continue  # already written via Create()'s single-WS form param
-        _set_reversal_form_alt(new_entry, target, ws_id, text,
-                               dropped, decision.source_entry_guid)
+        _set_reversal_form_alt(
+            new_entry, target, ws_id, text, dropped, decision.source_entry_guid, ctx)
 
     remaining_senses = target_senses[1:] if first_sense is not None else target_senses
     entry_label = _entry_label_from_form_alts(decision.reversal_form_alts)
@@ -1164,7 +1168,7 @@ def apply_reversals(decisions, target, ctx, tag, resolver_cache, dropped) -> Non
                 "apply_reversals: entry %s failed: %s: %s",
                 decision.source_entry_guid, type(exc).__name__, exc,
             )
-            dropped.append(DroppedItemRecord(
+            _report_reversal_drop(dropped, ctx, DroppedItemRecord(
                 owner_kind="ReversalIndexEntry",
                 owner_guid=decision.source_entry_guid,
                 owner_label=_entry_label_from_form_alts(decision.reversal_form_alts),
