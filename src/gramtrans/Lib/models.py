@@ -3416,6 +3416,9 @@ class CreateDefinitionAction:
     destination_class : LCM class id for object-typed fields (owning / reference);
                   0 for value types. Harvested from the source MDC via
                   ``GetDstClsId`` (#319 / #320).
+    destination_class : LCM class id (``GetDstClsId`` on the source field) for
+                  object-typed fields (OwningAtomic, ReferenceAtomic/Collection).
+                  0 for basic value types or when unknown.
     summary     : human-readable one-liner for the preview pane / report log.
     """
     category: GrammarCategory

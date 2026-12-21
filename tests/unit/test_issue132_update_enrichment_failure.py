@@ -10,6 +10,8 @@ from gramtrans.Lib.models import (
     EnrichmentRecord,
     GrammarCategory,
     PlannedOverwrite,
+    Skip,
+    SkipReason,
 )
 
 
@@ -45,7 +47,7 @@ def test_enrichment_pass_exception_records_drop_when_collector_wired():
     assert "LCM collection pass aborted" in rec.reason
 
 
-def test_enrichment_pass_exception_no_collector_is_noop():
+def test_enrichment_pass_exception_no_collector_returns_skip():
     ow = PlannedOverwrite(
         category=GrammarCategory.GRAM_CATEGORIES,
         source_guid="pos-guid-1",
@@ -55,4 +57,9 @@ def test_enrichment_pass_exception_no_collector_is_noop():
         summary="Verb",
         enrichment=None,
     )
-    transfer._record_enrichment_pass_failure(ow, None, ValueError("x"))
+    skip = transfer._record_enrichment_pass_failure(ow, None, ValueError("x"))
+    assert isinstance(skip, Skip)
+    assert skip.category == GrammarCategory.GRAM_CATEGORIES
+    assert skip.source_guid == "pos-guid-1"
+    assert skip.reason == SkipReason.DEPENDENCY_UNRESOLVED
+    assert "owned-collection enrichment failed" in skip.detail

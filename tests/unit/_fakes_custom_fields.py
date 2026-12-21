@@ -78,6 +78,9 @@ class FakeSourceMDC:
     def GetDstClsId(self, flid: int) -> int:  # noqa: N802
         return int(self._dst_by_flid.get(flid, 0))
 
+    def GetDstClsId(self, flid: int) -> int:
+        return self._map[flid][3] if len(self._map[flid]) > 3 else 0
+
 
 # ---------------------------------------------------------------------------
 # CustomFields accessor fakes (source side)

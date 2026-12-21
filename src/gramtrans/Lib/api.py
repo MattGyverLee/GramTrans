@@ -288,9 +288,9 @@ _LIST_FIELD_TYPES: frozenset = frozenset((24, 26))
 # Object-typed custom fields: destinationClass names the owned/referred class.
 _OBJECT_CUSTOM_FIELD_TYPES: frozenset = frozenset((23, 24, 25, 26, 27, 28))
 
-# CmPossibility.ClassID in LCM — legacy fallback when the source MDC yields no
-# destination class for a list-backed field (#320).
-# See probe-results.md §"Corrected API facts" and LCM class registry.
+# CmPossibility.ClassID in LCM — legacy default when the source MDC does not
+# yield a destination class for a list-backed reference field (#320).
+# Prefer the source's ``GetDstClsId`` (``CreateDefinitionAction.destination_class``).
 _CM_POSSIBILITY_CLASS_ID: int = 7  # CmPossibility
 
 
@@ -808,6 +808,8 @@ def _ensure_custom_fields(proj, create_actions: list) -> list:
             # (String/MultiUnicode fields need it for FLEx display):
             #   (className, fieldName, fieldType, destinationClass,
             #    fieldHelp, fieldWs, fieldListRoot=Guid.Empty)
+            # OwningAtomic/multiparagraph fields need the source destination
+            # class (e.g. StText), not 0 (#319).
             flid = mdc_managed.AddCustomField(
                 act.owner_class, act.field_name, field_type_enum,
                 destination_class, "", field_ws, DotNetGuid.Empty,
