@@ -47,14 +47,16 @@ import tempfile
 if __package__:
     from .models import (
         dropped_identity as _dropped_identity,
-        DroppedItemRecord, ReferenceAction, ReferenceDecisionRecord,
+        DroppedItemRecord, GrammarCategory, ReferenceAction,
+        ReferenceDecisionRecord, Skip, SkipReason,
     )
     from . import references as _references
     from . import owned as _owned
 else:  # pragma: no cover - exercised only under the FlexTools sys.path convention
     from models import (  # type: ignore
         dropped_identity as _dropped_identity,
-        DroppedItemRecord, ReferenceAction, ReferenceDecisionRecord,
+        DroppedItemRecord, GrammarCategory, ReferenceAction,
+        ReferenceDecisionRecord, Skip, SkipReason,
     )
     import references as _references  # type: ignore
     import owned as _owned  # type: ignore
@@ -103,14 +105,29 @@ def _dropped_key(record) -> tuple:
     return _dropped_identity(record)
 
 
-def _append_dropped(dropped, record) -> None:
-    if dropped is None:
+def _append_dropped(dropped, record, ctx=None) -> None:
+    """Append one drop record, or sink a run-report Skip when only exec_skips
+    is wired (issue #404 / #138)."""
+    if dropped is not None:
+        key = _dropped_key(record)
+        for existing in dropped:
+            if _dropped_key(existing) == key:
+                return
+        dropped.append(record)
         return
-    key = _dropped_key(record)
-    for existing in dropped:
-        if _dropped_key(existing) == key:
-            return
-    dropped.append(record)
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    cat = getattr(ctx, "_closure_category", None) or GrammarCategory.STEMS
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=cat,
+        source_guid=guid_for_skip,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {item_label} — {record.reason}",
+    ))
 
 
 # ============================================================================
@@ -179,7 +196,7 @@ def _report_picture_dropped(dropped, src_sense, src_pic, reason, ctx=None) -> No
         item_name=_picture_label(src_pic, ctx),
         item_guid=_guid_str(src_pic),
         reason=reason,
-    ))
+    ), ctx)
 
 
 # ============================================================================
