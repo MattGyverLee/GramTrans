@@ -54,6 +54,9 @@ class _FakeMdc:
     def GetFieldListRoot(self, flid):  # noqa: N802
         return "00000000-0000-0000-0000-000000000000"  # Guid.Empty -> no list
 
+    def GetDstClsId(self, flid):  # noqa: N802
+        return 17 if flid == 5016023 else 0
+
 
 class _FakeProject:
     def __init__(self, rows):
@@ -79,6 +82,25 @@ def test_two_tuple_rows_are_enriched_from_the_mdc(fake_sil):
     assert rec.list_root_guid == ""
 
 
+def test_harvest_includes_destination_class(fake_sil):
+    class _MdcWithDest(_FakeMdc):
+        def GetFieldType(self, flid):  # noqa: N802
+            return 23
+
+        def GetFieldWs(self, flid):  # noqa: N802
+            return 0
+
+        def GetDstClsId(self, flid):  # noqa: N802
+            return 17
+
+    project = _FakeProject({"LexSense": [(5016023, "Notes multi")]})
+    project.Cache.MetaDataCacheAccessor = _MdcWithDest()
+    assert cat_mod._harvest_field_shape(project, 5016023)[3] == 17
+    rec = next(r for r in cat_mod._enumerate_custom_fields(project)
+               if r.name == "Notes multi")
+    assert rec.destination_class == 17
+
+
 def test_four_tuple_rows_keep_the_fake_contract(fake_sil):
     project = _FakeProject({"LexSense": [(5016001, "Target Equivalent", 13, "")]})
     records = list(cat_mod._enumerate_custom_fields(project))
@@ -91,7 +113,7 @@ def test_harvest_returns_zeros_without_live_lcm():
     """Host-free (no fake SIL): the harvest degrades to (0, 0, '') instead of
     raising -- the api-side guard is then responsible for refusing type 0."""
     project = _FakeProject({"LexEntry": [(5002001, "Plain")]})
-    assert cat_mod._harvest_field_shape(project, 5002001) == (0, 0, "")
+    assert cat_mod._harvest_field_shape(project, 5002001) == (0, 0, "", 0)
 
 
 def _action(field_type: int) -> CreateDefinitionAction:
