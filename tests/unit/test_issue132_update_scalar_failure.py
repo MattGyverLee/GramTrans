@@ -4,7 +4,13 @@ from __future__ import annotations
 import types
 
 from gramtrans.Lib import transfer
-from gramtrans.Lib.models import DroppedItemRecord, GrammarCategory, PlannedOverwrite
+from gramtrans.Lib.models import (
+    DroppedItemRecord,
+    GrammarCategory,
+    PlannedOverwrite,
+    Skip,
+    SkipReason,
+)
 
 
 def test_update_scalar_failure_records_drop_when_collector_wired():
@@ -30,14 +36,19 @@ def test_update_scalar_failure_records_drop_when_collector_wired():
     assert "ApplySyncableProperties aborted" in rec.reason
 
 
-def test_update_scalar_failure_no_collector_is_noop():
+def test_update_scalar_failure_no_collector_returns_skip():
     ow = PlannedOverwrite(
         category=GrammarCategory.PHONEMES,
         source_guid="phon-guid-1",
         target_guid="phon-guid-1",
         summary="/a/",
     )
-    transfer._record_update_scalar_failure(ow, None, ValueError("x"))
+    skip = transfer._record_update_scalar_failure(ow, None, ValueError("x"))
+    assert isinstance(skip, Skip)
+    assert skip.category == GrammarCategory.PHONEMES
+    assert skip.source_guid == "phon-guid-1"
+    assert skip.reason == SkipReason.DEPENDENCY_UNRESOLVED
+    assert "scalar UPDATE failed" in skip.detail
 
 
 def test_execute_update_semantic_scalar_raise_appends_drop(
