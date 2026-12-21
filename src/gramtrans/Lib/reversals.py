@@ -49,12 +49,15 @@ if __package__:
     from . import ws_mapping
     from .models import (
         DroppedItemRecord,
+        GrammarCategory,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecision,
         ReferenceFieldSpec,
         ReversalDecision,
         ReversalFieldSpec,
+        Skip,
+        SkipReason,
     )
 else:
     import owned
@@ -66,12 +69,15 @@ else:
     import ws_mapping
     from models import (  # type: ignore
         DroppedItemRecord,
+        GrammarCategory,
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecision,
         ReferenceFieldSpec,
         ReversalDecision,
         ReversalFieldSpec,
+        Skip,
+        SkipReason,
     )
 
 
@@ -690,23 +696,55 @@ def _find_existing_entry_by_form(entries, target, ws_id, text):
     return None
 
 
-def _report_formless_entry(decision: "ReversalDecision", dropped) -> None:
-    """Report a top-level entry with no populated form alt (nothing to
-    create it from). Shared by `_apply_one_entry`'s pre-index guard and
-    `_create_top_level_entry`'s defensive one."""
-    dropped.append(DroppedItemRecord(
+def _report_reversal_drop(dropped, ctx, record: DroppedItemRecord) -> None:
+    """Issue #521 / #138: prefer ctx collectors, else the per-call dropped list."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        references.append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "?").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.ENTRY,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"{record.owner_kind}.{record.field_name}: "
+                f"{record.reason}"
+            ),
+        ))
+        return
+    if dropped is not None:
+        dropped.append(record)
+
+
+def _formless_drop_record(decision: "ReversalDecision", *, sub_entry: bool) -> DroppedItemRecord:
+    reason = (
+        "no reversal form alt to create sub-entry from"
+        if sub_entry
+        else "no reversal form alt to create entry from"
+    )
+    return DroppedItemRecord(
         owner_kind="ReversalIndexEntry",
         owner_guid=decision.source_entry_guid,
         owner_label="",
         field_name="ReversalForm",
         item_name="",
         item_guid=decision.source_entry_guid,
-        reason="no reversal form alt to create entry from",
-    ))
+        reason=reason,
+    )
+
+
+def _report_formless_entry(decision: "ReversalDecision", dropped, ctx=None) -> None:
+    """Report a top-level entry with no populated form alt (nothing to
+    create it from). Shared by `_apply_one_entry`'s pre-index guard and
+    `_create_top_level_entry`'s defensive one."""
+    _report_reversal_drop(dropped, ctx, _formless_drop_record(decision, sub_entry=False))
 
 
 def _create_top_level_entry(target, target_index, primary_ws_id, primary_text, first_sense,
-                             decision, dropped):
+                             decision, dropped, ctx=None):
     """Create -- or REUSE, if an entry with the same `ReversalForm` already
     exists on `target_index` (dedup: repeat-Move idempotency, mirroring
     texts.py finding #2's "form/structural fingerprint IS identity, no
@@ -723,7 +761,7 @@ def _create_top_level_entry(target, target_index, primary_ws_id, primary_text, f
     afterwards via `_link_remaining_senses`, so both the create and reuse
     paths leave `first_sense` linked before returning."""
     if not primary_text:
-        _report_formless_entry(decision, dropped)
+        _report_formless_entry(decision, dropped, ctx)
         return None
     existing = _find_existing_entry_by_form(
         getattr(target_index, "EntriesOC", None) or [], target, primary_ws_id, primary_text)
@@ -738,7 +776,7 @@ def _create_top_level_entry(target, target_index, primary_ws_id, primary_text, f
             "reversals._create_top_level_entry: Create failed for %s: %s",
             decision.source_entry_guid, exc, exc_info=True,
         )
-        dropped.append(DroppedItemRecord(
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
             owner_kind="ReversalIndexEntry",
             owner_guid=decision.source_entry_guid,
             owner_label="",
@@ -751,7 +789,7 @@ def _create_top_level_entry(target, target_index, primary_ws_id, primary_text, f
 
 
 def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_sense,
-                       decision, dropped):
+                       decision, dropped, ctx=None):
     """Create `decision`'s target SUB-entry. `ReversalIndexEntryOperations.
     Create` always attaches to `index.EntriesOC` (no parent-entry overload)
     -- sub-entries fall back to the raw `IReversalIndexEntryFactory`
@@ -786,15 +824,8 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
     reuse path does so here) so the caller's `remaining_senses` slice stays
     correct either way."""
     if not primary_text:
-        dropped.append(DroppedItemRecord(
-            owner_kind="ReversalIndexEntry",
-            owner_guid=decision.source_entry_guid,
-            owner_label="",
-            field_name="ReversalForm",
-            item_name="",
-            item_guid=decision.source_entry_guid,
-            reason="no reversal form alt to create sub-entry from",
-        ))
+        _report_reversal_drop(
+            dropped, ctx, _formless_drop_record(decision, sub_entry=True))
         return None
     existing = _find_existing_entry_by_form(
         getattr(parent_entry, "SubentriesOS", None) or [], target, primary_ws_id, primary_text)
@@ -988,7 +1019,7 @@ def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_ca
     # the target. Drop it BEFORE `_ensure_target_index`. (Sub-entries reuse
     # the index their surviving parent already made.)
     if parent_target_entry is None and not primary_text:
-        _report_formless_entry(decision, dropped)
+        _report_formless_entry(decision, dropped, ctx)
         return None
 
     target_index = _ensure_target_index(decision, target, tag, resolver_cache, dropped)
@@ -997,11 +1028,12 @@ def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_ca
         if target_index is None:
             return None
         new_entry = _create_top_level_entry(
-            target, target_index, primary_ws_id, primary_text, first_sense, decision, dropped)
+            target, target_index, primary_ws_id, primary_text, first_sense, decision, dropped,
+            ctx)
     else:
         new_entry = _create_sub_entry(
             target, parent_target_entry, primary_ws_id, primary_text, first_sense,
-            decision, dropped)
+            decision, dropped, ctx)
     if new_entry is None:
         return None
 
