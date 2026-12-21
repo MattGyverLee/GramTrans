@@ -577,8 +577,21 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
         if callable(lcm_shaped):
             try:
                 lcm_shaped(ws_id, text)
-            except (AttributeError, TypeError):
-                pass
+            except (AttributeError, TypeError) as exc:
+                reason = f"ReversalForm write failed: {type(exc).__name__}: {exc}"
+                _log.warning(
+                    "_set_reversal_form_alt: %s (entry %s)", reason, entry_guid,
+                )
+                if dropped is not None:
+                    dropped.append(DroppedItemRecord(
+                        owner_kind="ReversalIndexEntry",
+                        owner_guid=entry_guid,
+                        owner_label=text,
+                        field_name="ReversalForm",
+                        item_name=ws_id,
+                        item_guid=ws_id,
+                        reason=reason,
+                    ))
         return
 
     try:
