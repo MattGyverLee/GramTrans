@@ -1366,11 +1366,13 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
         bundle = _texts._safe(
             lambda p=plan: mb_ops.Create(analysis_obj, guid=p.source_guid or None))
         if bundle is None:
-            dropped.append(DroppedItemRecord(
+            drop = DroppedItemRecord(
                 owner_kind="WfiMorphBundle", owner_guid=plan.source_guid or "?",
                 owner_label="", field_name="Create", item_name="",
                 item_guid="", reason="morph-bundle create failed",
-            ))
+            )
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped, drop, ctx, category=GrammarCategory.TEXTS)
             continue
         # Always write the form (legible bundle even when refs are unlinked).
         for src_id, text in (plan.form or {}).items():
