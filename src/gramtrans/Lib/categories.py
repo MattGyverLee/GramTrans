@@ -8481,7 +8481,26 @@ def _resolve_target_lex_ref_type(target, type_guid: str, *, source_type=None,
     return None
 
 
-def _append_type_not_found(dropped, source_type, type_guid, rel_guid):
+def _report_lex_rel_drop(dropped, record, ctx=None) -> None:
+    """Lexical-relation reporting: drop list when wired, else run-report Skip.
+
+    Issue #422 (TargetsRS.Add) and #424 (evaluation/type-not-found gates)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+    ))
+
+
+def _append_type_not_found(dropped, source_type, type_guid, rel_guid, ctx=None):
     """Report one relation lost because its `LexRefType` is absent from the
     target and could not be resolved or created. Shared by the resolution
     miss and (issue #163) the lazy post-guard create failing in Move."""
@@ -8503,7 +8522,7 @@ def _append_type_not_found(dropped, source_type, type_guid, rel_guid):
     # Both are intentional: a type genuinely absent from the target loses
     # every relation of that type individually and each is worth its own
     # record, whereas an ambiguous type is one unresolved fact, not N.
-    _append_dropped_once(dropped, DroppedItemRecord(
+    _report_lex_rel_drop(dropped, DroppedItemRecord(
         owner_kind="LexRefType",
         owner_guid=type_guid,
         owner_label=_lex_ref_type_label(source_type),
@@ -8515,7 +8534,7 @@ def _append_type_not_found(dropped, source_type, type_guid, rel_guid):
             "identity_remap or by (Name, MappingType), and could not be "
             "created; no relation of this type can be reproduced"
         ),
-    ))
+    ), ctx)
 
 
 def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
@@ -8596,7 +8615,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
     # it matters only when a caller re-invokes the final pass more than once
     # over a growing copy_set (this module's own regression tests simulate
     # that to prove convergence still holds without incremental discovery).
-    if rel_guid:
+    if dropped is not None and rel_guid:
         dropped[:] = [
             r for r in dropped
             if not (r.owner_guid == rel_guid and r.field_name == "TargetsRS")
@@ -8621,7 +8640,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
         plan_time=True, dropped=dropped,
     )
     if target_type is None:
-        _append_type_not_found(dropped, source_type, type_guid, rel_guid)
+        _append_type_not_found(dropped, source_type, type_guid, rel_guid, ctx)
         return None
 
     mapping_type = _lex_ref_type_mapping_type(target_type)
@@ -8645,7 +8664,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
         # -- never create a degenerate one-sided "pair". Reported once,
         # keyed to the RELATION itself (not one member) -- one record, not
         # a per-member report, since the whole relation is being dropped.
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_lex_rel_drop(dropped, DroppedItemRecord(
             owner_kind="LexReference",
             owner_guid=rel_guid,
             owner_label="",
@@ -8657,7 +8676,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
                 f"required); not reproduced ({len(copied_members)} of "
                 f"{len(src_targets)} members copied)"
             ),
-        ))
+        ), ctx)
         return None
 
     if mapping_type in _LEXICAL_RELATION_TREE_TYPES:
@@ -8666,7 +8685,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
         root_member = src_targets[0] if src_targets else None
         root_guid = _guid_str_from(root_member) if root_member is not None else ""
         if not root_guid or root_guid not in copy_set:
-            _append_dropped_once(dropped, DroppedItemRecord(
+            _report_lex_rel_drop(dropped, DroppedItemRecord(
                 owner_kind="LexReference",
                 owner_guid=rel_guid,
                 owner_label="",
@@ -8674,14 +8693,14 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
                 item_name="",
                 item_guid=rel_guid,
                 reason="tree relation root member not copied; not reproduced",
-            ))
+            ), ctx)
             return None
 
     if not copied_members:
         # COLLECTION/SEQUENCE/UNIDIRECTIONAL with ZERO copied members --
         # nothing to reproduce; an empty LexReference would misrepresent
         # the relation just as badly as a one-sided pair.
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_lex_rel_drop(dropped, DroppedItemRecord(
             owner_kind="LexReference",
             owner_guid=rel_guid,
             owner_label="",
@@ -8689,7 +8708,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
             item_name="",
             item_guid=rel_guid,
             reason="relation reduced to zero copied members; not reproduced",
-        ))
+        ), ctx)
         return None
 
     # Feature 024 (single-final-pass redesign): every structural-minimum
@@ -8715,7 +8734,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
                 # `_append_type_not_found` (per-relation key). The create
                 # helper must not also append its type-keyed record.
                 _append_type_not_found(dropped, source_type, type_guid,
-                                       rel_guid)
+                                       rel_guid, ctx)
                 return None
             if created_types is not None and type_guid:
                 created_types[type_guid] = target_type
@@ -8724,7 +8743,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
     # include or drop) -- the relation itself IS still reproduced, just
     # with only the copied subset.
     for m_guid, member in missing:
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_lex_rel_drop(dropped, DroppedItemRecord(
             owner_kind="LexReference",
             owner_guid=rel_guid,
             owner_label="",
@@ -8732,7 +8751,7 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
             item_name=_references._item_label(member),
             item_guid=m_guid,
             reason="lexical-relation member not in copy set",
-        ))
+        ), ctx)
 
     return (rel_guid, target_type, copied_members)
 
