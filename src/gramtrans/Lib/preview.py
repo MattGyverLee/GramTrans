@@ -2409,6 +2409,13 @@ def render_struct_type_features_rs(plan: RunPlan) -> Tuple[str, ...]:
                              f"{_cats.FEATURES_RS_REORDERED_NOTE}")
         elif outcome == _cats.FEATURES_RS_CREATE_WIRED:
             tail = f" -> {list(desired)} (source order)"
+        elif outcome == _cats.FEATURES_RS_COMPLETE:
+            # Issue #138: never print the target sequence on COMPLETE rows;
+            # linguists need the source member order Preview/Move agree on.
+            unresolved_guids = {g for g, _ in unresolved}
+            source_resolvable = [
+                g for g, _ in ref["members"] if g not in unresolved_guids]
+            tail = f" -> {source_resolvable} (source order)"
         else:
             tail = ""
         if outcome == _cats.FEATURES_RS_REORDERED:
