@@ -1683,6 +1683,12 @@ def build_run_plan(
         getattr(selection, "ws_mapping_choices", ())))
 
     if __package__:
+        from .styles import report_missing_user_styles as _report_missing_user_styles
+    else:
+        from styles import report_missing_user_styles as _report_missing_user_styles  # type: ignore
+    _report_missing_user_styles(source, target, _dropped, context=context)
+
+    if __package__:
         from .categories import plan_reversal_decisions
     else:
         from categories import plan_reversal_decisions  # type: ignore
