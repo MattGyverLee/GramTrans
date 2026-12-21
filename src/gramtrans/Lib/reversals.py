@@ -555,8 +555,8 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
         dominant fake shape in this suite -- was handed a REAL .NET
         `ITsString` built by `TsStringUtils.MakeString`, which succeeds for
         a plain `str` and so poisons a pure-Python object; and
-      * host-free, the `except ImportError: return` dropped that same write
-        on the floor SILENTLY, losing the alt with no report.
+      * host-free, `TsStringUtils` import failure (issue #372) now reports a
+        `ReversalForm` drop instead of returning silently.
 
     Three shapes, in order: this module's own Id-keyed fake
     (`set_string(ws_id, text)`, lowercase); any other duck-typed
@@ -596,7 +596,19 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
 
     try:
         from SIL.LCModel.Core.Text import TsStringUtils  # lazy -- host-only
-    except ImportError:
+    except ImportError as exc:
+        reason = f"ReversalForm write failed: ImportError: {exc}"
+        _log.warning("_set_reversal_form_alt: %s (entry %s)", reason, entry_guid)
+        if dropped is not None:
+            dropped.append(DroppedItemRecord(
+                owner_kind="ReversalIndexEntry",
+                owner_guid=entry_guid,
+                owner_label=text,
+                field_name="ReversalForm",
+                item_name=ws_id,
+                item_guid=ws_id,
+                reason=reason,
+            ))
         return
     try:
         ws_handle = target.WSHandle(ws_id)
