@@ -374,6 +374,42 @@ def _append_dropped(dropped: list, record) -> None:
     dropped.append(record)
 
 
+def _skip_category_for_owned_plan(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if record.owner_kind == "CmTranslation":
+        return GrammarCategory.SENSE
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.STEMS
+
+
+def _report_owned_plan_drop(dropped, record, ctx=None) -> None:
+    """Preview owned-walk loss: ``context._dropped`` when wired, else
+    ``context._exec_skips``, else the closure local ``dropped`` list (#452)."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped(wired_dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=_skip_category_for_owned_plan(record, ctx),
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped(dropped, record)
+
+
 def _skip_category_for_owned(record, ctx=None):
     cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
     if cat is not None:
@@ -1499,7 +1535,7 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
             for src_child in src_children:
                 child_guid = _references._guid_str(src_child)
                 if child_guid and child_guid in visited:
-                    _append_dropped(dropped, DroppedItemRecord(
+                    _report_owned_plan_drop(dropped, DroppedItemRecord(
                         owner_kind=spec.owner_class,
                         owner_guid=owner_guid,
                         owner_label=_references._item_label(src_owner),
@@ -1507,7 +1543,7 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
                         item_name=_references._item_label(src_child),
                         item_guid=child_guid,
                         reason="cyclic owned-object reference",
-                    ))
+                    ), ctx)
                     continue
                 if spec.owner_class == "LexSense":
                     if __package__:
