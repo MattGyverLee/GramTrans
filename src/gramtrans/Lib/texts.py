@@ -178,8 +178,24 @@ def gate_ws_id(src_id: str, ws_map: dict, tgt_ws_ids: frozenset):
     return tgt_id
 
 
+def _report_ws_not_mapped(dropped, *, owner_kind, owner_guid, owner_label,
+                          field_name, text, ctx=None):
+    record = DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=owner_guid or "?",
+        owner_label=owner_label,
+        field_name=field_name,
+        item_name=str(text)[:60],
+        item_guid="",
+        reason="writing system not mapped",
+    )
+    _categories_mod._append_dropped_once_or_exec_skip(
+        dropped, record, context=ctx, category=GrammarCategory.TEXTS)
+
+
 def capture_per_ws(getter, obj, source, ws_map, tgt_ws_ids, *,
-                   owner_kind, owner_guid, owner_label, field_name, dropped):
+                   owner_kind, owner_guid, owner_label, field_name, dropped,
+                   ctx=None):
     """WS-gated capture of a per-writing-system string field into
     ``{source_ws_id: text}`` (source-truthful keying; apply translates via
     ws_map).
@@ -211,22 +227,18 @@ def capture_per_ws(getter, obj, source, ws_map, tgt_ws_ids, *,
         if not text or text in ("***",):
             continue
         if gate_ws_id(str(src_id), ws_map, tgt_ws_ids) is None:
-            dropped.append(DroppedItemRecord(
-                owner_kind=owner_kind,
-                owner_guid=owner_guid or "?",
-                owner_label=owner_label,
-                field_name=field_name,
-                item_name=str(text)[:60],
-                item_guid="",
-                reason="writing system not mapped",
-            ))
+            _report_ws_not_mapped(
+                dropped, owner_kind=owner_kind, owner_guid=owner_guid,
+                owner_label=owner_label, field_name=field_name, text=text,
+                ctx=ctx)
             continue
         out[str(src_id)] = text
     return out
 
 
 def capture_vernacular(text, source, ws_map, tgt_ws_ids, *,
-                       owner_kind, owner_guid, owner_label, field_name, dropped):
+                       owner_kind, owner_guid, owner_label, field_name, dropped,
+                       ctx=None):
     """WS-gated capture of a single default-vernacular string into
     ``{source_ws_id: text}`` (for getters like `Segments.GetBaselineText` that
     return one vernacular string and take no WS handle).
@@ -239,12 +251,9 @@ def capture_vernacular(text, source, ws_map, tgt_ws_ids, *,
     if not src_id:
         return {}
     if gate_ws_id(str(src_id), ws_map, tgt_ws_ids) is None:
-        dropped.append(DroppedItemRecord(
-            owner_kind=owner_kind, owner_guid=owner_guid or "?",
-            owner_label=owner_label, field_name=field_name,
-            item_name=str(text)[:60], item_guid="",
-            reason="writing system not mapped",
-        ))
+        _report_ws_not_mapped(
+            dropped, owner_kind=owner_kind, owner_guid=owner_guid,
+            owner_label=owner_label, field_name=field_name, text=text, ctx=ctx)
         return {}
     return {str(src_id): text}
 
@@ -324,38 +333,96 @@ def _tag_spec() -> ReferenceFieldSpec:
     )
 
 
-def _source_text_tags(source, text) -> list:
+def _source_text_tags(source, text, *, dropped=None, ctx=None,
+                      text_guid="?", text_label="") -> list:
     """Return the source text's `ITextTag` objects (US5), or [].
 
     Prefers a duck-typed `text.tags` (the offline fake shape). Production reaches
     the raw LCM surface: `TextOperations.GetContents(text)` -> `IStText.TagsOC`
-    (no flexicon wrapper exists for text-markup tags). Never raises."""
+    (no flexicon wrapper exists for text-markup tags). Never raises. On read
+    failure, reports once via `dropped` or `ctx._exec_skips` when wired."""
     tags = getattr(text, "tags", None)
     if tags is not None:
         try:
             return list(tags)
-        except Exception:
+        except Exception as e:
+            _log.warning(
+                "texts.plan: tags of text %s could not be read: %s: %s",
+                text_guid, type(e).__name__, e)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Text", owner_guid=text_guid or "?",
+                    owner_label=text_label,
+                    field_name="TagsOC",
+                    item_name=text_label or "", item_guid="",
+                    reason=("text-markup tags could not be read from the "
+                            f"source: {type(e).__name__}: {e}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
             return []
     text_ops = getattr(source, "Texts", None)
-    contents = None
-    if text_ops is not None and hasattr(text_ops, "GetContents"):
-        contents = _safe(lambda: text_ops.GetContents(text))
-    tags_oc = getattr(contents, "TagsOC", None)
+    get_contents = (
+        getattr(text_ops, "GetContents", None) if text_ops is not None else None)
+    if not callable(get_contents):
+        return []
+    try:
+        contents = get_contents(text)
+    except Exception as e:
+        _log.warning(
+            "texts.plan: text contents of %s could not be read for tags: %s: %s",
+            text_guid, type(e).__name__, e)
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid=text_guid or "?",
+                owner_label=text_label,
+                field_name="TagsOC",
+                item_name=text_label or "", item_guid="",
+                reason=("text contents could not be read for markup tags: "
+                        f"{type(e).__name__}: {e}"),
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
+        return []
+    tags_oc = getattr(contents, "TagsOC", None) if contents is not None else None
     if tags_oc is None:
         return []
     try:
         return list(tags_oc)
-    except Exception:
+    except Exception as e:
+        _log.warning(
+            "texts.plan: TagsOC of text %s could not be read: %s: %s",
+            text_guid, type(e).__name__, e)
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid=text_guid or "?",
+                owner_label=text_label,
+                field_name="TagsOC",
+                item_name=text_label or "", item_guid="",
+                reason=("text-markup tag collection could not be read: "
+                        f"{type(e).__name__}: {e}"),
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
         return []
 
 
-def _tags_by_begin_segment(source, text) -> dict:
+def _tags_by_begin_segment(source, text, *, dropped=None, ctx=None,
+                           text_guid="?", text_label="") -> dict:
     """Group the text's tags by their begin-segment source GUID (US5).
 
     A tag with no `TagRA` (no referenced possibility) or no begin segment is
     skipped — nothing to reproduce."""
     out: dict = {}
-    for tag in _source_text_tags(source, text):
+    for tag in _source_text_tags(
+            source, text, dropped=dropped, ctx=ctx,
+            text_guid=text_guid, text_label=text_label):
         if getattr(tag, "TagRA", None) is None:
             continue
         begin_guid = _guid_str(getattr(tag, "BeginSegmentRA", None))
@@ -363,13 +430,15 @@ def _tags_by_begin_segment(source, text) -> dict:
     return out
 
 
-def _decide_segment_tags(tags, source, target, resolver_cache, dropped):
+def _decide_segment_tags(tags, source, target, resolver_cache, dropped, ctx=None):
     """Resolve each tag's `TagRA` possibility via the shared resolver →
     tuple[ReferenceDecision] (US5, FR-017).
 
     Create-allowed (a tag absent from the target list is CREATEd, GUID-
     preserving); an unresolvable tag (target list absent) is a REPORT_DROPPED
-    decision carrying its own DroppedItemRecord. Never raises.
+    decision carrying its own DroppedItemRecord. Never raises. Never silent:
+    a tag whose possibility cannot be decided appends a DroppedItemRecord (or
+    an exec_skip when `dropped` is absent but `ctx._exec_skips` is wired).
 
     Returns `(decisions, source_tag_guids)` — the second tuple is positionally
     parallel to the first and carries each owning source `ITextTag`'s OWN GUID
@@ -385,20 +454,39 @@ def _decide_segment_tags(tags, source, target, resolver_cache, dropped):
         poss = getattr(tag, "TagRA", None)
         if poss is None:
             continue
+        tag_guid = _guid_str(tag)
         try:
             decision = _references.decide_reference(
                 poss, target, spec, resolver_cache, source=source,
-                owner_guid=_guid_str(tag), owner_label="", dropped=dropped)
-        except Exception:
-            decision = None
+                owner_guid=tag_guid, owner_label="", dropped=dropped)
+        except Exception as e:
+            _log.warning(
+                "texts.plan: segment tag %s could not be decided: %s: %s",
+                tag_guid, type(e).__name__, e)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="TextTag", owner_guid=tag_guid or "?", owner_label="",
+                    field_name=spec.field_name,
+                    item_name=_references._item_label(poss),
+                    item_guid=_guid_str(poss),
+                    reason=("segment text-markup tag could not be resolved against "
+                            f"the target: {type(e).__name__}: {e}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
+            continue
         if decision is None:
             continue
         decisions.append(decision)
-        src_guids.append(_guid_str(tag))
+        src_guids.append(tag_guid)
     return tuple(decisions), tuple(src_guids)
 
 
-def _text_disposition(target, src_guid: str, title: str, source=None, source_text=None):
+def _text_disposition(target, src_guid: str, title: str, source=None, source_text=None,
+                      *, all_targets=None, dropped=None, ctx=None,
+                      text_guid: str = "", text_label: str = ""):
     """ADD / UPDATE-shaped disposition for one source text (FR-021).
 
     GUID match against the target's texts first, else a title match
@@ -411,14 +499,35 @@ def _text_disposition(target, src_guid: str, title: str, source=None, source_tex
     text's own fingerprint (`_text_fingerprint`). A match → UPDATE
     (non-destructive re-run, never a duplicate); no match → ADD (modeled as
     CREATE). Returns (action, target_guid_or_None).
+
+    When `all_targets` is supplied (plan_texts pre-load), target `GetAll` is
+    not called again. Inventory read failures are reported once in
+    `plan_texts`; per-text `Find` failures are reported here.
     """
     text_ops = getattr(target, "Texts", None)
     if text_ops is None:
         return ReferenceAction.CREATE, None
-    try:
-        all_targets = list(text_ops.GetAll() or [])
-    except Exception:
-        all_targets = []
+    if all_targets is None:
+        try:
+            all_targets = list(text_ops.GetAll() or [])
+        except Exception as e:
+            _log.warning(
+                "texts.plan: target text inventory could not be read: %s: %s",
+                type(e).__name__, e)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Text", owner_guid=text_guid or src_guid or "?",
+                    owner_label=text_label or title or "",
+                    field_name="TextsOC",
+                    item_name=text_label or title or "", item_guid="",
+                    reason=("target text inventory could not be read: "
+                            f"{type(e).__name__}: {e}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
+            all_targets = []
     # GUID-first identity.
     for t in all_targets:
         if _guid_str(t) == src_guid:
@@ -429,7 +538,24 @@ def _text_disposition(target, src_guid: str, title: str, source=None, source_tex
         if find is not None:
             try:
                 match = find(title)
-            except Exception:
+            except Exception as e:
+                _log.warning(
+                    "texts.plan: target Find(%r) failed for text %s: %s: %s",
+                    title, src_guid, type(e).__name__, e)
+                _categories_mod._append_dropped_once_or_exec_skip(
+                    dropped,
+                    DroppedItemRecord(
+                        owner_kind="Text",
+                        owner_guid=text_guid or src_guid or "?",
+                        owner_label=text_label or title or "",
+                        field_name="Find",
+                        item_name=title or "", item_guid="",
+                        reason=("target text lookup by title failed: "
+                                f"{type(e).__name__}: {e}"),
+                    ),
+                    ctx,
+                    category=GrammarCategory.TEXTS,
+                )
                 match = None
             if match is not None:
                 return ReferenceAction.UPDATE, _guid_str(match)
@@ -515,7 +641,7 @@ def _source_genres(source, source_text) -> list:
     return list(coll)
 
 
-def _decide_genres(source_text, source, target, resolver_cache, dropped):
+def _decide_genres(source_text, source, target, resolver_cache, dropped, ctx=None):
     """Resolve `GenresRC` via the shared resolver → tuple[ReferenceDecision].
 
     Each source genre possibility is decided (LINK/CREATE/UPDATE/REPORT_DROPPED)
@@ -533,11 +659,17 @@ def _decide_genres(source_text, source, target, resolver_cache, dropped):
     except Exception as e:
         _log.warning("texts.plan: genres of text %s could not be read: %s: %s",
                      text_guid, type(e).__name__, e)
-        dropped.append(DroppedItemRecord(
-            owner_kind="Text", owner_guid=text_guid, owner_label="",
-            field_name=spec.field_name, item_name="", item_guid="",
-            reason=f"text genres could not be read from the source: {type(e).__name__}: {e}",
-        ))
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid=text_guid, owner_label="",
+                field_name=spec.field_name, item_name="", item_guid="",
+                reason=f"text genres could not be read from the source: "
+                       f"{type(e).__name__}: {e}",
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
         return ()
     for g in genres:
         try:
@@ -547,13 +679,18 @@ def _decide_genres(source_text, source, target, resolver_cache, dropped):
         except Exception as e:
             _log.warning("texts.plan: genre %s of text %s could not be decided: %s: %s",
                          _guid_str(g), text_guid, type(e).__name__, e)
-            _references.append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="Text", owner_guid=text_guid, owner_label="",
-                field_name=spec.field_name, item_name=_references._item_label(g),
-                item_guid=_guid_str(g),
-                reason=("text genre could not be resolved against the target: "
-                        f"{type(e).__name__}: {e}"),
-            ))
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Text", owner_guid=text_guid, owner_label="",
+                    field_name=spec.field_name, item_name=_references._item_label(g),
+                    item_guid=_guid_str(g),
+                    reason=("text genre could not be resolved against the target: "
+                            f"{type(e).__name__}: {e}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
             continue
         if decision is None:
             continue
@@ -582,47 +719,94 @@ def _walk_paragraphs(source_text, source, target, ctx, ws_map, tgt_ws_ids,
     para_plans: List[ParagraphPlan] = []
     seg_ops = getattr(source, "Segments", None)
     para_ops = getattr(source, "Paragraphs", None)
-    try:
-        paragraphs = list(source.Texts.GetParagraphs(source_text) or [])
-    except Exception:
+    paragraphs: List = []
+    para_read_err = None
+    get_paras = getattr(getattr(source, "Texts", None), "GetParagraphs", None)
+    if callable(get_paras):
         try:
-            paragraphs = list(para_ops.GetAll(source_text) or []) if para_ops else []
-        except Exception:
-            paragraphs = []
+            paragraphs = list(get_paras(source_text) or [])
+        except Exception as e:
+            para_read_err = e
+    if para_read_err is not None:
+        if para_ops is not None:
+            get_all = getattr(para_ops, "GetAll", None)
+            if callable(get_all):
+                try:
+                    paragraphs = list(get_all(source_text) or [])
+                    para_read_err = None
+                except Exception as e:
+                    para_read_err = e
+        if para_read_err is not None:
+            _log.warning(
+                "texts.plan: paragraphs of text %s could not be read: %s: %s",
+                text_guid, type(para_read_err).__name__, para_read_err)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Text", owner_guid=text_guid or "?", owner_label=text_label,
+                    field_name="Paragraphs",
+                    item_name=text_label or "", item_guid="",
+                    reason=("text paragraphs could not be read from the source: "
+                            f"{type(para_read_err).__name__}: {para_read_err}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
+            return tuple(para_plans)
 
     for para in paragraphs:
         para_guid = _guid_str(para)
         para_baseline = capture_per_ws(
             lambda o, h: para_ops.GetText(o, h), para, source, ws_map, tgt_ws_ids,
             owner_kind="StTxtPara", owner_guid=para_guid, owner_label=text_label,
-            field_name="Contents", dropped=dropped,
+            field_name="Contents", dropped=dropped, ctx=ctx,
         ) if para_ops else {}
 
         seg_plans: List[SegmentPlan] = []
-        try:
-            segments = list(seg_ops.GetAll(para) or []) if seg_ops else []
-        except Exception:
-            segments = []
+        segments: List = []
+        if seg_ops is not None:
+            get_all = getattr(seg_ops, "GetAll", None)
+            if callable(get_all):
+                try:
+                    segments = list(get_all(para) or [])
+                except Exception as e:
+                    _log.warning(
+                        "texts.plan: segments of paragraph %s could not be read: %s: %s",
+                        para_guid, type(e).__name__, e)
+                    _categories_mod._append_dropped_once_or_exec_skip(
+                        dropped,
+                        DroppedItemRecord(
+                            owner_kind="StTxtPara", owner_guid=para_guid or "?",
+                            owner_label=text_label,
+                            field_name="Segments",
+                            item_name=text_label or "", item_guid="",
+                            reason=("paragraph segments could not be read from the "
+                                    f"source: {type(e).__name__}: {e}"),
+                        ),
+                        ctx,
+                        category=GrammarCategory.TEXTS,
+                    )
+                    segments = []
         for seg in segments:
             seg_guid = _guid_str(seg)
             baseline_text = _safe(lambda: seg_ops.GetBaselineText(seg)) if seg_ops else None
             baseline = capture_vernacular(
                 baseline_text, source, ws_map, tgt_ws_ids,
                 owner_kind="Segment", owner_guid=seg_guid, owner_label=text_label,
-                field_name="BaselineText", dropped=dropped,
+                field_name="BaselineText", dropped=dropped, ctx=ctx,
             )
             free_tr = capture_per_ws(
                 lambda o, h: seg_ops.GetFreeTranslation(o, h), seg, source, ws_map, tgt_ws_ids,
                 owner_kind="Segment", owner_guid=seg_guid, owner_label=text_label,
-                field_name="FreeTranslation", dropped=dropped,
+                field_name="FreeTranslation", dropped=dropped, ctx=ctx,
             )
             lit_tr = capture_per_ws(
                 lambda o, h: seg_ops.GetLiteralTranslation(o, h), seg, source, ws_map, tgt_ws_ids,
                 owner_kind="Segment", owner_guid=seg_guid, owner_label=text_label,
-                field_name="LiteralTranslation", dropped=dropped,
+                field_name="LiteralTranslation", dropped=dropped, ctx=ctx,
             )
             notes = _capture_notes(seg, seg_ops, source, ws_map, tgt_ws_ids,
-                                   seg_guid, text_label, dropped)
+                                   seg_guid, text_label, dropped, ctx=ctx)
 
             # US2 delegation (T025): human-evaluated analyses + alignment.
             analyses = tuple(_wordforms.plan_analyses(
@@ -632,7 +816,7 @@ def _walk_paragraphs(source_text, source, target, ctx, ws_map, tgt_ws_ids,
             # US5 (T034): per-segment text-markup tag references.
             tag_decisions, tag_source_guids = _decide_segment_tags(
                 tags_by_seg.get(seg_guid, ()), source, target,
-                resolver_cache, dropped)
+                resolver_cache, dropped, ctx=ctx)
 
             seg_plans.append(SegmentPlan(
                 source_guid=seg_guid,
@@ -653,7 +837,8 @@ def _walk_paragraphs(source_text, source, target, ctx, ws_map, tgt_ws_ids,
     return tuple(para_plans)
 
 
-def _capture_notes(seg, seg_ops, source, ws_map, tgt_ws_ids, seg_guid, text_label, dropped):
+def _capture_notes(seg, seg_ops, source, ws_map, tgt_ws_ids, seg_guid, text_label,
+                   dropped, ctx=None):
     """WS-gated capture of a segment's notes → tuple[str] (best-alt per note).
 
     `Segments.GetNotes` yields note objects; each note's content is a
@@ -665,7 +850,23 @@ def _capture_notes(seg, seg_ops, source, ws_map, tgt_ws_ids, seg_guid, text_labe
         return tuple(out)
     try:
         note_objs = list(seg_ops.GetNotes(seg) or [])
-    except Exception:
+    except Exception as e:
+        _log.warning(
+            "texts.plan: notes of segment %s could not be read: %s: %s",
+            seg_guid, type(e).__name__, e)
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Segment", owner_guid=seg_guid or "?",
+                owner_label=text_label,
+                field_name="Notes",
+                item_name=text_label or "", item_guid="",
+                reason=("segment notes could not be read from the "
+                        f"source: {type(e).__name__}: {e}"),
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
         return tuple(out)
     for note in note_objs:
         content = getattr(note, "Content", None) or note
@@ -682,12 +883,10 @@ def _capture_notes(seg, seg_ops, source, ws_map, tgt_ws_ids, seg_guid, text_labe
                 continue
             src_id = s2i.get(handle, str(handle))
             if gate_ws_id(str(src_id), ws_map, tgt_ws_ids) is None:
-                dropped.append(DroppedItemRecord(
-                    owner_kind="Segment", owner_guid=seg_guid or "?",
-                    owner_label=text_label, field_name="Notes",
-                    item_name=str(text)[:60], item_guid="",
-                    reason="writing system not mapped",
-                ))
+                _report_ws_not_mapped(
+                    dropped, owner_kind="Segment", owner_guid=seg_guid,
+                    owner_label=text_label, field_name="Notes", text=text,
+                    ctx=ctx)
                 continue
             out.append(text)
     return tuple(out)
@@ -707,6 +906,18 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
     """
     text_ops = getattr(source, "Texts", None)
     if text_ops is None:
+        _log.warning("texts.plan: source has no Texts operations surface")
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid="?", owner_label="",
+                field_name="Texts",
+                item_name="", item_guid="",
+                reason="source text inventory is unavailable (no Texts operations)",
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
         return []
     picks = set(getattr(selection, "text_picks", None) or ())
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
@@ -714,8 +925,46 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
 
     try:
         all_texts = list(text_ops.GetAll() or [])
-    except Exception:
+    except Exception as e:
+        _log.warning(
+            "texts.plan: source text inventory could not be read: %s: %s",
+            type(e).__name__, e)
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="Text", owner_guid="?", owner_label="",
+                field_name="TextsOC",
+                item_name="", item_guid="",
+                reason=("source text inventory could not be read: "
+                        f"{type(e).__name__}: {e}"),
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
         return []
+
+    target_texts: Optional[list] = None
+    target_text_ops = getattr(target, "Texts", None)
+    if target_text_ops is not None:
+        try:
+            target_texts = list(target_text_ops.GetAll() or [])
+        except Exception as e:
+            _log.warning(
+                "texts.plan: target text inventory could not be read: %s: %s",
+                type(e).__name__, e)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Text", owner_guid="?", owner_label="",
+                    field_name="TextsOC",
+                    item_name="", item_guid="",
+                    reason=("target text inventory could not be read for "
+                            f"disposition: {type(e).__name__}: {e}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
+            target_texts = []
 
     plans: List[TextTransferPlan] = []
     for text in all_texts:
@@ -725,24 +974,46 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
 
         # Feature 033: capture the owned IStText contents GUID so the target's
         # contents object is created under the SAME identity (read-only here).
+        src_contents_guid = ""
         try:
-            src_contents_guid = _guid_str(text.ContentsOA) if text.ContentsOA is not None else ""
-        except Exception:  # noqa: BLE001 -- absent/duck fake
-            src_contents_guid = ""
+            if text.ContentsOA is not None:
+                src_contents_guid = _guid_str(text.ContentsOA)
+        except Exception as e:  # noqa: BLE001 -- absent/duck fake
+            _log.warning(
+                "texts.plan: ContentsOA of text %s could not be read: %s: %s",
+                src_guid, type(e).__name__, e)
+            _report_plan_scalar_failure(
+                field_name="ContentsOA", text_guid=src_guid, text_label="",
+                reason=("text contents GUID could not be read from the source: "
+                        f"{type(e).__name__}: {e}"),
+                dropped=dropped, ctx=ctx)
 
-        title = _best_str(text_ops, text, "GetName")
-        abbrev = _best_str(text_ops, text, "GetAbbreviation")
-        try:
-            is_translated = text_ops.GetIsTranslated(text)
-        except Exception:
-            is_translated = None
-        source_text_str = _best_str(text_ops, text, "GetSource") or ""
+        title = _plan_best_str(
+            text_ops, text, "GetName", field_name="Name",
+            text_guid=src_guid, text_label="", dropped=dropped, ctx=ctx)
+        abbrev = _plan_best_str(
+            text_ops, text, "GetAbbreviation", field_name="Abbreviation",
+            text_guid=src_guid, text_label=title, dropped=dropped, ctx=ctx)
+        is_translated = _plan_is_translated(
+            text_ops, text, text_guid=src_guid, text_label=title,
+            dropped=dropped, ctx=ctx)
+        source_text_str = (
+            _plan_best_str(
+                text_ops, text, "GetSource", field_name="Source",
+                text_guid=src_guid, text_label=title, dropped=dropped, ctx=ctx)
+            or "")
 
-        _n_drops_before = len(dropped)
+        _n_drops_before = len(dropped) if dropped is not None else 0
         action, target_guid = _text_disposition(
-            target, src_guid, title, source=source, source_text=text)
-        genre_decisions = _decide_genres(text, source, target, resolver_cache, dropped)
-        tags_by_seg = _tags_by_begin_segment(source, text)
+            target, src_guid, title, source=source, source_text=text,
+            all_targets=target_texts, dropped=dropped, ctx=ctx,
+            text_guid=src_guid, text_label=title)
+        genre_decisions = _decide_genres(
+            text, source, target, resolver_cache, dropped, ctx=ctx)
+        tags_by_seg = _tags_by_begin_segment(
+            source, text, dropped=dropped, ctx=ctx,
+            text_guid=src_guid, text_label=title,
+        )
         paragraphs = _walk_paragraphs(
             text, source, target, ctx, ws_map, tgt_ws_ids,
             resolver_cache, dropped, src_guid, title,
@@ -750,7 +1021,7 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
         )
         # Issue #192: stamp this text's drops with its GUID so Move can leave
         # out the planned drops of a text it skips whole.
-        if src_guid:
+        if src_guid and dropped is not None:
             dropped[_n_drops_before:] = [
                 dataclasses.replace(d, text_guid=src_guid)
                 if dataclasses.is_dataclass(d) else d
@@ -771,6 +1042,67 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
         ))
     _log.debug("plan_texts: built %d text plan(s) (picks=%d)", len(plans), len(picks))
     return plans
+
+
+def _report_plan_scalar_failure(*, field_name, text_guid, text_label, reason,
+                                dropped, ctx):
+    """Never-silent plan-time scalar read failure (issue #516, FR-023)."""
+    _categories_mod._append_dropped_once_or_exec_skip(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="Text",
+            owner_guid=text_guid or "?",
+            owner_label=text_label or "",
+            field_name=field_name,
+            item_name=text_label or "",
+            item_guid="",
+            reason=reason,
+        ),
+        ctx,
+        category=GrammarCategory.TEXTS,
+    )
+
+
+def _plan_best_str(text_ops, text, method, *, field_name, text_guid, text_label,
+                   dropped, ctx):
+    """Plan-phase best-alt getter; reports read failures (never silent)."""
+    fn = getattr(text_ops, method, None)
+    if fn is None:
+        return ""
+    try:
+        val = fn(text)
+    except Exception as e:
+        _log.warning(
+            "texts.plan: %s of text %s could not be read: %s: %s",
+            field_name, text_guid, type(e).__name__, e)
+        _report_plan_scalar_failure(
+            field_name=field_name, text_guid=text_guid, text_label=text_label,
+            reason=(f"text {field_name} could not be read from the source: "
+                    f"{type(e).__name__}: {e}"),
+            dropped=dropped, ctx=ctx)
+        return ""
+    if not val or val in ("***",):
+        return ""
+    return str(val)
+
+
+def _plan_is_translated(text_ops, text, *, text_guid, text_label, dropped, ctx):
+    """Plan-phase `GetIsTranslated`; reports read failures (never silent)."""
+    fn = getattr(text_ops, "GetIsTranslated", None)
+    if fn is None:
+        return None
+    try:
+        return fn(text)
+    except Exception as e:
+        _log.warning(
+            "texts.plan: IsTranslated of text %s could not be read: %s: %s",
+            text_guid, type(e).__name__, e)
+        _report_plan_scalar_failure(
+            field_name="IsTranslated", text_guid=text_guid, text_label=text_label,
+            reason=("text translation-complete flag could not be read from "
+                    f"the source: {type(e).__name__}: {e}"),
+            dropped=dropped, ctx=ctx)
+        return None
 
 
 def _best_str(ops, obj, method: str) -> str:
