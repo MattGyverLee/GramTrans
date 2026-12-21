@@ -32,12 +32,14 @@ import logging
 from typing import List, Optional
 
 if __package__:
+    from . import categories as _categories_mod
     from .models import (
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -51,12 +53,14 @@ if __package__:
     from . import texts as _texts
     from .lcm_unwrap import unwrap as _unwrap
 else:  # pragma: no cover
+    import categories as _categories_mod  # type: ignore
     from models import (  # type: ignore
         AlignmentToken,
         AlignmentTokenKind,
         AnalysisPlan,
         DroppedItemRecord,
         EvalVerdict,
+        GrammarCategory,
         GlossPlan,
         IdentityRef,
         MorphBundlePlan,
@@ -468,7 +472,7 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
             verdict = _verdict_from_eval(evaluation)
             wf_label = _first_text(wf_form)
             category_decision = resolve_or_report_category(
-                analysis, target, resolver_cache, dropped,
+                analysis, target, resolver_cache, dropped, ctx=ctx,
                 planned_pos_guids=getattr(ctx, "_planned_pos_guids", None))
             morph_bundles = tuple(plan_morph_bundles(
                 analysis, target, ctx, dropped, context_label=wf_label))
@@ -508,7 +512,7 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
 
 
 def resolve_or_report_category(analysis, target, resolver_cache, dropped,
-                               planned_pos_guids=None):
+                               planned_pos_guids=None, ctx=None):
     """CategoryRA resolve-or-report variant → `models.ReferenceDecision` (FR-011).
 
     Calls `references.decide_reference` against `LangProject.PartsOfSpeechOA`,
@@ -571,7 +575,8 @@ def resolve_or_report_category(analysis, target, resolver_cache, dropped,
             item_guid=_guid_str(category),
             reason="category not in target part-of-speech list",
         )
-        _references.append_dropped_once(dropped, drop)
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
         return ReferenceDecision(
             action=ReferenceAction.REPORT_DROPPED,
             source_item=category,
