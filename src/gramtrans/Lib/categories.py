@@ -7348,6 +7348,33 @@ def _append_dropped_once(dropped: list, record) -> None:
     dropped.append(record)
 
 
+def _append_dropped_once_or_exec_skip(dropped, record, context=None) -> None:
+    """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #462)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is None:
+        return
+    cat = (
+        getattr(context, "_closure_category", None)
+        if context is not None
+        else None
+    ) or GrammarCategory.STEMS
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=cat,
+        source_guid=guid_for_skip,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"{record.owner_kind}.{record.field_name}: {item_label} — "
+            f"{record.reason}"
+        ),
+    ))
+
+
 def _enrich_dropped(owner_class: str, owner_guid: str, src_obj, record):
     """Legacy restamp helper kept for non-reference drop sites that still
     build hollow records locally. Reference-module drops are already owned
@@ -14135,7 +14162,7 @@ def _tss_remap_ws_runs(src_tss, tgt_handle, src_id_by_handle, tgt_handle_by_id,
 
 
 def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
-                                 existing=False, plan=None):
+                                 existing=False, plan=None, context=None):
     """Issue #114: write a LexEntryRef's two VALUE fields -- `HideMinorEntry`
     (Int32) and `Summary` (IMultiString) -- from the per-ref record stashed by
     `_stash_entry_bindings`.
@@ -14177,11 +14204,15 @@ def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
     written = []
 
     def _drop(field_name, item_name, reason):
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="LexEntryRef", owner_guid=ref_guid, owner_label=label,
-            field_name=field_name, item_name=item_name, item_guid="",
-            reason=reason,
-        ))
+        _append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="LexEntryRef", owner_guid=ref_guid, owner_label=label,
+                field_name=field_name, item_name=item_name, item_guid="",
+                reason=reason,
+            ),
+            context=context,
+        )
 
     src_hide = rec.get("hide_minor_entry")
     if src_hide is not None:
@@ -14336,7 +14367,8 @@ def _plan_entryref_update_decisions(src_entry, context, target):
         existing[_guid_str_from(r_typed)] = r_typed
     dropped = getattr(context, "_dropped", None)
     if dropped is None:
-        dropped = []
+        if getattr(context, "_exec_skips", None) is None:
+            dropped = []
     ws_map = getattr(context, "_ws_map", None)
     copy_set = getattr(context, "_copy_set", None) or {}
     out = []
@@ -14347,7 +14379,8 @@ def _plan_entryref_update_decisions(src_entry, context, target):
             continue  # Move creates it; the create rows cover that
         changes = []
         _merge_entryref_value_fields(
-            rec, tgt_ref, target, ws_map, dropped, existing=True, plan=changes)
+            rec, tgt_ref, target, ws_map, dropped, existing=True, plan=changes,
+            context=context)
         for field, old, new in changes:
             out.append(ReferenceDecisionRecord(
                 owner_kind="LexEntryRef", owner_guid=ref_guid,
