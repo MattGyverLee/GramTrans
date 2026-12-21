@@ -629,7 +629,8 @@ def _primary_form(decision: "ReversalDecision"):
     return ws_id, alts[ws_id]
 
 
-def _ensure_target_index(decision: "ReversalDecision", target, tag, resolver_cache, dropped):
+def _ensure_target_index(decision: "ReversalDecision", target, tag, resolver_cache, dropped,
+                          ctx=None):
     """Resolve (or create) the target `IReversalIndex` for `decision`.
     Per-run cache (`resolver_cache[_INDEX_CREATED_KEY]`, keyed by
     `target_ws_id`) so multiple top-level decisions targeting the SAME
@@ -653,7 +654,7 @@ def _ensure_target_index(decision: "ReversalDecision", target, tag, resolver_cac
             "reversals._ensure_target_index: Create failed for ws=%s: %s",
             decision.target_ws_id, exc, exc_info=True,
         )
-        dropped.append(DroppedItemRecord(
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
             owner_kind="ReversalIndex",
             owner_guid="",
             owner_label=decision.target_ws_id,
@@ -697,7 +698,7 @@ def _find_existing_entry_by_form(entries, target, ws_id, text):
 
 
 def _report_reversal_drop(dropped, ctx, record: DroppedItemRecord) -> None:
-    """Issue #521 / #138: prefer ctx collectors, else the per-call dropped list."""
+    """Issue #521 / #523 / #138: prefer ctx collectors, else the per-call dropped list."""
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         references.append_dropped_once(wired_dropped, record)
@@ -848,7 +849,7 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
             "reversals._create_sub_entry: create failed for %s: %s",
             decision.source_entry_guid, exc, exc_info=True,
         )
-        dropped.append(DroppedItemRecord(
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
             owner_kind="ReversalIndexEntry",
             owner_guid=decision.source_entry_guid,
             owner_label="",
@@ -1022,7 +1023,8 @@ def _apply_one_entry(decision: "ReversalDecision", target, ctx, tag, resolver_ca
         _report_formless_entry(decision, dropped, ctx)
         return None
 
-    target_index = _ensure_target_index(decision, target, tag, resolver_cache, dropped)
+    target_index = _ensure_target_index(
+        decision, target, tag, resolver_cache, dropped, ctx)
 
     if parent_target_entry is None:
         if target_index is None:
@@ -1088,7 +1090,7 @@ def apply_reversals(decisions, target, ctx, tag, resolver_cache, dropped) -> Non
                 "apply_reversals: entry %s failed: %s: %s",
                 decision.source_entry_guid, type(exc).__name__, exc,
             )
-            dropped.append(DroppedItemRecord(
+            _report_reversal_drop(dropped, ctx, DroppedItemRecord(
                 owner_kind="ReversalIndexEntry",
                 owner_guid=decision.source_entry_guid,
                 owner_label=_entry_label_from_form_alts(decision.reversal_form_alts),
