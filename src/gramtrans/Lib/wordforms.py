@@ -1531,12 +1531,14 @@ def apply_alignment(target_segment, tokens, ctx, dropped) -> None:
         # rather than silently dropped (SC-006 positional fidelity).
         if ref is None:
             if tok.kind != AlignmentTokenKind.PUNCTUATION:
-                dropped.append(DroppedItemRecord(
+                drop = DroppedItemRecord(
                     owner_kind="Segment", owner_guid=_guid_str(target_segment) or "?",
                     owner_label="", field_name="AnalysesRS",
                     item_name="", item_guid=tok.source_guid,
                     reason="alignment token had no copied target referent",
-                ))
+                )
+                _categories_mod._append_dropped_once_or_exec_skip(
+                    dropped, drop, ctx, category=GrammarCategory.TEXTS)
             continue
         _texts._safe(lambda r=ref: seq.Add(r))
     return None
