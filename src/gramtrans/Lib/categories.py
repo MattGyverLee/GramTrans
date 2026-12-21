@@ -5791,10 +5791,25 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
     # --- T009: adhoc reference wiring ----------------------------------------
     if class_name == "MoAlloAdhocProhib":
         # Wire FirstAllomorphRA (RA -> IMoForm)
-        try:
-            first_allo = getattr(src_rule, "FirstAllomorphRA", None)
-            if first_allo is not None:
+        first_allo = getattr(src_rule, "FirstAllomorphRA", None)
+        if first_allo is not None:
+            try:
                 fa_guid = str(ICmObject(first_allo).Guid).lower()
+            except (AttributeError, TypeError) as exc:
+                # Issue #554: populated FirstAllomorphRA must not swallow GUID reads.
+                _report_adhoc_drop(dropped, DroppedItemRecord(
+                    owner_kind="MoAlloAdhocProhib",
+                    owner_guid=src_guid or "",
+                    owner_label="",
+                    field_name="FirstAllomorphRA",
+                    item_name="FirstAllomorphRA",
+                    item_guid="",
+                    reason=(
+                        f"FirstAllomorphRA reference could not be read "
+                        f"({type(exc).__name__}: {exc})"
+                    ),
+                ), ctx=context)
+            else:
                 tgt_allo = _find_target_obj_by_guid(
                     _iter_all_allomorphs(target), fa_guid)
                 if tgt_allo is not None:
@@ -5808,8 +5823,6 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                         rule_guid=src_guid, field_name="FirstAllomorphRA",
                         member_guid=fa_guid, ctx=context,
                     )
-        except (AttributeError, TypeError):
-            pass
         # Wire AllomorphsRS (read-only seq; use RestOfAllosRS add pattern)
         # AllomorphsRS is computed from FirstAllomorphRA + RestOfAllosRS.
         # We wire RestOfAllosRS by adding each resolved target allomorph.
