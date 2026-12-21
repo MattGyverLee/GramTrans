@@ -403,6 +403,86 @@ def _append_owned_drop(dropped, record, ctx=None) -> None:
     ))
 
 
+def _skip_category_for_owned(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.AFFIXES
+
+
+def _append_owned_drop(dropped, record, ctx=None) -> None:
+    """FR-010 owned report: drop list when wired, else run-report Skip (#410)."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=_skip_category_for_owned(record, ctx),
+        source_guid=guid_for_skip,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {item_label} — {record.reason}",
+    ))
+
+
+def _skip_category_for_owned(record, ctx=None):
+    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
+    if cat is not None:
+        return cat
+    if record.field_name in ("PhoneEnvRC", "PositionRS"):
+        return GrammarCategory.PH_ENVIRONMENT
+    if record.owner_kind == "MoAlloAdhocProhib":
+        return GrammarCategory.ADHOC_COMPOUND_RULES
+    return GrammarCategory.AFFIXES
+
+
+def _append_owned_drop(dropped, record, ctx=None) -> None:
+    """FR-010 owned report: drop list when wired, else run-report Skip (#408)."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=_skip_category_for_owned(record, ctx),
+        source_guid=guid_for_skip,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {item_label} — {record.reason}",
+    ))
+
+
+def _append_msenv_drop(dropped, record, ctx=None) -> None:
+    """MsEnv FR-010 report: drop list when wired, else run-report Skip (#406)."""
+    if dropped is not None:
+        _append_dropped(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    cat = getattr(ctx, "_closure_category", None) or GrammarCategory.AFFIXES
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    item_label = record.item_name or (
+        str(record.item_guid)[:8] if record.item_guid else "?")
+    exec_skips.append(Skip(
+        category=cat,
+        source_guid=guid_for_skip,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {item_label} — {record.reason}",
+    ))
+
+
 def _enrich(record, owner_guid: str, owner_label: str):
     """Legacy restamp for locally-built hollow records. Reference-module
     drops are already owned (#285) and must not go through this."""
@@ -436,9 +516,11 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
     since some of these rows (LexExampleSentence's own DoNotPublishInRC/
     PublishIn) are not registered in the global `REFERENCE_FIELD_MAP`.
 
-    Never raises: `UnmappedItemClassError`/`RuntimeError`/`AttributeError`/
-    `TypeError` from `apply_reference` are logged or recorded as a
-    `DroppedItemRecord` (Principle I -- never silent for a real failure)."""
+    Never raises: any exception from `apply_reference` (including .NET
+    failures that are not `RuntimeError`/`AttributeError`/`TypeError`), and
+    `ImportError` from the lazy `categories` import on the collection-Add
+    path, are logged or recorded as a `DroppedItemRecord` (Principle I /
+    #325 / #344)."""
     if not child_refs:
         return
     target = ctx.target_handle
@@ -464,30 +546,25 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
             except _references.UnmappedItemClassError as exc:
                 _append_dropped(dropped, exc.dropped)  # already owned (#285)
                 continue
-            except RuntimeError as exc:
-                _log.error(
-                    "owned._apply_child_refs: apply_reference failed for %s.%s: %s",
-                    spec.owner_class, spec.field_name, exc, exc_info=True,
+            except Exception as exc:  # noqa: BLE001 -- never-silent (#325)
+                item = getattr(decision, "source_item", None)
+                item_guid = _references._guid_str(item)
+                log_fn = _log.error if isinstance(exc, RuntimeError) else _log.warning
+                log_fn(
+                    "owned._apply_child_refs: apply_reference failed for %s.%s "
+                    "(item=%s): %s",
+                    spec.owner_class, spec.field_name, item_guid, exc,
+                    exc_info=True,
                 )
                 _append_dropped(dropped, DroppedItemRecord(
                     owner_kind=spec.owner_class,
                     owner_guid=owner_guid,
                     owner_label=owner_label,
                     field_name=spec.field_name,
-                    item_name="",
-                    item_guid=_references._guid_str(getattr(decision, "source_item", None)),
-                    reason=f"apply_reference failed: {exc}",
-                ))
-                continue
-            except (AttributeError, TypeError) as exc:
-                _append_dropped(dropped, DroppedItemRecord(
-                    owner_kind=spec.owner_class,
-                    owner_guid=owner_guid,
-                    owner_label=owner_label,
-                    field_name=spec.field_name,
-                    item_name="",
-                    item_guid=_references._guid_str(getattr(decision, "source_item", None)),
-                    reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
+                    item_name=_references._item_label(item) if item else "",
+                    item_guid=item_guid,
+                    reason=(
+                        f"apply_reference failed: {type(exc).__name__}: {exc}"),
                 ))
                 continue
             if not atomic and resolved is not None:
@@ -498,12 +575,25 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                             from . import categories as _categories
                         else:
                             import categories as _categories  # type: ignore
-                    except ImportError:  # pragma: no cover
+                    except ImportError as exc:
                         _log.warning(
                             "owned._apply_child_refs: categories import "
-                            "failed -- cannot Add to %s.%s",
-                            spec.owner_class, spec.field_name,
+                            "failed -- cannot Add to %s.%s: %s",
+                            spec.owner_class, spec.field_name, exc,
+                            exc_info=True,
                         )
+                        _append_dropped(dropped, DroppedItemRecord(
+                            owner_kind=spec.owner_class,
+                            owner_guid=owner_guid,
+                            owner_label=owner_label,
+                            field_name=spec.field_name,
+                            item_name=_references._item_label(item),
+                            item_guid=_references._guid_str(item),
+                            reason=(
+                                "reference collection write failed: "
+                                f"categories import failed: {exc}"
+                            ),
+                        ))
                     else:
                         _categories._add_resolved_to_reference_collection(
                             owner_coll, resolved, dropped=dropped,
@@ -513,6 +603,54 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                             field_name=spec.field_name,
                             source_item=item,
                         )
+
+
+def _lazy_import_pictures():
+    """Deferred `pictures` import for the sub-sense picture passes (#352)."""
+    if __package__:
+        from . import pictures as _pictures
+    else:
+        import pictures as _pictures  # type: ignore
+    return _pictures
+
+
+def _report_subsense_pictures_import_failed(src_child, owner_class, dropped) -> None:
+    """Never-silent twin for a failed lazy import on sub-sense pictures (#352)."""
+    owner_guid = _references._guid_str(src_child)
+    owner_label = _references._item_label(src_child)
+    _append_dropped(dropped, DroppedItemRecord(
+        owner_kind=owner_class,
+        owner_guid=owner_guid,
+        owner_label=owner_label,
+        field_name="PicturesOS",
+        item_name=owner_label,
+        item_guid=owner_guid,
+        reason="pictures import failed; sub-sense pictures not wired",
+    ))
+
+
+def _lazy_import_categories():
+    """Deferred `categories` import shared by the sub-sense reference passes."""
+    if __package__:
+        from . import categories as _categories
+    else:
+        import categories as _categories  # type: ignore
+    return _categories
+
+
+def _report_subsense_categories_import_failed(src_child, owner_class, dropped) -> None:
+    """Never-silent twin for a failed lazy import on the sub-sense reference pass (#350)."""
+    owner_guid = _references._guid_str(src_child)
+    owner_label = _references._item_label(src_child)
+    _append_dropped(dropped, DroppedItemRecord(
+        owner_kind=owner_class,
+        owner_guid=owner_guid,
+        owner_label=owner_label,
+        field_name="(reference fields)",
+        item_name=owner_label,
+        item_guid=owner_guid,
+        reason="categories import failed; sub-sense reference fields not wired",
+    ))
 
 
 def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, tag,
@@ -534,17 +672,15 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
     the reverse (categories -> owned) call and makes the dependency
     genuinely mutual at runtime."""
     try:
-        if __package__:
-            from . import categories as _categories
-        else:
-            import categories as _categories  # type: ignore
-    except ImportError:  # pragma: no cover -- categories.py is always present
+        _categories = _lazy_import_categories()
+    except ImportError as exc:  # pragma: no cover -- categories.py is always present
         _log.warning(
             "owned._apply_full_sense_reference_fields: could not import "
             "categories.py -- skipping the full %s reference-field pass for "
             "a recursively-copied sub-sense (only its own child_refs, if "
-            "any, were applied).", owner_class,
+            "any, were applied): %s", owner_class, exc,
         )
+        _report_subsense_categories_import_failed(src_child, owner_class, dropped)
         return
     ws_map = getattr(ctx, "_ws_map", None)
     owner_guid = _references._guid_str(src_child)
@@ -564,11 +700,14 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
         tag=tag, ws_map=ws_map, source=ctx.source_handle)
     _categories._report_dropped_sense_scope_gaps(src_child, dropped)
     try:
-        if __package__:
-            from . import pictures as _pictures
-        else:
-            import pictures as _pictures  # type: ignore
-    except ImportError:  # pragma: no cover
+        _pictures = _lazy_import_pictures()
+    except ImportError as exc:  # pragma: no cover
+        _log.warning(
+            "owned._apply_full_sense_reference_fields: could not import "
+            "pictures.py -- skipping sense pictures for a recursively-copied "
+            "sub-sense (%s): %s", owner_class, exc,
+        )
+        _report_subsense_pictures_import_failed(src_child, owner_class, dropped)
         return
     _pictures.reproduce_sense_pictures(
         src_child, new_child, ctx, tag, resolver_cache, dropped)
@@ -671,14 +810,29 @@ def _create_owner_plus_type_child(spec, src_child, new_owner, ctx, tag, resolver
                 )
             except _references.UnmappedItemClassError as exc:
                 _append_dropped(dropped, exc.dropped)  # already owned (#285)
-            except RuntimeError as exc:
-                _log.error(
+            except Exception as exc:  # noqa: BLE001 -- never-silent (#346 / #325)
+                log_fn = _log.error if isinstance(exc, RuntimeError) else _log.warning
+                log_fn(
                     "owned._create_owner_plus_type_child: apply_reference "
                     "failed for %s.%s: %s",
                     spec.owner_class, spec.type_ref_field, exc, exc_info=True,
                 )
-            except (AttributeError, TypeError):
-                pass
+                _append_dropped(dropped, DroppedItemRecord(
+                    owner_kind=spec.owner_class,
+                    owner_guid=owner_guid,
+                    owner_label=owner_label,
+                    field_name=spec.type_ref_field or "TypeRA",
+                    item_name=(
+                        _references._item_label(source_type_item)
+                        if source_type_item is not None else ""
+                    ),
+                    item_guid=(
+                        _references._guid_str(source_type_item)
+                        if source_type_item is not None else ""
+                    ),
+                    reason=(
+                        f"apply_reference failed: {type(exc).__name__}: {exc}"),
+                ))
 
     if resolved_type is None:
         fallback = _first_available_item(
@@ -1069,6 +1223,13 @@ def walk_owned_children(src_owner, new_owner, ctx, tag, resolver_cache, dropped,
                         reason="cyclic owned-object reference",
                     ))
                     continue
+                if spec.owner_class == "LexSense":
+                    if __package__:
+                        from . import virtual_ordering as _virtual_ordering
+                    else:
+                        import virtual_ordering as _virtual_ordering  # type: ignore
+                    _virtual_ordering.report_dropped_virtual_orderings(
+                        "LexSense", src_child, ctx, dropped)
                 new_child = _copy_one_owned_child(
                     spec, src_child, new_owner, ctx, tag, resolver_cache, dropped)
                 if new_child is not None:
@@ -1143,16 +1304,14 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
     call time for T030's wiring, so this reverse (owned -> categories) import
     must stay deferred to call time to avoid a module-load-order cycle."""
     try:
-        if __package__:
-            from . import categories as _categories
-        else:
-            import categories as _categories  # type: ignore
-    except ImportError:  # pragma: no cover -- categories.py is always present
+        _categories = _lazy_import_categories()
+    except ImportError as exc:  # pragma: no cover -- categories.py is always present
         _log.warning(
             "owned._plan_full_sense_reference_decisions: could not import "
             "categories.py -- skipping the full %s reference-decision "
-            "preview for a recursively-planned sub-sense.", owner_class,
+            "preview for a recursively-planned sub-sense: %s", owner_class, exc,
         )
+        _report_subsense_categories_import_failed(src_child, owner_class, dropped)
         return ()
     owner_guid = _references._guid_str(src_child)
     records = list(_categories._decide_reference_fields(
@@ -1168,11 +1327,14 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
         tag=None, ws_map=None, source=ctx.source_handle))
     _categories._report_dropped_sense_scope_gaps(src_child, dropped)
     try:
-        if __package__:
-            from . import pictures as _pictures
-        else:
-            import pictures as _pictures  # type: ignore
-    except ImportError:  # pragma: no cover
+        _pictures = _lazy_import_pictures()
+    except ImportError as exc:  # pragma: no cover
+        _log.warning(
+            "owned._plan_full_sense_reference_decisions: could not import "
+            "pictures.py -- skipping sense-picture preview for a "
+            "recursively-planned sub-sense (%s): %s", owner_class, exc,
+        )
+        _report_subsense_pictures_import_failed(src_child, owner_class, dropped)
         return tuple(records)
     records.extend(_pictures.plan_sense_picture_decisions(
         src_child, ctx, resolver_cache, dropped))
@@ -1238,6 +1400,13 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
                         reason="cyclic owned-object reference",
                     ))
                     continue
+                if spec.owner_class == "LexSense":
+                    if __package__:
+                        from . import virtual_ordering as _virtual_ordering
+                    else:
+                        import virtual_ordering as _virtual_ordering  # type: ignore
+                    _virtual_ordering.report_dropped_virtual_orderings(
+                        "LexSense", src_child, ctx, dropped)
                 records.append(ReferenceDecisionRecord(
                     owner_kind=spec.owner_class,
                     owner_guid=owner_guid,
@@ -1391,10 +1560,10 @@ def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
             _link_resolved_item(
                 dropped, new_coll, target_env, src_env,
                 owner_kind="MoForm", owner_guid=owner_guid, owner_label=owner_label,
-                field_name="PhoneEnvRC")
+                field_name="PhoneEnvRC", ctx=ctx)
             continue
         label = _references._item_label(src_env) or env_guid
-        _append_dropped(dropped, DroppedItemRecord(
+        _append_owned_drop(dropped, DroppedItemRecord(
             owner_kind="MoForm",
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -1402,7 +1571,7 @@ def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
             item_name=_references._item_label(src_env),
             item_guid=env_guid,
             reason=f"environment {label} not present in target",
-        ))
+        ), ctx)
 
 
 def _owner_of(obj):
@@ -1489,7 +1658,7 @@ def _reproduce_stem_name_ra(src_allo, new_allo, ctx, dropped) -> None:
         "stem name not found in target POS's StemNamesOC" if target_pos is not None
         else "stem name's owning POS not resolvable in target"
     )
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind="MoForm",
         owner_guid=owner_guid,
         owner_label=owner_label,
@@ -1497,7 +1666,7 @@ def _reproduce_stem_name_ra(src_allo, new_allo, ctx, dropped) -> None:
         item_name=_references._item_label(src_sn),
         item_guid=sn_guid,
         reason=reason,
-    ))
+    ), ctx)
 
 
 def _apr_member_fields(apr) -> list:
@@ -1846,9 +2015,9 @@ def _reproduce_msenv_pos_ra(src_allo, new_allo, ctx, tag, resolver_cache,
                 dropped, exc, src_pos, owner_kind="MoAffixAllomorph",
                 owner_guid=_references._guid_str(src_allo),
                 owner_label=_references._item_label(src_allo),
-                field_name="MsEnvPartOfSpeechRA")
+                field_name="MsEnvPartOfSpeechRA", ctx=ctx)
         return
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph",
         owner_guid=_references._guid_str(src_allo),
         owner_label=_references._item_label(src_allo),
@@ -1856,7 +2025,7 @@ def _reproduce_msenv_pos_ra(src_allo, new_allo, ctx, tag, resolver_cache,
         item_name=_references._item_label(src_pos),
         item_guid=_references._guid_str(src_pos),
         reason="target POS not present and could not be created",
-    ))
+    ), ctx)
 
 
 def _plan_msenv_pos_ra(src_allo, ctx, dropped, resolver_cache=None) -> list:
@@ -1899,13 +2068,13 @@ def _plan_msenv_pos_ra(src_allo, ctx, dropped, resolver_cache=None) -> list:
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
             field_name="MsEnvPartOfSpeechRA", action=ReferenceAction.CREATE,
             item_name=pos_name, item_guid=pos_guid)]
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
         owner_label=_references._item_label(src_allo),
         field_name="MsEnvPartOfSpeechRA", item_name=pos_name,
         item_guid=pos_guid,
         reason="target POS not present and could not be created",
-    ))
+    ), ctx)
     return []
 
 
@@ -1958,15 +2127,15 @@ def _reproduce_inflection_classes_rc(src_allo, new_allo, ctx, tag,
             _link_resolved_item(
                 dropped, new_coll, target_class, src_class,
                 owner_kind="MoAffixAllomorph", owner_guid=owner_guid, owner_label=owner_label,
-                field_name="InflectionClassesRC")
+                field_name="InflectionClassesRC", ctx=ctx)
             continue
-        _append_dropped(dropped, DroppedItemRecord(
+        _append_owned_drop(dropped, DroppedItemRecord(
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
             owner_label=owner_label, field_name="InflectionClassesRC",
             item_name=_references._item_label(src_class),
             item_guid=_references._guid_str(src_class),
             reason=_INFLCLASS_OUT_OF_CLOSURE_REASON,
-        ))
+        ), ctx)
 
 
 def _plan_inflection_classes_rc(src_allo, ctx, dropped, resolver_cache=None) -> list:
@@ -2097,18 +2266,19 @@ def _nested_specs(complex_value) -> list:
     return list(_cast_ifs_feat_struc(nested).FeatureSpecsOC)
 
 
-def _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label) -> None:
+def _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label,
+                            ctx=None) -> None:
     """Report a structure type that did not arrive: flexicon refuses the whole
     write when the target lacks the type, and this leg sets specs only."""
     src_type = getattr(src_fs, "TypeRA", None)
     if src_type is None or getattr(new_fs, "TypeRA", None) is not None:
         return
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_msenv_drop(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
         owner_label=owner_label, field_name="MsEnvFeaturesOA",
         item_name=_references._item_label(src_type),
         item_guid=_references._guid_str(src_type),
-        reason="feature structure copied without its type"))
+        reason="feature structure copied without its type"), ctx)
 
 
 def _existing_msenv_struct(new_allo):
@@ -2240,33 +2410,34 @@ def _msenv_feature_factories(target):
 
 
 def _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
-                     reason=_MSENV_FEATSTRUC_UNRESOLVABLE_REASON):
+                     reason=_MSENV_FEATSTRUC_UNRESOLVABLE_REASON, ctx=None):
     """REPORT_DROPPED for one MsEnv feature-value spec that is unresolvable/
     complex, or (per `reason`) failed to write (never-silent, G1). Item identity
     is the value when present, else the feature (a complex/open spec has no
     value)."""
     item = src_val if src_val is not None else src_feat
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_msenv_drop(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
         owner_label=owner_label, field_name="MsEnvFeaturesOA",
         item_name=_references._item_label(item),
         item_guid=_references._guid_str(item),
         reason=reason,
-    ))
+    ), ctx)
 
 
-def _drop_msenv_field(dropped, owner_guid, owner_label, src_fs, reason) -> None:
+def _drop_msenv_field(dropped, owner_guid, owner_label, src_fs, reason,
+                      ctx=None) -> None:
     """Field-level REPORT_DROPPED for the whole `MsEnvFeaturesOA` (identity =
     the source structure) -- used when the structure is present but cannot be
     reproduced as a unit (specs unreadable, factory unobtainable, or the
     create/assign failed). Keeps the never-silent guarantee (G1) and the cycle-16 rollout backstop."""
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_msenv_drop(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
         owner_label=owner_label, field_name="MsEnvFeaturesOA",
         item_name=_references._item_label(src_fs),
         item_guid=_references._guid_str(src_fs),
         reason=reason,
-    ))
+    ), ctx)
 
 
 def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
@@ -2295,7 +2466,7 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
     specs = _read_msenv_feature_specs(src_fs)
     if specs is None:  # present but unreadable -> never-silent field drop
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
-                          _MSENV_FEATSTRUC_UNREADABLE_REASON)
+                          _MSENV_FEATSTRUC_UNREADABLE_REASON, ctx=ctx)
         return
     if not specs:  # genuinely empty structure -> no-op (never create empty)
         return
@@ -2307,7 +2478,8 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
         return
     resolved, unresolved = _partition_msenv_specs(missing, target)
     for src_feat, src_val in unresolved:
-        _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val)
+        _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
+                         ctx=ctx)
     if not resolved:  # nothing resolvable -> never an empty struct
         if new_fs is not None and not have:
             _clear_msenv_struct(new_allo)
@@ -2319,7 +2491,7 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
         # Every resolvable spec is lost with the (uncreatable) structure -- report
         # the field once rather than silently drop (never-silent, G1).
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
-                          _MSENV_FEATSTRUC_UNCREATABLE_REASON)
+                          _MSENV_FEATSTRUC_UNCREATABLE_REASON, ctx=ctx)
         return
     fs_factory, cv_factory = factories
     if new_fs is None:
@@ -2333,7 +2505,7 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
                 "owned._reproduce_msenv_features_oa: structure create/assign failed "
                 "for allomorph %s: %s", owner_guid, exc, exc_info=True)
             _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
-                              _MSENV_FEATSTRUC_WRITE_FAILED_REASON)
+                              _MSENV_FEATSTRUC_WRITE_FAILED_REASON, ctx=ctx)
             return
     landed = False
     for src_spec, target_feat, target_val in resolved:
@@ -2352,11 +2524,12 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
                 "for allomorph %s: %s", owner_guid, exc, exc_info=True)
             _drop_msenv_spec(dropped, owner_guid, owner_label,
                              target_feat, target_val,
-                             _MSENV_FEATSPEC_WRITE_FAILED_REASON)
+                             _MSENV_FEATSPEC_WRITE_FAILED_REASON, ctx=ctx)
     if not landed and not have:  # every spec failed (each reported)
         _clear_msenv_struct(new_allo)
         return
-    _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label)
+    _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label,
+                            ctx=ctx)
 
 
 def _clear_msenv_struct(new_allo) -> None:
@@ -2417,7 +2590,7 @@ def _plan_msenv_features_oa(src_allo, ctx, dropped) -> list:
     specs = _read_msenv_feature_specs(src_fs)
     if specs is None:  # present but unreadable -> parity with Move's field drop
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
-                          _MSENV_FEATSTRUC_UNREADABLE_REASON)
+                          _MSENV_FEATSTRUC_UNREADABLE_REASON, ctx=ctx)
         return []
     if not specs:  # genuinely empty structure -> no-op
         return []
@@ -2426,10 +2599,11 @@ def _plan_msenv_features_oa(src_allo, ctx, dropped) -> list:
     resolved, unresolved = _partition_msenv_specs(
         [sp for sp in specs if sp not in carried], ctx.target_handle)
     for src_feat, src_val in unresolved:
-        _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val)
+        _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
+                         ctx=ctx)
     if resolved and _msenv_feature_factories(ctx.target_handle) is None:
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
-                          _MSENV_FEATSTRUC_UNCREATABLE_REASON)
+                          _MSENV_FEATSTRUC_UNCREATABLE_REASON, ctx=ctx)
         return []
     records: list = []
     for spec in carried:
@@ -2478,10 +2652,10 @@ def _reproduce_position_rs(src_allo, new_allo, ctx, dropped) -> None:
             _link_resolved_item(
                 dropped, new_coll, target_env, src_env,
                 owner_kind="MoAffixAllomorph", owner_guid=owner_guid, owner_label=owner_label,
-                field_name="PositionRS")
+                field_name="PositionRS", ctx=ctx)
             continue
         label = _references._item_label(src_env) or env_guid
-        _append_dropped(dropped, DroppedItemRecord(
+        _append_owned_drop(dropped, DroppedItemRecord(
             owner_kind="MoAffixAllomorph",
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -2489,7 +2663,7 @@ def _reproduce_position_rs(src_allo, new_allo, ctx, dropped) -> None:
             item_name=_references._item_label(src_env),
             item_guid=env_guid,
             reason=f"position environment {label} not present in target",
-        ))
+        ), ctx)
 
 
 def _plan_position_rs(src_allo, ctx, dropped) -> list:
@@ -2688,11 +2862,11 @@ def _plan_stem_name_ra_decision(src_allo, ctx, dropped) -> list:
         "stem name not found in target POS's StemNamesOC" if target_pos is not None
         else "stem name's owning POS not resolvable in target"
     )
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind="MoForm", owner_guid=owner_guid, owner_label=owner_label,
         field_name="StemNameRA", item_name=_references._item_label(src_sn),
         item_guid=sn_guid, reason=reason,
-    ))
+    ), ctx)
     return []
 
 
