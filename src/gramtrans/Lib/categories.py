@@ -17960,16 +17960,54 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
                     f"but SegmentsRC wiring failed mid-loop: {e!r}. "
                     f"Investigate target LCM state before retrying."
                 ) from e
+        dropped = getattr(context, "_dropped", None)
         try:
             apply_carrier_b(new_nc, cache.DefaultAnalWs, tag, strict=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Issue #581: Carrier B must not vanish when only exec_skips is wired.
+            _report_natural_class_drop(
+                dropped,
+                nc_guid=src_guid,
+                class_name=class_name,
+                field_name="ImportResidue",
+                item_name=src_guid or class_name or "NaturalClass",
+                reason=(
+                    f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+                ),
+                ctx=context,
+            )
         return new_nc
     finally:
         _run_tail_once(
             context, target, tag, "_did_nc_features_guard",
             GrammarCategory.NATURAL_CLASSES, _guard_nc_features_transferred,
         )
+
+
+def _report_natural_class_drop(dropped, *, nc_guid, class_name, field_name,
+                               item_name, reason, ctx=None) -> None:
+    """Natural-class field reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind=class_name or "PhNCSegments",
+            owner_guid=nc_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or nc_guid or class_name or "",
+            item_guid=nc_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (nc_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.NATURAL_CLASSES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
 
 
 def _report_nc_segments_drop(dropped, record, context=None) -> None:
