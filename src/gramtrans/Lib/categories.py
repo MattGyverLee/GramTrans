@@ -3160,11 +3160,22 @@ def feature_struct_types_execute_action(
             src_guid, e,
         )
 
+    dropped = getattr(context, "_dropped", None)
     try:
         cache = getattr(target, "Cache")
         apply_carrier_b(new_type, cache.DefaultAnalWs, tag)
-    except Exception:
-        pass
+    except Exception as exc:
+        _report_feat_struc_type_carrier_drop(
+            dropped,
+            category=GrammarCategory.FEATURE_STRUCT_TYPES,
+            type_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "FeatStrucType",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
 
     return new_type
 
@@ -3419,11 +3430,22 @@ def phon_feat_types_execute_action(
             src_guid, e,
         )
 
+    dropped = getattr(context, "_dropped", None)
     try:
         cache = getattr(target, "Cache")
         apply_carrier_b(new_type, cache.DefaultAnalWs, tag)
-    except Exception:
-        pass
+    except Exception as exc:
+        _report_feat_struc_type_carrier_drop(
+            dropped,
+            category=GrammarCategory.PHON_FEAT_TYPES,
+            type_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "FeatStrucType",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
 
     return new_type
 
@@ -3748,6 +3770,33 @@ def _record_features_rs_add_failure(context, *, type_guid, type_label,
         detail=(
             f"FeaturesRS member {member_guid or member_label}: {reason}"
         ),
+    ))
+
+
+def _report_feat_struc_type_carrier_drop(dropped, *, category, type_guid,
+                                         field_name, item_name, reason,
+                                         ctx=None) -> None:
+    """Struct-type Carrier B: drop list when wired, else Skip (#138, #587)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="FsFeatStrucType",
+            owner_guid=type_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or type_guid or "FeatStrucType",
+            item_guid=type_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (type_guid or "").lower()
+    exec_skips.append(Skip(
+        category=category,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
     ))
 
 
