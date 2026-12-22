@@ -4471,8 +4471,20 @@ def exception_features_execute_action(action: PlannedAction, context: RunContext
 
     exc_oc = getattr(target_pos, "ExceptionFeaturesOC", None)
     if exc_oc is None:
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.EXCEPTION_FEATURES,
+                source_guid=src_compound,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "ExceptionFeaturesOC unavailable on target POS %s: "
+                    "cannot wire exception-feature link" % pos_guid
+                ),
+            ))
         return ActionOutcome.skipped(
             "ExceptionFeaturesOC unavailable on target POS %s" % pos_guid,
+            recorded=exec_skips is not None,
         )
     dropped = getattr(context, "_dropped", None)
     if _try_add_exception_features_oc_member(
