@@ -5132,11 +5132,6 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
     from SIL.LCModel import ICmSemanticDomainFactory, ICmObject, ICmPossibility, ICmPossibilityList
     from System import Guid as DotNetGuid
 
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
-
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
@@ -5197,6 +5192,8 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
     except Exception as e:
         raise _create_guid_failure("ICmSemanticDomainFactory", src_guid, e) from e
 
+    dropped = getattr(context, "_dropped", None)
+
     if src_owner_guid:
         target_parent_raw = None
         for sd in _walk_possibilities(target_list):
@@ -5224,7 +5221,12 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
                 src_obj, new_sd, _SEMANTIC_DOMAIN_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
             )
-            apply_carrier_b(new_sd, ws, tag)
+            _stamp_entry_type_carrier_b(
+                new_sd, ws, tag, dropped=dropped,
+                category=GrammarCategory.SEMANTIC_DOMAINS,
+                type_guid=src_guid, factory_label="ICmSemanticDomainFactory",
+                ctx=context,
+            )
             return new_sd
         _safe_add_to_owner(
             new_sd, ICmPossibility(target_parent_raw).SubPossibilitiesOS,
@@ -5243,7 +5245,12 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
         src_obj, new_sd, _SEMANTIC_DOMAIN_MULTISTRINGS,
         source=source, target=target, ws_map=ws_mapping,
     )
-    apply_carrier_b(new_sd, ws, tag)
+    _stamp_entry_type_carrier_b(
+        new_sd, ws, tag, dropped=dropped,
+        category=GrammarCategory.SEMANTIC_DOMAINS,
+        type_guid=src_guid, factory_label="ICmSemanticDomainFactory",
+        ctx=context,
+    )
     return new_sd
 
 
