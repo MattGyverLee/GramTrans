@@ -16254,8 +16254,18 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
                           source_guid=src_guid)
             try:
                 apply_carrier_b(new_typed, ws, tag, strict=False)
-            except Exception:
-                pass
+            except Exception as exc:
+                # Issue #589: Carrier B must not vanish when only exec_skips is wired.
+                _report_affix_template_carrier_drop(
+                    dropped,
+                    template_guid=src_guid,
+                    field_name="ImportResidue",
+                    item_name=src_guid or "AffixTemplate",
+                    reason=(
+                        f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+                    ),
+                    ctx=context,
+                )
     else:
         _outcome = ActionOutcome.skipped(
             "source affix template %s not found in the source project" % src_guid)
@@ -16266,6 +16276,32 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
     _run_tail_once(context, target, tag, "_did_171_subpass",
                    GrammarCategory.AFFIX_TEMPLATES, _run_171_subpass)
     return _outcome
+
+
+def _report_affix_template_carrier_drop(dropped, *, template_guid, field_name,
+                                        item_name, reason, ctx=None) -> None:
+    """Affix-template Carrier B: drop list when wired, else Skip (#138, #589)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="MoInflAffixTemplate",
+            owner_guid=template_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or template_guid or "AffixTemplate",
+            item_guid=template_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (template_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.AFFIX_TEMPLATES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
 
 
 # ----- stems (Phase 3c US3, memo step 18) ----------------------------------
