@@ -6114,8 +6114,19 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
 
     try:
         apply_carrier_b(new_rule, cache.DefaultAnalWs, tag, strict=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #571: Carrier B must not vanish when only exec_skips is wired.
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=class_name,
+            owner_guid=src_guid or "",
+            owner_label="",
+            field_name="ImportResidue",
+            item_name=src_guid or class_name,
+            item_guid=src_guid or "",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+        ), ctx=context)
     return new_rule
 
 
