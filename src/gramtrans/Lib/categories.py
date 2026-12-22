@@ -7014,18 +7014,58 @@ def _guid_arg_for_create(guid_str: str):
         return guid_str
 
 
+def _report_closure_pos_drop(dropped, *, pos_guid, field_name, item_name,
+                             reason, ctx=None) -> None:
+    """Closure-created POS reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PartOfSpeech",
+            owner_guid=pos_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or pos_guid or "PartOfSpeech",
+            item_guid=pos_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (pos_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.GRAM_CATEGORIES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def _sync_pos_properties(context, new_pos, src_pos, ws_mapping, tag) -> None:
     """Best-effort Name/Abbreviation/Description sync + Carrier B residue on a
     freshly-created POS -- the same `GetSyncableProperties` /
     `ApplySyncableProperties(ws_map=...)` remap the closure path applies. Every
     step is host-only and wrapped: host-free fakes skip it (props are a no-op
     for a fake POS)."""
+    dropped = getattr(context, "_dropped", None)
+    pos_guid = _guid_str_from(src_pos) or _guid_str_from(new_pos)
     try:
         props = context.source_handle.POS.GetSyncableProperties(src_pos)
         context.target_handle.POS.ApplySyncableProperties(
             new_pos, props, ws_map=ws_mapping)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #591: closure POS sync must not vanish when only exec_skips is wired.
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "closure POS %s: sync failed: %s: %s",
+            pos_guid, type(exc).__name__, exc)
+        _report_closure_pos_drop(
+            dropped,
+            pos_guid=pos_guid,
+            field_name="SyncableProperties",
+            item_name=pos_guid,
+            reason=f"POS sync failed: {type(exc).__name__}: {exc}",
+            ctx=context,
+        )
     try:
         if __package__:
             from .residue import apply_carrier_b
@@ -7034,8 +7074,18 @@ def _sync_pos_properties(context, new_pos, src_pos, ws_mapping, tag) -> None:
         ws = getattr(getattr(context.target_handle, "Cache", None),
                      "DefaultAnalWs", None)
         apply_carrier_b(new_pos, ws, tag)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #591: Carrier B must not vanish when only exec_skips is wired.
+        _report_closure_pos_drop(
+            dropped,
+            pos_guid=pos_guid,
+            field_name="ImportResidue",
+            item_name=pos_guid or "PartOfSpeech",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
 
 
 def resolve_or_create_target_pos(context, src_pos, ws_mapping, tag, _seen=None):
