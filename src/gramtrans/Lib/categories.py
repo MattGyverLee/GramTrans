@@ -18164,6 +18164,32 @@ def ph_environment_plan_action(piece, context, ws_mapping):
     )
 
 
+def _report_ph_environment_drop(dropped, *, env_guid, field_name, item_name,
+                                reason, ctx=None) -> None:
+    """PhEnvironment field reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhEnvironment",
+            owner_guid=env_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or env_guid or "PhEnvironment",
+            item_guid=env_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (env_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.PH_ENVIRONMENT,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def ph_environment_execute_action(action, context, ws_mapping, tag):
     from SIL.LCModel import IPhEnvironmentFactory
     if __package__:
@@ -18185,6 +18211,7 @@ def ph_environment_execute_action(action, context, ws_mapping, tag):
     new_env, _preserved = _create_with_guid(
         IPhEnvironmentFactory, owner, src_guid, target,
     )
+    dropped = getattr(context, "_dropped", None)
     try:
         props = source.Environments.GetSyncableProperties(src_env)
         target.Environments.ApplySyncableProperties(new_env, props, ws_map=ws_mapping)
@@ -18198,10 +18225,30 @@ def ph_environment_execute_action(action, context, ws_mapping, tag):
         _logging.getLogger("gramtrans.Lib.categories").warning(
             "environment %s created GUID-only; property copy failed: %s: %s",
             src_guid, type(exc).__name__, exc)
+        _report_ph_environment_drop(
+            dropped,
+            env_guid=src_guid,
+            field_name="SyncableProperties",
+            item_name=src_guid,
+            reason=(
+                f"Environments sync failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     try:
         apply_carrier_b(new_env, cache.DefaultAnalWs, tag, strict=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #575: Carrier B must not vanish when only exec_skips is wired.
+        _report_ph_environment_drop(
+            dropped,
+            env_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "PhEnvironment",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     return new_env
 
 
