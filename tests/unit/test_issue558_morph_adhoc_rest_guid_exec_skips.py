@@ -55,6 +55,7 @@ def _run_execute(monkeypatch, *, dropped, ctx_overrides, rule_guid: str):
         AdhocCoProhibitionsOC = []
 
     class _Cache:
+        DefaultAnalWs = 1
         LangProject = type("LP", (), {
             "MorphologicalDataOA": _MorphData(),
         })()
