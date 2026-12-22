@@ -4433,7 +4433,14 @@ def exception_features_execute_action(action: PlannedAction, context: RunContext
     # same resolution its plan-time twin above makes.
     target_pos = _target_pos_for_source_guid(context, target, pos_guid)
     if target_pos is None:
-        return ActionOutcome.skipped("owner part of speech %s not present in the destination" % pos_guid)
+        _report_owner_pos_unresolved(
+            context, GrammarCategory.EXCEPTION_FEATURES, src_compound,
+            pos_guid, "exception-feature link",
+        )
+        return ActionOutcome.skipped(
+            "owner part of speech not present in the destination (reported via exec_skips)",
+            recorded=getattr(context, "_exec_skips", None) is not None,
+        )
 
     # Find target IFsSymFeatVal by GUID in the feature system.
     cache = getattr(target, "Cache")
