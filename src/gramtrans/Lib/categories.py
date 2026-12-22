@@ -1349,6 +1349,32 @@ def pos_plan_action(piece, context: RunContext, ws_mapping: WSMapping):
     return _plan_pos_piece(piece, context, GrammarCategory.POS)
 
 
+def _report_gram_category_drop(dropped, *, pos_guid, field_name, item_name,
+                               reason, ctx=None) -> None:
+    """PartOfSpeech create-path reporting: drop list when wired, else Skip (#138, #607)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PartOfSpeech",
+            owner_guid=pos_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or pos_guid or "PartOfSpeech",
+            item_guid=pos_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (pos_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.GRAM_CATEGORIES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def gram_categories_execute_action(action: PlannedAction, context: RunContext, ws_mapping: WSMapping, tag: ImportResidueTag):
     """Create a Part of Speech in the target with GUID preserved.
 
@@ -1494,7 +1520,21 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
     src_props = source.POS.GetSyncableProperties(src_obj)
     target.POS.ApplySyncableProperties(new_pos, src_props, ws_map=ws_mapping)
 
-    apply_carrier_b(new_pos, ws, tag)
+    dropped = getattr(context, "_dropped", None)
+    try:
+        apply_carrier_b(new_pos, ws, tag)
+    except Exception as exc:
+        # Issue #607: Carrier B must not vanish when only exec_skips is wired.
+        _report_gram_category_drop(
+            dropped,
+            pos_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "PartOfSpeech",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     return new_pos
 
 
@@ -1723,6 +1763,54 @@ def _copy_multistrings_ws_mapped(src_typed, new_typed, prop_names, *,
             tgt_prop.set_String(tgt_handle, mk(text, tgt_handle))
 
 
+def _report_infl_feature_drop(dropped, *, feat_guid, owner_kind, field_name,
+                              item_name, reason, ctx=None) -> None:
+    """Inflection-feature create-path reporting: drop list when wired, else Skip (#138, #609)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind=owner_kind or "IFsClosedFeature",
+            owner_guid=feat_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or feat_guid or "InflectionFeature",
+            item_guid=feat_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (feat_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.INFLECTION_FEATURES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
+def _stamp_infl_feature_carrier_b(new_feat, ws, tag, *, dropped, feat_guid,
+                                  owner_kind, ctx):
+    if __package__:
+        from .residue import apply_carrier_b
+    else:
+        from residue import apply_carrier_b  # type: ignore
+    try:
+        apply_carrier_b(new_feat, ws, tag)
+    except Exception as exc:
+        _report_infl_feature_drop(
+            dropped,
+            feat_guid=feat_guid,
+            owner_kind=owner_kind,
+            field_name="ImportResidue",
+            item_name=feat_guid or "InflectionFeature",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=ctx,
+        )
+
+
 def inflection_features_execute_action(action: PlannedAction, context: RunContext, ws_mapping: WSMapping, tag: ImportResidueTag):
     """Create an IFsFeatDefn subtype in the target with GUID preserved.
 
@@ -1774,14 +1862,10 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
     from SIL.LCModel import IFsClosedFeatureFactory, IFsClosedFeature, IFsSymFeatValFactory, IFsSymFeatVal
     from System import Guid as DotNetGuid
 
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
-
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
+    dropped = getattr(context, "_dropped", None)
 
     # Locate source feature.
     src_feat = None
@@ -1871,7 +1955,10 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
         # NO ValuesOC loop -- complex features have no symbolic values.
         _copy_fs_gloss_fields("FsFeatDefn", src_feat_typed, new_feat, context,
                               ws_map, src_guid)
-        apply_carrier_b(new_feat, ws, tag)
+        _stamp_infl_feature_carrier_b(
+            new_feat, ws, tag, dropped=dropped, feat_guid=src_guid,
+            owner_kind="FsComplexFeature", ctx=context,
+        )
         return new_feat
 
     # ------------------------------------------------------------
@@ -1936,7 +2023,10 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
 
         _copy_fs_gloss_fields("FsFeatDefn", src_feat_typed, new_feat, context,
                               ws_map, src_guid)
-        apply_carrier_b(new_feat, ws, tag)
+        _stamp_infl_feature_carrier_b(
+            new_feat, ws, tag, dropped=dropped, feat_guid=src_guid,
+            owner_kind="FsOpenFeature", ctx=context,
+        )
         return new_feat
 
     # ------------------------------------------------------------
@@ -2042,7 +2132,10 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
     _copy_fs_gloss_fields("FsFeatDefn", src_feat_typed, new_feat, context,
                           ws_map, src_guid)
     # Carrier B: Description-append on the feature.
-    apply_carrier_b(new_feat, ws, tag)
+    _stamp_infl_feature_carrier_b(
+        new_feat, ws, tag, dropped=dropped, feat_guid=src_guid,
+        owner_kind="IFsClosedFeature", ctx=context,
+    )
     return new_feat
     # Issue #133: the feature->category link pass is NOT anchored to the last
     # INFLECTION_FEATURES action. It is the single InflectableFeatsRC writer and
@@ -2828,6 +2921,32 @@ def inflection_classes_plan_action(piece, context: RunContext, ws_mapping: WSMap
     )
 
 
+def _report_inflection_class_drop(dropped, *, class_guid, field_name,
+                                  item_name, reason, ctx=None) -> None:
+    """Leaf-created inflection class reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="MoInflClass",
+            owner_guid=class_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or class_guid or "InflectionClass",
+            item_guid=class_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (class_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.INFLECTION_CLASSES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def inflection_classes_execute_action(action: PlannedAction, context: RunContext, ws_mapping: WSMapping, tag: ImportResidueTag):
     """Create IMoInflClass in target with GUID preserved, owned by the
     same POS (by source GUID) that owns it in the source.
@@ -2903,11 +3022,42 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
                        "IMoInflClassFactory", src_guid)
     new_ic = IMoInflClass(new_ic)
 
-    # Apply syncable properties.
-    src_props = source.InflectionFeatures.GetSyncableProperties(src_obj)
-    target.InflectionFeatures.ApplySyncableProperties(new_ic, src_props, ws_map=ws_mapping)
+    dropped = getattr(context, "_dropped", None)
 
-    apply_carrier_b(new_ic, ws, tag)
+    # Apply syncable properties.
+    try:
+        src_props = source.InflectionFeatures.GetSyncableProperties(src_obj)
+        target.InflectionFeatures.ApplySyncableProperties(
+            new_ic, src_props, ws_map=ws_mapping)
+    except Exception as exc:  # noqa: BLE001
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "inflection class %s: sync failed: %s: %s",
+            src_guid, type(exc).__name__, exc)
+        _report_inflection_class_drop(
+            dropped,
+            class_guid=src_guid,
+            field_name="SyncableProperties",
+            item_name=src_guid,
+            reason=(
+                f"Inflection class sync failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
+
+    try:
+        apply_carrier_b(new_ic, ws, tag)
+    except Exception as exc:  # noqa: BLE001
+        _report_inflection_class_drop(
+            dropped,
+            class_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "InflectionClass",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     return new_ic
 
 
@@ -4706,6 +4856,56 @@ def _copy_infl_type_glosses(src_obj, new_obj, factory_label, context,
         "LexEntryInflType", src_obj, new_obj, context, ws_mapping, src_guid)
 
 
+def _report_entry_type_carrier_drop(dropped, *, category, type_guid,
+                                    owner_kind, field_name, item_name,
+                                    reason, ctx=None) -> None:
+    """Entry-type possibility Carrier B: drop list when wired, else Skip (#138, #601)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind=owner_kind or "LexEntryType",
+            owner_guid=type_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or type_guid or "EntryType",
+            item_guid=type_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (type_guid or "").lower()
+    exec_skips.append(Skip(
+        category=category,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
+def _stamp_entry_type_carrier_b(new_obj, ws, tag, *, dropped, category,
+                                type_guid, factory_label, ctx):
+    if __package__:
+        from .residue import apply_carrier_b
+    else:
+        from residue import apply_carrier_b  # type: ignore
+    try:
+        apply_carrier_b(new_obj, ws, tag)
+    except Exception as exc:
+        _report_entry_type_carrier_drop(
+            dropped,
+            category=category,
+            type_guid=type_guid,
+            owner_kind=factory_label or "LexEntryType",
+            field_name="ImportResidue",
+            item_name=type_guid or "EntryType",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=ctx,
+        )
+
+
 def variant_types_execute_action(action, context, ws_mapping, tag):
     """Create variant type with GUID preserved.
 
@@ -4785,6 +4985,8 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
     except Exception as e:
         raise _create_guid_failure(factory_label, src_guid, e) from e
 
+    dropped = getattr(context, "_dropped", None)
+
     if src_owner_guid:
         target_parent_raw = None
         for vt in _walk_possibilities(target_list):
@@ -4814,7 +5016,11 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
             )
             _copy_infl_type_glosses(src_obj, new_vt, factory_label, context,
                                     ws_mapping, src_guid)
-            apply_carrier_b(new_vt, ws, tag)
+            _stamp_entry_type_carrier_b(
+                new_vt, ws, tag, dropped=dropped,
+                category=GrammarCategory.VARIANT_TYPES,
+                type_guid=src_guid, factory_label=factory_label, ctx=context,
+            )
             return new_vt
         _safe_add_to_owner(
             new_vt, ICmPossibility(target_parent_raw).SubPossibilitiesOS,
@@ -4833,7 +5039,11 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
     )
     _copy_infl_type_glosses(src_obj, new_vt, factory_label, context,
                             ws_mapping, src_guid)
-    apply_carrier_b(new_vt, ws, tag)
+    _stamp_entry_type_carrier_b(
+        new_vt, ws, tag, dropped=dropped,
+        category=GrammarCategory.VARIANT_TYPES,
+        type_guid=src_guid, factory_label=factory_label, ctx=context,
+    )
     return new_vt
 
 
@@ -4904,11 +5114,6 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     from SIL.LCModel import ICmObject, ICmPossibility, ICmPossibilityList
     from System import Guid as DotNetGuid
 
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
-
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
@@ -4961,6 +5166,8 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     except Exception as e:
         raise _create_guid_failure(factory_label, src_guid, e) from e
 
+    dropped = getattr(context, "_dropped", None)
+
     if src_owner_guid:
         target_parent_raw = None
         for cft in _walk_possibilities(target_list):
@@ -4988,7 +5195,11 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
                 src_obj, new_cft, _ENTRY_TYPE_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
             )
-            apply_carrier_b(new_cft, ws, tag)
+            _stamp_entry_type_carrier_b(
+                new_cft, ws, tag, dropped=dropped,
+                category=GrammarCategory.COMPLEX_FORM_TYPES,
+                type_guid=src_guid, factory_label=factory_label, ctx=context,
+            )
             return new_cft
         _safe_add_to_owner(
             new_cft, ICmPossibility(target_parent_raw).SubPossibilitiesOS,
@@ -5010,7 +5221,11 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     )
     _copy_infl_type_glosses(src_obj, new_cft, factory_label, context,
                             ws_mapping, src_guid)
-    apply_carrier_b(new_cft, ws, tag)
+    _stamp_entry_type_carrier_b(
+        new_cft, ws, tag, dropped=dropped,
+        category=GrammarCategory.COMPLEX_FORM_TYPES,
+        type_guid=src_guid, factory_label=factory_label, ctx=context,
+    )
     return new_cft
 
 
@@ -5066,11 +5281,6 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
     """
     from SIL.LCModel import ICmSemanticDomainFactory, ICmObject, ICmPossibility, ICmPossibilityList
     from System import Guid as DotNetGuid
-
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
 
     source = context.source_handle
     target = context.target_handle
@@ -5132,6 +5342,8 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
     except Exception as e:
         raise _create_guid_failure("ICmSemanticDomainFactory", src_guid, e) from e
 
+    dropped = getattr(context, "_dropped", None)
+
     if src_owner_guid:
         target_parent_raw = None
         for sd in _walk_possibilities(target_list):
@@ -5159,7 +5371,12 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
                 src_obj, new_sd, _SEMANTIC_DOMAIN_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
             )
-            apply_carrier_b(new_sd, ws, tag)
+            _stamp_entry_type_carrier_b(
+                new_sd, ws, tag, dropped=dropped,
+                category=GrammarCategory.SEMANTIC_DOMAINS,
+                type_guid=src_guid, factory_label="ICmSemanticDomainFactory",
+                ctx=context,
+            )
             return new_sd
         _safe_add_to_owner(
             new_sd, ICmPossibility(target_parent_raw).SubPossibilitiesOS,
@@ -5178,7 +5395,12 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
         src_obj, new_sd, _SEMANTIC_DOMAIN_MULTISTRINGS,
         source=source, target=target, ws_map=ws_mapping,
     )
-    apply_carrier_b(new_sd, ws, tag)
+    _stamp_entry_type_carrier_b(
+        new_sd, ws, tag, dropped=dropped,
+        category=GrammarCategory.SEMANTIC_DOMAINS,
+        type_guid=src_guid, factory_label="ICmSemanticDomainFactory",
+        ctx=context,
+    )
     return new_sd
 
 
