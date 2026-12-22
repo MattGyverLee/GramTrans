@@ -16212,14 +16212,22 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
             new_tpl = factory.Create(DotNetGuid.Parse(src_guid))
             _safe_add_to_owner(new_tpl, target_pos.AffixTemplatesOS,
                                "IMoInflAffixTemplateFactory", src_guid)
+            dropped = getattr(context, "_dropped", None)
             try:
                 props = source.MorphRules.GetSyncableProperties(src_tpl)
                 target.MorphRules.ApplySyncableProperties(new_tpl, props, ws_map=ws_mapping)
-            except (AttributeError, TypeError):
-                pass
+            except (AttributeError, TypeError) as exc:
+                # Issue #595: MorphRules sync must not vanish when only exec_skips is wired.
+                _report_affix_template_drop(
+                    dropped,
+                    template_guid=src_guid,
+                    field_name="SyncableProperties",
+                    item_name=src_guid or "AffixTemplate",
+                    reason=f"MorphRules sync failed: {type(exc).__name__}: {exc}",
+                    ctx=context,
+                )
             new_typed = IMoInflAffixTemplate(new_tpl)
             # Wire all 5 slot ref sequences in source order (T010).
-            dropped = getattr(context, "_dropped", None)
             all_target_slots = None
             for seq_name in _TEMPLATE_SLOT_SEQS:
                 src_seq = getattr(src_tpl, seq_name, None)
@@ -16266,6 +16274,32 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
     _run_tail_once(context, target, tag, "_did_171_subpass",
                    GrammarCategory.AFFIX_TEMPLATES, _run_171_subpass)
     return _outcome
+
+
+def _report_affix_template_drop(dropped, *, template_guid, field_name,
+                                item_name, reason, ctx=None) -> None:
+    """Affix-template field failure: drop list when wired, else Skip (#138, #595)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="MoInflAffixTemplate",
+            owner_guid=template_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or template_guid or "AffixTemplate",
+            item_guid=template_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (template_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.AFFIX_TEMPLATES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
 
 
 # ----- stems (Phase 3c US3, memo step 18) ----------------------------------
