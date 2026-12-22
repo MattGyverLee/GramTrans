@@ -87,13 +87,14 @@ def test_execute_unresolved_first_allomorph_records_drop(monkeypatch):
         AdhocCoProhibitionsOC = object()
 
     class _Cache:
+        DefaultAnalWs = 1
         LangProject = type("LP", (), {
             "MorphologicalDataOA": _MorphData(),
         })()
 
     target = type("T", (), {"Cache": _Cache(), "MorphRules": _MorphRules()})()
     ctx = type("Ctx", (), {
-        "source_handle": object(),
+        "source_handle": type("S", (), {"MorphRules": _MorphRules()})(),
         "target_handle": target,
         "_dropped": dropped,
     })()

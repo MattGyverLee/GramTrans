@@ -75,13 +75,14 @@ def test_reparent_failure_reaches_exec_skips_when_dropped_none(monkeypatch):
         AdhocCoProhibitionsOC = [child]
 
     class _Cache:
+        DefaultAnalWs = 1
         LangProject = type("LP", (), {
             "MorphologicalDataOA": _MorphData(),
         })()
 
     target = type("T", (), {"Cache": _Cache(), "MorphRules": _MorphRules()})()
     ctx = SimpleNamespace(
-        source_handle=object(),
+        source_handle=type("S", (), {"MorphRules": _MorphRules()})(),
         target_handle=target,
         _exec_skips=[],
     )
@@ -143,13 +144,14 @@ def test_reparent_failure_still_uses_dropped_list(monkeypatch):
         AdhocCoProhibitionsOC = [child]
 
     class _Cache:
+        DefaultAnalWs = 1
         LangProject = type("LP", (), {
             "MorphologicalDataOA": _MorphData(),
         })()
 
     target = type("T", (), {"Cache": _Cache(), "MorphRules": _MorphRules()})()
     ctx = SimpleNamespace(
-        source_handle=object(),
+        source_handle=type("S", (), {"MorphRules": _MorphRules()})(),
         target_handle=target,
         _dropped=dropped,
     )

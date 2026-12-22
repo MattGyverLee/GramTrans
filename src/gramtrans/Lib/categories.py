@@ -5847,12 +5847,22 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
 
     new_rule, _preserved = _create_with_guid(factory_iface, owner_coll, src_guid, target)
 
+    dropped = getattr(context, "_dropped", None)
     # Apply scalar/text syncable properties (Name, Description, Disabled, StratumGuid)
     try:
         props = source.MorphRules.GetSyncableProperties(src_rule)
         target.MorphRules.ApplySyncableProperties(new_rule, props, ws_map=ws_mapping)
-    except (AttributeError, TypeError):
-        pass
+    except (AttributeError, TypeError) as exc:
+        # Issue #569: MorphRules sync must not vanish when only exec_skips is wired.
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=class_name,
+            owner_guid=src_guid or "",
+            owner_label="",
+            field_name="SyncableProperties",
+            item_name=src_guid or class_name,
+            item_guid=src_guid or "",
+            reason=f"MorphRules sync failed: {type(exc).__name__}: {exc}",
+        ), ctx=context)
     # Issue #135: adhoc prohibition Adjacency / Disabled (no-op for compound rules).
     _copy_supplemental_scalars_ctx(
         class_name, src_rule, new_rule, context, ws_mapping, src_guid)
@@ -5863,8 +5873,6 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
         category=GrammarCategory.ADHOC_COMPOUND_RULES,
         source_guid=src_guid,
     )
-
-    dropped = getattr(context, "_dropped", None)
 
     # --- T009: adhoc reference wiring ----------------------------------------
     if class_name == "MoAlloAdhocProhib":
