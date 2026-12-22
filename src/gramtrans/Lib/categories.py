@@ -19620,6 +19620,32 @@ def _short_guid(guid) -> str:
     return str(guid)[:8]
 
 
+def _report_phon_rule_flat_drop(dropped, *, class_name, rule_guid, field_name,
+                                item_name, reason, ctx=None) -> None:
+    """Flat phon-rule field reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind=class_name or "PhSegmentRule",
+            owner_guid=rule_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or rule_guid or class_name or "",
+            item_guid=rule_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (rule_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONOLOGICAL_RULES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc, *, context=None):
     """DroppedItemRecord for a whole `IPhSegRuleRHS` that could not be built
     (feature 038 T120).
@@ -19955,8 +19981,18 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     try:
         props = source.PhonRules.GetSyncableProperties(src_rule)
         target.PhonRules.ApplySyncableProperties(new_rule, props, ws_map=ws_mapping)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #573: flat PhonRules sync must not vanish when only exec_skips
+        # is wired (same class of defect as adhoc MorphRules sync, #569).
+        _report_phon_rule_flat_drop(
+            _dropped_list,
+            class_name=class_name,
+            rule_guid=src_guid,
+            field_name="SyncableProperties",
+            item_name=src_guid or class_name,
+            reason=f"PhonRules sync failed: {type(exc).__name__}: {exc}",
+            ctx=context,
+        )
 
     # Disabled: NOT part of GetSyncableProperties -- see docstring. Copy it
     # explicitly. IPhSegmentRule.Disabled is a plain bool on every concrete
