@@ -4467,7 +4467,26 @@ def exception_features_execute_action(action: PlannedAction, context: RunContext
         except Exception:
             pass
     if target_val is None:
-        return ActionOutcome.skipped("feature value %s not present in the destination (inflection_features must run first)" % val_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.EXCEPTION_FEATURES,
+                source_guid=src_compound,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "exception-feature link " + str(src_compound)[:8]
+                    + "... was not transferred: feature value (guid="
+                    + str(val_guid or "empty")[:8]
+                    + "...) is not present in the destination feature system "
+                    "(inflection_features must run first). The item is "
+                    "reported rather than dropped (FR-013)."
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "feature value %s not present in the destination "
+            "(inflection_features must run first)" % val_guid,
+            recorded=exec_skips is not None,
+        )
 
     exc_oc = getattr(target_pos, "ExceptionFeaturesOC", None)
     if exc_oc is None:
