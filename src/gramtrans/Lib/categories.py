@@ -4706,6 +4706,56 @@ def _copy_infl_type_glosses(src_obj, new_obj, factory_label, context,
         "LexEntryInflType", src_obj, new_obj, context, ws_mapping, src_guid)
 
 
+def _report_entry_type_carrier_drop(dropped, *, category, type_guid,
+                                    owner_kind, field_name, item_name,
+                                    reason, ctx=None) -> None:
+    """Entry-type possibility Carrier B: drop list when wired, else Skip (#138, #601)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind=owner_kind or "LexEntryType",
+            owner_guid=type_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or type_guid or "EntryType",
+            item_guid=type_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (type_guid or "").lower()
+    exec_skips.append(Skip(
+        category=category,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
+def _stamp_entry_type_carrier_b(new_obj, ws, tag, *, dropped, category,
+                                type_guid, factory_label, ctx):
+    if __package__:
+        from .residue import apply_carrier_b
+    else:
+        from residue import apply_carrier_b  # type: ignore
+    try:
+        apply_carrier_b(new_obj, ws, tag)
+    except Exception as exc:
+        _report_entry_type_carrier_drop(
+            dropped,
+            category=category,
+            type_guid=type_guid,
+            owner_kind=factory_label or "LexEntryType",
+            field_name="ImportResidue",
+            item_name=type_guid or "EntryType",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=ctx,
+        )
+
+
 def variant_types_execute_action(action, context, ws_mapping, tag):
     """Create variant type with GUID preserved.
 
@@ -4785,6 +4835,8 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
     except Exception as e:
         raise _create_guid_failure(factory_label, src_guid, e) from e
 
+    dropped = getattr(context, "_dropped", None)
+
     if src_owner_guid:
         target_parent_raw = None
         for vt in _walk_possibilities(target_list):
@@ -4814,7 +4866,11 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
             )
             _copy_infl_type_glosses(src_obj, new_vt, factory_label, context,
                                     ws_mapping, src_guid)
-            apply_carrier_b(new_vt, ws, tag)
+            _stamp_entry_type_carrier_b(
+                new_vt, ws, tag, dropped=dropped,
+                category=GrammarCategory.VARIANT_TYPES,
+                type_guid=src_guid, factory_label=factory_label, ctx=context,
+            )
             return new_vt
         _safe_add_to_owner(
             new_vt, ICmPossibility(target_parent_raw).SubPossibilitiesOS,
@@ -4833,7 +4889,11 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
     )
     _copy_infl_type_glosses(src_obj, new_vt, factory_label, context,
                             ws_mapping, src_guid)
-    apply_carrier_b(new_vt, ws, tag)
+    _stamp_entry_type_carrier_b(
+        new_vt, ws, tag, dropped=dropped,
+        category=GrammarCategory.VARIANT_TYPES,
+        type_guid=src_guid, factory_label=factory_label, ctx=context,
+    )
     return new_vt
 
 
