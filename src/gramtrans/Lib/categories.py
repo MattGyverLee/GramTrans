@@ -7239,18 +7239,61 @@ def can_create_inflection_class(target, src_class, *,
     return _get_inflection_class_factory(target) is not None
 
 
+def _report_closure_inflection_class_drop(dropped, *, class_guid, field_name,
+                                          item_name, reason, ctx=None) -> None:
+    """Closure-created inflection class reporting: drop list or Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="MoInflClass",
+            owner_guid=class_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or class_guid or "InflectionClass",
+            item_guid=class_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (class_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.INFLECTION_CLASSES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def _sync_inflection_class_properties(context, new_ic, src_class, ws_mapping,
                                       tag) -> None:
     """Best-effort Name/Abbreviation/Description sync + Carrier B residue --
     the same `InflectionFeatures` sync-ops `inflection_classes_execute_action`
     applies; host-free fakes skip it."""
+    dropped = getattr(context, "_dropped", None)
+    class_guid = _guid_str_from(src_class) or _guid_str_from(new_ic)
     try:
         props = context.source_handle.InflectionFeatures.GetSyncableProperties(
             src_class)
         context.target_handle.InflectionFeatures.ApplySyncableProperties(
             new_ic, props, ws_map=ws_mapping)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #593: closure infl-class sync must not vanish when only exec_skips
+        # is wired.
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "closure inflection class %s: sync failed: %s: %s",
+            class_guid, type(exc).__name__, exc)
+        _report_closure_inflection_class_drop(
+            dropped,
+            class_guid=class_guid,
+            field_name="SyncableProperties",
+            item_name=class_guid,
+            reason=(
+                f"Inflection class sync failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     try:
         if __package__:
             from .residue import apply_carrier_b
@@ -7259,8 +7302,18 @@ def _sync_inflection_class_properties(context, new_ic, src_class, ws_mapping,
         ws = getattr(getattr(context.target_handle, "Cache", None),
                      "DefaultAnalWs", None)
         apply_carrier_b(new_ic, ws, tag)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #593: Carrier B must not vanish when only exec_skips is wired.
+        _report_closure_inflection_class_drop(
+            dropped,
+            class_guid=class_guid,
+            field_name="ImportResidue",
+            item_name=class_guid or "InflectionClass",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
 
 
 def resolve_or_create_inflection_class(context, src_class, ws_mapping, tag,
