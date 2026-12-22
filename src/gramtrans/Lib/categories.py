@@ -4211,10 +4211,13 @@ def stem_names_execute_action(action: PlannedAction, context: RunContext, ws_map
     target_pos = _target_pos_for_source_guid(
         context, target, src_owner_pos_guid, src_pos=src_owner_pos)
     if target_pos is None:
+        _report_owner_pos_unresolved(
+            context, GrammarCategory.STEM_NAMES, src_guid,
+            src_owner_pos_guid, "stem name",
+        )
         return ActionOutcome.skipped(
-            "stem name %s was not transferred: its owner part of speech %s is "
-            "not present in the destination and could not be matched"
-            % (src_guid, src_owner_pos_guid))
+            "owner part of speech not present in the destination (reported via exec_skips)",
+            recorded=getattr(context, "_exec_skips", None) is not None)
 
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
