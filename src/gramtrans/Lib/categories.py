@@ -15959,8 +15959,48 @@ def slots_execute_action(action, context, ws_mapping, tag):
         new_slot.Optional = bool(src_typed.Optional)
     except (AttributeError, TypeError):
         pass
-    apply_carrier_b(new_slot, ws, tag, strict=False)
+    dropped = getattr(context, "_dropped", None)
+    try:
+        apply_carrier_b(new_slot, ws, tag, strict=False)
+    except Exception as exc:
+        # Issue #597: Carrier B must not vanish when only exec_skips is wired.
+        _report_slot_carrier_drop(
+            dropped,
+            slot_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "AffixSlot",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     return new_slot
+
+
+def _report_slot_carrier_drop(dropped, *, slot_guid, field_name,
+                               item_name, reason, ctx=None) -> None:
+    """Affix-slot Carrier B: drop list when wired, else Skip (#138, #597)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="MoInflAffixSlot",
+            owner_guid=slot_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or slot_guid or "AffixSlot",
+            item_guid=slot_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (slot_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.SLOTS,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
 
 
 # ----- affix_templates (Phase 3c US2, memo step 17 + 17.1) -----------------
