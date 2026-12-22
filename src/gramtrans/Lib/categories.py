@@ -4964,11 +4964,6 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     from SIL.LCModel import ICmObject, ICmPossibility, ICmPossibilityList
     from System import Guid as DotNetGuid
 
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
-
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
@@ -5021,6 +5016,8 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     except Exception as e:
         raise _create_guid_failure(factory_label, src_guid, e) from e
 
+    dropped = getattr(context, "_dropped", None)
+
     if src_owner_guid:
         target_parent_raw = None
         for cft in _walk_possibilities(target_list):
@@ -5048,7 +5045,11 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
                 src_obj, new_cft, _ENTRY_TYPE_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
             )
-            apply_carrier_b(new_cft, ws, tag)
+            _stamp_entry_type_carrier_b(
+                new_cft, ws, tag, dropped=dropped,
+                category=GrammarCategory.COMPLEX_FORM_TYPES,
+                type_guid=src_guid, factory_label=factory_label, ctx=context,
+            )
             return new_cft
         _safe_add_to_owner(
             new_cft, ICmPossibility(target_parent_raw).SubPossibilitiesOS,
@@ -5070,7 +5071,11 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     )
     _copy_infl_type_glosses(src_obj, new_cft, factory_label, context,
                             ws_mapping, src_guid)
-    apply_carrier_b(new_cft, ws, tag)
+    _stamp_entry_type_carrier_b(
+        new_cft, ws, tag, dropped=dropped,
+        category=GrammarCategory.COMPLEX_FORM_TYPES,
+        type_guid=src_guid, factory_label=factory_label, ctx=context,
+    )
     return new_cft
 
 
