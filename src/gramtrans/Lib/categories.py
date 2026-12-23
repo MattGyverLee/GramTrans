@@ -3070,7 +3070,21 @@ def feature_struct_types_execute_action(
         log.warning(
             "feature_struct_types_execute_action: source type GUID %s not found.", src_guid
         )
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.FEATURE_STRUCT_TYPES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source feature structure type %s not found in the source project"
+                    % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
 
     # Target feature system.
     try:
