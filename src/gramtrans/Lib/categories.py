@@ -4076,10 +4076,24 @@ def pos_inflectable_feats_execute_action(action: PlannedAction, context: RunCont
     # so the leaf `added` count never claims a write this function did not make.
     link_map = _binding_map(context, "feature_category_links")
     if link_map is None:
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.POS_INFLECTABLE_FEATS,
+                source_guid=src_compound,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "InflectableFeatsRC link intent for %s could not be recorded: "
+                    "no feature_category_links binding on the run plan. "
+                    "The link is reported rather than dropped (FR-013)."
+                    % src_compound
+                ),
+            ))
         return ActionOutcome.skipped(
             "no feature_category_links binding available to record the link "
             "intent for the single InflectableFeatsRC writer",
-            recorded=False)
+            recorded=exec_skips is not None,
+        )
     bucket = link_map.setdefault(pos_guid, [])
     if feat_guid not in bucket:
         bucket.append(feat_guid)
