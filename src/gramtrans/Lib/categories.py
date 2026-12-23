@@ -4205,7 +4205,21 @@ def stem_names_execute_action(action: PlannedAction, context: RunContext, ws_map
         if src_obj is not None:
             break
     if src_obj is None:
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.STEM_NAMES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source stem name %s not found in the source project"
+                    % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
 
     # Find target owner POS -- identity first, then the natural key (T095).
     target_pos = _target_pos_for_source_guid(
