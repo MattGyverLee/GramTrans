@@ -16379,8 +16379,21 @@ def stems_execute_action(action, context, ws_mapping, tag):
     # declines) must be an explicit skip, not a silent None that the engine
     # would count as "added". Mirrors affixes_execute_action.
     if src_entry is None:
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.STEMS,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source stem LexEntry %s not found in the source project"
+                    % src_guid
+                ),
+            ))
         return ActionOutcome.skipped(
-            "source object %s not found in the source project" % src_guid)
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
     new_entry = _walk_lex_entry_closure(
         src_entry, context, tag, GrammarCategory.STEMS)
     if new_entry is None:
