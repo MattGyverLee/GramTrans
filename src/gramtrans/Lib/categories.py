@@ -5672,6 +5672,22 @@ def adhoc_compound_rules_plan_action(piece, context, ws_mapping):
 # --- T008-T011 --------------------------------------------------------------
 
 
+def _skip_adhoc_unsupported_subclass(context, src_guid, detail):
+    """Unrecognised rule subclass — exec_skips sink when wired (#663 / #138)."""
+    exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.ADHOC_COMPOUND_RULES,
+            source_guid=src_guid,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=detail,
+        ))
+    return ActionOutcome.skipped(
+        "unrecognised adhoc/compound rule subclass for %s" % src_guid,
+        recorded=exec_skips is not None,
+    )
+
+
 def _report_adhoc_drop(dropped, record, ctx=None) -> None:
     """Adhoc rule reporting: drop list when wired, else run-report Skip (#418/#420)."""
     if dropped is not None:
@@ -5798,23 +5814,10 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
     - MoEndoCompound: T010 owned MSA wiring (Left/Right/Overriding + HeadLast)
     - MoExoCompound: T010 owned MSA wiring (Left/Right/ToMsa)
 
-    Raises RuntimeError for unhandled subclass (FR-006/SC-008).
+    Unrecognised / unhandled subclass returns ActionOutcome.skipped with an
+    exec_skips sink when wired (issue #663 / #138); missing source still raises
+    (FR-006/SC-008).
     """
-    from SIL.LCModel import (
-        ICmObject,
-        IMoAlloAdhocProhibFactory,
-        IMoMorphAdhocProhibFactory,
-        IMoAdhocProhibGrFactory,
-        IMoEndoCompoundFactory,
-        IMoExoCompoundFactory,
-        IMoStemMsaFactory,
-        IPartOfSpeech,
-    )
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
-
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
@@ -5831,8 +5834,25 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
             f"{src_guid!r} not found in source project (FR-006/SC-008)."
         )
 
-    # Dispatch on subclass
-    class_name, factory_iface, _ref_spec = _rule_subclass_info(src_rule)
+    try:
+        class_name, factory_iface, _ref_spec = _rule_subclass_info(src_rule)
+    except RuntimeError as exc:
+        return _skip_adhoc_unsupported_subclass(context, src_guid, str(exc))
+
+    from SIL.LCModel import (
+        ICmObject,
+        IMoAlloAdhocProhibFactory,
+        IMoMorphAdhocProhibFactory,
+        IMoAdhocProhibGrFactory,
+        IMoEndoCompoundFactory,
+        IMoExoCompoundFactory,
+        IMoStemMsaFactory,
+        IPartOfSpeech,
+    )
+    if __package__:
+        from .residue import apply_carrier_b
+    else:
+        from residue import apply_carrier_b  # type: ignore
 
     cache = getattr(target, "Cache")
     morph_data = cache.LangProject.MorphologicalDataOA
@@ -6115,9 +6135,13 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
         )
 
     else:
-        raise RuntimeError(
-            f"adhoc_compound_rules_execute_action: unhandled subclass "
-            f"{class_name!r} (FR-006/SC-008)"
+        return _skip_adhoc_unsupported_subclass(
+            context,
+            src_guid,
+            (
+                f"adhoc_compound_rules_execute_action: unhandled subclass "
+                f"{class_name!r} (FR-006/SC-008)"
+            ),
         )
 
     try:
