@@ -15923,7 +15923,21 @@ def slots_execute_action(action, context, ws_mapping, tag):
         if src_slot is not None:
             break
     if src_slot is None:
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.SLOTS,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source affix slot %s not found in the source project"
+                    % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
 
     target_pos = _resolve_target_pos(
         target, src_owner_pos_guid,
