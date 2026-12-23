@@ -15781,7 +15781,21 @@ def affixes_execute_action(action, context, ws_mapping, tag):
     src_guid = action.source_guid
     src_entry = _find_target_obj_by_guid(_iter_lex_entries(source), src_guid)
     if src_entry is None:
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.AFFIXES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source affix LexEntry %s not found in the source project"
+                    % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
     return _walk_lex_entry_closure(
         src_entry, context, tag, GrammarCategory.AFFIXES)
 
