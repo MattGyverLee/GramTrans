@@ -19661,10 +19661,21 @@ def phonological_rules_execute_action(action, context, ws_mapping, tag):
     if class_name == "PhRegularRule":
         problems = _phon_rule_guid_preflight(src_rule, target, src_guid)
         if problems:
-            raise RuntimeError(
-                f"phonological rule {src_guid} not created: its owned tree "
-                f"would collide with existing target objects that cannot be "
-                f"reused (issue #47): " + "; ".join(problems[:5]))
+            # Issue #665: ADD-path refusal must reach exec_skips (#398 UPDATE path).
+            dropped = getattr(context, "_dropped", None)
+            skip = _report_guid_collision_blocked(
+                dropped, src_guid, problems,
+                category=GrammarCategory.PHONOLOGICAL_RULES,
+            )
+            exec_skips = getattr(context, "_exec_skips", None)
+            if skip is not None and exec_skips is not None:
+                exec_skips.append(skip)
+            recorded = dropped is not None or exec_skips is not None
+            return ActionOutcome.skipped(
+                "phon rule %s not created: GUID collision (issue #47)"
+                % src_guid,
+                recorded=recorded,
+            )
     new_rule, _preserved = _create_with_guid(
         factory_iface, owner, src_guid, target,
     )
