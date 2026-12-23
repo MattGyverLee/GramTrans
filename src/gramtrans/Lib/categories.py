@@ -17063,11 +17063,6 @@ def phonemes_plan_action(piece, context, ws_mapping):
 
 
 def phonemes_execute_action(action, context, ws_mapping, tag):
-    from SIL.LCModel import IPhPhonemeFactory
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
@@ -17077,7 +17072,26 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
             src_phon = p
             break
     if src_phon is None:
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PHONEMES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source phoneme %s not found in the source project"
+                    % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
+    from SIL.LCModel import IPhPhonemeFactory
+    if __package__:
+        from .residue import apply_carrier_b
+    else:
+        from residue import apply_carrier_b  # type: ignore
     cache = getattr(target, "Cache")
     phoneme_sets = cache.LangProject.PhonologicalDataOA.PhonemeSetsOS
     if len(phoneme_sets) == 0:
