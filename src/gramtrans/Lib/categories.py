@@ -5800,6 +5800,33 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
 
     Raises RuntimeError for unhandled subclass (FR-006/SC-008).
     """
+    source = context.source_handle
+    target = context.target_handle
+    src_guid = action.source_guid
+
+    # Locate source object
+    src_rule = None
+    for obj in _rules_enumerate_all(source):
+        if _guid_str_from(obj) == src_guid:
+            src_rule = obj
+            break
+    if src_rule is None:
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.ADHOC_COMPOUND_RULES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source adhoc/compound rule %s not found in the "
+                    "source project" % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
+
     from SIL.LCModel import (
         ICmObject,
         IMoAlloAdhocProhibFactory,
@@ -5814,22 +5841,6 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
         from .residue import apply_carrier_b
     else:
         from residue import apply_carrier_b  # type: ignore
-
-    source = context.source_handle
-    target = context.target_handle
-    src_guid = action.source_guid
-
-    # Locate source object
-    src_rule = None
-    for obj in _rules_enumerate_all(source):
-        if _guid_str_from(obj) == src_guid:
-            src_rule = obj
-            break
-    if src_rule is None:
-        raise RuntimeError(
-            f"adhoc_compound_rules_execute_action: source object GUID "
-            f"{src_guid!r} not found in source project (FR-006/SC-008)."
-        )
 
     # Dispatch on subclass
     class_name, factory_iface, _ref_spec = _rule_subclass_info(src_rule)
