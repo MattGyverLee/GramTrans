@@ -2870,7 +2870,21 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
         if src_obj is not None:
             break
     if src_obj is None:
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.INFLECTION_CLASSES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source inflection class %s not found in the source project"
+                    % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
 
     # Resolve the same POS on the target side: identity first, then the
     # roster-admitted natural key (T032). The source OBJECT is passed because
