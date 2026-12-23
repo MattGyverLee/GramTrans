@@ -19623,10 +19623,6 @@ def phonological_rules_execute_action(action, context, ws_mapping, tag):
     """Create a phonological rule in target (GUID-preserving) and delegate
     the property/tree copy to `_phon_rule_apply_body` (shared with the task 7
     UPDATE/rebuild path, `_execute_phon_rule_structural_update`)."""
-    from SIL.LCModel import (
-        IPhRegularRuleFactory, IPhSegmentRuleFactory, IPhMetathesisRuleFactory,
-        ICmObject,
-    )
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
@@ -19637,7 +19633,25 @@ def phonological_rules_execute_action(action, context, ws_mapping, tag):
             src_rule = _shared_unwrap(r)
             break
     if src_rule is None:
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PHONOLOGICAL_RULES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source phonological rule %s not found in the source project"
+                    % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
+    from SIL.LCModel import (
+        IPhRegularRuleFactory, IPhSegmentRuleFactory, IPhMetathesisRuleFactory,
+        ICmObject,
+    )
     try:
         class_name = ICmObject(src_rule).ClassName
     except (AttributeError, TypeError) as _cast_exc:
