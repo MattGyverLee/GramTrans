@@ -1771,6 +1771,34 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
     is NOT done here; `_run_infl_feature_link_pass` is its single writer and
     `transfer._ensure_infl_feature_links` runs it once after the leaf loop.
     """
+    source = context.source_handle
+    target = context.target_handle
+    src_guid = action.source_guid
+
+    # Locate source feature (before LCM imports so a missing GUID can report
+    # via exec_skips without requiring pythonnet).
+    src_feat = None
+    for f in source.InflectionFeatures.FeatureGetAll():
+        if _guid_str_from(f) == src_guid:
+            src_feat = f
+            break
+    if src_feat is None:
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.INFLECTION_FEATURES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source inflection feature %s not found in the source project"
+                    % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
+
     from SIL.LCModel import IFsClosedFeatureFactory, IFsClosedFeature, IFsSymFeatValFactory, IFsSymFeatVal
     from System import Guid as DotNetGuid
 
@@ -1778,19 +1806,6 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
         from .residue import apply_carrier_b
     else:
         from residue import apply_carrier_b  # type: ignore
-
-    source = context.source_handle
-    target = context.target_handle
-    src_guid = action.source_guid
-
-    # Locate source feature.
-    src_feat = None
-    for f in source.InflectionFeatures.FeatureGetAll():
-        if _guid_str_from(f) == src_guid:
-            src_feat = f
-            break
-    if src_feat is None:
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
