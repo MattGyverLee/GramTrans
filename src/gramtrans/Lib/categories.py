@@ -4901,14 +4901,6 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     possibility list (top-level) or a parent ILexEntryType/ILexEntryInflType
     (nested).
     """
-    from SIL.LCModel import ICmObject, ICmPossibility, ICmPossibilityList
-    from System import Guid as DotNetGuid
-
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
-
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
@@ -4919,7 +4911,28 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
             src_obj = cft
             break
     if src_obj is None:
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.COMPLEX_FORM_TYPES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source complex form type %s not found in the "
+                    "source project" % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
+    from SIL.LCModel import ICmObject, ICmPossibility, ICmPossibilityList
+    from System import Guid as DotNetGuid
+
+    if __package__:
+        from .residue import apply_carrier_b
+    else:
+        from residue import apply_carrier_b  # type: ignore
 
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
