@@ -18191,11 +18191,6 @@ def _report_ph_environment_drop(dropped, *, env_guid, field_name, item_name,
 
 
 def ph_environment_execute_action(action, context, ws_mapping, tag):
-    from SIL.LCModel import IPhEnvironmentFactory
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
@@ -18205,7 +18200,26 @@ def ph_environment_execute_action(action, context, ws_mapping, tag):
             src_env = e
             break
     if src_env is None:
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PH_ENVIRONMENT,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source phonological environment %s not found in the "
+                    "source project" % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
+    from SIL.LCModel import IPhEnvironmentFactory
+    if __package__:
+        from .residue import apply_carrier_b
+    else:
+        from residue import apply_carrier_b  # type: ignore
     cache = getattr(target, "Cache")
     owner = cache.LangProject.PhonologicalDataOA.EnvironmentsOS
     new_env, _preserved = _create_with_guid(
