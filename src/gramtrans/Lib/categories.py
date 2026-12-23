@@ -4047,7 +4047,23 @@ def pos_inflectable_feats_execute_action(action: PlannedAction, context: RunCont
     target = context.target_handle
     src_compound = action.source_guid
     if "::" not in src_compound:
-        return ActionOutcome.skipped("malformed compound GUID %r (expected pos::feat)" % (src_compound,))
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.POS_INFLECTABLE_FEATS,
+                source_guid=src_compound,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "InflectableFeatsRC link intent for %r could not be "
+                    "parsed (expected pos::feat compound key). The item is "
+                    "reported rather than dropped (FR-013)."
+                    % src_compound
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "malformed compound GUID %r (expected pos::feat)" % (src_compound,),
+            recorded=exec_skips is not None,
+        )
     pos_guid, feat_guid = src_compound.split("::", 1)
 
     # Resolve the target POS: identity first, then the natural key (T032).
