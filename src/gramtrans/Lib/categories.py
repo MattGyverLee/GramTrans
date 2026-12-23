@@ -16257,8 +16257,21 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
             except Exception:
                 pass
     else:
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.AFFIX_TEMPLATES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source affix template %s not found in the source project"
+                    % src_guid
+                ),
+            ))
         _outcome = ActionOutcome.skipped(
-            "source affix template %s not found in the source project" % src_guid)
+            "source affix template %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
 
     # Tail block — residual 17.1 hook (prod-restrict only after #291).
     # Slots + InflFeats are Deferred Links applied once post-leaf; this latch
