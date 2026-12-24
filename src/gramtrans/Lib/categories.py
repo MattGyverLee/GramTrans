@@ -17804,9 +17804,36 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
         )
         class_name = "PhNCSegments"
     factory_iface = IPhNCFeaturesFactory if class_name == "PhNCFeatures" else IPhNCSegmentsFactory
-    new_nc, _preserved = _create_with_guid(
-        factory_iface, owner, src_guid, target,
-    )
+    try:
+        new_nc, _preserved = _create_with_guid(
+            factory_iface, owner, src_guid, target,
+        )
+    except RuntimeError as exc:
+        # Issue #685: shell create failures must reach exec_skips (#138).
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        detail = f"natural class {src_guid} not created: {exc}"
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=class_name or "PhNCSegments",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="NaturalClassesOS",
+                item_name=src_guid or class_name or "",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.NATURAL_CLASSES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        if recorded:
+            return ActionOutcome.skipped(detail, recorded=True)
+        raise
 
     if class_name == "PhNCFeatures":
         # Track this GUID for the post-transfer guard (task 4) regardless of
