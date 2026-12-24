@@ -10210,6 +10210,38 @@ def _report_dropped_sense_create_failure(
     )
 
 
+def _report_dropped_entry_create_failure(
+    dropped, src_entry, reason, context=None,
+) -> None:
+    """Issue #709: ``ILexEntryFactory.Create`` raised or could not create."""
+    _report_entry_closure_create_failure(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexEntry",
+            owner_guid=_guid_str_from(src_entry),
+            owner_label=_owner_label_for("LexEntry", src_entry),
+            field_name="LexDb",
+            item_name=_owner_label_for("LexEntry", src_entry),
+            item_guid=_guid_str_from(src_entry),
+            reason=reason,
+        ),
+        context,
+    )
+
+
+def _exec_skip_recorded_for(context, category, source_guid) -> bool:
+    """True when ``context._exec_skips`` already holds a skip for this leaf."""
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if not exec_skips:
+        return False
+    guid_key = (source_guid or "").lower()
+    return any(
+        getattr(s, "category", None) == category
+        and (getattr(s, "source_guid", None) or "").lower() == guid_key
+        for s in exec_skips
+    )
+
+
 def _report_dropped_allomorph_create_failure(
     dropped, src_entry, src_allo, is_lexeme_form, reason, context=None,
 ) -> None:
@@ -10942,7 +10974,17 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     ws_map = getattr(context, "_ws_map", None)
 
     entry_factory = ILexEntryFactory(target.GetFactory(ILexEntryFactory))
-    new_entry = entry_factory.Create(DotNetGuid.Parse(src_guid), lex_db)
+    try:
+        new_entry = entry_factory.Create(DotNetGuid.Parse(src_guid), lex_db)
+    except Exception as e:
+        err = _create_guid_failure("ILexEntryFactory", src_guid, e)
+        _report_dropped_entry_create_failure(
+            dropped, src_entry, str(err), context)
+        wired_dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if wired_dropped is not None or exec_skips is not None:
+            return None
+        raise err from e
     try:
         props = context.source_handle.LexEntry.GetSyncableProperties(src_entry)
         target.LexEntry.ApplySyncableProperties(new_entry, props, ws_map=ws_map)
@@ -15782,8 +15824,15 @@ def affixes_execute_action(action, context, ws_mapping, tag):
     src_entry = _find_target_obj_by_guid(_iter_lex_entries(source), src_guid)
     if src_entry is None:
         return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
-    return _walk_lex_entry_closure(
+    new_entry = _walk_lex_entry_closure(
         src_entry, context, tag, GrammarCategory.AFFIXES)
+    if new_entry is None:
+        recorded = _exec_skip_recorded_for(
+            context, GrammarCategory.AFFIXES, src_guid)
+        return ActionOutcome.skipped(
+            "entry closure for %s declined (nothing written)" % src_guid,
+            recorded=recorded)
+    return new_entry
 
 
 # ----- slots (Phase 3c US2, memo step 16) ----------------------------------
@@ -16384,8 +16433,11 @@ def stems_execute_action(action, context, ws_mapping, tag):
     new_entry = _walk_lex_entry_closure(
         src_entry, context, tag, GrammarCategory.STEMS)
     if new_entry is None:
+        recorded = _exec_skip_recorded_for(
+            context, GrammarCategory.STEMS, src_guid)
         return ActionOutcome.skipped(
-            "entry closure for %s declined (nothing written)" % src_guid)
+            "entry closure for %s declined (nothing written)" % src_guid,
+            recorded=recorded)
     return new_entry
 
 
