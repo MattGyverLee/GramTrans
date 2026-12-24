@@ -5125,12 +5125,52 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
     # factory `GetFactory` returns exposes `Create(Guid)` publicly. See
     # `references.apply_reference`'s CREATE arm for the full probe.
     factory = target.GetFactory(ICmSemanticDomainFactory)
+    factory_label = "ICmSemanticDomainFactory"
+
+    def _outcome_semantic_domain_create_failed(detail: str):
+        """Issue #683: Create/Add failures must reach exec_skips (#138), not raise."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=factory_label,
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="SemanticDomainListOA",
+                item_name=src_guid or "CmSemanticDomain",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.SEMANTIC_DOMAINS,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
+    def _add_or_sink(new_sd, owner_coll):
+        try:
+            _safe_add_to_owner(new_sd, owner_coll, factory_label, src_guid)
+        except RuntimeError as e:
+            outcome = _outcome_semantic_domain_create_failed(str(e))
+            if outcome is not None:
+                return outcome
+            raise
+        return None
 
     # 1-arg Create(Guid) + manual Add (see variant_types for rationale).
     try:
         new_sd = factory.Create(parsed_guid)
     except Exception as e:
-        raise _create_guid_failure("ICmSemanticDomainFactory", src_guid, e) from e
+        err = _create_guid_failure(factory_label, src_guid, e)
+        outcome = _outcome_semantic_domain_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
 
     if src_owner_guid:
         target_parent_raw = None
@@ -5150,26 +5190,29 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
             # worse than losing its NESTING, and the record keeps the demotion
             # from being silent. A later run with the parent present re-nests
             # it, because the GUID is preserved either way.
-            _log_possibility_demoted("ICmSemanticDomainFactory", src_guid, src_owner_guid)
-            _safe_add_to_owner(
+            _log_possibility_demoted(factory_label, src_guid, src_owner_guid)
+            outcome = _add_or_sink(
                 new_sd, ICmPossibilityList(target_list).PossibilitiesOS,
-                "ICmSemanticDomainFactory", src_guid,
             )
+            if outcome is not None:
+                return outcome
             _copy_multistrings_ws_mapped(  # issue #131
                 src_obj, new_sd, _SEMANTIC_DOMAIN_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
             )
             apply_carrier_b(new_sd, ws, tag)
             return new_sd
-        _safe_add_to_owner(
+        outcome = _add_or_sink(
             new_sd, ICmPossibility(target_parent_raw).SubPossibilitiesOS,
-            "ICmSemanticDomainFactory", src_guid,
         )
+        if outcome is not None:
+            return outcome
     else:
-        _safe_add_to_owner(
+        outcome = _add_or_sink(
             new_sd, ICmPossibilityList(target_list).PossibilitiesOS,
-            "ICmSemanticDomainFactory", src_guid,
         )
+        if outcome is not None:
+            return outcome
 
     # Issue #131: same gap as #114/T127 -- create + owner-add + carrier B
     # copied NO text, so a created domain arrived nameless. Copy BEFORE
