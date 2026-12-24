@@ -1428,6 +1428,34 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
     # COM-like object and Create dispatch fails to find the right overload.
     factory = IPartOfSpeechFactory(target.GetFactory(IPartOfSpeechFactory))
 
+    def _outcome_pos_create_failed(exc: Exception, overload: str) -> ActionOutcome:
+        """Issue #669: Create failures must reach exec_skips (#138), not raise."""
+        detail = (
+            f"IPartOfSpeechFactory.{overload} failed for "
+            f"{src_guid}: {exc!r}"
+        )
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="PartOfSpeech",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="PartsOfSpeechOA",
+                item_name=src_guid or "PartOfSpeech",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=action.category,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        return ActionOutcome.skipped(detail, recorded=recorded)
+
     if is_sub_pos and src_owner_guid:
         # THE PARENT IS RESOLVED, NOT SCANNED (feature 038, T091).
         #
@@ -1474,10 +1502,8 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
         try:
             new_pos = factory.Create(parsed_guid, target_parent)
         except Exception as e:
-            raise RuntimeError(
-                f"IPartOfSpeechFactory.Create(Guid, IPartOfSpeech) failed for "
-                f"{src_guid}: {e!r}"
-            ) from e
+            return _outcome_pos_create_failed(
+                e, "Create(Guid, IPartOfSpeech)")
     else:
         # Top-level: owner is PartsOfSpeechOA possibility list.
         from SIL.LCModel import ICmPossibilityList
@@ -1485,10 +1511,8 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
         try:
             new_pos = factory.Create(parsed_guid, pos_list)
         except Exception as e:
-            raise RuntimeError(
-                f"IPartOfSpeechFactory.Create(Guid, ICmPossibilityList) failed for "
-                f"{src_guid}: {e!r}"
-            ) from e
+            return _outcome_pos_create_failed(
+                e, "Create(Guid, ICmPossibilityList)")
 
     # Apply syncable properties (Name, Abbreviation, Description, etc.).
     src_props = source.POS.GetSyncableProperties(src_obj)
