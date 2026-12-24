@@ -4222,14 +4222,49 @@ def stem_names_execute_action(action: PlannedAction, context: RunContext, ws_map
     sl = cache.ServiceLocator
     factory = sl.GetService(IMoStemNameFactory)
 
+    def _outcome_stem_name_create_failed(detail: str):
+        """Issue #675: Create/Add failures must reach exec_skips (#138), not raise."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="MoStemName",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="StemNamesOC",
+                item_name=src_guid or "StemName",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.STEM_NAMES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
     # P0-D hardening: no no-arg fallback (cf. probe-results.md);
     # _safe_add_to_owner surfaces Add failures with orphan-risk message.
     try:
         new_sn = factory.Create(parsed_guid)
     except Exception as e:
-        raise _create_guid_failure("IMoStemNameFactory", src_guid, e) from e
-    _safe_add_to_owner(new_sn, target_pos.StemNamesOC,
-                       "IMoStemNameFactory", src_guid)
+        err = _create_guid_failure("IMoStemNameFactory", src_guid, e)
+        outcome = _outcome_stem_name_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
+    try:
+        _safe_add_to_owner(new_sn, target_pos.StemNamesOC,
+                           "IMoStemNameFactory", src_guid)
+    except RuntimeError as e:
+        outcome = _outcome_stem_name_create_failed(str(e))
+        if outcome is not None:
+            return outcome
+        raise
     new_sn = IMoStemName(new_sn)
 
     # Copy Name multistring directly (IMoStemName has Name but may not
