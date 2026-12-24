@@ -4955,11 +4955,50 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     # rationale, and `_entry_type_factory_for_source` for detail).
     factory, factory_label = _entry_type_factory_for_source(src_obj, target)
 
+    def _outcome_complex_form_type_create_failed(detail: str):
+        """Issue #681: Create/Add failures must reach exec_skips (#138), not raise."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=factory_label,
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="ComplexEntryTypesOA",
+                item_name=src_guid or "ComplexFormType",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.COMPLEX_FORM_TYPES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
+    def _add_or_sink(new_cft, owner_coll):
+        try:
+            _safe_add_to_owner(new_cft, owner_coll, factory_label, src_guid)
+        except RuntimeError as e:
+            outcome = _outcome_complex_form_type_create_failed(str(e))
+            if outcome is not None:
+                return outcome
+            raise
+        return None
+
     # 1-arg Create(Guid) + manual Add (see variant_types for rationale).
     try:
         new_cft = factory.Create(parsed_guid)
     except Exception as e:
-        raise _create_guid_failure(factory_label, src_guid, e) from e
+        err = _create_guid_failure(factory_label, src_guid, e)
+        outcome = _outcome_complex_form_type_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
 
     if src_owner_guid:
         target_parent_raw = None
@@ -4980,25 +5019,28 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
             # from being silent. A later run with the parent present re-nests
             # it, because the GUID is preserved either way.
             _log_possibility_demoted(factory_label, src_guid, src_owner_guid)
-            _safe_add_to_owner(
+            outcome = _add_or_sink(
                 new_cft, ICmPossibilityList(target_list).PossibilitiesOS,
-                factory_label, src_guid,
             )
+            if outcome is not None:
+                return outcome
             _copy_multistrings_ws_mapped(  # T127 sweep
                 src_obj, new_cft, _ENTRY_TYPE_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
             )
             apply_carrier_b(new_cft, ws, tag)
             return new_cft
-        _safe_add_to_owner(
+        outcome = _add_or_sink(
             new_cft, ICmPossibility(target_parent_raw).SubPossibilitiesOS,
-            factory_label, src_guid,
         )
+        if outcome is not None:
+            return outcome
     else:
-        _safe_add_to_owner(
+        outcome = _add_or_sink(
             new_cft, ICmPossibilityList(target_list).PossibilitiesOS,
-            factory_label, src_guid,
         )
+        if outcome is not None:
+            return outcome
 
     # T127 sweep: complex form types had the identical gap -- same create,
     # same carrier-B call, same absent property copy. Fixed together, because a
