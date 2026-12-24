@@ -3072,20 +3072,14 @@ def feature_struct_types_execute_action(
         )
         return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
 
-    # Target feature system.
-    try:
-        from System import Guid as DotNetGuid
-        from SIL.LCModel import IFsFeatStrucTypeFactory, IFsFeatStrucType
-    except ImportError as e:
-        log.warning(
-            "feature_struct_types_execute_action: LCM import failed: %s", e
-        )
-        return ActionOutcome.failed("LCM import failed; feature structure type %s not created" % src_guid)
-
     factory_label = "IFsFeatStrucTypeFactory"
 
-    def _outcome_feature_struct_type_create_failed(detail: str):
-        """Issue #697: Create/Add failures must reach exec_skips (#138), not fail silently."""
+    def _outcome_feature_struct_type_shell_failed(
+        detail: str,
+        *,
+        skip_reason: SkipReason = SkipReason.DEPENDENCY_UNRESOLVED,
+    ):
+        """Issues #697/#699: shell failures must reach exec_skips (#138), not fail silently."""
         dropped = getattr(context, "_dropped", None)
         exec_skips = getattr(context, "_exec_skips", None)
         if dropped is not None:
@@ -3102,12 +3096,31 @@ def feature_struct_types_execute_action(
             exec_skips.append(Skip(
                 category=GrammarCategory.FEATURE_STRUCT_TYPES,
                 source_guid=src_guid or "",
-                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                reason=skip_reason,
                 detail=detail,
             ))
         if dropped is not None or exec_skips is not None:
-            return ActionOutcome.skipped(detail, recorded=True)
+            return ActionOutcome.skipped(
+                detail, skip_reason=skip_reason, recorded=True)
         return None
+
+    # Target feature system.
+    try:
+        from System import Guid as DotNetGuid
+        from SIL.LCModel import IFsFeatStrucTypeFactory, IFsFeatStrucType
+    except ImportError as e:
+        log.warning(
+            "feature_struct_types_execute_action: LCM import failed: %s", e
+        )
+        detail = (
+            "LCM import failed; feature structure type %s not created: %r"
+            % (src_guid, e)
+        )
+        outcome = _outcome_feature_struct_type_shell_failed(
+            detail, skip_reason=SkipReason.UNSUPPORTED_LCM_TYPE)
+        if outcome is not None:
+            return outcome
+        return ActionOutcome.failed(detail)
 
     try:
         tgt_cache = getattr(target, "Cache")
@@ -3126,7 +3139,7 @@ def feature_struct_types_execute_action(
             "feature_struct_types_execute_action: failed to create type %s: %r", src_guid, e
         )
         detail = "failed to create feature structure type %s: %r" % (src_guid, e)
-        outcome = _outcome_feature_struct_type_create_failed(detail)
+        outcome = _outcome_feature_struct_type_shell_failed(detail)
         if outcome is not None:
             return outcome
         return ActionOutcome.failed(detail)
