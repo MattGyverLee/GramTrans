@@ -15939,9 +15939,48 @@ def slots_execute_action(action, context, ws_mapping, tag):
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
     factory = IMoInflAffixSlotFactory(target.GetFactory(IMoInflAffixSlotFactory))
-    new_slot = factory.Create(DotNetGuid.Parse(src_guid))
-    _safe_add_to_owner(new_slot, target_pos.AffixSlotsOC,
-                       "IMoInflAffixSlotFactory", src_guid)
+
+    def _outcome_slot_create_failed(detail: str):
+        """Issue #705: Create/Add failures must reach exec_skips (#138), not raise."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="MoInflAffixSlot",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="AffixSlotsOC",
+                item_name=src_guid or "AffixSlot",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.SLOTS,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
+    try:
+        new_slot = factory.Create(DotNetGuid.Parse(src_guid))
+    except Exception as e:
+        err = _create_guid_failure("IMoInflAffixSlotFactory", src_guid, e)
+        outcome = _outcome_slot_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
+    try:
+        _safe_add_to_owner(new_slot, target_pos.AffixSlotsOC,
+                           "IMoInflAffixSlotFactory", src_guid)
+    except RuntimeError as e:
+        outcome = _outcome_slot_create_failed(str(e))
+        if outcome is not None:
+            return outcome
+        raise
     new_slot = IMoInflAffixSlot(new_slot)
 
     src_typed = IMoInflAffixSlot(src_slot)
