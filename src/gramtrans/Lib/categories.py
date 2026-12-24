@@ -17084,9 +17084,37 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
         # No phoneme set exists in target -- defer to runtime error.
         return ActionOutcome.skipped("destination has no phoneme set to own the phoneme")
     owner = phoneme_sets[0].PhonemesOC
-    new_phon, _preserved = _create_with_guid(
-        IPhPhonemeFactory, owner, src_guid, target,
-    )
+    try:
+        new_phon, _preserved = _create_with_guid(
+            IPhPhonemeFactory, owner, src_guid, target,
+        )
+    except RuntimeError as exc:
+        # Issue #687: shell create failures must reach exec_skips (#138).
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        detail = f"phoneme {src_guid} not created: {exc}"
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="PhPhoneme",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="PhonemesOC",
+                item_name=src_guid or "PhPhoneme",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PHONEMES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        if recorded:
+            return ActionOutcome.skipped(detail, recorded=True)
+        raise
+
     try:
         props = source.Phonemes.GetSyncableProperties(src_phon)
         target.Phonemes.ApplySyncableProperties(new_phon, props, ws_map=ws_mapping)
