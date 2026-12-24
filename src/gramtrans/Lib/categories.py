@@ -10256,18 +10256,24 @@ _SENSE_SCOPE_GAP_FIELDS = (
 )
 
 
-def _report_dropped_sense_sync_failure(dropped, src_sense, exc) -> None:
-    """Issue #374: never-silent flexicon sync for a created top-level sense."""
+def _report_dropped_sense_sync_failure(
+    dropped, src_sense, exc, context=None,
+) -> None:
+    """Issue #374 / #713: never-silent flexicon sync for a created top-level sense."""
     owner_guid = _guid_str_from(src_sense)
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="LexSense",
-        owner_guid=owner_guid,
-        owner_label=_owner_label_for("LexSense", src_sense),
-        field_name="SyncableProperties",
-        item_name=owner_guid,
-        item_guid=owner_guid,
-        reason=f"sense sync failed: {type(exc).__name__}: {exc}",
-    ))
+    _report_entry_closure_create_failure(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexSense",
+            owner_guid=owner_guid,
+            owner_label=_owner_label_for("LexSense", src_sense),
+            field_name="SyncableProperties",
+            item_name=owner_guid,
+            item_guid=owner_guid,
+            reason=f"sense sync failed: {type(exc).__name__}: {exc}",
+        ),
+        context,
+    )
 
 
 
@@ -11037,7 +11043,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
             sprops = context.source_handle.Senses.GetSyncableProperties(src_sense)
             target.Senses.ApplySyncableProperties(new_sense, sprops, ws_map=ws_map)
         except Exception as exc:  # noqa: BLE001 -- reported, never silent (#374)
-            _report_dropped_sense_sync_failure(dropped, src_sense, exc)
+            _report_dropped_sense_sync_failure(
+                dropped, src_sense, exc, context)
         _copy_supplemental_scalars(
             "LexSense", src_sense, new_sense, context, ws_map, dropped, s_guid)
         _fill_custom_values(
