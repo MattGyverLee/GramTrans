@@ -17063,11 +17063,6 @@ def phonemes_plan_action(piece, context, ws_mapping):
 
 
 def phonemes_execute_action(action, context, ws_mapping, tag):
-    from SIL.LCModel import IPhPhonemeFactory
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
@@ -17081,8 +17076,26 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
     cache = getattr(target, "Cache")
     phoneme_sets = cache.LangProject.PhonologicalDataOA.PhonemeSetsOS
     if len(phoneme_sets) == 0:
-        # No phoneme set exists in target -- defer to runtime error.
-        return ActionOutcome.skipped("destination has no phoneme set to own the phoneme")
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PHONEMES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "phoneme %s was not created: destination has no "
+                    "phoneme set (PhonemeSetsOS empty)" % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "destination has no phoneme set to own the phoneme",
+            recorded=exec_skips is not None,
+        )
+    from SIL.LCModel import IPhPhonemeFactory
+    if __package__:
+        from .residue import apply_carrier_b
+    else:
+        from residue import apply_carrier_b  # type: ignore
     owner = phoneme_sets[0].PhonemesOC
     new_phon, _preserved = _create_with_guid(
         IPhPhonemeFactory, owner, src_guid, target,
