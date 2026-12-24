@@ -5845,7 +5845,39 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
         # group children are re-parented in T011.
         owner_coll = morph_data.AdhocCoProhibitionsOC
 
-    new_rule, _preserved = _create_with_guid(factory_iface, owner_coll, src_guid, target)
+    try:
+        new_rule, _preserved = _create_with_guid(
+            factory_iface, owner_coll, src_guid, target,
+        )
+    except RuntimeError as exc:
+        # Issue #671: rule-shell create failures must reach exec_skips (#138).
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        owner_field = (
+            "CompoundRulesOS"
+            if class_name in ("MoEndoCompound", "MoExoCompound")
+            else "AdhocCoProhibitionsOC"
+        )
+        detail = f"adhoc/compound rule {src_guid} not created: {exc}"
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=class_name or "MoMorphRule",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name=owner_field,
+                item_name=src_guid or class_name or "",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.ADHOC_COMPOUND_RULES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        return ActionOutcome.skipped(detail, recorded=recorded)
 
     dropped = getattr(context, "_dropped", None)
     # Apply scalar/text syncable properties (Name, Description, Disabled, StratumGuid)
