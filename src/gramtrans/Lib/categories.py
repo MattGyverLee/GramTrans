@@ -3082,6 +3082,33 @@ def feature_struct_types_execute_action(
         )
         return ActionOutcome.failed("LCM import failed; feature structure type %s not created" % src_guid)
 
+    factory_label = "IFsFeatStrucTypeFactory"
+
+    def _outcome_feature_struct_type_create_failed(detail: str):
+        """Issue #697: Create/Add failures must reach exec_skips (#138), not fail silently."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=factory_label,
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="MsFeatureSystemOA.TypesOC",
+                item_name=src_guid or "FsFeatStrucType",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.FEATURE_STRUCT_TYPES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
     try:
         tgt_cache = getattr(target, "Cache")
         tgt_feature_system = tgt_cache.LangProject.MsFeatureSystemOA
@@ -3092,13 +3119,17 @@ def feature_struct_types_execute_action(
         # MUST Add to TypesOC BEFORE writing Name/Abbreviation multistrings
         # (LCM setters NPE on free-floating objects).
         _safe_add_to_owner(new_type_raw, tgt_feature_system.TypesOC,
-                           "IFsFeatStrucTypeFactory", src_guid)
+                           factory_label, src_guid)
         new_type = IFsFeatStrucType(new_type_raw)
     except Exception as e:
         log.error(
             "feature_struct_types_execute_action: failed to create type %s: %r", src_guid, e
         )
-        return ActionOutcome.failed("failed to create feature structure type %s: %r" % (src_guid, e))
+        detail = "failed to create feature structure type %s: %r" % (src_guid, e)
+        outcome = _outcome_feature_struct_type_create_failed(detail)
+        if outcome is not None:
+            return outcome
+        return ActionOutcome.failed(detail)
 
     # Copy Name / Abbreviation / Description multistrings (WS-mapped).
     ws_map = _ws_map_dict(ws_mapping)
