@@ -1801,6 +1801,31 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
 
     src_class = getattr(src_feat, "ClassName", None)
 
+    def _maybe_sink_infl_feat_create_failed(detail: str):
+        """Issue #673: Create/Add failures must reach exec_skips (#138) when wired."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=src_class or "FsClosedFeature",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="MsFeatureSystemOA",
+                item_name=src_guid or "InflectionFeature",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.INFLECTION_FEATURES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
     # ------------------------------------------------------------
     # COMPLEX FEATURE branch (coverage-content-fidelity-v2 Part B.1)
     # ------------------------------------------------------------
@@ -1839,12 +1864,22 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
         try:
             new_feat_raw = complex_factory.Create(parsed_guid)
         except Exception as e:
-            raise _create_guid_failure(
+            err = _create_guid_failure(
                 "IFsComplexFeatureFactory", src_guid, e,
                 detail="(complex feature)",
-            ) from e
-        _safe_add_to_owner(new_feat_raw, feature_system.FeaturesOC,
-                           "IFsComplexFeatureFactory", src_guid)
+            )
+            outcome = _maybe_sink_infl_feat_create_failed(str(err))
+            if outcome is not None:
+                return outcome
+            raise err from e
+        try:
+            _safe_add_to_owner(new_feat_raw, feature_system.FeaturesOC,
+                               "IFsComplexFeatureFactory", src_guid)
+        except RuntimeError as e:
+            outcome = _maybe_sink_infl_feat_create_failed(str(e))
+            if outcome is not None:
+                return outcome
+            raise
 
         new_feat = IFsComplexFeature(new_feat_raw)
         src_feat_typed = IFsComplexFeature(src_feat)
@@ -1906,12 +1941,22 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
         try:
             new_feat_raw = open_factory.Create(parsed_guid)
         except Exception as e:
-            raise _create_guid_failure(
+            err = _create_guid_failure(
                 "IFsOpenFeatureFactory", src_guid, e,
                 detail="(open feature)",
-            ) from e
-        _safe_add_to_owner(new_feat_raw, feature_system.FeaturesOC,
-                           "IFsOpenFeatureFactory", src_guid)
+            )
+            outcome = _maybe_sink_infl_feat_create_failed(str(err))
+            if outcome is not None:
+                return outcome
+            raise err from e
+        try:
+            _safe_add_to_owner(new_feat_raw, feature_system.FeaturesOC,
+                               "IFsOpenFeatureFactory", src_guid)
+        except RuntimeError as e:
+            outcome = _maybe_sink_infl_feat_create_failed(str(e))
+            if outcome is not None:
+                return outcome
+            raise
 
         new_feat = IFsOpenFeature(new_feat_raw)
         src_feat_typed = IFsOpenFeature(src_feat)
@@ -1982,13 +2027,23 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
     try:
         new_feat = factory.Create(parsed_guid)
     except Exception as e:
-        raise _create_guid_failure(
+        err = _create_guid_failure(
             "IFsClosedFeatureFactory", src_guid, e,
             detail="(a no-GUID create would produce a duplicate "
                    "feature on re-run)",
-        ) from e
-    _safe_add_to_owner(new_feat, feature_system.FeaturesOC,
-                       "IFsClosedFeatureFactory", src_guid)
+        )
+        outcome = _maybe_sink_infl_feat_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
+    try:
+        _safe_add_to_owner(new_feat, feature_system.FeaturesOC,
+                           "IFsClosedFeatureFactory", src_guid)
+    except RuntimeError as e:
+        outcome = _maybe_sink_infl_feat_create_failed(str(e))
+        if outcome is not None:
+            return outcome
+        raise
 
     new_feat = IFsClosedFeature(new_feat)
 
@@ -2023,12 +2078,22 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
             try:
                 new_val = val_factory.Create(parsed_val_guid)
             except Exception as e:
-                raise _create_guid_failure(
+                err = _create_guid_failure(
                     "IFsSymFeatValFactory", val_guid, e,
                     detail=f"(value GUID on feature {src_guid})",
-                ) from e
-            _safe_add_to_owner(new_val, new_feat.ValuesOC,
-                               "IFsSymFeatValFactory", val_guid)
+                )
+                outcome = _maybe_sink_infl_feat_create_failed(str(err))
+                if outcome is not None:
+                    return outcome
+                raise err from e
+            try:
+                _safe_add_to_owner(new_val, new_feat.ValuesOC,
+                                   "IFsSymFeatValFactory", val_guid)
+            except RuntimeError as e:
+                outcome = _maybe_sink_infl_feat_create_failed(str(e))
+                if outcome is not None:
+                    return outcome
+                raise
             new_val = IFsSymFeatVal(new_val)
             src_val_typed = IFsSymFeatVal(src_val)
             # C3: values copy via the explicit ws-mapped handle translation
