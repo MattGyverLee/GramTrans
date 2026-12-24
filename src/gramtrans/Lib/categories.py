@@ -16209,53 +16209,98 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
             ws = cache.DefaultAnalWs
             factory = IMoInflAffixTemplateFactory(
                 target.GetFactory(IMoInflAffixTemplateFactory))
-            new_tpl = factory.Create(DotNetGuid.Parse(src_guid))
-            _safe_add_to_owner(new_tpl, target_pos.AffixTemplatesOS,
-                               "IMoInflAffixTemplateFactory", src_guid)
+
+            def _outcome_tpl_create_failed(detail: str):
+                """Issue #707: Create/Add failures must reach exec_skips (#138), not raise."""
+                dropped = getattr(context, "_dropped", None)
+                exec_skips = getattr(context, "_exec_skips", None)
+                if dropped is not None:
+                    _append_dropped_once(dropped, DroppedItemRecord(
+                        owner_kind="MoInflAffixTemplate",
+                        owner_guid=src_guid or "",
+                        owner_label="",
+                        field_name="AffixTemplatesOS",
+                        item_name=src_guid or "AffixTemplate",
+                        item_guid=src_guid or "",
+                        reason=detail,
+                    ))
+                if exec_skips is not None:
+                    exec_skips.append(Skip(
+                        category=GrammarCategory.AFFIX_TEMPLATES,
+                        source_guid=src_guid or "",
+                        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                        detail=detail,
+                    ))
+                if dropped is not None or exec_skips is not None:
+                    return ActionOutcome.skipped(detail, recorded=True)
+                return None
+
             try:
-                props = source.MorphRules.GetSyncableProperties(src_tpl)
-                target.MorphRules.ApplySyncableProperties(new_tpl, props, ws_map=ws_mapping)
-            except (AttributeError, TypeError):
-                pass
-            new_typed = IMoInflAffixTemplate(new_tpl)
-            # Wire all 5 slot ref sequences in source order (T010).
-            dropped = getattr(context, "_dropped", None)
-            all_target_slots = None
-            for seq_name in _TEMPLATE_SLOT_SEQS:
-                src_seq = getattr(src_tpl, seq_name, None)
-                if not src_seq:
-                    continue
-                tgt_seq = getattr(new_typed, seq_name, None)
-                if tgt_seq is None:
-                    continue
-                if all_target_slots is None:
-                    all_target_slots = []
-                    for pos in _iter_pos(target):
-                        for slot in getattr(_as_pos(pos), "AffixSlotsOC", None) or []:
-                            all_target_slots.append(slot)
-                for src_slot in src_seq:
-                    sg = _guid_str_from(src_slot)
-                    tgt_slot = _find_target_obj_by_guid(all_target_slots, sg)
-                    if tgt_slot is not None:
-                        _try_add_affix_template_slot_member(
-                            tgt_seq, tgt_slot, template_guid=src_guid,
-                            seq_name=seq_name, src_slot=src_slot,
-                            dropped=dropped, context=context)
-            # Final / Disabled scalars.
-            for bool_prop in ("Final", "Disabled"):
+                new_tpl = factory.Create(DotNetGuid.Parse(src_guid))
+            except Exception as e:
+                err = _create_guid_failure(
+                    "IMoInflAffixTemplateFactory", src_guid, e)
+                outcome = _outcome_tpl_create_failed(str(err))
+                if outcome is not None:
+                    _outcome = outcome
+                else:
+                    raise err from e
+            else:
                 try:
-                    setattr(new_typed, bool_prop,
-                            bool(getattr(src_tpl, bool_prop)))
+                    _safe_add_to_owner(new_tpl, target_pos.AffixTemplatesOS,
+                                       "IMoInflAffixTemplateFactory", src_guid)
+                except RuntimeError as e:
+                    outcome = _outcome_tpl_create_failed(str(e))
+                    if outcome is not None:
+                        _outcome = outcome
+                    else:
+                        raise
+            if _outcome is None:
+                try:
+                    props = source.MorphRules.GetSyncableProperties(src_tpl)
+                    target.MorphRules.ApplySyncableProperties(
+                        new_tpl, props, ws_map=ws_mapping)
                 except (AttributeError, TypeError):
                     pass
-            # StratumRA (FR-336).
-            _wire_stratum(src_tpl, new_typed, target, context,
-                          category=GrammarCategory.AFFIX_TEMPLATES,
-                          source_guid=src_guid)
-            try:
-                apply_carrier_b(new_typed, ws, tag, strict=False)
-            except Exception:
-                pass
+                new_typed = IMoInflAffixTemplate(new_tpl)
+                # Wire all 5 slot ref sequences in source order (T010).
+                dropped = getattr(context, "_dropped", None)
+                all_target_slots = None
+                for seq_name in _TEMPLATE_SLOT_SEQS:
+                    src_seq = getattr(src_tpl, seq_name, None)
+                    if not src_seq:
+                        continue
+                    tgt_seq = getattr(new_typed, seq_name, None)
+                    if tgt_seq is None:
+                        continue
+                    if all_target_slots is None:
+                        all_target_slots = []
+                        for pos in _iter_pos(target):
+                            for slot in getattr(_as_pos(pos), "AffixSlotsOC", None) or []:
+                                all_target_slots.append(slot)
+                    for src_slot in src_seq:
+                        sg = _guid_str_from(src_slot)
+                        tgt_slot = _find_target_obj_by_guid(all_target_slots, sg)
+                        if tgt_slot is not None:
+                            _try_add_affix_template_slot_member(
+                                tgt_seq, tgt_slot, template_guid=src_guid,
+                                seq_name=seq_name, src_slot=src_slot,
+                                dropped=dropped, context=context)
+                # Final / Disabled scalars.
+                for bool_prop in ("Final", "Disabled"):
+                    try:
+                        setattr(new_typed, bool_prop,
+                                bool(getattr(src_tpl, bool_prop)))
+                    except (AttributeError, TypeError):
+                        pass
+                # StratumRA (FR-336).
+                _wire_stratum(src_tpl, new_typed, target, context,
+                              category=GrammarCategory.AFFIX_TEMPLATES,
+                              source_guid=src_guid)
+                try:
+                    apply_carrier_b(new_typed, ws, tag, strict=False)
+                except Exception:
+                    pass
     else:
         _outcome = ActionOutcome.skipped(
             "source affix template %s not found in the source project" % src_guid)
