@@ -2893,14 +2893,49 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
     sl = cache.ServiceLocator
     factory = sl.GetService(IMoInflClassFactory)
 
+    def _outcome_infl_class_create_failed(detail: str):
+        """Issue #677: Create/Add failures must reach exec_skips (#138), not raise."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="MoInflClass",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="InflectionClassesOC",
+                item_name=src_guid or "InflectionClass",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.INFLECTION_CLASSES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
     # P0-C hardening: no no-arg fallback (cf. probe-results.md);
     # _safe_add_to_owner surfaces Add failures with orphan-risk message.
     try:
         new_ic = factory.Create(parsed_guid)
     except Exception as e:
-        raise _create_guid_failure("IMoInflClassFactory", src_guid, e) from e
-    _safe_add_to_owner(new_ic, target_pos.InflectionClassesOC,
-                       "IMoInflClassFactory", src_guid)
+        err = _create_guid_failure("IMoInflClassFactory", src_guid, e)
+        outcome = _outcome_infl_class_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
+    try:
+        _safe_add_to_owner(new_ic, target_pos.InflectionClassesOC,
+                           "IMoInflClassFactory", src_guid)
+    except RuntimeError as e:
+        outcome = _outcome_infl_class_create_failed(str(e))
+        if outcome is not None:
+            return outcome
+        raise
     new_ic = IMoInflClass(new_ic)
 
     # Apply syncable properties.
