@@ -18291,9 +18291,37 @@ def strata_execute_action(action, context, ws_mapping, tag):
         return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
     cache = getattr(target, "Cache")
     owner = cache.LangProject.MorphologicalDataOA.StrataOS
-    new_stratum, _preserved = _create_with_guid(
-        IMoStratumFactory, owner, src_guid, target,
-    )
+    try:
+        new_stratum, _preserved = _create_with_guid(
+            IMoStratumFactory, owner, src_guid, target,
+        )
+    except RuntimeError as exc:
+        # Issue #691: shell create failures must reach exec_skips (#138).
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        detail = f"stratum {src_guid} not created: {exc}"
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="MoStratum",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="StrataOS",
+                item_name=src_guid or "MoStratum",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.STRATA,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        if recorded:
+            return ActionOutcome.skipped(detail, recorded=True)
+        raise
+
     try:
         props = source.Strata.GetSyncableProperties(src_stratum)
         target.Strata.ApplySyncableProperties(new_stratum, props, ws_map=ws_mapping)
