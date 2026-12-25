@@ -9,10 +9,22 @@ import logging
 from typing import Any
 
 if __package__:
-    from .models import DroppedItemRecord, dropped_dedup_key
+    from .models import (
+        DroppedItemRecord,
+        GrammarCategory,
+        Skip,
+        SkipReason,
+        dropped_dedup_key,
+    )
     from . import references as _references
 else:
-    from models import DroppedItemRecord, dropped_dedup_key  # type: ignore
+    from models import (  # type: ignore
+        DroppedItemRecord,
+        GrammarCategory,
+        Skip,
+        SkipReason,
+        dropped_dedup_key,
+    )
     import references as _references  # type: ignore
 
 _log = logging.getLogger(__name__)
@@ -90,6 +102,32 @@ def _append_once(dropped: list, record: DroppedItemRecord) -> None:
     dropped.append(record)
 
 
+def _report_virtual_ordering_drop(
+        dropped: list | None, record: DroppedItemRecord, context: Any = None,
+) -> None:
+    """VirtualOrdering loss: ``context._dropped``, then ``context._exec_skips``,
+    else closure-local ``dropped`` (#460 / #717)."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        category = (
+            getattr(context, "_closure_category", None) or GrammarCategory.STEMS
+        )
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        exec_skips.append(Skip(
+            category=category,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_once(dropped, record)
+
+
 def report_dropped_virtual_orderings(
         owner_kind: str,
         src_obj: Any,
@@ -98,7 +136,9 @@ def report_dropped_virtual_orderings(
     """Emit one drop per VirtualOrdering whose source is `src_obj`.
 
     Called from the same sites for Move and Preview so drop sets match."""
-    if dropped is None:
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if dropped is None and wired_dropped is None and exec_skips is None:
         return
     owner_guid = _references._guid_str(src_obj)
     if not owner_guid:
@@ -108,7 +148,7 @@ def report_dropped_virtual_orderings(
         vo_guid = _references._guid_str(vo)
         field = _field_label(vo)
         owner_label = _references._item_label(src_obj)
-        _append_once(dropped, DroppedItemRecord(
+        _report_virtual_ordering_drop(dropped, DroppedItemRecord(
             owner_kind=owner_kind,
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -116,4 +156,4 @@ def report_dropped_virtual_orderings(
             item_name=field,
             item_guid=vo_guid or owner_guid,
             reason=_DROP_REASON,
-        ))
+        ), context)
