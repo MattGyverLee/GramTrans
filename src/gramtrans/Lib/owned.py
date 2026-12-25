@@ -589,11 +589,8 @@ def _skip_category_for_owned(record, ctx=None):
 
 
 def _report_owned_drop(dropped, record, ctx=None) -> None:
-    """Issue #446: owned-child loss -- ``context._dropped`` when wired, else
-  ``context._exec_skips``, else the closure's local ``dropped`` list."""
-    if dropped is not None:
-        _append_dropped(dropped, record)
-        return
+    """Issue #446 / #729: owned-child loss -- ``context._dropped`` when wired,
+    else ``context._exec_skips``, else the closure's local ``dropped`` list."""
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         _append_dropped(wired_dropped, record)
