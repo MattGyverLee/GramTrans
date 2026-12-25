@@ -10642,7 +10642,8 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
     for src_item in list(getattr(src_sense, "ThesaurusItemsRC", None) or []):
         decision, spec = _references.resolve_thesaurus_item(
             src_item, target, resolver_cache, source=source,
-            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
+            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+            context=context)
         if decision is None:
             continue
         if spec is None:
