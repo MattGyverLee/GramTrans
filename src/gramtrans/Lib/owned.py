@@ -552,11 +552,10 @@ def _skip_category_for_owned(record, ctx=None):
 
 
 def _report_owned_child_ref_drop(dropped, record, ctx=None) -> None:
-    """Issue #448: owned child-ref loss -- ``context._dropped`` when wired,
-    else ``context._exec_skips``, else the closure local ``dropped`` list."""
-    if dropped is not None:
-        _append_dropped(dropped, record)
-        return
+    """Issue #448 / #725: owned child-ref loss -- ``context._dropped`` when
+    wired, else ``context._exec_skips``, else the closure local ``dropped``
+    list (after context sinks, so throwaway ``dropped=[]`` does not hide
+    exec-skips-only harness losses)."""
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         _append_dropped(wired_dropped, record)
@@ -589,11 +588,8 @@ def _skip_category_for_owned(record, ctx=None):
 
 
 def _report_owned_drop(dropped, record, ctx=None) -> None:
-    """Issue #446: owned-child loss -- ``context._dropped`` when wired, else
-  ``context._exec_skips``, else the closure's local ``dropped`` list."""
-    if dropped is not None:
-        _append_dropped(dropped, record)
-        return
+    """Issue #446 / #725: owned-child loss -- ``context._dropped`` when wired,
+    else ``context._exec_skips``, else the closure's local ``dropped`` list."""
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         _append_dropped(wired_dropped, record)
@@ -846,7 +842,7 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                             spec.owner_class, spec.field_name, exc,
                             exc_info=True,
                         )
-                        _append_dropped(dropped, DroppedItemRecord(
+                        _report_owned_child_ref_drop(dropped, DroppedItemRecord(
                             owner_kind=spec.owner_class,
                             owner_guid=owner_guid,
                             owner_label=owner_label,
@@ -857,7 +853,7 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
                                 "reference collection write failed: "
                                 f"categories import failed: {exc}"
                             ),
-                        ))
+                        ), ctx)
                     else:
                         _categories._add_resolved_to_reference_collection(
                             owner_coll, resolved, dropped=dropped,
