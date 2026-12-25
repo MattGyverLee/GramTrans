@@ -7706,7 +7706,7 @@ def compute_fidelity_by_guid(dropped) -> dict:
 
 def _call_apply_reference(_references, decision, target, owner_target, spec,
                            resolver_cache, tag, ws_map, source, dropped,
-                           owner_class, owner_guid, src_obj):
+                           owner_class, owner_guid, src_obj, context=None):
     """`_apply_reference_fields`'s single call point into
     `references.apply_reference`, isolated so fail-soft exception handling
     lives in one place.
@@ -7748,7 +7748,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
         # Fail-loud CREATE-time factory gap (bug 2b defensive path,
         # Principle I): never silently fall back to a wrong-classed generic
         # factory -- surface it as a dropped record. Already owned (#285).
-        _append_dropped_once(dropped, exc.dropped)
+        _report_ref_collection_add_drop(dropped, exc.dropped, context)
         ok = False
     except RuntimeError as exc:
         # QC P1 fix: orphan-risk failure from `references._add_to_owner`
@@ -7762,7 +7762,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             "-- orphan risk, see references._add_to_owner: %s",
             owner_class, spec.field_name, item_guid, exc, exc_info=True,
         )
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_ref_collection_add_drop(dropped, DroppedItemRecord(
             owner_kind=owner_class,
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -7770,7 +7770,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             item_name="",
             item_guid=item_guid,
             reason=f"apply_reference failed: {exc}",
-        ))
+        ), context)
         ok = False
     except (AttributeError, TypeError) as exc:
         # Issue #42: this used to be a bare `ok = False` -- NO log, NO record.
@@ -7789,7 +7789,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             type(exc).__name__, owner_class, spec.field_name, item_guid,
             getattr(decision, "action", None), exc, exc_info=True,
         )
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_ref_collection_add_drop(dropped, DroppedItemRecord(
             owner_kind=owner_class,
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -7797,7 +7797,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             item_name=_references_item_label(item) if item is not None else "",
             item_guid=item_guid,
             reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
-        ))
+        ), context)
         ok = False
     return resolved, ok
 
@@ -7933,7 +7933,8 @@ def _add_resolved_to_reference_collection(
 
 def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                              resolver_cache, dropped, skip_fields=(), ws_map=None,
-                             source=None, owner_guid="", clear_before_add=False):
+                             source=None, owner_guid="", clear_before_add=False,
+                             context=None):
     """Move-mode (T016): `decide_reference` + `apply_reference` pass over
     every `references.field_specs_for(owner_class)` row applicable to
     `src_obj`, writing the result onto `new_obj`.
@@ -8016,13 +8017,15 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
         for item in _iter_reference_items(spec, src_obj):
             decision = _references.decide_reference(
                 item, target, spec, resolver_cache, source=source,
-                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
+                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+                context=context)
             if decision is None:
                 continue
             owner_target = new_obj if atomic else None
             resolved, ok = _call_apply_reference(
                 _references, decision, target, owner_target, spec, resolver_cache,
                 tag, ws_map, source, dropped, owner_class, owner_guid, src_obj,
+                context,
             )
             if not ok:
                 continue
@@ -8073,7 +8076,7 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                         owner_coll, resolved, dropped=dropped,
                         owner_class=owner_class, owner_guid=owner_guid,
                         src_obj=src_obj, field_name=spec.field_name,
-                        source_item=item,
+                        source_item=item, context=context,
                     )
 
 
@@ -10666,6 +10669,7 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
         resolved, ok = _call_apply_reference(
             _references, decision, target, None, spec, resolver_cache,
             tag, ws_map, source, dropped, "LexSense", owner_guid, src_sense,
+            context,
         )
         if not ok or resolved is None:
             continue
@@ -10966,7 +10970,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     resolver_cache = _get_resolver_cache(context)
     _apply_reference_fields(
         "LexEntry", src_entry, new_entry, target, tag, resolver_cache, dropped,
-        ws_map=ws_map, source=context.source_handle, owner_guid=src_guid)
+        ws_map=ws_map, source=context.source_handle, owner_guid=src_guid,
+        context=context)
 
     # 027-complex-forms-variants: EntryRefsOS is now reproduced for
     # in-closure refs via the create-then-wire tail
@@ -11078,7 +11083,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         # diverged items that the old hand-wire never had.
         _apply_reference_fields(
             "LexSense", src_sense, new_sense, target, tag, resolver_cache, dropped,
-            ws_map=ws_map, source=context.source_handle, owner_guid=s_guid)
+            ws_map=ws_map, source=context.source_handle, owner_guid=s_guid,
+            context=context)
         # Feature 030 (Move, new_sense set -> writes onto the created sense):
         # Section A appendix link-by-GUID and Section B thesaurus dynamic-owner
         # resolver reproduce these two fields (or DROP_REPORT what they cannot,
@@ -12339,7 +12345,7 @@ def _reproduce_affix_process(src_rule, src_entry, entry_ie, is_lexeme_form,
         "MoForm", src_rule, new_rule, target, tag, resolver_cache, dropped,
         skip_fields=_MOFORM_DEFERRED_FIELDS,
         ws_map=getattr(context, "_ws_map", None),
-        source=context.source_handle, owner_guid=rule_guid)
+        source=context.source_handle, owner_guid=rule_guid, context=context)
     _fill_custom_values(
         "MoForm", src_rule, new_rule, context, dropped, rule_guid)
     _apply_residue(new_rule, ws, tag)
@@ -12543,7 +12549,7 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
         _apply_reference_fields(
             "MoForm", src_allo, new_allo, target, tag, resolver_cache, dropped,
             skip_fields=_MOFORM_DEFERRED_FIELDS, ws_map=ws_map,
-            source=context.source_handle, owner_guid=src_g)
+            source=context.source_handle, owner_guid=src_g, context=context)
         # Feature 024 (T029/T030, US3, FR-009a): allomorph-hung data --
         # PhoneEnvRC (link/report against the target's flat phonological
         # environment sequence), StemNameRA (link/report against the owning
@@ -14876,6 +14882,7 @@ def _run_entryref_create_pass(context, target, tag=None):
                 "LexEntryRef", type_src, new_ref_typed, target, tag,
                 resolver_cache, dropped, skip_fields=type_skip,
                 ws_map=ws_map, source=source, owner_guid=ref_guid,
+                context=context,
             )
             existing_refs[ref_guid] = new_ref_typed
     return skips
