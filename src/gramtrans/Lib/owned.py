@@ -500,9 +500,6 @@ def _skip_category_for_owned_plan(record, ctx=None):
 def _report_owned_plan_drop(dropped, record, ctx=None) -> None:
     """Preview owned-walk loss: ``context._dropped`` when wired, else
     ``context._exec_skips``, else the closure local ``dropped`` list (#452)."""
-    if dropped is not None:
-        _append_dropped(dropped, record)
-        return
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         _append_dropped(wired_dropped, record)
@@ -538,19 +535,6 @@ def _skip_category_for_owned(record, ctx=None):
     return GrammarCategory.STEMS
 
 
-
-
-def _skip_category_for_owned(record, ctx=None):
-    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
-    if cat is not None:
-        return cat
-    if record.field_name in ("PhoneEnvRC", "PositionRS"):
-        return GrammarCategory.PH_ENVIRONMENT
-    if record.owner_kind == "MoAlloAdhocProhib":
-        return GrammarCategory.ADHOC_COMPOUND_RULES
-    return GrammarCategory.STEMS
-
-
 def _report_owned_child_ref_drop(dropped, record, ctx=None) -> None:
     """Issue #448: owned child-ref loss -- ``context._dropped`` when wired,
     else ``context._exec_skips``, else the closure local ``dropped`` list."""
@@ -575,17 +559,6 @@ def _report_owned_child_ref_drop(dropped, record, ctx=None) -> None:
         return
     if dropped is not None:
         _append_dropped(dropped, record)
-
-
-def _skip_category_for_owned(record, ctx=None):
-    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
-    if cat is not None:
-        return cat
-    if record.field_name in ("PhoneEnvRC", "PositionRS"):
-        return GrammarCategory.PH_ENVIRONMENT
-    if record.owner_kind == "MoAlloAdhocProhib":
-        return GrammarCategory.ADHOC_COMPOUND_RULES
-    return GrammarCategory.STEMS
 
 
 def _report_owned_drop(dropped, record, ctx=None) -> None:
@@ -615,136 +588,70 @@ def _report_owned_drop(dropped, record, ctx=None) -> None:
 
 
 def _append_owned_report(dropped, record, ctx=None) -> None:
-    """FR-010 owned report: drop list when wired, else run-report Skip (#444)."""
-    if dropped is not None:
-        _append_dropped(dropped, record)
+    """FR-010 owned report: drop list when wired, else run-report Skip (#444 / #727)."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped(wired_dropped, record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=_skip_category_for_owned(record, ctx),
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
         return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=GrammarCategory.SENSE,
-        source_guid=guid_for_skip,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {item_label} — {record.reason}",
-    ))
-
-
-def _skip_category_for_owned(record, ctx=None):
-    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
-    if cat is not None:
-        return cat
-    if record.field_name in ("PhoneEnvRC", "PositionRS"):
-        return GrammarCategory.PH_ENVIRONMENT
-    if record.owner_kind == "MoAlloAdhocProhib":
-        return GrammarCategory.ADHOC_COMPOUND_RULES
-    return GrammarCategory.AFFIXES
+    if dropped is not None:
+        _append_dropped(dropped, record)
 
 
 def _append_owned_drop(dropped, record, ctx=None) -> None:
-    """FR-010 owned report: drop list when wired, else run-report Skip (#412)."""
-    if dropped is not None:
-        _append_dropped(dropped, record)
+    """FR-010 owned report: drop list when wired, else run-report Skip (#408 / #727)."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped(wired_dropped, record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=_skip_category_for_owned(record, ctx),
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
         return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=_skip_category_for_owned(record, ctx),
-        source_guid=guid_for_skip,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {item_label} — {record.reason}",
-    ))
-
-
-def _skip_category_for_owned(record, ctx=None):
-    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
-    if cat is not None:
-        return cat
-    if record.field_name in ("PhoneEnvRC", "PositionRS"):
-        return GrammarCategory.PH_ENVIRONMENT
-    if record.owner_kind == "MoAlloAdhocProhib":
-        return GrammarCategory.ADHOC_COMPOUND_RULES
-    return GrammarCategory.AFFIXES
-
-
-def _append_owned_drop(dropped, record, ctx=None) -> None:
-    """FR-010 owned report: drop list when wired, else run-report Skip (#410)."""
     if dropped is not None:
         _append_dropped(dropped, record)
-        return
-    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
-        return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=_skip_category_for_owned(record, ctx),
-        source_guid=guid_for_skip,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {item_label} — {record.reason}",
-    ))
-
-
-def _skip_category_for_owned(record, ctx=None):
-    cat = getattr(ctx, "_closure_category", None) if ctx is not None else None
-    if cat is not None:
-        return cat
-    if record.owner_kind == "CmTranslation":
-        return GrammarCategory.SENSE
-    if record.field_name == "StemNameRA":
-        return GrammarCategory.AFFIXES
-    if record.field_name in ("PhoneEnvRC", "PositionRS"):
-        return GrammarCategory.PH_ENVIRONMENT
-    if record.owner_kind == "MoAlloAdhocProhib":
-        return GrammarCategory.ADHOC_COMPOUND_RULES
-    return GrammarCategory.AFFIXES
-
-
-def _append_owned_drop(dropped, record, ctx=None) -> None:
-    """FR-010 owned report: drop list when wired, else run-report Skip (#408)."""
-    if dropped is not None:
-        _append_dropped(dropped, record)
-        return
-    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
-        return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=_skip_category_for_owned(record, ctx),
-        source_guid=guid_for_skip,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {item_label} — {record.reason}",
-    ))
 
 
 def _append_msenv_drop(dropped, record, ctx=None) -> None:
-    """MsEnv FR-010 report: drop list when wired, else run-report Skip (#406)."""
-    if dropped is not None:
-        _append_dropped(dropped, record)
+    """MsEnv FR-010 report: drop list when wired, else run-report Skip (#406 / #727)."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped(wired_dropped, record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        cat = getattr(ctx, "_closure_category", None) or GrammarCategory.AFFIXES
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=cat,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
         return
-    cat = getattr(ctx, "_closure_category", None) or GrammarCategory.AFFIXES
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {item_label} — {record.reason}",
-    ))
+    if dropped is not None:
+        _append_dropped(dropped, record)
 
 
 def _enrich(record, owner_guid: str, owner_label: str):
@@ -879,11 +786,13 @@ def _lazy_import_pictures():
     return _pictures
 
 
-def _report_subsense_pictures_import_failed(src_child, owner_class, dropped) -> None:
+def _report_subsense_pictures_import_failed(
+    src_child, owner_class, dropped, ctx=None,
+) -> None:
     """Never-silent twin for a failed lazy import on sub-sense pictures (#352)."""
     owner_guid = _references._guid_str(src_child)
     owner_label = _references._item_label(src_child)
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind=owner_class,
         owner_guid=owner_guid,
         owner_label=owner_label,
@@ -891,7 +800,7 @@ def _report_subsense_pictures_import_failed(src_child, owner_class, dropped) -> 
         item_name=owner_label,
         item_guid=owner_guid,
         reason="pictures import failed; sub-sense pictures not wired",
-    ))
+    ), ctx)
 
 
 def _lazy_import_categories():
@@ -903,11 +812,13 @@ def _lazy_import_categories():
     return _categories
 
 
-def _report_subsense_categories_import_failed(src_child, owner_class, dropped) -> None:
+def _report_subsense_categories_import_failed(
+    src_child, owner_class, dropped, ctx=None,
+) -> None:
     """Never-silent twin for a failed lazy import on the sub-sense reference pass (#350)."""
     owner_guid = _references._guid_str(src_child)
     owner_label = _references._item_label(src_child)
-    _append_dropped(dropped, DroppedItemRecord(
+    _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind=owner_class,
         owner_guid=owner_guid,
         owner_label=owner_label,
@@ -915,7 +826,7 @@ def _report_subsense_categories_import_failed(src_child, owner_class, dropped) -
         item_name=owner_label,
         item_guid=owner_guid,
         reason="categories import failed; sub-sense reference fields not wired",
-    ))
+    ), ctx)
 
 
 def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, tag,
@@ -945,7 +856,8 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
             "a recursively-copied sub-sense (only its own child_refs, if "
             "any, were applied): %s", owner_class, exc,
         )
-        _report_subsense_categories_import_failed(src_child, owner_class, dropped)
+        _report_subsense_categories_import_failed(
+            src_child, owner_class, dropped, ctx)
         return
     ws_map = getattr(ctx, "_ws_map", None)
     owner_guid = _references._guid_str(src_child)
@@ -972,7 +884,8 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
             "pictures.py -- skipping sense pictures for a recursively-copied "
             "sub-sense (%s): %s", owner_class, exc,
         )
-        _report_subsense_pictures_import_failed(src_child, owner_class, dropped)
+        _report_subsense_pictures_import_failed(
+            src_child, owner_class, dropped, ctx)
         return
     _pictures.reproduce_sense_pictures(
         src_child, new_child, ctx, tag, resolver_cache, dropped)
@@ -1579,7 +1492,8 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
             "categories.py -- skipping the full %s reference-decision "
             "preview for a recursively-planned sub-sense: %s", owner_class, exc,
         )
-        _report_subsense_categories_import_failed(src_child, owner_class, dropped)
+        _report_subsense_categories_import_failed(
+            src_child, owner_class, dropped, ctx)
         return ()
     owner_guid = _references._guid_str(src_child)
     records = list(_categories._decide_reference_fields(
@@ -1602,7 +1516,8 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
             "pictures.py -- skipping sense-picture preview for a "
             "recursively-planned sub-sense (%s): %s", owner_class, exc,
         )
-        _report_subsense_pictures_import_failed(src_child, owner_class, dropped)
+        _report_subsense_pictures_import_failed(
+            src_child, owner_class, dropped, ctx)
         return tuple(records)
     records.extend(_pictures.plan_sense_picture_decisions(
         src_child, ctx, resolver_cache, dropped))
