@@ -10522,15 +10522,19 @@ def _resolve_sense_appendixes(
         scan_errors: list = []
         tgt_ap = _target_appendix_by_guid(target, guid, errors=scan_errors)
         if tgt_ap is None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="LexSense",
-                owner_guid=owner_guid,
-                owner_label=owner_label,
-                field_name="AppendixesRC",
-                item_name=label,
-                item_guid=guid,
-                reason=_appendix_drop_reason(scan_errors),
-            ))
+            _report_entry_closure_create_failure(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="LexSense",
+                    owner_guid=owner_guid,
+                    owner_label=owner_label,
+                    field_name="AppendixesRC",
+                    item_name=label,
+                    item_guid=guid,
+                    reason=_appendix_drop_reason(scan_errors),
+                ),
+                context,
+            )
             records.append(ReferenceDecisionRecord(
                 owner_kind="LexSense", owner_guid=owner_guid,
                 field_name="AppendixesRC",
