@@ -7514,32 +7514,35 @@ def _dropped_key(record) -> tuple:
 
 def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
                                       category=None) -> None:
-    """FR-010 collector when wired; else ``context._exec_skips`` (#138)."""
+    """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #466)."""
     if record is None:
+        return
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        cat = (
+            category
+            or (getattr(context, "_closure_category", None) if context is not None else None)
+            or GrammarCategory.STEMS
+        )
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=cat,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"{record.owner_kind}.{record.field_name}: {item_label} — "
+                f"{record.reason}"
+            ),
+        ))
         return
     if dropped is not None:
         _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    cat = (
-        category
-        or (getattr(context, "_closure_category", None) if context is not None else None)
-        or GrammarCategory.STEMS
-    )
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"{record.owner_kind}.{record.field_name}: {item_label} — "
-            f"{record.reason}"
-        ),
-    ))
 
 
 def _append_dropped_once(dropped: list, record) -> None:
@@ -7552,120 +7555,6 @@ def _append_dropped_once(dropped: list, record) -> None:
         if _dropped_key(existing) == key:
             return
     dropped.append(record)
-
-
-def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
-                                      category=None) -> None:
-    """FR-010 collector when wired; else ``context._exec_skips`` (#138)."""
-    if record is None:
-        return
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    cat = (
-        category
-        or (getattr(context, "_closure_category", None) if context is not None else None)
-        or GrammarCategory.STEMS
-    )
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"{record.owner_kind}.{record.field_name}: {item_label} — "
-            f"{record.reason}"
-        ),
-    ))
-
-
-def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
-                                      category=None) -> None:
-    """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #466)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    cat = (
-        category
-        or (getattr(context, "_closure_category", None) if context is not None else None)
-        or GrammarCategory.STEMS
-    )
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"{record.owner_kind}.{record.field_name}: {item_label} — "
-            f"{record.reason}"
-        ),
-    ))
-
-
-def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
-                                      category=None) -> None:
-    """FR-010 collector when wired; else ``context._exec_skips`` (#138)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    cat = (
-        category
-        or (getattr(context, "_closure_category", None) if context is not None else None)
-        or GrammarCategory.STEMS
-    )
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"{record.owner_kind}.{record.field_name}: {item_label} — "
-            f"{record.reason}"
-        ),
-    ))
-
-
-def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
-                                      category=None) -> None:
-    """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #462)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    cat = (
-        category
-        or (getattr(context, "_closure_category", None) if context is not None else None)
-        or GrammarCategory.STEMS
-    )
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"{record.owner_kind}.{record.field_name}: {item_label} — "
-            f"{record.reason}"
-        ),
-    ))
 
 
 def _enrich_dropped(owner_class: str, owner_guid: str, src_obj, record):
@@ -10065,36 +9954,22 @@ def _entry_ref_is_reproducible(ref, selection=None, target=None) -> bool:
 
 def _report_entry_ref_drop(dropped, record, context=None) -> None:
     """Entry-ref reporting: drop list when wired, else run-report Skip (#426/#430)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.STEMS,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+        ))
         return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
-    ))
-
-
-def _report_entry_ref_drop(dropped, record, context=None) -> None:
-    """Entry-ref reporting: drop list when wired, else run-report Skip (#426)."""
     if dropped is not None:
         _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
-    ))
 
 
 def _report_dropped_entry_refs(src_entry, dropped, context=None) -> None:
