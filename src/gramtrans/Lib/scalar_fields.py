@@ -88,20 +88,23 @@ def _skip_category_for_scalar(owner_class, ctx=None):
 
 
 def _report_scalar_drop(c, dropped, record, ctx=None) -> None:
-    """Drop list when wired, else one run-report Skip (#414 / #138)."""
-    if dropped is not None:
-        c._append_dropped_once(dropped, record)
+    """Drop list when wired, else one run-report Skip (#414 / #138 / #735)."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        c._append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or "").lower()
+        exec_skips.append(Skip(
+            category=_skip_category_for_scalar(record.owner_kind, ctx),
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+        ))
         return
-    guid_for_skip = (record.owner_guid or "").lower()
-    exec_skips.append(Skip(
-        category=_skip_category_for_scalar(record.owner_kind, ctx),
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
-    ))
+    if dropped is not None:
+        c._append_dropped_once(dropped, record)
 
 
 def copy_supplemental_fields(owner_class, src_obj, new_obj, *, source, target,
