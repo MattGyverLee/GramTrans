@@ -10139,32 +10139,42 @@ def _report_dropped_entry_refs(src_entry, dropped, context=None) -> None:
         ), context)
 
 
-def _report_dropped_entry_sync_failure(dropped, src_entry, exc) -> None:
+def _report_dropped_entry_sync_failure(dropped, src_entry, exc,
+                                       context=None) -> None:
     """Issue #376: never-silent flexicon sync for a created lex entry."""
     owner_guid = _guid_str_from(src_entry)
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="LexEntry",
-        owner_guid=owner_guid,
-        owner_label=_owner_label_for("LexEntry", src_entry),
-        field_name="SyncableProperties",
-        item_name=owner_guid,
-        item_guid=owner_guid,
-        reason=f"entry sync failed: {type(exc).__name__}: {exc}",
-    ))
+    _append_dropped_once_or_exec_skip(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexEntry",
+            owner_guid=owner_guid,
+            owner_label=_owner_label_for("LexEntry", src_entry),
+            field_name="SyncableProperties",
+            item_name=owner_guid,
+            item_guid=owner_guid,
+            reason=f"entry sync failed: {type(exc).__name__}: {exc}",
+        ),
+        context=context,
+    )
 
 
-def _report_dropped_allomorph_sync_failure(dropped, src_allo, exc) -> None:
+def _report_dropped_allomorph_sync_failure(dropped, src_allo, exc,
+                                           context=None) -> None:
     """Issue #376: never-silent flexicon sync for a created allomorph."""
     owner_guid = _guid_str_from(src_allo)
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="MoForm",
-        owner_guid=owner_guid,
-        owner_label=_owner_label_for("MoForm", src_allo),
-        field_name="SyncableProperties",
-        item_name=owner_guid,
-        item_guid=owner_guid,
-        reason=f"allomorph sync failed: {type(exc).__name__}: {exc}",
-    ))
+    _append_dropped_once_or_exec_skip(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="MoForm",
+            owner_guid=owner_guid,
+            owner_label=_owner_label_for("MoForm", src_allo),
+            field_name="SyncableProperties",
+            item_name=owner_guid,
+            item_guid=owner_guid,
+            reason=f"allomorph sync failed: {type(exc).__name__}: {exc}",
+        ),
+        context=context,
+    )
 
 
 def _report_entry_closure_create_failure(dropped, record, context=None) -> None:
@@ -10256,18 +10266,23 @@ _SENSE_SCOPE_GAP_FIELDS = (
 )
 
 
-def _report_dropped_sense_sync_failure(dropped, src_sense, exc) -> None:
+def _report_dropped_sense_sync_failure(dropped, src_sense, exc,
+                                       context=None) -> None:
     """Issue #374: never-silent flexicon sync for a created top-level sense."""
     owner_guid = _guid_str_from(src_sense)
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="LexSense",
-        owner_guid=owner_guid,
-        owner_label=_owner_label_for("LexSense", src_sense),
-        field_name="SyncableProperties",
-        item_name=owner_guid,
-        item_guid=owner_guid,
-        reason=f"sense sync failed: {type(exc).__name__}: {exc}",
-    ))
+    _append_dropped_once_or_exec_skip(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexSense",
+            owner_guid=owner_guid,
+            owner_label=_owner_label_for("LexSense", src_sense),
+            field_name="SyncableProperties",
+            item_name=owner_guid,
+            item_guid=owner_guid,
+            reason=f"sense sync failed: {type(exc).__name__}: {exc}",
+        ),
+        context=context,
+    )
 
 
 
@@ -10919,7 +10934,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     if dropped is None:
         dropped = getattr(context, "_dropped", None)
     if dropped is None:
-        dropped = []
+        if getattr(context, "_exec_skips", None) is None:
+            dropped = []
 
     object.__setattr__(context, "_closure_category", category)
 
@@ -10947,7 +10963,7 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         props = context.source_handle.LexEntry.GetSyncableProperties(src_entry)
         target.LexEntry.ApplySyncableProperties(new_entry, props, ws_map=ws_map)
     except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
-        _report_dropped_entry_sync_failure(dropped, src_entry, exc)
+        _report_dropped_entry_sync_failure(dropped, src_entry, exc, context)
     _copy_supplemental_scalars(
         "LexEntry", src_entry, new_entry, context, ws_map, dropped, src_guid)
     _fill_custom_values(
@@ -11037,7 +11053,7 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
             sprops = context.source_handle.Senses.GetSyncableProperties(src_sense)
             target.Senses.ApplySyncableProperties(new_sense, sprops, ws_map=ws_map)
         except Exception as exc:  # noqa: BLE001 -- reported, never silent (#374)
-            _report_dropped_sense_sync_failure(dropped, src_sense, exc)
+            _report_dropped_sense_sync_failure(dropped, src_sense, exc, context)
         _copy_supplemental_scalars(
             "LexSense", src_sense, new_sense, context, ws_map, dropped, s_guid)
         _fill_custom_values(
@@ -12425,7 +12441,8 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
     if dropped is None:
         dropped = getattr(context, "_dropped", None)
     if dropped is None:
-        dropped = []
+        if getattr(context, "_exec_skips", None) is None:
+            dropped = []
     resolver_cache = _get_resolver_cache(context)
     target = context.target_handle
     cache = getattr(target, "Cache")
@@ -12534,7 +12551,7 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             if msenv_props:
                 _apply_msenv_struct(target, new_allo, msenv_props, src_g)
         except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
-            _report_dropped_allomorph_sync_failure(dropped, src_allo, exc)
+            _report_dropped_allomorph_sync_failure(dropped, src_allo, exc, context)
         _fill_custom_values(
             "MoForm", src_allo, new_allo, context, dropped, src_g)
         # Feature 024 (T016): MorphTypeRA via the generic resolver -- subsumes
