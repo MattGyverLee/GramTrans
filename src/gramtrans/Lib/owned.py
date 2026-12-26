@@ -615,22 +615,26 @@ def _report_owned_drop(dropped, record, ctx=None) -> None:
 
 
 def _append_owned_report(dropped, record, ctx=None) -> None:
-    """FR-010 owned report: drop list when wired, else run-report Skip (#444)."""
-    if dropped is not None:
-        _append_dropped(dropped, record)
+    """FR-010 owned report: ``context._dropped``, then ``context._exec_skips``,
+    else closure-local ``dropped`` (#444, #778)."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped(wired_dropped, record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=GrammarCategory.SENSE,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
         return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=GrammarCategory.SENSE,
-        source_guid=guid_for_skip,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {item_label} — {record.reason}",
-    ))
+    if dropped is not None:
+        _append_dropped(dropped, record)
 
 
 def _skip_category_for_owned(record, ctx=None):
