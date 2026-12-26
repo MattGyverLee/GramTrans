@@ -10065,36 +10065,22 @@ def _entry_ref_is_reproducible(ref, selection=None, target=None) -> bool:
 
 def _report_entry_ref_drop(dropped, record, context=None) -> None:
     """Entry-ref reporting: drop list when wired, else run-report Skip (#426/#430)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.STEMS,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+        ))
         return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
-    ))
-
-
-def _report_entry_ref_drop(dropped, record, context=None) -> None:
-    """Entry-ref reporting: drop list when wired, else run-report Skip (#426)."""
     if dropped is not None:
         _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
-    ))
 
 
 def _report_dropped_entry_refs(src_entry, dropped, context=None) -> None:
