@@ -4580,10 +4580,24 @@ def _overwrite_msa_slots(src_ia, new_ia, target_slots_by_guid, *, src_msa_guid,
     return skips
 
 
+def _overwrite_drop_collector(dropped, context):
+    """Resolve OVERWRITE drop sink (#761 / #460): run ``_dropped``, explicit
+    ``dropped``, exec-skips-only ``None``, else a call-local list."""
+    if context is not None:
+        wired = getattr(context, "_dropped", None)
+        if wired is not None:
+            return wired
+    if dropped is not None:
+        return dropped
+    if context is not None and getattr(context, "_exec_skips", None) is not None:
+        return None
+    return []
+
+
 def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidueTag,
                        interactive_session=None, ws_map=None, dropped=None,
                        resolver_cache=None, affix_slot_links=None,
-                       value_filler=None):
+                       value_filler=None, context=None):
     """Apply a single PlannedOverwrite: look up the target object by GUID,
     pull source's syncable properties, and apply them via flexicon's
     `ApplySyncableProperties`.
@@ -4614,9 +4628,12 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
     what the return value contains, so a caller that folds the shared
     collector into a RunReport separately (`execute()`'s
     `extra_dropped_items=tuple(_dropped)`) never double-counts it.
+
+    `context` (issue #761): optional transfer context for
+    ``context._dropped`` / ``context._exec_skips`` when harnesses pass a
+    throwaway ``dropped=[]`` list.
     """
-    if dropped is None:
-        dropped = []
+    dropped = _overwrite_drop_collector(dropped, context)
     if affix_slot_links is None:
         affix_slot_links = []
     if resolver_cache is None:
@@ -4830,7 +4847,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             from .categories import _apply_reference_fields as _apply_ref_fields
         else:
             from categories import _apply_reference_fields as _apply_ref_fields  # type: ignore
-        _dropped_before = len(dropped)
+        _dropped_before = len(dropped) if dropped is not None else 0
         _apply_ref_fields(
             "LexEntry", src_entry, tgt_entry, target, tagged, resolver_cache,
             dropped,
@@ -4843,6 +4860,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             # docstring for why this is safe to gate here without touching
             # the ADD/closure path's default union semantic.
             clear_before_add=True,
+            context=context,
         )
         if value_filler is not None:
             value_filler.fill(
@@ -4852,7 +4870,9 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         cache = target.Cache
         apply_residue(tgt_entry, cache.DefaultAnalWs, tagged)
         report_sink.Info(f"  LexEntry overwritten ({cat.value})  guid={src_guid}")
-        return list(ow_skips) + list(dropped[_dropped_before:])
+        extra_dropped = (
+            list(dropped[_dropped_before:]) if dropped is not None else [])
+        return list(ow_skips) + extra_dropped
 
     if cat == GrammarCategory.SENSE:
         # LATENCY NOTE (feature 024 US2, this cycle): this branch is
@@ -4933,14 +4953,14 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         if __package__:
             from .categories import (
                 _apply_reference_fields as _apply_ref_fields,
-                _append_dropped_once as _append_dropped,
+                _append_dropped_once_or_exec_skip as _append_overwrite_drop,
             )
         else:
             from categories import (  # type: ignore
                 _apply_reference_fields as _apply_ref_fields,
-                _append_dropped_once as _append_dropped,
+                _append_dropped_once_or_exec_skip as _append_overwrite_drop,
             )
-        _dropped_before = len(dropped)
+        _dropped_before = len(dropped) if dropped is not None else 0
         _apply_ref_fields(
             "LexSense", src_sense, tgt_sense, target, tagged, resolver_cache,
             dropped,
@@ -4953,6 +4973,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             # docstring for why this is safe to gate here without touching
             # the ADD/closure path's default union semantic.
             clear_before_add=True,
+            context=context,
         )
         # Targeted fallback (documented deviation from pure option (a)): a
         # raw SenseTypeRA GUID that is present in the flat props dict but
@@ -4963,7 +4984,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         # Surface it explicitly rather than let it silently vanish once
         # stripped from `src_props` (FR-010, never-silent).
         if _raw_sense_type_guid and getattr(src_sense, "SenseTypeRA", None) is None:
-            _append_dropped(dropped, DroppedItemRecord(
+            _append_overwrite_drop(dropped, DroppedItemRecord(
                 owner_kind="LexSense",
                 owner_guid=owner_entry_guid,
                 owner_label="",
@@ -4971,7 +4992,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
                 item_name="",
                 item_guid=str(_raw_sense_type_guid),
                 reason="unresolved custom SenseTypeRA reference (no source object available)",
-            ))
+            ), context=context, category=GrammarCategory.SENSE)
         if value_filler is not None:
             value_filler.fill(
                 "LexSense", src_sense, tgt_sense, dropped, src_guid,
@@ -4980,7 +5001,9 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         cache = target.Cache
         apply_residue(tgt_sense, cache.DefaultAnalWs, tagged)
         report_sink.Info(f"  LexSense overwritten  guid={src_guid}")
-        return list(ow_skips) + list(dropped[_dropped_before:])
+        extra_dropped = (
+            list(dropped[_dropped_before:]) if dropped is not None else [])
+        return list(ow_skips) + extra_dropped
 
     if cat == GrammarCategory.MSA:
         from SIL.LCModel import ICmObject, ILexEntry, IMoInflAffMsa
