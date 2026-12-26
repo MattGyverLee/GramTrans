@@ -107,27 +107,38 @@ def _dropped_key(record) -> tuple:
 
 def _append_dropped(dropped, record, ctx=None) -> None:
     """Append one drop record, or sink a run-report Skip when only exec_skips
-    is wired (issue #404 / #138)."""
+    is wired (issue #404 / #138).
+
+    Issue #743: precedence is ``context._dropped`` → ``context._exec_skips`` →
+    local ``dropped`` (mirror ``_report_nc_segments_drop``) so throwaway
+    ``dropped=[]`` cannot hide harness skips."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        key = _dropped_key(record)
+        for existing in wired_dropped:
+            if _dropped_key(existing) == key:
+                return
+        wired_dropped.append(record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is not None:
+        cat = getattr(ctx, "_closure_category", None) or GrammarCategory.STEMS
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=cat,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {item_label} — {record.reason}",
+        ))
+        return
     if dropped is not None:
         key = _dropped_key(record)
         for existing in dropped:
             if _dropped_key(existing) == key:
                 return
         dropped.append(record)
-        return
-    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
-        return
-    cat = getattr(ctx, "_closure_category", None) or GrammarCategory.STEMS
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {item_label} — {record.reason}",
-    ))
 
 
 # ============================================================================
