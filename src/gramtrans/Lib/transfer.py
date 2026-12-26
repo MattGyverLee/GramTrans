@@ -622,6 +622,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                 planned_action_guids=_planned_action_guids,
                 deferred_pairs=_deferred_infl_pairs,
                 guid_indexes=_guid_indexes,
+                context=plan.context,
             )
             if _update_skips:
                 extra_skips.extend(_update_skips)
@@ -3976,7 +3977,8 @@ def _fill_created_pos_collections(action, created, source, target, report_sink,
 def _execute_update_semantic(overwrite, source, target, report_sink, tag: ImportResidueTag,
                              ws_map=None, dropped=None, enrichments=None,
                              planned_action_guids=frozenset(),
-                             deferred_pairs=None, guid_indexes=None):
+                             deferred_pairs=None, guid_indexes=None,
+                             context=None):
     """Apply the non-destructive UPDATE write semantic (T012, FR-003) for a
     PlannedOverwrite whose category mode is ConflictMode.UPDATE.
 
@@ -4053,7 +4055,7 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
             from categories import _execute_phon_rule_structural_update  # type: ignore
         return _execute_phon_rule_structural_update(
             overwrite, source, target, report_sink, tag, ws_map=ws_map,
-            dropped=dropped,
+            dropped=dropped, context=context,
         )
 
     # C6 guard (issue #16): the ONLY place the Phoneme/Environment flexicon
