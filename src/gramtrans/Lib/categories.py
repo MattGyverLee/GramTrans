@@ -14765,7 +14765,8 @@ def _run_entryref_create_pass(context, target, tag=None):
     skips = []
     dropped = getattr(context, "_dropped", None)
     if dropped is None:
-        dropped = []
+        if getattr(context, "_exec_skips", None) is None:
+            dropped = []
     plan = getattr(context, "_run_plan", None)
     if plan is not None:
         bindings = getattr(plan, "entryref_create_bindings", None) or {}
@@ -14821,7 +14822,7 @@ def _run_entryref_create_pass(context, target, tag=None):
                 # values already match writes nothing.
                 _merge_entryref_value_fields(
                     rec, existing_refs[ref_guid], target, ws_map, dropped,
-                    existing=True)
+                    existing=True, context=context)
                 continue
             _create_error = None
             try:
@@ -14868,7 +14869,7 @@ def _run_entryref_create_pass(context, target, tag=None):
             # Issue #114: HideMinorEntry / Summary (a merge against a fresh,
             # empty ref -- the same function the INV-1 arm above uses).
             _merge_entryref_value_fields(
-                rec, new_ref_typed, target, ws_map, dropped)
+                rec, new_ref_typed, target, ws_map, dropped, context=context)
             # C3: resolve entry-type references now that the container is
             # owned and RefType-correct (`_entryref_type_source`).
             type_src, type_skip = _entryref_type_source(rec)
