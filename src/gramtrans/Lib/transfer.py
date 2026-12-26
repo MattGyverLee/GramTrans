@@ -907,6 +907,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                     deferred_pairs=_deferred_infl_pairs,
                     src_pos_index=_src_pos_index,
                     exec_skips=getattr(exec_ctx, "_exec_skips", None),
+                    context=exec_ctx,
                 )
                 if _fill_rows:  # Issue #126: counted in the Move report
                     _created_pos_children.append(CreatedPosChildren(
@@ -932,6 +933,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                     f"owned-collection fill raised {type(_fill_exc).__name__}:"
                     f" {_fill_exc}",
                     exec_skips=getattr(exec_ctx, "_exec_skips", None),
+                    context=exec_ctx,
                 )
             leaf_count += 1
             leaf_succeeded += 1
@@ -3843,23 +3845,37 @@ def _record_enrichment_pass_failure(overwrite, dropped, exc):
 
 
 def _record_unfilled_pos_collections(action, dropped, reason, *,
-                                     exec_skips=None):
+                                     exec_skips=None, context=None):
     """Record one `DroppedItemRecord` per POS owned collection that a created
     POS did NOT receive (#107 never-silent). The POS create itself stays
     successful; only its children are reported as not reproduced.
 
-    When ``dropped`` is unwired, append one run-report ``Skip`` per field on
-    ``exec_skips`` instead (issue #400 / #138)."""
+    When the FR-010 collector is unwired, append one run-report ``Skip`` per
+    field on ``exec_skips`` instead (issue #400 / #138). Sink precedence
+    (#782): ``context._dropped`` → ``exec_skips`` → local ``dropped`` — a
+    throwaway ``dropped=[]`` must not hide ``exec_skips``."""
     if __package__:
         from .models import POS_OWNED_COLLECTION_FIELDS
     else:
         from models import POS_OWNED_COLLECTION_FIELDS  # type: ignore
     guid = (action.source_guid or "")
     label = (getattr(action, "summary", "") or "").strip() or guid
-    if dropped is not None:
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        sink = wired_dropped
+        use_skips = False
+    elif exec_skips is not None:
+        sink = None
+        use_skips = True
+    elif dropped is not None:
+        sink = dropped
+        use_skips = False
+    else:
+        return
+    if sink is not None:
         cats = _categories_mod()
         for field_name in POS_OWNED_COLLECTION_FIELDS:
-            cats._append_dropped_once(dropped, DroppedItemRecord(
+            cats._append_dropped_once(sink, DroppedItemRecord(
                 owner_kind=_ENRICH_OWNER_KIND,
                 owner_guid=guid,
                 owner_label=label,
@@ -3869,7 +3885,7 @@ def _record_unfilled_pos_collections(action, dropped, reason, *,
                 reason=reason,
             ))
         return
-    if exec_skips is None:
+    if not use_skips:
         return
     for field_name in POS_OWNED_COLLECTION_FIELDS:
         exec_skips.append(Skip(
@@ -3884,7 +3900,7 @@ def _fill_created_pos_collections(action, created, source, target, report_sink,
                                   ws_map=None, dropped=None,
                                   planned_action_guids=frozenset(),
                                   deferred_pairs=None, src_pos_index=None,
-                                  exec_skips=None):
+                                  exec_skips=None, context=None):
     """Give a POS this run just CREATED its seven owned collections (#107).
 
     `gram_categories_execute_action` creates the POS and copies its scalars;
@@ -3943,6 +3959,7 @@ def _fill_created_pos_collections(action, created, source, target, report_sink,
             action, dropped,
             "source POS not found; owned collections of created POS not filled",
             exec_skips=exec_skips,
+            context=context,
         )
         return None
 
