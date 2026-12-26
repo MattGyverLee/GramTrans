@@ -907,6 +907,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                     deferred_pairs=_deferred_infl_pairs,
                     src_pos_index=_src_pos_index,
                     exec_skips=getattr(exec_ctx, "_exec_skips", None),
+                    context=exec_ctx,
                 )
                 if _fill_rows:  # Issue #126: counted in the Move report
                     _created_pos_children.append(CreatedPosChildren(
@@ -3695,7 +3696,8 @@ def _fill_created_sub_pos(src_child, new_child, source, target, report_sink,
 def _enrich_owned_collections(overwrite, src_obj, tgt_obj, source, target,
                               report_sink, ws_map=None, dropped=None,
                               planned_action_guids=frozenset(),
-                              deferred_pairs=None):
+                              deferred_pairs=None, exec_skips=None,
+                              context=None):
     """Execute the plan's `EnrichmentRecord` and return the MEASURED one.
 
     The plan's record PROJECTS what each collection would gain; this returns a
@@ -3738,8 +3740,8 @@ def _enrich_owned_collections(overwrite, src_obj, tgt_obj, source, target,
             deferred_pairs=deferred_pairs,
         )
         rows.append(row)
-        if dropped is not None:
-            dropped.extend(drops)
+        _absorb_enrichment_drops(
+            drops, dropped=dropped, exec_skips=exec_skips, context=context)
 
     measured = EnrichmentRecord(
         object_class=planned.object_class,
@@ -3842,6 +3844,36 @@ def _record_enrichment_pass_failure(overwrite, dropped, exc):
     )
 
 
+def _absorb_enrichment_drops(drops, *, dropped=None, exec_skips=None,
+                             context=None):
+    """Fold per-collection enrichment `DroppedItemRecord`s into the run
+    report (#759). Precedence: ``context._dropped`` → ``exec_skips`` /
+    ``context._exec_skips`` → closure-local ``dropped``."""
+    if not drops:
+        return
+    cats = _categories_mod()
+    wired = getattr(context, "_dropped", None) if context is not None else None
+    if wired is not None:
+        for rec in drops:
+            cats._append_dropped_once(wired, rec)
+        return
+    if exec_skips is None and context is not None:
+        exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is not None:
+        for rec in drops:
+            guid = (rec.owner_guid or rec.item_guid or "?").lower()
+            exec_skips.append(Skip(
+                category=GrammarCategory.GRAM_CATEGORIES,
+                source_guid=guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=f"{rec.field_name}: {rec.item_name} — {rec.reason}",
+            ))
+        return
+    if dropped is not None:
+        for rec in drops:
+            cats._append_dropped_once(dropped, rec)
+
+
 def _record_unfilled_pos_collections(action, dropped, reason, *,
                                      exec_skips=None):
     """Record one `DroppedItemRecord` per POS owned collection that a created
@@ -3884,7 +3916,7 @@ def _fill_created_pos_collections(action, created, source, target, report_sink,
                                   ws_map=None, dropped=None,
                                   planned_action_guids=frozenset(),
                                   deferred_pairs=None, src_pos_index=None,
-                                  exec_skips=None):
+                                  exec_skips=None, context=None):
     """Give a POS this run just CREATED its seven owned collections (#107).
 
     `gram_categories_execute_action` creates the POS and copies its scalars;
@@ -3959,8 +3991,8 @@ def _fill_created_pos_collections(action, created, source, target, report_sink,
             source_ws_handles, planned_action_guids,
             deferred_pairs=deferred_pairs,
         )
-        if dropped is not None:
-            dropped.extend(drops)
+        _absorb_enrichment_drops(
+            drops, dropped=dropped, exec_skips=exec_skips, context=context)
         if row.added or row.dropped:
             rows.append(row)
     if rows:
@@ -3976,7 +4008,8 @@ def _fill_created_pos_collections(action, created, source, target, report_sink,
 def _execute_update_semantic(overwrite, source, target, report_sink, tag: ImportResidueTag,
                              ws_map=None, dropped=None, enrichments=None,
                              planned_action_guids=frozenset(),
-                             deferred_pairs=None, guid_indexes=None):
+                             deferred_pairs=None, guid_indexes=None,
+                             exec_skips=None, context=None):
     """Apply the non-destructive UPDATE write semantic (T012, FR-003) for a
     PlannedOverwrite whose category mode is ConflictMode.UPDATE.
 
@@ -4216,6 +4249,7 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
                 ws_map=ws_map, dropped=dropped,
                 planned_action_guids=planned_action_guids,
                 deferred_pairs=deferred_pairs,
+                exec_skips=exec_skips, context=context,
             )
         except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
             _log.exception(
