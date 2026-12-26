@@ -12704,45 +12704,55 @@ def _msa_skip_report_kw(context):
     return {
         "exec_skips": getattr(context, "_exec_skips", None),
         "category": getattr(context, "_closure_category", None),
+        "context": context,
     }
 
 
 def _report_dropped_msa(dropped, src_entry, src_msa, kind, reason, *,
-                        exec_skips=None, category=None):
+                        exec_skips=None, category=None, context=None):
     """Emit the FR-010 report line for an MSA that will not be reproduced.
 
     When ``dropped`` is unwired, append a run-report ``Skip`` on ``exec_skips``
-    instead (issue #402 / #138). No-ops when neither collector is wired
-    (duck-typed unit fakes that call `_create_msa_for_closure` directly); the
-    report is a backstop, never a precondition for the transfer itself."""
+    instead (issue #402 / #138). Issue #739: ``_walk_lex_entry_closure`` may
+    pass a throwaway ``dropped=[]``; prefer ``context._dropped`` then
+    ``context._exec_skips`` before the local list. No-ops when no sink is
+    wired (duck-typed unit fakes); the report is a backstop, never a
+    precondition for the transfer itself."""
     entry_guid = (_guid_str_from(src_entry) if src_entry is not None else "")
     msa_guid = _guid_str_from(src_msa)
     kind_label = kind or "(unknown MSA subclass)"
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="LexEntry",
-            owner_guid=entry_guid,
-            owner_label=(_owner_label_for("LexEntry", src_entry)
-                         if src_entry is not None else ""),
-            field_name="MorphoSyntaxAnalysesOC",
-            item_name=kind_label,
-            item_guid=msa_guid,
-            reason=reason,
+    record = DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=entry_guid,
+        owner_label=(_owner_label_for("LexEntry", src_entry)
+                     if src_entry is not None else ""),
+        field_name="MorphoSyntaxAnalysesOC",
+        item_name=kind_label,
+        item_guid=msa_guid,
+        reason=reason,
+    )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    sk_list = exec_skips
+    if sk_list is None and context is not None:
+        sk_list = getattr(context, "_exec_skips", None)
+    if sk_list is not None:
+        cat = category or GrammarCategory.STEMS
+        guid_for_skip = entry_guid or msa_guid or ""
+        sk_list.append(Skip(
+            category=cat,
+            source_guid=guid_for_skip.lower() if guid_for_skip else "",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"MorphoSyntaxAnalysesOC: {kind_label} "
+                f"(msa={msa_guid[:8] if msa_guid else '?'}) — {reason}"
+            ),
         ))
         return
-    if exec_skips is None:
-        return
-    cat = category or GrammarCategory.STEMS
-    guid_for_skip = entry_guid or msa_guid or ""
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip.lower() if guid_for_skip else "",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"MorphoSyntaxAnalysesOC: {kind_label} "
-            f"(msa={msa_guid[:8] if msa_guid else '?'}) — {reason}"
-        ),
-    ))
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
 def _find_reusable_target_msa(new_entry, subclass, pos_fields):
