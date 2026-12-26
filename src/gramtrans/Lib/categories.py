@@ -7642,11 +7642,24 @@ def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
 
 def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
                                       category=None) -> None:
-    """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #462)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
+    """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #462).
+
+    Issue #761: precedence ``context._dropped`` → ``context._exec_skips`` →
+    local ``dropped`` (throwaway ``dropped=[]`` must not hide exec_skips)."""
+    if record is None:
+        return
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        pass
+    elif dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    else:
+        return
     if exec_skips is None:
         return
     cat = (
@@ -7706,7 +7719,7 @@ def compute_fidelity_by_guid(dropped) -> dict:
 
 def _call_apply_reference(_references, decision, target, owner_target, spec,
                            resolver_cache, tag, ws_map, source, dropped,
-                           owner_class, owner_guid, src_obj):
+                           owner_class, owner_guid, src_obj, context=None):
     """`_apply_reference_fields`'s single call point into
     `references.apply_reference`, isolated so fail-soft exception handling
     lives in one place.
@@ -7748,7 +7761,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
         # Fail-loud CREATE-time factory gap (bug 2b defensive path,
         # Principle I): never silently fall back to a wrong-classed generic
         # factory -- surface it as a dropped record. Already owned (#285).
-        _append_dropped_once(dropped, exc.dropped)
+        _append_dropped_once_or_exec_skip(dropped, exc.dropped, context=context)
         ok = False
     except RuntimeError as exc:
         # QC P1 fix: orphan-risk failure from `references._add_to_owner`
@@ -7762,7 +7775,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             "-- orphan risk, see references._add_to_owner: %s",
             owner_class, spec.field_name, item_guid, exc, exc_info=True,
         )
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _append_dropped_once_or_exec_skip(dropped, DroppedItemRecord(
             owner_kind=owner_class,
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -7770,7 +7783,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             item_name="",
             item_guid=item_guid,
             reason=f"apply_reference failed: {exc}",
-        ))
+        ), context=context)
         ok = False
     except (AttributeError, TypeError) as exc:
         # Issue #42: this used to be a bare `ok = False` -- NO log, NO record.
@@ -7789,7 +7802,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             type(exc).__name__, owner_class, spec.field_name, item_guid,
             getattr(decision, "action", None), exc, exc_info=True,
         )
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _append_dropped_once_or_exec_skip(dropped, DroppedItemRecord(
             owner_kind=owner_class,
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -7797,7 +7810,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             item_name=_references_item_label(item) if item is not None else "",
             item_guid=item_guid,
             reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
-        ))
+        ), context=context)
         ok = False
     return resolved, ok
 
@@ -7933,7 +7946,8 @@ def _add_resolved_to_reference_collection(
 
 def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                              resolver_cache, dropped, skip_fields=(), ws_map=None,
-                             source=None, owner_guid="", clear_before_add=False):
+                             source=None, owner_guid="", clear_before_add=False,
+                             context=None):
     """Move-mode (T016): `decide_reference` + `apply_reference` pass over
     every `references.field_specs_for(owner_class)` row applicable to
     `src_obj`, writing the result onto `new_obj`.
@@ -8016,13 +8030,15 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
         for item in _iter_reference_items(spec, src_obj):
             decision = _references.decide_reference(
                 item, target, spec, resolver_cache, source=source,
-                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
+                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+                context=context)
             if decision is None:
                 continue
             owner_target = new_obj if atomic else None
             resolved, ok = _call_apply_reference(
                 _references, decision, target, owner_target, spec, resolver_cache,
                 tag, ws_map, source, dropped, owner_class, owner_guid, src_obj,
+                context,
             )
             if not ok:
                 continue
@@ -8053,7 +8069,7 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                                     type(exc).__name__, owner_class,
                                     spec.field_name, exc, exc_info=True,
                                 )
-                                _append_dropped_once(dropped, DroppedItemRecord(
+                                _append_dropped_once_or_exec_skip(dropped, DroppedItemRecord(
                                     owner_kind=owner_class,
                                     owner_guid=owner_guid,
                                     owner_label=owner_label,
@@ -8065,7 +8081,7 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                                         "failed during OVERWRITE: "
                                         f"{type(exc).__name__}: {exc}"
                                     ),
-                                ))
+                                ), context=context)
                                 clear_failed_fields.add(spec.field_name)
                                 continue
                         cleared_fields.add(spec.field_name)
@@ -8073,7 +8089,7 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                         owner_coll, resolved, dropped=dropped,
                         owner_class=owner_class, owner_guid=owner_guid,
                         src_obj=src_obj, field_name=spec.field_name,
-                        source_item=item,
+                        source_item=item, context=context,
                     )
 
 
