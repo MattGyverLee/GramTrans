@@ -10,11 +10,23 @@ import logging
 from typing import Any, Optional, Set
 
 if __package__:
-    from .models import DroppedItemRecord, dropped_dedup_key
+    from .models import (
+        DroppedItemRecord,
+        GrammarCategory,
+        Skip,
+        SkipReason,
+        dropped_dedup_key,
+    )
     from .config_views import _target_style_names
     from . import references as _references
 else:
-    from models import DroppedItemRecord, dropped_dedup_key  # type: ignore
+    from models import (  # type: ignore
+        DroppedItemRecord,
+        GrammarCategory,
+        Skip,
+        SkipReason,
+        dropped_dedup_key,
+    )
     from config_views import _target_style_names  # type: ignore
     import references as _references  # type: ignore
 
@@ -74,6 +86,31 @@ def _append_once(dropped: list, record: DroppedItemRecord) -> None:
     dropped.append(record)
 
 
+def _report_style_drop(dropped, record: DroppedItemRecord, context=None) -> None:
+    """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #763)."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=GrammarCategory.ENTRY,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"{record.owner_kind}.{record.field_name}: {item_label} — "
+                f"{record.reason}"
+            ),
+        ))
+        return
+    if dropped is not None:
+        _append_once(dropped, record)
+
+
 def report_missing_user_styles(
         source,
         target,
@@ -84,8 +121,6 @@ def report_missing_user_styles(
 
     Move and Preview both call this so drop sets stay aligned (Principle III).
     """
-    if dropped is None:
-        return
     baseline = _baseline_names(target, context)
     owner_guid, owner_label = _langproject_owner(source)
     for style in _iter_styles(source):
@@ -93,7 +128,7 @@ def report_missing_user_styles(
         if not name or name in baseline:
             continue
         style_guid = _references._guid_str(style)
-        _append_once(dropped, DroppedItemRecord(
+        _report_style_drop(dropped, DroppedItemRecord(
             owner_kind="LangProject",
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -101,7 +136,7 @@ def report_missing_user_styles(
             item_name=name,
             item_guid=style_guid or owner_guid,
             reason=_DROP_REASON,
-        ))
+        ), context)
 
 
 def collect_named_styles_from_tss(src_tss) -> Set[str]:
@@ -141,13 +176,11 @@ def report_missing_named_styles_in_tss(
         dropped: list,
         context: Any = None) -> None:
     """Drop when a rich-text run names a style absent from the target sheet."""
-    if dropped is None:
-        return
     target_names = _baseline_names(target, context)
     for name in collect_named_styles_from_tss(src_tss):
         if name in target_names:
             continue
-        _append_once(dropped, DroppedItemRecord(
+        _report_style_drop(dropped, DroppedItemRecord(
             owner_kind=owner_kind,
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -155,4 +188,4 @@ def report_missing_named_styles_in_tss(
             item_name=name,
             item_guid=owner_guid,
             reason="rich-text run names style absent on target (#311)",
-        ))
+        ), context)

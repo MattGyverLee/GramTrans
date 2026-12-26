@@ -14581,23 +14581,23 @@ def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
                 new_tss = None
                 src_tss = src_tss_by_id.get(src_ws)
                 if src_tss is not None and _is_dotnet(tgt_ms):
-                    if dropped is not None:
-                        if __package__:
-                            from .styles import (
-                                report_missing_named_styles_in_tss as _style_tss_drop,
-                            )
-                        else:
-                            from styles import (  # type: ignore
-                                report_missing_named_styles_in_tss as _style_tss_drop,
-                            )
-                        _style_tss_drop(
-                            src_tss, target,
-                            owner_kind="LexEntryRef",
-                            owner_guid=ref_guid,
-                            owner_label=label,
-                            field_name="Summary",
-                            dropped=dropped,
+                    if __package__:
+                        from .styles import (
+                            report_missing_named_styles_in_tss as _style_tss_drop,
                         )
+                    else:
+                        from styles import (  # type: ignore
+                            report_missing_named_styles_in_tss as _style_tss_drop,
+                        )
+                    _style_tss_drop(
+                        src_tss, target,
+                        owner_kind="LexEntryRef",
+                        owner_guid=ref_guid,
+                        owner_label=label,
+                        field_name="Summary",
+                        dropped=dropped,
+                        context=context,
+                    )
                     # Issue #128: runs preserved, WS-mapped per run.
                     new_tss = _tss_remap_ws_runs(
                         src_tss, handle, src_id_by_handle, tgt_handle_by_id,
