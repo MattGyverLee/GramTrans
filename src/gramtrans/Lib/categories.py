@@ -9580,26 +9580,30 @@ def _report_lex_ref_type_members_unreadable(dropped, context, lex_ref_type) -> N
         "MembersOC unreadable on this relation type -- the member could not be "
         "cast to ILexRefType, so its relations cannot be enumerated"
     )
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="LexRefType",
-            owner_guid=type_guid,
-            owner_label="",
-            field_name="MembersOC",
-            item_name="",
-            item_guid="",
-            reason=reason,
-        ))
+    record = DroppedItemRecord(
+        owner_kind="LexRefType",
+        owner_guid=type_guid,
+        owner_label="",
+        field_name="MembersOC",
+        item_name="",
+        item_guid="",
+        reason=reason,
+    )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.STEMS,
+            source_guid=type_guid or "lexref-type:unreadable",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=reason,
+        ))
         return
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=type_guid or "lexref-type:unreadable",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=reason,
-    ))
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
 def _iter_relations_touching_copy_set(source, copy_set, dropped=None, context=None):
