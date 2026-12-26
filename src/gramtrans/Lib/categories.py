@@ -19686,30 +19686,65 @@ def _short_guid(guid) -> str:
     return str(guid)[:8]
 
 
+def _report_phon_rule_drop_sink(
+    dropped,
+    record,
+    context=None,
+    *,
+    skip_source_guid=None,
+    skip_detail=None,
+) -> None:
+    """Phon-rule losses: ``context._dropped``, then ``context._exec_skips``,
+    else the closure-local ``dropped`` list (#138 / #741)."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = skip_source_guid
+        if guid_for_skip is None:
+            guid_for_skip = (
+                (record.owner_guid or record.item_guid or "").lower() or "?"
+            )
+        detail = skip_detail
+        if detail is None:
+            detail = (
+                f"{record.field_name}: {record.item_name} — {record.reason}"
+            )
+        exec_skips.append(Skip(
+            category=GrammarCategory.PHONOLOGICAL_RULES,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=detail,
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+
 def _report_phon_rule_flat_drop(dropped, *, class_name, rule_guid, field_name,
                                 item_name, reason, ctx=None) -> None:
     """Flat phon-rule field reporting: drop list when wired, else Skip (#138)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind=class_name or "PhSegmentRule",
-            owner_guid=rule_guid or "",
-            owner_label="",
-            field_name=field_name,
-            item_name=item_name or rule_guid or class_name or "",
-            item_guid=rule_guid or "",
-            reason=reason,
-        ))
-        return
-    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
-        return
     guid_for_skip = (rule_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.PHONOLOGICAL_RULES,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
-    ))
+    record = DroppedItemRecord(
+        owner_kind=class_name or "PhSegmentRule",
+        owner_guid=rule_guid or "",
+        owner_label="",
+        field_name=field_name,
+        item_name=item_name or rule_guid or class_name or "",
+        item_guid=rule_guid or "",
+        reason=reason,
+    )
+    _report_phon_rule_drop_sink(
+        dropped,
+        record,
+        ctx,
+        skip_source_guid=guid_for_skip or "?",
+        skip_detail=(
+            f"{field_name}: {item_name or guid_for_skip} — {reason}"
+        ),
+    )
 
 
 def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc, *, context=None):
@@ -19744,28 +19779,24 @@ def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc, *, context=None):
         f"its StrucChange/LeftContext/RightContext children are lost with "
         f"it. Remaining right-hand sides of this rule were still attempted."
     )
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhSegRuleRHS",
-            owner_guid=rhs_guid or "",
-            owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
-            field_name="RightHandSidesOS",
-            item_name=f"rhs={_short_guid(rhs_guid)}",
-            item_guid=rhs_guid or "",
-            reason=reason,
-        ))
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    exec_skips.append(Skip(
-        category=GrammarCategory.PHONOLOGICAL_RULES,
-        source_guid=rule_guid or f"rhs:{rhs_guid}",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
+    record = DroppedItemRecord(
+        owner_kind="PhSegRuleRHS",
+        owner_guid=rhs_guid or "",
+        owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
+        field_name="RightHandSidesOS",
+        item_name=f"rhs={_short_guid(rhs_guid)}",
+        item_guid=rhs_guid or "",
+        reason=reason,
+    )
+    _report_phon_rule_drop_sink(
+        dropped,
+        record,
+        context,
+        skip_source_guid=rule_guid or f"rhs:{rhs_guid}",
+        skip_detail=(
             f"PhSegRuleRHS {rhs_guid or '?'} (RightHandSidesOS): {reason}"
         ),
-    ))
+    )
 
 
 def _report_dropped_nc_constraint_rs(
@@ -19781,32 +19812,28 @@ def _report_dropped_nc_constraint_rs(
         f"{rs_attr} constraint could not be wired "
         f"({type(exc).__name__}: {exc})"
     )
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhSimpleContextNC",
-            owner_guid=cell_guid or "",
-            owner_label=(
-                f"rule={_short_guid(rule_guid)} "
-                f"cell={_short_guid(cell_guid)}"
-            ),
-            field_name=rs_attr,
-            item_name=f"constraint={_short_guid(constr_guid)}",
-            item_guid=constr_guid or "",
-            reason=reason,
-        ))
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    exec_skips.append(Skip(
-        category=GrammarCategory.PHONOLOGICAL_RULES,
-        source_guid=rule_guid or f"nc-cell:{cell_guid}",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
+    record = DroppedItemRecord(
+        owner_kind="PhSimpleContextNC",
+        owner_guid=cell_guid or "",
+        owner_label=(
+            f"rule={_short_guid(rule_guid)} "
+            f"cell={_short_guid(cell_guid)}"
+        ),
+        field_name=rs_attr,
+        item_name=f"constraint={_short_guid(constr_guid)}",
+        item_guid=constr_guid or "",
+        reason=reason,
+    )
+    _report_phon_rule_drop_sink(
+        dropped,
+        record,
+        context,
+        skip_source_guid=rule_guid or f"nc-cell:{cell_guid}",
+        skip_detail=(
             f"PhSimpleContextNC {rs_attr} constraint {constr_guid or '?'}: "
             f"{reason}"
         ),
-    ))
+    )
 
 
 def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc, *,
@@ -19851,29 +19878,25 @@ def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc, *,
         f"record the loss is invisible. Remaining StrucDescOS cells and "
         f"the rule's right-hand sides were still attempted."
     )
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhRegularRule",
-            owner_guid=rule_guid or "",
-            owner_label=f"rule={_short_guid(rule_guid)}",
-            field_name="StrucDescOS",
-            item_name=f"cell={_short_guid(cell_guid)}",
-            item_guid=cell_guid or "",
-            reason=reason,
-        ))
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    exec_skips.append(Skip(
-        category=GrammarCategory.PHONOLOGICAL_RULES,
-        source_guid=rule_guid or f"cell:{cell_guid}",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
+    record = DroppedItemRecord(
+        owner_kind="PhRegularRule",
+        owner_guid=rule_guid or "",
+        owner_label=f"rule={_short_guid(rule_guid)}",
+        field_name="StrucDescOS",
+        item_name=f"cell={_short_guid(cell_guid)}",
+        item_guid=cell_guid or "",
+        reason=reason,
+    )
+    _report_phon_rule_drop_sink(
+        dropped,
+        record,
+        context,
+        skip_source_guid=rule_guid or f"cell:{cell_guid}",
+        skip_detail=(
             f"PhRegularRule {rule_guid or '?'} StrucDescOS cell "
             f"{cell_guid or '?'}: {reason}"
         ),
-    ))
+    )
 
 
 def _rule_ref_display_name(src_item):
@@ -19917,29 +19940,25 @@ def _report_dropped_rule_ref(dropped, rule_guid, rhs_guid, field_name, item_guid
     full_reason = reason or default_reason
     item_name = _rule_ref_display_name(src_item)
     label = item_name or f"guid={_short_guid(item_guid)}"
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhSegRuleRHS",
-            owner_guid=rhs_guid or "",
-            owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
-            field_name=field_name,
-            item_name=label,
-            item_guid=item_guid or "",
-            reason=full_reason,
-        ))
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    exec_skips.append(Skip(
-        category=GrammarCategory.PHONOLOGICAL_RULES,
-        source_guid=rule_guid or f"rhs:{rhs_guid}",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
+    record = DroppedItemRecord(
+        owner_kind="PhSegRuleRHS",
+        owner_guid=rhs_guid or "",
+        owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
+        field_name=field_name,
+        item_name=label,
+        item_guid=item_guid or "",
+        reason=full_reason,
+    )
+    _report_phon_rule_drop_sink(
+        dropped,
+        record,
+        context,
+        skip_source_guid=rule_guid or f"rhs:{rhs_guid}",
+        skip_detail=(
             f"PhSegRuleRHS {field_name} {item_guid or '?'} ({label}): "
             f"{full_reason}"
         ),
-    ))
+    )
 
 
 def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
