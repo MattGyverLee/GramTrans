@@ -3769,77 +3769,77 @@ def _enrich_owned_collections(overwrite, src_obj, tgt_obj, source, target,
     return measured
 
 
-def _record_update_scalar_failure(overwrite, dropped, exc):
-    """Issue #132: when the scalar UPDATE half of `_execute_update_semantic`
-    raises, log+Warning alone hides the failure from `RunReport.dropped_items`.
-    One owner-level record when the collector is wired (enrichment half is
-    separate). When the collector is absent, return a run-report ``Skip`` for
-    the overwrite loop to fold into ``extra_skips`` (issue #388 / #138)."""
+def _route_update_semantic_failure(overwrite, dropped, exc, *, field_name,
+                                   owner_kind, context=None):
+    """Issue #132 / #388 / #757: one UPDATE failure — drop list or ``Skip``."""
     guid = overwrite.source_guid or ""
     label = (getattr(overwrite, "summary", "") or "").strip() or guid
-    reason = f"scalar UPDATE failed: {type(exc).__name__}: {exc}"
-    if dropped is not None:
-        cats = _categories_mod()
-        if __package__:
-            from .models import DroppedItemRecord
-        else:
-            from models import DroppedItemRecord  # type: ignore
-        owner_kind = (_ENRICH_OWNER_KIND
-                      if overwrite.category in (GrammarCategory.GRAM_CATEGORIES,
-                                                GrammarCategory.POS)
-                      else overwrite.category.value)
-        cats._append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind=owner_kind,
-            owner_guid=guid,
-            owner_label=label,
-            field_name="(scalar UPDATE)",
-            item_name="",
-            item_guid="",
-            reason=reason,
-        ))
-        return None
-    return Skip(
+    if field_name == "(scalar UPDATE)":
+        reason = f"scalar UPDATE failed: {type(exc).__name__}: {exc}"
+    else:
+        reason = ("owned-collection enrichment failed: "
+                  f"{type(exc).__name__}: {exc}")
+    if __package__:
+        from .models import DroppedItemRecord
+    else:
+        from models import DroppedItemRecord  # type: ignore
+    record = DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=guid,
+        owner_label=label,
+        field_name=field_name,
+        item_name="",
+        item_guid="",
+        reason=reason,
+    )
+    skip = Skip(
         category=overwrite.category,
         source_guid=guid,
         reason=SkipReason.DEPENDENCY_UNRESOLVED,
         detail=f"{label or guid}: {reason}",
     )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _categories_mod()._append_dropped_once(wired_dropped, record)
+        return None
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        exec_skips.append(skip)
+        return None
+    if dropped is not None:
+        _categories_mod()._append_dropped_once(dropped, record)
+        return None
+    return skip
 
 
-def _record_enrichment_pass_failure(overwrite, dropped, exc):
+def _record_update_scalar_failure(overwrite, dropped, exc, *, context=None):
+    """Issue #132: when the scalar UPDATE half of `_execute_update_semantic`
+    raises, log+Warning alone hides the failure from `RunReport.dropped_items`.
+    One owner-level record when the collector is wired (enrichment half is
+    separate). When the collector is absent, return a run-report ``Skip`` for
+    the overwrite loop to fold into ``extra_skips`` (issue #388 / #138)."""
+    owner_kind = (_ENRICH_OWNER_KIND
+                  if overwrite.category in (GrammarCategory.GRAM_CATEGORIES,
+                                            GrammarCategory.POS)
+                  else overwrite.category.value)
+    return _route_update_semantic_failure(
+        overwrite, dropped, exc,
+        field_name="(scalar UPDATE)", owner_kind=owner_kind, context=context)
+
+
+def _record_enrichment_pass_failure(overwrite, dropped, exc, *, context=None):
     """Issue #132: when the owned-collection enrichment pass raises, log+Warning
     alone would hide the failure from `RunReport.dropped_items` (Preview can
     still show per-child drops from planning). One owner-level record when the
     collector is wired. When the collector is absent, return a ``Skip`` (issue
     #388 / #138)."""
     planned = getattr(overwrite, "enrichment", None)
-    guid = overwrite.source_guid or ""
-    label = ((planned.label if planned else "") or guid).strip() or guid
-    reason = ("owned-collection enrichment failed: "
-              f"{type(exc).__name__}: {exc}")
-    if dropped is not None:
-        cats = _categories_mod()
-        if __package__:
-            from .models import DroppedItemRecord
-        else:
-            from models import DroppedItemRecord  # type: ignore
-        obj_class = (planned.object_class if planned else _ENRICH_OWNER_KIND)
-        cats._append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind=obj_class,
-            owner_guid=guid,
-            owner_label=label,
-            field_name="(owned-collection enrichment)",
-            item_name="",
-            item_guid="",
-            reason=reason,
-        ))
-        return None
-    return Skip(
-        category=overwrite.category,
-        source_guid=guid,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{label or guid}: {reason}",
-    )
+    obj_class = (planned.object_class if planned else _ENRICH_OWNER_KIND)
+    return _route_update_semantic_failure(
+        overwrite, dropped, exc,
+        field_name="(owned-collection enrichment)",
+        owner_kind=obj_class,
+        context=context)
 
 
 def _record_unfilled_pos_collections(action, dropped, reason, *,
@@ -3976,7 +3976,8 @@ def _fill_created_pos_collections(action, created, source, target, report_sink,
 def _execute_update_semantic(overwrite, source, target, report_sink, tag: ImportResidueTag,
                              ws_map=None, dropped=None, enrichments=None,
                              planned_action_guids=frozenset(),
-                             deferred_pairs=None, guid_indexes=None):
+                             deferred_pairs=None, guid_indexes=None,
+                             context=None):
     """Apply the non-destructive UPDATE write semantic (T012, FR-003) for a
     PlannedOverwrite whose category mode is ConflictMode.UPDATE.
 
@@ -4201,7 +4202,8 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
             f"  [{cat.value}] _execute_update_semantic raised"
             f" {type(exc).__name__}: {exc}  guid={src_guid[:8]}"
         )
-        _scalar_skip = _record_update_scalar_failure(overwrite, dropped, exc)
+        _scalar_skip = _record_update_scalar_failure(
+            overwrite, dropped, exc, context=context)
         if _scalar_skip is not None:
             report_skips.append(_scalar_skip)
 
@@ -4227,7 +4229,7 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
                 f" {type(exc).__name__}: {exc}  guid={src_guid[:8]}"
             )
             _enrich_skip = _record_enrichment_pass_failure(
-                overwrite, dropped, exc)
+                overwrite, dropped, exc, context=context)
             if _enrich_skip is not None:
                 report_skips.append(_enrich_skip)
         else:
