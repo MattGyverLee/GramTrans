@@ -879,19 +879,46 @@ def _lazy_import_pictures():
     return _pictures
 
 
-def _report_subsense_pictures_import_failed(src_child, owner_class, dropped) -> None:
-    """Never-silent twin for a failed lazy import on sub-sense pictures (#352)."""
+def _report_subsense_import_drop(src_child, owner_class, dropped, ctx, *, field_name,
+                                 reason) -> None:
+    """Issue #350 / #352 / #138: lazy-import failure on a recursed sub-sense."""
     owner_guid = _references._guid_str(src_child)
     owner_label = _references._item_label(src_child)
-    _append_dropped(dropped, DroppedItemRecord(
+    record = DroppedItemRecord(
         owner_kind=owner_class,
         owner_guid=owner_guid,
         owner_label=owner_label,
-        field_name="PicturesOS",
+        field_name=field_name,
         item_name=owner_label,
         item_guid=owner_guid,
+        reason=reason,
+    )
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped(wired_dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is not None:
+        cat = getattr(ctx, "_closure_category", None) or GrammarCategory.SENSE
+        exec_skips.append(Skip(
+            category=cat,
+            source_guid=(owner_guid or "?").lower(),
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{field_name}: {owner_label} — {reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped(dropped, record)
+
+
+def _report_subsense_pictures_import_failed(src_child, owner_class, dropped,
+                                            ctx=None) -> None:
+    """Never-silent twin for a failed lazy import on sub-sense pictures (#352)."""
+    _report_subsense_import_drop(
+        src_child, owner_class, dropped, ctx,
+        field_name="PicturesOS",
         reason="pictures import failed; sub-sense pictures not wired",
-    ))
+    )
 
 
 def _lazy_import_categories():
@@ -903,19 +930,14 @@ def _lazy_import_categories():
     return _categories
 
 
-def _report_subsense_categories_import_failed(src_child, owner_class, dropped) -> None:
+def _report_subsense_categories_import_failed(src_child, owner_class, dropped,
+                                              ctx=None) -> None:
     """Never-silent twin for a failed lazy import on the sub-sense reference pass (#350)."""
-    owner_guid = _references._guid_str(src_child)
-    owner_label = _references._item_label(src_child)
-    _append_dropped(dropped, DroppedItemRecord(
-        owner_kind=owner_class,
-        owner_guid=owner_guid,
-        owner_label=owner_label,
+    _report_subsense_import_drop(
+        src_child, owner_class, dropped, ctx,
         field_name="(reference fields)",
-        item_name=owner_label,
-        item_guid=owner_guid,
         reason="categories import failed; sub-sense reference fields not wired",
-    ))
+    )
 
 
 def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, tag,
@@ -945,7 +967,8 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
             "a recursively-copied sub-sense (only its own child_refs, if "
             "any, were applied): %s", owner_class, exc,
         )
-        _report_subsense_categories_import_failed(src_child, owner_class, dropped)
+        _report_subsense_categories_import_failed(
+            src_child, owner_class, dropped, ctx)
         return
     ws_map = getattr(ctx, "_ws_map", None)
     owner_guid = _references._guid_str(src_child)
@@ -972,7 +995,8 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
             "pictures.py -- skipping sense pictures for a recursively-copied "
             "sub-sense (%s): %s", owner_class, exc,
         )
-        _report_subsense_pictures_import_failed(src_child, owner_class, dropped)
+        _report_subsense_pictures_import_failed(
+            src_child, owner_class, dropped, ctx)
         return
     _pictures.reproduce_sense_pictures(
         src_child, new_child, ctx, tag, resolver_cache, dropped)
@@ -1579,7 +1603,8 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
             "categories.py -- skipping the full %s reference-decision "
             "preview for a recursively-planned sub-sense: %s", owner_class, exc,
         )
-        _report_subsense_categories_import_failed(src_child, owner_class, dropped)
+        _report_subsense_categories_import_failed(
+            src_child, owner_class, dropped, ctx)
         return ()
     owner_guid = _references._guid_str(src_child)
     records = list(_categories._decide_reference_fields(
@@ -1602,7 +1627,8 @@ def _plan_full_sense_reference_decisions(owner_class, src_child, ctx, resolver_c
             "pictures.py -- skipping sense-picture preview for a "
             "recursively-planned sub-sense (%s): %s", owner_class, exc,
         )
-        _report_subsense_pictures_import_failed(src_child, owner_class, dropped)
+        _report_subsense_pictures_import_failed(
+            src_child, owner_class, dropped, ctx)
         return tuple(records)
     records.extend(_pictures.plan_sense_picture_decisions(
         src_child, ctx, resolver_cache, dropped))
