@@ -76,7 +76,7 @@ def test_bundle_ref_set_failure_still_appends_to_dropped_collector():
     ops = _BundleOps(fail_sense=True)
     target = SimpleNamespace(WfiMorphBundles=ops)
     dropped = []
-    ctx = SimpleNamespace(_ws_map={}, _exec_skips=[])
+    ctx = SimpleNamespace(_ws_map={})
 
     wordforms.apply_morph_bundles(
         object(), [_bundle_plan()], target, ctx, dropped)
