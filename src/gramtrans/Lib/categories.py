@@ -12456,23 +12456,27 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             #
             # Report it and create nothing; the entry keeps its senses and its
             # remaining allomorphs.
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="LexEntry",
-                owner_guid=_guid_str_from(src_entry),
-                owner_label=_owner_label_for("LexEntry", src_entry),
-                field_name=("LexemeFormOA" if is_lexeme_form
-                            else "AlternateFormsOS"),
-                item_name=class_name or "(unknown allomorph subclass)",
-                item_guid=_guid_str_from(src_allo),
-                reason=(
-                    "allomorph subclass "
-                    f"{class_name or 'unknown'} is not reproducible by this "
-                    "engine (NEEDS_MANUAL) -- not transferred, because copying "
-                    "it as a plain MoAffixAllomorph would silently discard the "
-                    "subclass's own data (007-affixes-stems spec.md "
-                    "'Out of scope')"
+            _report_entry_closure_create_failure(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="LexEntry",
+                    owner_guid=_guid_str_from(src_entry),
+                    owner_label=_owner_label_for("LexEntry", src_entry),
+                    field_name=("LexemeFormOA" if is_lexeme_form
+                                else "AlternateFormsOS"),
+                    item_name=class_name or "(unknown allomorph subclass)",
+                    item_guid=_guid_str_from(src_allo),
+                    reason=(
+                        "allomorph subclass "
+                        f"{class_name or 'unknown'} is not reproducible by this "
+                        "engine (NEEDS_MANUAL) -- not transferred, because copying "
+                        "it as a plain MoAffixAllomorph would silently discard the "
+                        "subclass's own data (007-affixes-stems spec.md "
+                        "'Out of scope')"
+                    ),
                 ),
-            ))
+                context,
+            )
             return
         if subclass == "MoAffixProcess":
             # Feature 038 (T058): the real create path REPLACES the downgrade
