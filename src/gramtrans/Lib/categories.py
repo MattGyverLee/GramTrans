@@ -8862,19 +8862,22 @@ def _report_lex_rel_drop(dropped, record, ctx=None) -> None:
     """Lexical-relation reporting: drop list when wired, else run-report Skip.
 
     Issue #422 (TargetsRS.Add) and #424 (evaluation/type-not-found gates)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.STEMS,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+        ))
         return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
-    ))
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
 def _append_type_not_found(dropped, source_type, type_guid, rel_guid, ctx=None):
@@ -9131,23 +9134,6 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
         ), ctx)
 
     return (rel_guid, target_type, copied_members)
-
-
-def _report_lex_rel_drop(dropped, record, ctx=None) -> None:
-    """Lexical-relation reporting: drop list when wired, else run-report Skip (#422)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
-        return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
-    ))
 
 
 def _try_add_lex_rel_targets_rs_member(rel, member, rel_guid, dropped, ctx=None):
