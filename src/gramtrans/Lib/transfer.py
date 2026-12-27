@@ -3420,8 +3420,9 @@ def _copy_reference_form_feat_struc(src_child, new_child, target, report_sink,
     return "; ".join(problems)
 
 
-def _report_reference_form_struct_failure(dropped, context, *, pos_guid, reason):
-    """Issue #753 / #138: drop list when wired, else run-report Skip."""
+def _report_reference_form_struct_failure(dropped, context, *, pos_guid,
+                                         child_guid, reason):
+    """Issue #753 / #784 / #138: drop list when wired, else run-report Skip."""
     cats = _categories_mod()
     if __package__:
         from .models import DroppedItemRecord, GrammarCategory, Skip, SkipReason
@@ -3435,11 +3436,12 @@ def _report_reference_form_struct_failure(dropped, context, *, pos_guid, reason)
         owner_label=pos_guid,
         field_name="ReferenceFormsOC.FeatureSpecsOC",
         item_name="IFsFeatStruc",
-        item_guid="",
+        item_guid=child_guid or "",
         reason="feature structure not (fully) copied: " + reason,
     )
-    if dropped is not None:
-        cats._append_dropped_once(dropped, record)
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        cats._append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
     if exec_skips is not None:
@@ -3448,10 +3450,13 @@ def _report_reference_form_struct_failure(dropped, context, *, pos_guid, reason)
             source_guid=(pos_guid or "?").lower(),
             reason=SkipReason.DEPENDENCY_UNRESOLVED,
             detail=(
-                f"ReferenceFormsOC.FeatureSpecsOC: {pos_guid[:8] if pos_guid else '?'} "
-                f"— {record.reason}"
+                f"ReferenceFormsOC.FeatureSpecsOC: "
+                f"{pos_guid[:8] if pos_guid else '?'} — {record.reason}"
             ),
         ))
+        return
+    if dropped is not None:
+        cats._append_dropped_once(dropped, record)
 
 
 def _complete_reference_form_structs(plan, source, target, report_sink,
@@ -3510,7 +3515,10 @@ def _complete_reference_form_structs(plan, source, target, report_sink,
                 f"  [enrich] ReferenceFormsOC: feature structure not copied --"
                 f" {reason}  guid={pos_guid[:8]}")
             _report_reference_form_struct_failure(
-                dropped, context, pos_guid=pos_guid, reason=reason)
+                dropped, context, pos_guid=pos_guid,
+                child_guid=cats._guid_str_from(child) or "",
+                reason=reason,
+            )
     if filled or failed:
         report_sink.Info(
             f"  [enrich] ReferenceFormsOC feature structures: filled={filled}"
