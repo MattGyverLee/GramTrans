@@ -19941,8 +19941,38 @@ def strata_execute_action(action, context, ws_mapping, tag):
     return new_stratum
 
 
+def _report_phon_rule_stratum_wire_drop(dropped, *, rule_guid, strat_attr,
+                                       strat_guid, reason, context=None) -> None:
+    """Issue #132 / #792: stratum RA wire loss — canonical sink (#138)."""
+    record = DroppedItemRecord(
+        owner_kind="PhRegularRule",
+        owner_guid=rule_guid or "",
+        owner_label="",
+        field_name=strat_attr,
+        item_name=f"stratum={strat_guid[:8]}..." if strat_guid else strat_attr,
+        item_guid=strat_guid or "",
+        reason=reason,
+    )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (rule_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.PHONOLOGICAL_RULES,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{strat_attr}: {record.item_name} — {reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+
 def _try_wire_phon_rule_stratum_ra(tgt_rr, strat_attr, tgt_strat, *, rule_guid,
-                                   dropped):
+                                   dropped=None, context=None):
     """Issue #132: never-silent ``InitialStratumRA`` / ``FinalStratumRA`` wire.
 
     When the target stratum is already resolved but pythonnet/LCM rejects the
@@ -19959,16 +19989,14 @@ def _try_wire_phon_rule_stratum_ra(tgt_rr, strat_attr, tgt_strat, *, rule_guid,
             "phon rule %s: %s assignment failed (stratum=%s): %s",
             rule_guid, strat_attr, strat_guid, exc, exc_info=True,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="PhRegularRule",
-                owner_guid=rule_guid or "",
-                owner_label="",
-                field_name=strat_attr,
-                item_name=f"stratum={strat_guid[:8]}...",
-                item_guid=strat_guid or "",
-                reason=f"{strat_attr} assignment failed: {exc}",
-            ))
+        _report_phon_rule_stratum_wire_drop(
+            dropped,
+            rule_guid=rule_guid,
+            strat_attr=strat_attr,
+            strat_guid=strat_guid,
+            reason=f"{strat_attr} assignment failed: {exc}",
+            context=context,
+        )
         return False
     wired = getattr(tgt_rr, strat_attr, None)
     if wired is None or _guid_str_from(wired) != strat_guid:
@@ -19977,18 +20005,16 @@ def _try_wire_phon_rule_stratum_ra(tgt_rr, strat_attr, tgt_strat, *, rule_guid,
             "phon rule %s: %s read-back did not confirm stratum %s",
             rule_guid, strat_attr, strat_guid,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="PhRegularRule",
-                owner_guid=rule_guid or "",
-                owner_label="",
-                field_name=strat_attr,
-                item_name=f"stratum={strat_guid[:8]}...",
-                item_guid=strat_guid or "",
-                reason=(
-                    f"{strat_attr} assignment did not stick on read-back "
-                    f"(expected stratum {strat_guid})"),
-            ))
+        _report_phon_rule_stratum_wire_drop(
+            dropped,
+            rule_guid=rule_guid,
+            strat_attr=strat_attr,
+            strat_guid=strat_guid,
+            reason=(
+                f"{strat_attr} assignment did not stick on read-back "
+                f"(expected stratum {strat_guid})"),
+            context=context,
+        )
         return False
     return True
 
@@ -20051,7 +20077,7 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
             else:
                 _try_wire_phon_rule_stratum_ra(
                     tgt_rr, strat_attr, tgt_strat, rule_guid=rule_guid,
-                    dropped=dropped,
+                    dropped=dropped, context=context,
                 )
     return []
 
@@ -22496,12 +22522,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             if resolved_initial is not None:
                 _try_wire_phon_rule_stratum_ra(
                     new_rr, "InitialStratumRA", resolved_initial,
-                    rule_guid=src_guid, dropped=_dropped_list,
+                    rule_guid=src_guid, dropped=_dropped_list, context=context,
                 )
             if resolved_final is not None:
                 _try_wire_phon_rule_stratum_ra(
                     new_rr, "FinalStratumRA", resolved_final,
-                    rule_guid=src_guid, dropped=_dropped_list,
+                    rule_guid=src_guid, dropped=_dropped_list, context=context,
                 )
         elif context is not None:
             pending = getattr(context, "_phon_rule_stratum_wiring", None)
