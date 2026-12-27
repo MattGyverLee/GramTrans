@@ -35,8 +35,7 @@ def test_msenv_field_drop_sinks_to_exec_skips_when_dropped_unwired():
 
 def test_msenv_field_drop_still_uses_dropped_list_when_wired():
     dropped = []
-    exec_skips = []
-    ctx = SimpleNamespace(_exec_skips=exec_skips)
+    ctx = SimpleNamespace()
     allo = _Allo()
     fs = _Fs()
     owned._drop_msenv_field(
@@ -44,4 +43,3 @@ def test_msenv_field_drop_still_uses_dropped_list_when_wired():
         "specs unreadable", ctx=ctx)
     assert len(dropped) == 1
     assert dropped[0].field_name == "MsEnvFeaturesOA"
-    assert len(exec_skips) == 0

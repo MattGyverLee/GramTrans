@@ -69,10 +69,12 @@ def test_failed_link_reaches_exec_skips(monkeypatch):
 def test_wired_dropped_unchanged(monkeypatch):
     monkeypatch.setattr(owned, "_resolve_or_create_infl_class", lambda *_a: None)
     dropped: list = []
+    ctx = _ctx([])
+    del ctx._exec_skips
     owned._reproduce_inflection_classes_rc(
         _obj("allo", InflectionClassesRC=[_obj("ic")]),
         _obj("allo"),
-        _ctx([]),
+        ctx,
         "tag",
         {},
         dropped,
