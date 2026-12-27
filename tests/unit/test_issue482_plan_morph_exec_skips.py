@@ -60,18 +60,19 @@ def test_needs_review_verdict_exec_skips_when_no_drop_collector():
 
 def test_unresolved_morph_ref_still_uses_drop_collector():
     target, source, ctx, seg, bundle = _unresolved_setup()
-    ctx._exec_skips = []
+    ctx._exec_skips = None  # collector path; wired exec_skips wins (#733)
     dropped: list = []
     analysis = seg.wordforms[0].analyses[0]
     wordforms.plan_morph_bundles(analysis, target, ctx, dropped)
     assert len(dropped) == 1
     assert dropped[0].field_name == "SenseRA"
     assert dropped[0].item_name == "dog"
-    assert not ctx._exec_skips
+    assert ctx._exec_skips is None
 
 
 def test_plan_analyses_dropped_regression_unchanged():
     target, source, ctx, seg, _bundle = _unresolved_setup()
+    ctx._exec_skips = None  # collector path; wired exec_skips wins (#733)
     dropped: list = []
     plans = wordforms.plan_analyses(seg, source, target, ctx, {}, dropped)
     assert plans[0].needs_review is True

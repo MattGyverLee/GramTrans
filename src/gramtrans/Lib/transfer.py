@@ -622,6 +622,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                 planned_action_guids=_planned_action_guids,
                 deferred_pairs=_deferred_infl_pairs,
                 guid_indexes=_guid_indexes,
+                context=plan.context,
             )
             if _update_skips:
                 extra_skips.extend(_update_skips)
@@ -907,6 +908,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                     deferred_pairs=_deferred_infl_pairs,
                     src_pos_index=_src_pos_index,
                     exec_skips=getattr(exec_ctx, "_exec_skips", None),
+                    context=exec_ctx,
                 )
                 if _fill_rows:  # Issue #126: counted in the Move report
                     _created_pos_children.append(CreatedPosChildren(
@@ -932,6 +934,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                     f"owned-collection fill raised {type(_fill_exc).__name__}:"
                     f" {_fill_exc}",
                     exec_skips=getattr(exec_ctx, "_exec_skips", None),
+                    context=exec_ctx,
                 )
             leaf_count += 1
             leaf_succeeded += 1
@@ -997,7 +1000,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     # dispatch; fill them now that features/values/types all exist.
     try:
         _complete_reference_form_structs(plan, source, target, report_sink,
-                                         _dropped)
+                                         _dropped, context=exec_ctx)
     except Exception as exc:  # noqa: BLE001 -- must not lose the run's writes
         _log.exception("execute: ReferenceForms completion FAILED (swallowed)")
         _record_post_pass_failure(
@@ -3417,8 +3420,47 @@ def _copy_reference_form_feat_struc(src_child, new_child, target, report_sink,
     return "; ".join(problems)
 
 
+def _report_reference_form_struct_failure(dropped, context, *, pos_guid,
+                                         child_guid, reason):
+    """Issue #753 / #784 / #138: drop list when wired, else run-report Skip."""
+    cats = _categories_mod()
+    if __package__:
+        from .models import DroppedItemRecord, GrammarCategory, Skip, SkipReason
+    else:
+        from models import (  # type: ignore
+            DroppedItemRecord, GrammarCategory, Skip, SkipReason,
+        )
+    record = DroppedItemRecord(
+        owner_kind=_ENRICH_OWNER_KIND,
+        owner_guid=pos_guid,
+        owner_label=pos_guid,
+        field_name="ReferenceFormsOC.FeatureSpecsOC",
+        item_name="IFsFeatStruc",
+        item_guid=child_guid or "",
+        reason="feature structure not (fully) copied: " + reason,
+    )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        cats._append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.GRAM_CATEGORIES,
+            source_guid=(pos_guid or "?").lower(),
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"ReferenceFormsOC.FeatureSpecsOC: "
+                f"{pos_guid[:8] if pos_guid else '?'} — {record.reason}"
+            ),
+        ))
+        return
+    if dropped is not None:
+        cats._append_dropped_once(dropped, record)
+
+
 def _complete_reference_form_structs(plan, source, target, report_sink,
-                                     dropped=None):
+                                     dropped=None, context=None):
     """Issue #137: SINGLE WRITER of a POS `ReferenceFormsOC` structure's content.
 
     `_enrich_one_collection` creates each `IFsFeatStruc` (GUID-preserved) as an
@@ -3472,14 +3514,11 @@ def _complete_reference_form_structs(plan, source, target, report_sink,
             report_sink.Warning(
                 f"  [enrich] ReferenceFormsOC: feature structure not copied --"
                 f" {reason}  guid={pos_guid[:8]}")
-            if dropped is not None:
-                cats._append_dropped_once(dropped, DroppedItemRecord(
-                    owner_kind=_ENRICH_OWNER_KIND, owner_guid=pos_guid,
-                    owner_label=pos_guid,
-                    field_name="ReferenceFormsOC.FeatureSpecsOC",
-                    item_name="IFsFeatStruc",
-                    item_guid=cats._guid_str_from(child) or "",
-                    reason="feature structure not (fully) copied: " + reason))
+            _report_reference_form_struct_failure(
+                dropped, context, pos_guid=pos_guid,
+                child_guid=cats._guid_str_from(child) or "",
+                reason=reason,
+            )
     if filled or failed:
         report_sink.Info(
             f"  [enrich] ReferenceFormsOC feature structures: filled={filled}"
@@ -3695,7 +3734,8 @@ def _fill_created_sub_pos(src_child, new_child, source, target, report_sink,
 def _enrich_owned_collections(overwrite, src_obj, tgt_obj, source, target,
                               report_sink, ws_map=None, dropped=None,
                               planned_action_guids=frozenset(),
-                              deferred_pairs=None):
+                              deferred_pairs=None, exec_skips=None,
+                              context=None):
     """Execute the plan's `EnrichmentRecord` and return the MEASURED one.
 
     The plan's record PROJECTS what each collection would gain; this returns a
@@ -3738,8 +3778,8 @@ def _enrich_owned_collections(overwrite, src_obj, tgt_obj, source, target,
             deferred_pairs=deferred_pairs,
         )
         rows.append(row)
-        if dropped is not None:
-            dropped.extend(drops)
+        _absorb_enrichment_drops(
+            drops, dropped=dropped, exec_skips=exec_skips, context=context)
 
     measured = EnrichmentRecord(
         object_class=planned.object_class,
@@ -3769,97 +3809,141 @@ def _enrich_owned_collections(overwrite, src_obj, tgt_obj, source, target,
     return measured
 
 
-def _record_update_scalar_failure(overwrite, dropped, exc):
-    """Issue #132: when the scalar UPDATE half of `_execute_update_semantic`
-    raises, log+Warning alone hides the failure from `RunReport.dropped_items`.
-    One owner-level record when the collector is wired (enrichment half is
-    separate). When the collector is absent, return a run-report ``Skip`` for
-    the overwrite loop to fold into ``extra_skips`` (issue #388 / #138)."""
+def _route_update_semantic_failure(overwrite, dropped, exc, *, field_name,
+                                   owner_kind, context=None):
+    """Issue #132 / #388 / #757: one UPDATE failure — drop list or ``Skip``."""
     guid = overwrite.source_guid or ""
     label = (getattr(overwrite, "summary", "") or "").strip() or guid
-    reason = f"scalar UPDATE failed: {type(exc).__name__}: {exc}"
-    if dropped is not None:
-        cats = _categories_mod()
-        if __package__:
-            from .models import DroppedItemRecord
-        else:
-            from models import DroppedItemRecord  # type: ignore
-        owner_kind = (_ENRICH_OWNER_KIND
-                      if overwrite.category in (GrammarCategory.GRAM_CATEGORIES,
-                                                GrammarCategory.POS)
-                      else overwrite.category.value)
-        cats._append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind=owner_kind,
-            owner_guid=guid,
-            owner_label=label,
-            field_name="(scalar UPDATE)",
-            item_name="",
-            item_guid="",
-            reason=reason,
-        ))
-        return None
-    return Skip(
+    if field_name == "(scalar UPDATE)":
+        reason = f"scalar UPDATE failed: {type(exc).__name__}: {exc}"
+    else:
+        reason = ("owned-collection enrichment failed: "
+                  f"{type(exc).__name__}: {exc}")
+    if __package__:
+        from .models import DroppedItemRecord
+    else:
+        from models import DroppedItemRecord  # type: ignore
+    record = DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=guid,
+        owner_label=label,
+        field_name=field_name,
+        item_name="",
+        item_guid="",
+        reason=reason,
+    )
+    skip = Skip(
         category=overwrite.category,
         source_guid=guid,
         reason=SkipReason.DEPENDENCY_UNRESOLVED,
         detail=f"{label or guid}: {reason}",
     )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _categories_mod()._append_dropped_once(wired_dropped, record)
+        return None
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        exec_skips.append(skip)
+        return None
+    if dropped is not None:
+        _categories_mod()._append_dropped_once(dropped, record)
+        return None
+    return skip
 
 
-def _record_enrichment_pass_failure(overwrite, dropped, exc):
+def _record_update_scalar_failure(overwrite, dropped, exc, *, context=None):
+    """Issue #132: when the scalar UPDATE half of `_execute_update_semantic`
+    raises, log+Warning alone hides the failure from `RunReport.dropped_items`.
+    One owner-level record when the collector is wired (enrichment half is
+    separate). When the collector is absent, return a run-report ``Skip`` for
+    the overwrite loop to fold into ``extra_skips`` (issue #388 / #138)."""
+    owner_kind = (_ENRICH_OWNER_KIND
+                  if overwrite.category in (GrammarCategory.GRAM_CATEGORIES,
+                                            GrammarCategory.POS)
+                  else overwrite.category.value)
+    return _route_update_semantic_failure(
+        overwrite, dropped, exc,
+        field_name="(scalar UPDATE)", owner_kind=owner_kind, context=context)
+
+
+def _record_enrichment_pass_failure(overwrite, dropped, exc, *, context=None):
     """Issue #132: when the owned-collection enrichment pass raises, log+Warning
     alone would hide the failure from `RunReport.dropped_items` (Preview can
     still show per-child drops from planning). One owner-level record when the
     collector is wired. When the collector is absent, return a ``Skip`` (issue
     #388 / #138)."""
     planned = getattr(overwrite, "enrichment", None)
-    guid = overwrite.source_guid or ""
-    label = ((planned.label if planned else "") or guid).strip() or guid
-    reason = ("owned-collection enrichment failed: "
-              f"{type(exc).__name__}: {exc}")
+    obj_class = (planned.object_class if planned else _ENRICH_OWNER_KIND)
+    return _route_update_semantic_failure(
+        overwrite, dropped, exc,
+        field_name="(owned-collection enrichment)",
+        owner_kind=obj_class,
+        context=context)
+
+
+def _absorb_enrichment_drops(drops, *, dropped=None, exec_skips=None,
+                             context=None):
+    """Fold per-collection enrichment `DroppedItemRecord`s into the run
+    report (#759). Precedence: ``context._dropped`` → ``exec_skips`` /
+    ``context._exec_skips`` → closure-local ``dropped``."""
+    if not drops:
+        return
+    cats = _categories_mod()
+    wired = getattr(context, "_dropped", None) if context is not None else None
+    if wired is not None:
+        for rec in drops:
+            cats._append_dropped_once(wired, rec)
+        return
+    if exec_skips is None and context is not None:
+        exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is not None:
+        for rec in drops:
+            guid = (rec.owner_guid or rec.item_guid or "?").lower()
+            exec_skips.append(Skip(
+                category=GrammarCategory.GRAM_CATEGORIES,
+                source_guid=guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=f"{rec.field_name}: {rec.item_name} — {rec.reason}",
+            ))
+        return
     if dropped is not None:
-        cats = _categories_mod()
-        if __package__:
-            from .models import DroppedItemRecord
-        else:
-            from models import DroppedItemRecord  # type: ignore
-        obj_class = (planned.object_class if planned else _ENRICH_OWNER_KIND)
-        cats._append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind=obj_class,
-            owner_guid=guid,
-            owner_label=label,
-            field_name="(owned-collection enrichment)",
-            item_name="",
-            item_guid="",
-            reason=reason,
-        ))
-        return None
-    return Skip(
-        category=overwrite.category,
-        source_guid=guid,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{label or guid}: {reason}",
-    )
+        for rec in drops:
+            cats._append_dropped_once(dropped, rec)
 
 
 def _record_unfilled_pos_collections(action, dropped, reason, *,
-                                     exec_skips=None):
+                                     exec_skips=None, context=None):
     """Record one `DroppedItemRecord` per POS owned collection that a created
     POS did NOT receive (#107 never-silent). The POS create itself stays
     successful; only its children are reported as not reproduced.
 
-    When ``dropped`` is unwired, append one run-report ``Skip`` per field on
-    ``exec_skips`` instead (issue #400 / #138)."""
+    When the FR-010 collector is unwired, append one run-report ``Skip`` per
+    field on ``exec_skips`` instead (issue #400 / #138). Sink precedence
+    (#782): ``context._dropped`` → ``exec_skips`` → local ``dropped`` — a
+    throwaway ``dropped=[]`` must not hide ``exec_skips``."""
     if __package__:
         from .models import POS_OWNED_COLLECTION_FIELDS
     else:
         from models import POS_OWNED_COLLECTION_FIELDS  # type: ignore
     guid = (action.source_guid or "")
     label = (getattr(action, "summary", "") or "").strip() or guid
-    if dropped is not None:
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        sink = wired_dropped
+        use_skips = False
+    elif exec_skips is not None:
+        sink = None
+        use_skips = True
+    elif dropped is not None:
+        sink = dropped
+        use_skips = False
+    else:
+        return
+    if sink is not None:
         cats = _categories_mod()
         for field_name in POS_OWNED_COLLECTION_FIELDS:
-            cats._append_dropped_once(dropped, DroppedItemRecord(
+            cats._append_dropped_once(sink, DroppedItemRecord(
                 owner_kind=_ENRICH_OWNER_KIND,
                 owner_guid=guid,
                 owner_label=label,
@@ -3869,7 +3953,7 @@ def _record_unfilled_pos_collections(action, dropped, reason, *,
                 reason=reason,
             ))
         return
-    if exec_skips is None:
+    if not use_skips:
         return
     for field_name in POS_OWNED_COLLECTION_FIELDS:
         exec_skips.append(Skip(
@@ -3884,7 +3968,7 @@ def _fill_created_pos_collections(action, created, source, target, report_sink,
                                   ws_map=None, dropped=None,
                                   planned_action_guids=frozenset(),
                                   deferred_pairs=None, src_pos_index=None,
-                                  exec_skips=None):
+                                  exec_skips=None, context=None):
     """Give a POS this run just CREATED its seven owned collections (#107).
 
     `gram_categories_execute_action` creates the POS and copies its scalars;
@@ -3943,6 +4027,7 @@ def _fill_created_pos_collections(action, created, source, target, report_sink,
             action, dropped,
             "source POS not found; owned collections of created POS not filled",
             exec_skips=exec_skips,
+            context=context,
         )
         return None
 
@@ -3959,8 +4044,8 @@ def _fill_created_pos_collections(action, created, source, target, report_sink,
             source_ws_handles, planned_action_guids,
             deferred_pairs=deferred_pairs,
         )
-        if dropped is not None:
-            dropped.extend(drops)
+        _absorb_enrichment_drops(
+            drops, dropped=dropped, exec_skips=exec_skips, context=context)
         if row.added or row.dropped:
             rows.append(row)
     if rows:
@@ -3976,7 +4061,8 @@ def _fill_created_pos_collections(action, created, source, target, report_sink,
 def _execute_update_semantic(overwrite, source, target, report_sink, tag: ImportResidueTag,
                              ws_map=None, dropped=None, enrichments=None,
                              planned_action_guids=frozenset(),
-                             deferred_pairs=None, guid_indexes=None):
+                             deferred_pairs=None, guid_indexes=None,
+                             exec_skips=None, context=None):
     """Apply the non-destructive UPDATE write semantic (T012, FR-003) for a
     PlannedOverwrite whose category mode is ConflictMode.UPDATE.
 
@@ -4053,7 +4139,7 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
             from categories import _execute_phon_rule_structural_update  # type: ignore
         return _execute_phon_rule_structural_update(
             overwrite, source, target, report_sink, tag, ws_map=ws_map,
-            dropped=dropped,
+            dropped=dropped, context=context,
         )
 
     # C6 guard (issue #16): the ONLY place the Phoneme/Environment flexicon
@@ -4201,7 +4287,8 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
             f"  [{cat.value}] _execute_update_semantic raised"
             f" {type(exc).__name__}: {exc}  guid={src_guid[:8]}"
         )
-        _scalar_skip = _record_update_scalar_failure(overwrite, dropped, exc)
+        _scalar_skip = _record_update_scalar_failure(
+            overwrite, dropped, exc, context=context)
         if _scalar_skip is not None:
             report_skips.append(_scalar_skip)
 
@@ -4216,6 +4303,7 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
                 ws_map=ws_map, dropped=dropped,
                 planned_action_guids=planned_action_guids,
                 deferred_pairs=deferred_pairs,
+                exec_skips=exec_skips, context=context,
             )
         except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
             _log.exception(
@@ -4227,7 +4315,7 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
                 f" {type(exc).__name__}: {exc}  guid={src_guid[:8]}"
             )
             _enrich_skip = _record_enrichment_pass_failure(
-                overwrite, dropped, exc)
+                overwrite, dropped, exc, context=context)
             if _enrich_skip is not None:
                 report_skips.append(_enrich_skip)
         else:
@@ -4471,9 +4559,30 @@ def _overwrite_msa_slots(src_ia, new_ia, target_slots_by_guid, *, src_msa_guid,
     try:
         snapshot = list(new_ia.SlotsRC)
     except Exception as exc:  # noqa: BLE001 -- reported
+        detail = f"{type(exc).__name__}: {exc}"
         report_sink.Warning(
             f"  IMoInflAffMsa slot re-sync skipped: could not snapshot the "
-            f"target SlotsRC ({type(exc).__name__}: {exc}); left unchanged")
+            f"target SlotsRC ({detail}); left unchanged")
+        if src_slot_guids:
+            reason = (
+                "could not snapshot target SlotsRC; OVERWRITE kept existing "
+                f"slot membership ({detail})")
+            for sg in src_slot_guids:
+                skips.append(Skip(
+                    category=GrammarCategory.AFFIX_TEMPLATES, source_guid=sg,
+                    reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                    detail=(f"slot_guid={sg} not re-synced for OVERWRITE of "
+                            f"msa_guid={src_msa_guid} because target SlotsRC "
+                            f"was unreadable ({detail})")))
+                _append_dropped_once(dropped, DroppedItemRecord(
+                    owner_kind="MoInflAffMsa", owner_guid=src_msa_guid,
+                    owner_label="", field_name="SlotsRC", item_name="",
+                    item_guid=sg, reason=reason))
+            affix_slot_links.append(AffixSlotLinkRecord(
+                msa_guid=src_msa_guid, outcome=AffixSlotLinkOutcome.WRITE_FAILED,
+                entry_guid=entry_guid, source_slot_guids=src_slot_guids,
+                unwritten_slot_guids=src_slot_guids,
+                detail=f"could not snapshot target SlotsRC ({detail})"))
         return skips
     snapshot_pairs = [(sl, _guid_str_from(sl)) for sl in snapshot]
 
@@ -4580,10 +4689,24 @@ def _overwrite_msa_slots(src_ia, new_ia, target_slots_by_guid, *, src_msa_guid,
     return skips
 
 
+def _overwrite_drop_collector(dropped, context):
+    """Resolve OVERWRITE drop sink (#761 / #460): run ``_dropped``, explicit
+    ``dropped``, exec-skips-only ``None``, else a call-local list."""
+    if context is not None:
+        wired = getattr(context, "_dropped", None)
+        if wired is not None:
+            return wired
+    if dropped is not None:
+        return dropped
+    if context is not None and getattr(context, "_exec_skips", None) is not None:
+        return None
+    return []
+
+
 def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidueTag,
                        interactive_session=None, ws_map=None, dropped=None,
                        resolver_cache=None, affix_slot_links=None,
-                       value_filler=None):
+                       value_filler=None, context=None):
     """Apply a single PlannedOverwrite: look up the target object by GUID,
     pull source's syncable properties, and apply them via flexicon's
     `ApplySyncableProperties`.
@@ -4614,9 +4737,12 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
     what the return value contains, so a caller that folds the shared
     collector into a RunReport separately (`execute()`'s
     `extra_dropped_items=tuple(_dropped)`) never double-counts it.
+
+    `context` (issue #761): optional transfer context for
+    ``context._dropped`` / ``context._exec_skips`` when harnesses pass a
+    throwaway ``dropped=[]`` list.
     """
-    if dropped is None:
-        dropped = []
+    dropped = _overwrite_drop_collector(dropped, context)
     if affix_slot_links is None:
         affix_slot_links = []
     if resolver_cache is None:
@@ -4830,7 +4956,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             from .categories import _apply_reference_fields as _apply_ref_fields
         else:
             from categories import _apply_reference_fields as _apply_ref_fields  # type: ignore
-        _dropped_before = len(dropped)
+        _dropped_before = len(dropped) if dropped is not None else 0
         _apply_ref_fields(
             "LexEntry", src_entry, tgt_entry, target, tagged, resolver_cache,
             dropped,
@@ -4843,6 +4969,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             # docstring for why this is safe to gate here without touching
             # the ADD/closure path's default union semantic.
             clear_before_add=True,
+            context=context,
         )
         if value_filler is not None:
             value_filler.fill(
@@ -4852,7 +4979,9 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         cache = target.Cache
         apply_residue(tgt_entry, cache.DefaultAnalWs, tagged)
         report_sink.Info(f"  LexEntry overwritten ({cat.value})  guid={src_guid}")
-        return list(ow_skips) + list(dropped[_dropped_before:])
+        extra_dropped = (
+            list(dropped[_dropped_before:]) if dropped is not None else [])
+        return list(ow_skips) + extra_dropped
 
     if cat == GrammarCategory.SENSE:
         # LATENCY NOTE (feature 024 US2, this cycle): this branch is
@@ -4933,14 +5062,14 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         if __package__:
             from .categories import (
                 _apply_reference_fields as _apply_ref_fields,
-                _append_dropped_once as _append_dropped,
+                _append_dropped_once_or_exec_skip as _append_overwrite_drop,
             )
         else:
             from categories import (  # type: ignore
                 _apply_reference_fields as _apply_ref_fields,
-                _append_dropped_once as _append_dropped,
+                _append_dropped_once_or_exec_skip as _append_overwrite_drop,
             )
-        _dropped_before = len(dropped)
+        _dropped_before = len(dropped) if dropped is not None else 0
         _apply_ref_fields(
             "LexSense", src_sense, tgt_sense, target, tagged, resolver_cache,
             dropped,
@@ -4953,6 +5082,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             # docstring for why this is safe to gate here without touching
             # the ADD/closure path's default union semantic.
             clear_before_add=True,
+            context=context,
         )
         # Targeted fallback (documented deviation from pure option (a)): a
         # raw SenseTypeRA GUID that is present in the flat props dict but
@@ -4963,7 +5093,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         # Surface it explicitly rather than let it silently vanish once
         # stripped from `src_props` (FR-010, never-silent).
         if _raw_sense_type_guid and getattr(src_sense, "SenseTypeRA", None) is None:
-            _append_dropped(dropped, DroppedItemRecord(
+            _append_overwrite_drop(dropped, DroppedItemRecord(
                 owner_kind="LexSense",
                 owner_guid=owner_entry_guid,
                 owner_label="",
@@ -4971,7 +5101,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
                 item_name="",
                 item_guid=str(_raw_sense_type_guid),
                 reason="unresolved custom SenseTypeRA reference (no source object available)",
-            ))
+            ), context=context, category=GrammarCategory.SENSE)
         if value_filler is not None:
             value_filler.fill(
                 "LexSense", src_sense, tgt_sense, dropped, src_guid,
@@ -4980,7 +5110,9 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         cache = target.Cache
         apply_residue(tgt_sense, cache.DefaultAnalWs, tagged)
         report_sink.Info(f"  LexSense overwritten  guid={src_guid}")
-        return list(ow_skips) + list(dropped[_dropped_before:])
+        extra_dropped = (
+            list(dropped[_dropped_before:]) if dropped is not None else [])
+        return list(ow_skips) + extra_dropped
 
     if cat == GrammarCategory.MSA:
         from SIL.LCModel import ICmObject, ILexEntry, IMoInflAffMsa

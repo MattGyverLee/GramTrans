@@ -65,7 +65,7 @@ def test_text_create_failure_without_dropped_uses_exec_skips():
 def test_text_create_failure_still_appends_to_dropped_collector():
     ops = _TextOps(fail_create=True)
     dropped = []
-    ctx = SimpleNamespace(_exec_skips=[])
+    ctx = SimpleNamespace(_exec_skips=None)  # collector path (#733)
 
     result, created = texts._resolve_or_create_text_ex(
         _text_plan(), ops, {}, {}, dropped, ctx)
@@ -75,4 +75,4 @@ def test_text_create_failure_still_appends_to_dropped_collector():
     assert len(dropped) == 1
     assert dropped[0].owner_kind == "Text"
     assert dropped[0].field_name == "Create"
-    assert ctx._exec_skips == []
+    assert ctx._exec_skips is None

@@ -89,6 +89,7 @@ def test_wired_dropped_unchanged(monkeypatch):
         ])
     dropped: list = []
     ctx = _ctx([], copy_set={"allo-a": _obj("allo-a")})
+    ctx._exec_skips = None  # collector path; wired exec_skips wins (#727)
     owned._plan_aprs_for_allomorph_decisions(
         _obj("allo-a"), ctx, {}, dropped)
     assert len(dropped) == 1

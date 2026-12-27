@@ -1468,6 +1468,34 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
     # COM-like object and Create dispatch fails to find the right overload.
     factory = IPartOfSpeechFactory(target.GetFactory(IPartOfSpeechFactory))
 
+    def _outcome_pos_create_failed(exc: Exception, overload: str) -> ActionOutcome:
+        """Issue #669: Create failures must reach exec_skips (#138), not raise."""
+        detail = (
+            f"IPartOfSpeechFactory.{overload} failed for "
+            f"{src_guid}: {exc!r}"
+        )
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="PartOfSpeech",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="PartsOfSpeechOA",
+                item_name=src_guid or "PartOfSpeech",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=action.category,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        return ActionOutcome.skipped(detail, recorded=recorded)
+
     if is_sub_pos and src_owner_guid:
         # THE PARENT IS RESOLVED, NOT SCANNED (feature 038, T091).
         #
@@ -1514,10 +1542,8 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
         try:
             new_pos = factory.Create(parsed_guid, target_parent)
         except Exception as e:
-            raise RuntimeError(
-                f"IPartOfSpeechFactory.Create(Guid, IPartOfSpeech) failed for "
-                f"{src_guid}: {e!r}"
-            ) from e
+            return _outcome_pos_create_failed(
+                e, "Create(Guid, IPartOfSpeech)")
     else:
         # Top-level: owner is PartsOfSpeechOA possibility list.
         from SIL.LCModel import ICmPossibilityList
@@ -1525,10 +1551,8 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
         try:
             new_pos = factory.Create(parsed_guid, pos_list)
         except Exception as e:
-            raise RuntimeError(
-                f"IPartOfSpeechFactory.Create(Guid, ICmPossibilityList) failed for "
-                f"{src_guid}: {e!r}"
-            ) from e
+            return _outcome_pos_create_failed(
+                e, "Create(Guid, ICmPossibilityList)")
 
     # Apply syncable properties (Name, Abbreviation, Description, etc.).
     src_props = source.POS.GetSyncableProperties(src_obj)
@@ -1919,6 +1943,31 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
 
     src_class = getattr(src_feat, "ClassName", None)
 
+    def _maybe_sink_infl_feat_create_failed(detail: str):
+        """Issue #673: Create/Add failures must reach exec_skips (#138) when wired."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=src_class or "FsClosedFeature",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="MsFeatureSystemOA",
+                item_name=src_guid or "InflectionFeature",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.INFLECTION_FEATURES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
     # ------------------------------------------------------------
     # COMPLEX FEATURE branch (coverage-content-fidelity-v2 Part B.1)
     # ------------------------------------------------------------
@@ -1957,12 +2006,22 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
         try:
             new_feat_raw = complex_factory.Create(parsed_guid)
         except Exception as e:
-            raise _create_guid_failure(
+            err = _create_guid_failure(
                 "IFsComplexFeatureFactory", src_guid, e,
                 detail="(complex feature)",
-            ) from e
-        _safe_add_to_owner(new_feat_raw, feature_system.FeaturesOC,
-                           "IFsComplexFeatureFactory", src_guid)
+            )
+            outcome = _maybe_sink_infl_feat_create_failed(str(err))
+            if outcome is not None:
+                return outcome
+            raise err from e
+        try:
+            _safe_add_to_owner(new_feat_raw, feature_system.FeaturesOC,
+                               "IFsComplexFeatureFactory", src_guid)
+        except RuntimeError as e:
+            outcome = _maybe_sink_infl_feat_create_failed(str(e))
+            if outcome is not None:
+                return outcome
+            raise
 
         new_feat = IFsComplexFeature(new_feat_raw)
         src_feat_typed = IFsComplexFeature(src_feat)
@@ -2027,12 +2086,22 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
         try:
             new_feat_raw = open_factory.Create(parsed_guid)
         except Exception as e:
-            raise _create_guid_failure(
+            err = _create_guid_failure(
                 "IFsOpenFeatureFactory", src_guid, e,
                 detail="(open feature)",
-            ) from e
-        _safe_add_to_owner(new_feat_raw, feature_system.FeaturesOC,
-                           "IFsOpenFeatureFactory", src_guid)
+            )
+            outcome = _maybe_sink_infl_feat_create_failed(str(err))
+            if outcome is not None:
+                return outcome
+            raise err from e
+        try:
+            _safe_add_to_owner(new_feat_raw, feature_system.FeaturesOC,
+                               "IFsOpenFeatureFactory", src_guid)
+        except RuntimeError as e:
+            outcome = _maybe_sink_infl_feat_create_failed(str(e))
+            if outcome is not None:
+                return outcome
+            raise
 
         new_feat = IFsOpenFeature(new_feat_raw)
         src_feat_typed = IFsOpenFeature(src_feat)
@@ -2106,13 +2175,23 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
     try:
         new_feat = factory.Create(parsed_guid)
     except Exception as e:
-        raise _create_guid_failure(
+        err = _create_guid_failure(
             "IFsClosedFeatureFactory", src_guid, e,
             detail="(a no-GUID create would produce a duplicate "
                    "feature on re-run)",
-        ) from e
-    _safe_add_to_owner(new_feat, feature_system.FeaturesOC,
-                       "IFsClosedFeatureFactory", src_guid)
+        )
+        outcome = _maybe_sink_infl_feat_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
+    try:
+        _safe_add_to_owner(new_feat, feature_system.FeaturesOC,
+                           "IFsClosedFeatureFactory", src_guid)
+    except RuntimeError as e:
+        outcome = _maybe_sink_infl_feat_create_failed(str(e))
+        if outcome is not None:
+            return outcome
+        raise
 
     new_feat = IFsClosedFeature(new_feat)
 
@@ -2147,12 +2226,22 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
             try:
                 new_val = val_factory.Create(parsed_val_guid)
             except Exception as e:
-                raise _create_guid_failure(
+                err = _create_guid_failure(
                     "IFsSymFeatValFactory", val_guid, e,
                     detail=f"(value GUID on feature {src_guid})",
-                ) from e
-            _safe_add_to_owner(new_val, new_feat.ValuesOC,
-                               "IFsSymFeatValFactory", val_guid)
+                )
+                outcome = _maybe_sink_infl_feat_create_failed(str(err))
+                if outcome is not None:
+                    return outcome
+                raise err from e
+            try:
+                _safe_add_to_owner(new_val, new_feat.ValuesOC,
+                                   "IFsSymFeatValFactory", val_guid)
+            except RuntimeError as e:
+                outcome = _maybe_sink_infl_feat_create_failed(str(e))
+                if outcome is not None:
+                    return outcome
+                raise
             new_val = IFsSymFeatVal(new_val)
             src_val_typed = IFsSymFeatVal(src_val)
             # C3: values copy via the explicit ws-mapped handle translation
@@ -3060,14 +3149,49 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
     sl = cache.ServiceLocator
     factory = sl.GetService(IMoInflClassFactory)
 
+    def _outcome_infl_class_create_failed(detail: str):
+        """Issue #677: Create/Add failures must reach exec_skips (#138), not raise."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="MoInflClass",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="InflectionClassesOC",
+                item_name=src_guid or "InflectionClass",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.INFLECTION_CLASSES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
     # P0-C hardening: no no-arg fallback (cf. probe-results.md);
     # _safe_add_to_owner surfaces Add failures with orphan-risk message.
     try:
         new_ic = factory.Create(parsed_guid)
     except Exception as e:
-        raise _create_guid_failure("IMoInflClassFactory", src_guid, e) from e
-    _safe_add_to_owner(new_ic, target_pos.InflectionClassesOC,
-                       "IMoInflClassFactory", src_guid)
+        err = _create_guid_failure("IMoInflClassFactory", src_guid, e)
+        outcome = _outcome_infl_class_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
+    try:
+        _safe_add_to_owner(new_ic, target_pos.InflectionClassesOC,
+                           "IMoInflClassFactory", src_guid)
+    except RuntimeError as e:
+        outcome = _outcome_infl_class_create_failed(str(e))
+        if outcome is not None:
+            return outcome
+        raise
     new_ic = IMoInflClass(new_ic)
 
     dropped = getattr(context, "_dropped", None)
@@ -3284,6 +3408,38 @@ def feature_struct_types_execute_action(
             recorded=exec_skips is not None,
         )
 
+    factory_label = "IFsFeatStrucTypeFactory"
+
+    def _outcome_feature_struct_type_shell_failed(
+        detail: str,
+        *,
+        skip_reason: SkipReason = SkipReason.DEPENDENCY_UNRESOLVED,
+    ):
+        """Issues #697/#699: shell failures must reach exec_skips (#138), not fail silently."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=factory_label,
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="MsFeatureSystemOA.TypesOC",
+                item_name=src_guid or "FsFeatStrucType",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.FEATURE_STRUCT_TYPES,
+                source_guid=src_guid or "",
+                reason=skip_reason,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(
+                detail, skip_reason=skip_reason, recorded=True)
+        return None
+
     # Target feature system.
     try:
         from System import Guid as DotNetGuid
@@ -3292,7 +3448,15 @@ def feature_struct_types_execute_action(
         log.warning(
             "feature_struct_types_execute_action: LCM import failed: %s", e
         )
-        return ActionOutcome.failed("LCM import failed; feature structure type %s not created" % src_guid)
+        detail = (
+            "LCM import failed; feature structure type %s not created: %r"
+            % (src_guid, e)
+        )
+        outcome = _outcome_feature_struct_type_shell_failed(
+            detail, skip_reason=SkipReason.UNSUPPORTED_LCM_TYPE)
+        if outcome is not None:
+            return outcome
+        return ActionOutcome.failed(detail)
 
     try:
         tgt_cache = getattr(target, "Cache")
@@ -3304,13 +3468,17 @@ def feature_struct_types_execute_action(
         # MUST Add to TypesOC BEFORE writing Name/Abbreviation multistrings
         # (LCM setters NPE on free-floating objects).
         _safe_add_to_owner(new_type_raw, tgt_feature_system.TypesOC,
-                           "IFsFeatStrucTypeFactory", src_guid)
+                           factory_label, src_guid)
         new_type = IFsFeatStrucType(new_type_raw)
     except Exception as e:
         log.error(
             "feature_struct_types_execute_action: failed to create type %s: %r", src_guid, e
         )
-        return ActionOutcome.failed("failed to create feature structure type %s: %r" % (src_guid, e))
+        detail = "failed to create feature structure type %s: %r" % (src_guid, e)
+        outcome = _outcome_feature_struct_type_shell_failed(detail)
+        if outcome is not None:
+            return outcome
+        return ActionOutcome.failed(detail)
 
     # Copy Name / Abbreviation / Description multistrings (WS-mapped).
     ws_map = _ws_map_dict(ws_mapping)
@@ -3568,6 +3736,38 @@ def phon_feat_types_execute_action(
             recorded=exec_skips is not None,
         )
 
+    factory_label = "IFsFeatStrucTypeFactory"
+
+    def _outcome_phon_feat_type_shell_failed(
+        detail: str,
+        *,
+        skip_reason: SkipReason = SkipReason.DEPENDENCY_UNRESOLVED,
+    ):
+        """Issues #695/#701: shell failures must reach exec_skips (#138), not fail silently."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=factory_label,
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="PhFeatureSystemOA.TypesOC",
+                item_name=src_guid or "FsFeatStrucType",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PHON_FEAT_TYPES,
+                source_guid=src_guid or "",
+                reason=skip_reason,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(
+                detail, skip_reason=skip_reason, recorded=True)
+        return None
+
     # Target feature system.
     try:
         from System import Guid as DotNetGuid
@@ -3576,7 +3776,15 @@ def phon_feat_types_execute_action(
         log.warning(
             "phon_feat_types_execute_action: LCM import failed: %s", e
         )
-        return ActionOutcome.failed("LCM import failed; feature structure type %s not created" % src_guid)
+        detail = (
+            "LCM import failed; feature structure type %s not created: %r"
+            % (src_guid, e)
+        )
+        outcome = _outcome_phon_feat_type_shell_failed(
+            detail, skip_reason=SkipReason.UNSUPPORTED_LCM_TYPE)
+        if outcome is not None:
+            return outcome
+        return ActionOutcome.failed(detail)
 
     try:
         tgt_cache = getattr(target, "Cache")
@@ -3588,13 +3796,17 @@ def phon_feat_types_execute_action(
         # MUST Add to TypesOC BEFORE writing Name/Abbreviation multistrings
         # (LCM setters NPE on free-floating objects).
         _safe_add_to_owner(new_type_raw, tgt_feature_system.TypesOC,
-                           "IFsFeatStrucTypeFactory", src_guid)
+                           factory_label, src_guid)
         new_type = IFsFeatStrucType(new_type_raw)
     except Exception as e:
         log.error(
             "phon_feat_types_execute_action: failed to create type %s: %r", src_guid, e
         )
-        return ActionOutcome.failed("failed to create feature structure type %s: %r" % (src_guid, e))
+        detail = "failed to create feature structure type %s: %r" % (src_guid, e)
+        outcome = _outcome_phon_feat_type_shell_failed(detail)
+        if outcome is not None:
+            return outcome
+        return ActionOutcome.failed(detail)
 
     # Copy Name / Abbreviation / Description multistrings (WS-mapped).
     ws_map = _ws_map_dict(ws_mapping)
@@ -4544,14 +4756,49 @@ def stem_names_execute_action(action: PlannedAction, context: RunContext, ws_map
     sl = cache.ServiceLocator
     factory = sl.GetService(IMoStemNameFactory)
 
+    def _outcome_stem_name_create_failed(detail: str):
+        """Issue #675: Create/Add failures must reach exec_skips (#138), not raise."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="MoStemName",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="StemNamesOC",
+                item_name=src_guid or "StemName",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.STEM_NAMES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
     # P0-D hardening: no no-arg fallback (cf. probe-results.md);
     # _safe_add_to_owner surfaces Add failures with orphan-risk message.
     try:
         new_sn = factory.Create(parsed_guid)
     except Exception as e:
-        raise _create_guid_failure("IMoStemNameFactory", src_guid, e) from e
-    _safe_add_to_owner(new_sn, target_pos.StemNamesOC,
-                       "IMoStemNameFactory", src_guid)
+        err = _create_guid_failure("IMoStemNameFactory", src_guid, e)
+        outcome = _outcome_stem_name_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
+    try:
+        _safe_add_to_owner(new_sn, target_pos.StemNamesOC,
+                           "IMoStemNameFactory", src_guid)
+    except RuntimeError as e:
+        outcome = _outcome_stem_name_create_failed(str(e))
+        if outcome is not None:
+            return outcome
+        raise
     new_sn = IMoStemName(new_sn)
 
     # Copy Name multistring directly (IMoStemName has Name but may not
@@ -5198,6 +5445,41 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
     # `_entry_type_factory_for_source` for the misclassification this fixes.
     factory, factory_label = _entry_type_factory_for_source(src_obj, target)
 
+    def _outcome_variant_type_create_failed(detail: str):
+        """Issue #679: Create/Add failures must reach exec_skips (#138), not raise."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=factory_label,
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="VariantEntryTypesOA",
+                item_name=src_guid or "VariantEntryType",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.VARIANT_TYPES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
+    def _add_or_sink(new_vt, owner_coll):
+        try:
+            _safe_add_to_owner(new_vt, owner_coll, factory_label, src_guid)
+        except RuntimeError as e:
+            outcome = _outcome_variant_type_create_failed(str(e))
+            if outcome is not None:
+                return outcome
+            raise
+        return None
+
     # Both ILexEntryInflTypeFactory and ILexEntryTypeFactory inherit only the
     # 1-arg Create(Guid) overload from the generic ILcmFactory<T> base (the
     # 2-arg ICmPossibilityFactory overloads don't surface through pythonnet
@@ -5206,7 +5488,11 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
     try:
         new_vt = factory.Create(parsed_guid)
     except Exception as e:
-        raise _create_guid_failure(factory_label, src_guid, e) from e
+        err = _create_guid_failure(factory_label, src_guid, e)
+        outcome = _outcome_variant_type_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
 
     dropped = getattr(context, "_dropped", None)
 
@@ -5229,10 +5515,11 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
             # from being silent. A later run with the parent present re-nests
             # it, because the GUID is preserved either way.
             _log_possibility_demoted(factory_label, src_guid, src_owner_guid)
-            _safe_add_to_owner(
+            outcome = _add_or_sink(
                 new_vt, ICmPossibilityList(target_list).PossibilitiesOS,
-                factory_label, src_guid,
             )
+            if outcome is not None:
+                return outcome
             _copy_multistrings_ws_mapped(  # T127
                 src_obj, new_vt, _ENTRY_TYPE_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
@@ -5245,15 +5532,17 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
                 type_guid=src_guid, factory_label=factory_label, ctx=context,
             )
             return new_vt
-        _safe_add_to_owner(
+        outcome = _add_or_sink(
             new_vt, ICmPossibility(target_parent_raw).SubPossibilitiesOS,
-            factory_label, src_guid,
         )
+        if outcome is not None:
+            return outcome
     else:
-        _safe_add_to_owner(
+        outcome = _add_or_sink(
             new_vt, ICmPossibilityList(target_list).PossibilitiesOS,
-            factory_label, src_guid,
         )
+        if outcome is not None:
+            return outcome
 
     # T127: the property copy this function's docstring always claimed.
     _copy_multistrings_ws_mapped(
@@ -5401,11 +5690,50 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     # rationale, and `_entry_type_factory_for_source` for detail).
     factory, factory_label = _entry_type_factory_for_source(src_obj, target)
 
+    def _outcome_complex_form_type_create_failed(detail: str):
+        """Issue #681: Create/Add failures must reach exec_skips (#138), not raise."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=factory_label,
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="ComplexEntryTypesOA",
+                item_name=src_guid or "ComplexFormType",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.COMPLEX_FORM_TYPES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
+    def _add_or_sink(new_cft, owner_coll):
+        try:
+            _safe_add_to_owner(new_cft, owner_coll, factory_label, src_guid)
+        except RuntimeError as e:
+            outcome = _outcome_complex_form_type_create_failed(str(e))
+            if outcome is not None:
+                return outcome
+            raise
+        return None
+
     # 1-arg Create(Guid) + manual Add (see variant_types for rationale).
     try:
         new_cft = factory.Create(parsed_guid)
     except Exception as e:
-        raise _create_guid_failure(factory_label, src_guid, e) from e
+        err = _create_guid_failure(factory_label, src_guid, e)
+        outcome = _outcome_complex_form_type_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
 
     dropped = getattr(context, "_dropped", None)
 
@@ -5428,10 +5756,11 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
             # from being silent. A later run with the parent present re-nests
             # it, because the GUID is preserved either way.
             _log_possibility_demoted(factory_label, src_guid, src_owner_guid)
-            _safe_add_to_owner(
+            outcome = _add_or_sink(
                 new_cft, ICmPossibilityList(target_list).PossibilitiesOS,
-                factory_label, src_guid,
             )
+            if outcome is not None:
+                return outcome
             _copy_multistrings_ws_mapped(  # T127 sweep
                 src_obj, new_cft, _ENTRY_TYPE_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
@@ -5442,15 +5771,17 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
                 type_guid=src_guid, factory_label=factory_label, ctx=context,
             )
             return new_cft
-        _safe_add_to_owner(
+        outcome = _add_or_sink(
             new_cft, ICmPossibility(target_parent_raw).SubPossibilitiesOS,
-            factory_label, src_guid,
         )
+        if outcome is not None:
+            return outcome
     else:
-        _safe_add_to_owner(
+        outcome = _add_or_sink(
             new_cft, ICmPossibilityList(target_list).PossibilitiesOS,
-            factory_label, src_guid,
         )
+        if outcome is not None:
+            return outcome
 
     # T127 sweep: complex form types had the identical gap -- same create,
     # same carrier-B call, same absent property copy. Fixed together, because a
@@ -5594,12 +5925,52 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
     # factory `GetFactory` returns exposes `Create(Guid)` publicly. See
     # `references.apply_reference`'s CREATE arm for the full probe.
     factory = target.GetFactory(ICmSemanticDomainFactory)
+    factory_label = "ICmSemanticDomainFactory"
+
+    def _outcome_semantic_domain_create_failed(detail: str):
+        """Issue #683: Create/Add failures must reach exec_skips (#138), not raise."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=factory_label,
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="SemanticDomainListOA",
+                item_name=src_guid or "CmSemanticDomain",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.SEMANTIC_DOMAINS,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
+    def _add_or_sink(new_sd, owner_coll):
+        try:
+            _safe_add_to_owner(new_sd, owner_coll, factory_label, src_guid)
+        except RuntimeError as e:
+            outcome = _outcome_semantic_domain_create_failed(str(e))
+            if outcome is not None:
+                return outcome
+            raise
+        return None
 
     # 1-arg Create(Guid) + manual Add (see variant_types for rationale).
     try:
         new_sd = factory.Create(parsed_guid)
     except Exception as e:
-        raise _create_guid_failure("ICmSemanticDomainFactory", src_guid, e) from e
+        err = _create_guid_failure(factory_label, src_guid, e)
+        outcome = _outcome_semantic_domain_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
 
     dropped = getattr(context, "_dropped", None)
 
@@ -5621,11 +5992,12 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
             # worse than losing its NESTING, and the record keeps the demotion
             # from being silent. A later run with the parent present re-nests
             # it, because the GUID is preserved either way.
-            _log_possibility_demoted("ICmSemanticDomainFactory", src_guid, src_owner_guid)
-            _safe_add_to_owner(
+            _log_possibility_demoted(factory_label, src_guid, src_owner_guid)
+            outcome = _add_or_sink(
                 new_sd, ICmPossibilityList(target_list).PossibilitiesOS,
-                "ICmSemanticDomainFactory", src_guid,
             )
+            if outcome is not None:
+                return outcome
             _copy_multistrings_ws_mapped(  # issue #131
                 src_obj, new_sd, _SEMANTIC_DOMAIN_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
@@ -5637,15 +6009,17 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
                 ctx=context,
             )
             return new_sd
-        _safe_add_to_owner(
+        outcome = _add_or_sink(
             new_sd, ICmPossibility(target_parent_raw).SubPossibilitiesOS,
-            "ICmSemanticDomainFactory", src_guid,
         )
+        if outcome is not None:
+            return outcome
     else:
-        _safe_add_to_owner(
+        outcome = _add_or_sink(
             new_sd, ICmPossibilityList(target_list).PossibilitiesOS,
-            "ICmSemanticDomainFactory", src_guid,
         )
+        if outcome is not None:
+            return outcome
 
     # Issue #131: same gap as #114/T127 -- create + owner-add + carrier B
     # copied NO text, so a created domain arrived nameless. Copy BEFORE
@@ -6153,21 +6527,43 @@ def adhoc_compound_rules_plan_action(piece, context, ws_mapping):
 # --- T008-T011 --------------------------------------------------------------
 
 
+def _skip_adhoc_unsupported_subclass(context, src_guid, detail):
+    """Unrecognised rule subclass — exec_skips sink when wired (#663 / #138)."""
+    exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.ADHOC_COMPOUND_RULES,
+            source_guid=src_guid,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=detail,
+        ))
+    return ActionOutcome.skipped(
+        "unrecognised adhoc/compound rule subclass for %s" % src_guid,
+        recorded=exec_skips is not None,
+    )
+
+
 def _report_adhoc_drop(dropped, record, ctx=None) -> None:
-    """Adhoc rule reporting: drop list when wired, else run-report Skip (#418/#420)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
+    """Adhoc rule reporting: drop list when wired, else run-report Skip (#418/#765)."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.ADHOC_COMPOUND_RULES,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"{record.field_name}: {record.item_name or record.item_guid} — "
+                f"{record.reason}"
+            ),
+        ))
         return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.ADHOC_COMPOUND_RULES,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name or record.item_guid} — {record.reason}",
-    ))
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
 def _report_adhoc_unresolved_member(dropped, *, owner_kind, rule_guid, field_name,
@@ -6279,7 +6675,9 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
     - MoEndoCompound: T010 owned MSA wiring (Left/Right/Overriding + HeadLast)
     - MoExoCompound: T010 owned MSA wiring (Left/Right/ToMsa)
 
-    Raises RuntimeError for unhandled subclass (FR-006/SC-008).
+    Unrecognised / unhandled subclass returns ActionOutcome.skipped with an
+    exec_skips sink when wired (issue #663 / #138); missing source likewise
+    skips with an exec_skips sink (issue #661).
     """
     source = context.source_handle
     target = context.target_handle
@@ -6308,6 +6706,11 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
             recorded=exec_skips is not None,
         )
 
+    try:
+        class_name, factory_iface, _ref_spec = _rule_subclass_info(src_rule)
+    except RuntimeError as exc:
+        return _skip_adhoc_unsupported_subclass(context, src_guid, str(exc))
+
     from SIL.LCModel import (
         ICmObject,
         IMoAlloAdhocProhibFactory,
@@ -6323,9 +6726,6 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
     else:
         from residue import apply_carrier_b  # type: ignore
 
-    # Dispatch on subclass
-    class_name, factory_iface, _ref_spec = _rule_subclass_info(src_rule)
-
     cache = getattr(target, "Cache")
     morph_data = cache.LangProject.MorphologicalDataOA
 
@@ -6337,7 +6737,39 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
         # group children are re-parented in T011.
         owner_coll = morph_data.AdhocCoProhibitionsOC
 
-    new_rule, _preserved = _create_with_guid(factory_iface, owner_coll, src_guid, target)
+    try:
+        new_rule, _preserved = _create_with_guid(
+            factory_iface, owner_coll, src_guid, target,
+        )
+    except RuntimeError as exc:
+        # Issue #671: rule-shell create failures must reach exec_skips (#138).
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        owner_field = (
+            "CompoundRulesOS"
+            if class_name in ("MoEndoCompound", "MoExoCompound")
+            else "AdhocCoProhibitionsOC"
+        )
+        detail = f"adhoc/compound rule {src_guid} not created: {exc}"
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=class_name or "MoMorphRule",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name=owner_field,
+                item_name=src_guid or class_name or "",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.ADHOC_COMPOUND_RULES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        return ActionOutcome.skipped(detail, recorded=recorded)
 
     dropped = getattr(context, "_dropped", None)
     # Apply scalar/text syncable properties (Name, Description, Disabled, StratumGuid)
@@ -6607,9 +7039,13 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
         )
 
     else:
-        raise RuntimeError(
-            f"adhoc_compound_rules_execute_action: unhandled subclass "
-            f"{class_name!r} (FR-006/SC-008)"
+        return _skip_adhoc_unsupported_subclass(
+            context,
+            src_guid,
+            (
+                f"adhoc_compound_rules_execute_action: unhandled subclass "
+                f"{class_name!r} (FR-006/SC-008)"
+            ),
         )
 
     try:
@@ -8109,32 +8545,35 @@ def _dropped_key(record) -> tuple:
 
 def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
                                       category=None) -> None:
-    """FR-010 collector when wired; else ``context._exec_skips`` (#138)."""
+    """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #466)."""
     if record is None:
+        return
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        cat = (
+            category
+            or (getattr(context, "_closure_category", None) if context is not None else None)
+            or GrammarCategory.STEMS
+        )
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        item_label = record.item_name or (
+            str(record.item_guid)[:8] if record.item_guid else "?")
+        exec_skips.append(Skip(
+            category=cat,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"{record.owner_kind}.{record.field_name}: {item_label} — "
+                f"{record.reason}"
+            ),
+        ))
         return
     if dropped is not None:
         _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    cat = (
-        category
-        or (getattr(context, "_closure_category", None) if context is not None else None)
-        or GrammarCategory.STEMS
-    )
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"{record.owner_kind}.{record.field_name}: {item_label} — "
-            f"{record.reason}"
-        ),
-    ))
 
 
 def _append_dropped_once(dropped: list, record) -> None:
@@ -8147,120 +8586,6 @@ def _append_dropped_once(dropped: list, record) -> None:
         if _dropped_key(existing) == key:
             return
     dropped.append(record)
-
-
-def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
-                                      category=None) -> None:
-    """FR-010 collector when wired; else ``context._exec_skips`` (#138)."""
-    if record is None:
-        return
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    cat = (
-        category
-        or (getattr(context, "_closure_category", None) if context is not None else None)
-        or GrammarCategory.STEMS
-    )
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"{record.owner_kind}.{record.field_name}: {item_label} — "
-            f"{record.reason}"
-        ),
-    ))
-
-
-def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
-                                      category=None) -> None:
-    """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #466)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    cat = (
-        category
-        or (getattr(context, "_closure_category", None) if context is not None else None)
-        or GrammarCategory.STEMS
-    )
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"{record.owner_kind}.{record.field_name}: {item_label} — "
-            f"{record.reason}"
-        ),
-    ))
-
-
-def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
-                                      category=None) -> None:
-    """FR-010 collector when wired; else ``context._exec_skips`` (#138)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    cat = (
-        category
-        or (getattr(context, "_closure_category", None) if context is not None else None)
-        or GrammarCategory.STEMS
-    )
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"{record.owner_kind}.{record.field_name}: {item_label} — "
-            f"{record.reason}"
-        ),
-    ))
-
-
-def _append_dropped_once_or_exec_skip(dropped, record, context=None, *,
-                                      category=None) -> None:
-    """FR-010 collector when wired; else ``context._exec_skips`` (#138 / #462)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    cat = (
-        category
-        or (getattr(context, "_closure_category", None) if context is not None else None)
-        or GrammarCategory.STEMS
-    )
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    item_label = record.item_name or (
-        str(record.item_guid)[:8] if record.item_guid else "?")
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"{record.owner_kind}.{record.field_name}: {item_label} — "
-            f"{record.reason}"
-        ),
-    ))
 
 
 def _enrich_dropped(owner_class: str, owner_guid: str, src_obj, record):
@@ -8301,7 +8626,7 @@ def compute_fidelity_by_guid(dropped) -> dict:
 
 def _call_apply_reference(_references, decision, target, owner_target, spec,
                            resolver_cache, tag, ws_map, source, dropped,
-                           owner_class, owner_guid, src_obj):
+                           owner_class, owner_guid, src_obj, context=None):
     """`_apply_reference_fields`'s single call point into
     `references.apply_reference`, isolated so fail-soft exception handling
     lives in one place.
@@ -8343,7 +8668,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
         # Fail-loud CREATE-time factory gap (bug 2b defensive path,
         # Principle I): never silently fall back to a wrong-classed generic
         # factory -- surface it as a dropped record. Already owned (#285).
-        _append_dropped_once(dropped, exc.dropped)
+        _report_ref_collection_add_drop(dropped, exc.dropped, context)
         ok = False
     except RuntimeError as exc:
         # QC P1 fix: orphan-risk failure from `references._add_to_owner`
@@ -8357,7 +8682,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             "-- orphan risk, see references._add_to_owner: %s",
             owner_class, spec.field_name, item_guid, exc, exc_info=True,
         )
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_ref_collection_add_drop(dropped, DroppedItemRecord(
             owner_kind=owner_class,
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -8365,7 +8690,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             item_name="",
             item_guid=item_guid,
             reason=f"apply_reference failed: {exc}",
-        ))
+        ), context)
         ok = False
     except (AttributeError, TypeError) as exc:
         # Issue #42: this used to be a bare `ok = False` -- NO log, NO record.
@@ -8384,7 +8709,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             type(exc).__name__, owner_class, spec.field_name, item_guid,
             getattr(decision, "action", None), exc, exc_info=True,
         )
-        _append_dropped_once(dropped, DroppedItemRecord(
+        _report_ref_collection_add_drop(dropped, DroppedItemRecord(
             owner_kind=owner_class,
             owner_guid=owner_guid,
             owner_label=owner_label,
@@ -8392,7 +8717,7 @@ def _call_apply_reference(_references, decision, target, owner_target, spec,
             item_name=_references_item_label(item) if item is not None else "",
             item_guid=item_guid,
             reason=f"apply_reference failed: {type(exc).__name__}: {exc}",
-        ))
+        ), context)
         ok = False
     return resolved, ok
 
@@ -8528,7 +8853,8 @@ def _add_resolved_to_reference_collection(
 
 def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                              resolver_cache, dropped, skip_fields=(), ws_map=None,
-                             source=None, owner_guid="", clear_before_add=False):
+                             source=None, owner_guid="", clear_before_add=False,
+                             context=None):
     """Move-mode (T016): `decide_reference` + `apply_reference` pass over
     every `references.field_specs_for(owner_class)` row applicable to
     `src_obj`, writing the result onto `new_obj`.
@@ -8611,13 +8937,15 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
         for item in _iter_reference_items(spec, src_obj):
             decision = _references.decide_reference(
                 item, target, spec, resolver_cache, source=source,
-                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
+                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+                context=context)
             if decision is None:
                 continue
             owner_target = new_obj if atomic else None
             resolved, ok = _call_apply_reference(
                 _references, decision, target, owner_target, spec, resolver_cache,
                 tag, ws_map, source, dropped, owner_class, owner_guid, src_obj,
+                context,
             )
             if not ok:
                 continue
@@ -8648,7 +8976,7 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                                     type(exc).__name__, owner_class,
                                     spec.field_name, exc, exc_info=True,
                                 )
-                                _append_dropped_once(dropped, DroppedItemRecord(
+                                _append_dropped_once_or_exec_skip(dropped, DroppedItemRecord(
                                     owner_kind=owner_class,
                                     owner_guid=owner_guid,
                                     owner_label=owner_label,
@@ -8660,7 +8988,7 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                                         "failed during OVERWRITE: "
                                         f"{type(exc).__name__}: {exc}"
                                     ),
-                                ))
+                                ), context=context)
                                 clear_failed_fields.add(spec.field_name)
                                 continue
                         cleared_fields.add(spec.field_name)
@@ -8668,7 +8996,7 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                         owner_coll, resolved, dropped=dropped,
                         owner_class=owner_class, owner_guid=owner_guid,
                         src_obj=src_obj, field_name=spec.field_name,
-                        source_item=item,
+                        source_item=item, context=context,
                     )
 
 
@@ -9457,19 +9785,22 @@ def _report_lex_rel_drop(dropped, record, ctx=None) -> None:
     """Lexical-relation reporting: drop list when wired, else run-report Skip.
 
     Issue #422 (TargetsRS.Add) and #424 (evaluation/type-not-found gates)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.STEMS,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{record.field_name}: {record.item_name} — {record.reason}",
+        ))
         return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
-    ))
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
 def _append_type_not_found(dropped, source_type, type_guid, rel_guid, ctx=None):
@@ -9726,23 +10057,6 @@ def _evaluate_lexical_relation(src_relation, ctx, dropped, *, plan_time=False,
         ), ctx)
 
     return (rel_guid, target_type, copied_members)
-
-
-def _report_lex_rel_drop(dropped, record, ctx=None) -> None:
-    """Lexical-relation reporting: drop list when wired, else run-report Skip (#422)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
-        return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
-    ))
 
 
 def _try_add_lex_rel_targets_rs_member(rel, member, rel_guid, dropped, ctx=None):
@@ -10175,26 +10489,30 @@ def _report_lex_ref_type_members_unreadable(dropped, context, lex_ref_type) -> N
         "MembersOC unreadable on this relation type -- the member could not be "
         "cast to ILexRefType, so its relations cannot be enumerated"
     )
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="LexRefType",
-            owner_guid=type_guid,
-            owner_label="",
-            field_name="MembersOC",
-            item_name="",
-            item_guid="",
-            reason=reason,
-        ))
+    record = DroppedItemRecord(
+        owner_kind="LexRefType",
+        owner_guid=type_guid,
+        owner_label="",
+        field_name="MembersOC",
+        item_name="",
+        item_guid="",
+        reason=reason,
+    )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.STEMS,
+            source_guid=type_guid or "lexref-type:unreadable",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=reason,
+        ))
         return
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=type_guid or "lexref-type:unreadable",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=reason,
-    ))
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
 def _iter_relations_touching_copy_set(source, copy_set, dropped=None, context=None):
@@ -10659,37 +10977,9 @@ def _entry_ref_is_reproducible(ref, selection=None, target=None) -> bool:
 
 
 def _report_entry_ref_drop(dropped, record, context=None) -> None:
-    """Entry-ref reporting: drop list when wired, else run-report Skip (#426/#430)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
-    ))
-
-
-def _report_entry_ref_drop(dropped, record, context=None) -> None:
-    """Entry-ref reporting: drop list when wired, else run-report Skip (#426)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.STEMS,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name} — {record.reason}",
-    ))
+    """Entry-ref reporting: ``context._dropped`` / ``_exec_skips``, else local
+    drop list (#426 / #715; same precedence as entry-closure create/sync)."""
+    _report_entry_closure_create_failure(dropped, record, context)
 
 
 def _report_dropped_entry_refs(src_entry, dropped, context=None) -> None:
@@ -10734,32 +11024,44 @@ def _report_dropped_entry_refs(src_entry, dropped, context=None) -> None:
         ), context)
 
 
-def _report_dropped_entry_sync_failure(dropped, src_entry, exc) -> None:
-    """Issue #376: never-silent flexicon sync for a created lex entry."""
+def _report_dropped_entry_sync_failure(
+    dropped, src_entry, exc, context=None,
+) -> None:
+    """Issue #376 / #711: never-silent flexicon sync for a created lex entry."""
     owner_guid = _guid_str_from(src_entry)
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="LexEntry",
-        owner_guid=owner_guid,
-        owner_label=_owner_label_for("LexEntry", src_entry),
-        field_name="SyncableProperties",
-        item_name=owner_guid,
-        item_guid=owner_guid,
-        reason=f"entry sync failed: {type(exc).__name__}: {exc}",
-    ))
+    _report_entry_closure_create_failure(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexEntry",
+            owner_guid=owner_guid,
+            owner_label=_owner_label_for("LexEntry", src_entry),
+            field_name="SyncableProperties",
+            item_name=owner_guid,
+            item_guid=owner_guid,
+            reason=f"entry sync failed: {type(exc).__name__}: {exc}",
+        ),
+        context,
+    )
 
 
-def _report_dropped_allomorph_sync_failure(dropped, src_allo, exc) -> None:
-    """Issue #376: never-silent flexicon sync for a created allomorph."""
+def _report_dropped_allomorph_sync_failure(
+    dropped, src_allo, exc, context=None,
+) -> None:
+    """Issue #376 / #711: never-silent flexicon sync for a created allomorph."""
     owner_guid = _guid_str_from(src_allo)
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="MoForm",
-        owner_guid=owner_guid,
-        owner_label=_owner_label_for("MoForm", src_allo),
-        field_name="SyncableProperties",
-        item_name=owner_guid,
-        item_guid=owner_guid,
-        reason=f"allomorph sync failed: {type(exc).__name__}: {exc}",
-    ))
+    _report_entry_closure_create_failure(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="MoForm",
+            owner_guid=owner_guid,
+            owner_label=_owner_label_for("MoForm", src_allo),
+            field_name="SyncableProperties",
+            item_name=owner_guid,
+            item_guid=owner_guid,
+            reason=f"allomorph sync failed: {type(exc).__name__}: {exc}",
+        ),
+        context,
+    )
 
 
 def _report_entry_closure_create_failure(dropped, record, context=None) -> None:
@@ -10802,6 +11104,38 @@ def _report_dropped_sense_create_failure(
             reason=reason,
         ),
         context,
+    )
+
+
+def _report_dropped_entry_create_failure(
+    dropped, src_entry, reason, context=None,
+) -> None:
+    """Issue #709: ``ILexEntryFactory.Create`` raised or could not create."""
+    _report_entry_closure_create_failure(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexEntry",
+            owner_guid=_guid_str_from(src_entry),
+            owner_label=_owner_label_for("LexEntry", src_entry),
+            field_name="LexDb",
+            item_name=_owner_label_for("LexEntry", src_entry),
+            item_guid=_guid_str_from(src_entry),
+            reason=reason,
+        ),
+        context,
+    )
+
+
+def _exec_skip_recorded_for(context, category, source_guid) -> bool:
+    """True when ``context._exec_skips`` already holds a skip for this leaf."""
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if not exec_skips:
+        return False
+    guid_key = (source_guid or "").lower()
+    return any(
+        getattr(s, "category", None) == category
+        and (getattr(s, "source_guid", None) or "").lower() == guid_key
+        for s in exec_skips
     )
 
 
@@ -10851,18 +11185,24 @@ _SENSE_SCOPE_GAP_FIELDS = (
 )
 
 
-def _report_dropped_sense_sync_failure(dropped, src_sense, exc) -> None:
-    """Issue #374: never-silent flexicon sync for a created top-level sense."""
+def _report_dropped_sense_sync_failure(
+    dropped, src_sense, exc, context=None,
+) -> None:
+    """Issue #374 / #713: never-silent flexicon sync for a created top-level sense."""
     owner_guid = _guid_str_from(src_sense)
-    _append_dropped_once(dropped, DroppedItemRecord(
-        owner_kind="LexSense",
-        owner_guid=owner_guid,
-        owner_label=_owner_label_for("LexSense", src_sense),
-        field_name="SyncableProperties",
-        item_name=owner_guid,
-        item_guid=owner_guid,
-        reason=f"sense sync failed: {type(exc).__name__}: {exc}",
-    ))
+    _report_entry_closure_create_failure(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="LexSense",
+            owner_guid=owner_guid,
+            owner_label=_owner_label_for("LexSense", src_sense),
+            field_name="SyncableProperties",
+            item_name=owner_guid,
+            item_guid=owner_guid,
+            reason=f"sense sync failed: {type(exc).__name__}: {exc}",
+        ),
+        context,
+    )
 
 
 
@@ -11117,15 +11457,19 @@ def _resolve_sense_appendixes(
         scan_errors: list = []
         tgt_ap = _target_appendix_by_guid(target, guid, errors=scan_errors)
         if tgt_ap is None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="LexSense",
-                owner_guid=owner_guid,
-                owner_label=owner_label,
-                field_name="AppendixesRC",
-                item_name=label,
-                item_guid=guid,
-                reason=_appendix_drop_reason(scan_errors),
-            ))
+            _report_entry_closure_create_failure(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="LexSense",
+                    owner_guid=owner_guid,
+                    owner_label=owner_label,
+                    field_name="AppendixesRC",
+                    item_name=label,
+                    item_guid=guid,
+                    reason=_appendix_drop_reason(scan_errors),
+                ),
+                context,
+            )
             records.append(ReferenceDecisionRecord(
                 owner_kind="LexSense", owner_guid=owner_guid,
                 field_name="AppendixesRC",
@@ -11237,7 +11581,8 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
     for src_item in list(getattr(src_sense, "ThesaurusItemsRC", None) or []):
         decision, spec = _references.resolve_thesaurus_item(
             src_item, target, resolver_cache, source=source,
-            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
+            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+            context=context)
         if decision is None:
             continue
         if spec is None:
@@ -11261,6 +11606,7 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
         resolved, ok = _call_apply_reference(
             _references, decision, target, None, spec, resolver_cache,
             tag, ws_map, source, dropped, "LexSense", owner_guid, src_sense,
+            context,
         )
         if not ok or resolved is None:
             continue
@@ -11514,7 +11860,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     if dropped is None:
         dropped = getattr(context, "_dropped", None)
     if dropped is None:
-        dropped = []
+        if getattr(context, "_exec_skips", None) is None:
+            dropped = []
 
     object.__setattr__(context, "_closure_category", category)
 
@@ -11537,12 +11884,22 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     ws_map = getattr(context, "_ws_map", None)
 
     entry_factory = ILexEntryFactory(target.GetFactory(ILexEntryFactory))
-    new_entry = entry_factory.Create(DotNetGuid.Parse(src_guid), lex_db)
+    try:
+        new_entry = entry_factory.Create(DotNetGuid.Parse(src_guid), lex_db)
+    except Exception as e:
+        err = _create_guid_failure("ILexEntryFactory", src_guid, e)
+        _report_dropped_entry_create_failure(
+            dropped, src_entry, str(err), context)
+        wired_dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if wired_dropped is not None or exec_skips is not None:
+            return None
+        raise err from e
     try:
         props = context.source_handle.LexEntry.GetSyncableProperties(src_entry)
         target.LexEntry.ApplySyncableProperties(new_entry, props, ws_map=ws_map)
     except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
-        _report_dropped_entry_sync_failure(dropped, src_entry, exc)
+        _report_dropped_entry_sync_failure(dropped, src_entry, exc, context)
     _copy_supplemental_scalars(
         "LexEntry", src_entry, new_entry, context, ws_map, dropped, src_guid)
     _fill_custom_values(
@@ -11561,7 +11918,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     resolver_cache = _get_resolver_cache(context)
     _apply_reference_fields(
         "LexEntry", src_entry, new_entry, target, tag, resolver_cache, dropped,
-        ws_map=ws_map, source=context.source_handle, owner_guid=src_guid)
+        ws_map=ws_map, source=context.source_handle, owner_guid=src_guid,
+        context=context)
 
     # 027-complex-forms-variants: EntryRefsOS is now reproduced for
     # in-closure refs via the create-then-wire tail
@@ -11632,7 +11990,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
             sprops = context.source_handle.Senses.GetSyncableProperties(src_sense)
             target.Senses.ApplySyncableProperties(new_sense, sprops, ws_map=ws_map)
         except Exception as exc:  # noqa: BLE001 -- reported, never silent (#374)
-            _report_dropped_sense_sync_failure(dropped, src_sense, exc)
+            _report_dropped_sense_sync_failure(
+                dropped, src_sense, exc, context)
         _copy_supplemental_scalars(
             "LexSense", src_sense, new_sense, context, ws_map, dropped, s_guid)
         _fill_custom_values(
@@ -11673,7 +12032,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         # diverged items that the old hand-wire never had.
         _apply_reference_fields(
             "LexSense", src_sense, new_sense, target, tag, resolver_cache, dropped,
-            ws_map=ws_map, source=context.source_handle, owner_guid=s_guid)
+            ws_map=ws_map, source=context.source_handle, owner_guid=s_guid,
+            context=context)
         # Feature 030 (Move, new_sense set -> writes onto the created sense):
         # Section A appendix link-by-GUID and Section B thesaurus dynamic-owner
         # resolver reproduce these two fields (or DROP_REPORT what they cannot,
@@ -12934,7 +13294,7 @@ def _reproduce_affix_process(src_rule, src_entry, entry_ie, is_lexeme_form,
         "MoForm", src_rule, new_rule, target, tag, resolver_cache, dropped,
         skip_fields=_MOFORM_DEFERRED_FIELDS,
         ws_map=getattr(context, "_ws_map", None),
-        source=context.source_handle, owner_guid=rule_guid)
+        source=context.source_handle, owner_guid=rule_guid, context=context)
     _fill_custom_values(
         "MoForm", src_rule, new_rule, context, dropped, rule_guid)
     _apply_residue(new_rule, ws, tag)
@@ -13020,7 +13380,8 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
     if dropped is None:
         dropped = getattr(context, "_dropped", None)
     if dropped is None:
-        dropped = []
+        if getattr(context, "_exec_skips", None) is None:
+            dropped = []
     resolver_cache = _get_resolver_cache(context)
     target = context.target_handle
     cache = getattr(target, "Cache")
@@ -13051,23 +13412,27 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             #
             # Report it and create nothing; the entry keeps its senses and its
             # remaining allomorphs.
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="LexEntry",
-                owner_guid=_guid_str_from(src_entry),
-                owner_label=_owner_label_for("LexEntry", src_entry),
-                field_name=("LexemeFormOA" if is_lexeme_form
-                            else "AlternateFormsOS"),
-                item_name=class_name or "(unknown allomorph subclass)",
-                item_guid=_guid_str_from(src_allo),
-                reason=(
-                    "allomorph subclass "
-                    f"{class_name or 'unknown'} is not reproducible by this "
-                    "engine (NEEDS_MANUAL) -- not transferred, because copying "
-                    "it as a plain MoAffixAllomorph would silently discard the "
-                    "subclass's own data (007-affixes-stems spec.md "
-                    "'Out of scope')"
+            _report_entry_closure_create_failure(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="LexEntry",
+                    owner_guid=_guid_str_from(src_entry),
+                    owner_label=_owner_label_for("LexEntry", src_entry),
+                    field_name=("LexemeFormOA" if is_lexeme_form
+                                else "AlternateFormsOS"),
+                    item_name=class_name or "(unknown allomorph subclass)",
+                    item_guid=_guid_str_from(src_allo),
+                    reason=(
+                        "allomorph subclass "
+                        f"{class_name or 'unknown'} is not reproducible by this "
+                        "engine (NEEDS_MANUAL) -- not transferred, because copying "
+                        "it as a plain MoAffixAllomorph would silently discard the "
+                        "subclass's own data (007-affixes-stems spec.md "
+                        "'Out of scope')"
+                    ),
                 ),
-            ))
+                context,
+            )
             return
         if subclass == "MoAffixProcess":
             # Feature 038 (T058): the real create path REPLACES the downgrade
@@ -13129,7 +13494,8 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             if msenv_props:
                 _apply_msenv_struct(target, new_allo, msenv_props, src_g)
         except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
-            _report_dropped_allomorph_sync_failure(dropped, src_allo, exc)
+            _report_dropped_allomorph_sync_failure(
+                dropped, src_allo, exc, context)
         _fill_custom_values(
             "MoForm", src_allo, new_allo, context, dropped, src_g)
         # Feature 024 (T016): MorphTypeRA via the generic resolver -- subsumes
@@ -13138,7 +13504,7 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
         _apply_reference_fields(
             "MoForm", src_allo, new_allo, target, tag, resolver_cache, dropped,
             skip_fields=_MOFORM_DEFERRED_FIELDS, ws_map=ws_map,
-            source=context.source_handle, owner_guid=src_g)
+            source=context.source_handle, owner_guid=src_g, context=context)
         # Feature 024 (T029/T030, US3, FR-009a): allomorph-hung data --
         # PhoneEnvRC (link/report against the target's flat phonological
         # environment sequence), StemNameRA (link/report against the owning
@@ -13299,45 +13665,55 @@ def _msa_skip_report_kw(context):
     return {
         "exec_skips": getattr(context, "_exec_skips", None),
         "category": getattr(context, "_closure_category", None),
+        "context": context,
     }
 
 
 def _report_dropped_msa(dropped, src_entry, src_msa, kind, reason, *,
-                        exec_skips=None, category=None):
+                        exec_skips=None, category=None, context=None):
     """Emit the FR-010 report line for an MSA that will not be reproduced.
 
     When ``dropped`` is unwired, append a run-report ``Skip`` on ``exec_skips``
-    instead (issue #402 / #138). No-ops when neither collector is wired
-    (duck-typed unit fakes that call `_create_msa_for_closure` directly); the
-    report is a backstop, never a precondition for the transfer itself."""
+    instead (issue #402 / #138). Issue #739: ``_walk_lex_entry_closure`` may
+    pass a throwaway ``dropped=[]``; prefer ``context._dropped`` then
+    ``context._exec_skips`` before the local list. No-ops when no sink is
+    wired (duck-typed unit fakes); the report is a backstop, never a
+    precondition for the transfer itself."""
     entry_guid = (_guid_str_from(src_entry) if src_entry is not None else "")
     msa_guid = _guid_str_from(src_msa)
     kind_label = kind or "(unknown MSA subclass)"
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="LexEntry",
-            owner_guid=entry_guid,
-            owner_label=(_owner_label_for("LexEntry", src_entry)
-                         if src_entry is not None else ""),
-            field_name="MorphoSyntaxAnalysesOC",
-            item_name=kind_label,
-            item_guid=msa_guid,
-            reason=reason,
+    record = DroppedItemRecord(
+        owner_kind="LexEntry",
+        owner_guid=entry_guid,
+        owner_label=(_owner_label_for("LexEntry", src_entry)
+                     if src_entry is not None else ""),
+        field_name="MorphoSyntaxAnalysesOC",
+        item_name=kind_label,
+        item_guid=msa_guid,
+        reason=reason,
+    )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    sk_list = exec_skips
+    if sk_list is None and context is not None:
+        sk_list = getattr(context, "_exec_skips", None)
+    if sk_list is not None:
+        cat = category or GrammarCategory.STEMS
+        guid_for_skip = entry_guid or msa_guid or ""
+        sk_list.append(Skip(
+            category=cat,
+            source_guid=guid_for_skip.lower() if guid_for_skip else "",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"MorphoSyntaxAnalysesOC: {kind_label} "
+                f"(msa={msa_guid[:8] if msa_guid else '?'}) — {reason}"
+            ),
         ))
         return
-    if exec_skips is None:
-        return
-    cat = category or GrammarCategory.STEMS
-    guid_for_skip = entry_guid or msa_guid or ""
-    exec_skips.append(Skip(
-        category=cat,
-        source_guid=guid_for_skip.lower() if guid_for_skip else "",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"MorphoSyntaxAnalysesOC: {kind_label} "
-            f"(msa={msa_guid[:8] if msa_guid else '?'}) — {reason}"
-        ),
-    ))
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
 def _find_reusable_target_msa(new_entry, subclass, pos_fields):
@@ -15176,23 +15552,23 @@ def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
                 new_tss = None
                 src_tss = src_tss_by_id.get(src_ws)
                 if src_tss is not None and _is_dotnet(tgt_ms):
-                    if dropped is not None:
-                        if __package__:
-                            from .styles import (
-                                report_missing_named_styles_in_tss as _style_tss_drop,
-                            )
-                        else:
-                            from styles import (  # type: ignore
-                                report_missing_named_styles_in_tss as _style_tss_drop,
-                            )
-                        _style_tss_drop(
-                            src_tss, target,
-                            owner_kind="LexEntryRef",
-                            owner_guid=ref_guid,
-                            owner_label=label,
-                            field_name="Summary",
-                            dropped=dropped,
+                    if __package__:
+                        from .styles import (
+                            report_missing_named_styles_in_tss as _style_tss_drop,
                         )
+                    else:
+                        from styles import (  # type: ignore
+                            report_missing_named_styles_in_tss as _style_tss_drop,
+                        )
+                    _style_tss_drop(
+                        src_tss, target,
+                        owner_kind="LexEntryRef",
+                        owner_guid=ref_guid,
+                        owner_label=label,
+                        field_name="Summary",
+                        dropped=dropped,
+                        context=context,
+                    )
                     # Issue #128: runs preserved, WS-mapped per run.
                     new_tss = _tss_remap_ws_runs(
                         src_tss, handle, src_id_by_handle, tgt_handle_by_id,
@@ -15360,7 +15736,8 @@ def _run_entryref_create_pass(context, target, tag=None):
     skips = []
     dropped = getattr(context, "_dropped", None)
     if dropped is None:
-        dropped = []
+        if getattr(context, "_exec_skips", None) is None:
+            dropped = []
     plan = getattr(context, "_run_plan", None)
     if plan is not None:
         bindings = getattr(plan, "entryref_create_bindings", None) or {}
@@ -15416,7 +15793,7 @@ def _run_entryref_create_pass(context, target, tag=None):
                 # values already match writes nothing.
                 _merge_entryref_value_fields(
                     rec, existing_refs[ref_guid], target, ws_map, dropped,
-                    existing=True)
+                    existing=True, context=context)
                 continue
             _create_error = None
             try:
@@ -15463,7 +15840,7 @@ def _run_entryref_create_pass(context, target, tag=None):
             # Issue #114: HideMinorEntry / Summary (a merge against a fresh,
             # empty ref -- the same function the INV-1 arm above uses).
             _merge_entryref_value_fields(
-                rec, new_ref_typed, target, ws_map, dropped)
+                rec, new_ref_typed, target, ws_map, dropped, context=context)
             # C3: resolve entry-type references now that the container is
             # owned and RefType-correct (`_entryref_type_source`).
             type_src, type_skip = _entryref_type_source(rec)
@@ -15471,6 +15848,7 @@ def _run_entryref_create_pass(context, target, tag=None):
                 "LexEntryRef", type_src, new_ref_typed, target, tag,
                 resolver_cache, dropped, skip_fields=type_skip,
                 ws_map=ws_map, source=source, owner_guid=ref_guid,
+                context=context,
             )
             existing_refs[ref_guid] = new_ref_typed
     return skips
@@ -15948,23 +16326,28 @@ def _infl_pair_key(pos_guid, feature_guid):
 
 def _report_infl_reconcile_drop(dropped, record, context=None) -> bool:
     """Deferred-pair reconcile: drop list when wired, else run-report Skip (#428)."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        before = len(wired_dropped)
+        _append_dropped_once(wired_dropped, record)
+        return len(wired_dropped) > before
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        pos_guid = (record.owner_guid or "").lower()
+        feature_guid = (record.item_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.POS_INFLECTABLE_FEATS,
+            source_guid=pos_guid or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"InflectableFeatsRC feature={feature_guid}: {record.reason}"),
+        ))
+        return True
     if dropped is not None:
         before = len(dropped)
         _append_dropped_once(dropped, record)
         return len(dropped) > before
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return False
-    pos_guid = (record.owner_guid or "").lower()
-    feature_guid = (record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.POS_INFLECTABLE_FEATS,
-        source_guid=pos_guid or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"InflectableFeatsRC feature={feature_guid}: {record.reason}"),
-    ))
-    return True
+    return False
 
 
 def _reconcile_deferred_infl_pairs(context, cause=None):
@@ -16391,8 +16774,15 @@ def affixes_execute_action(action, context, ws_mapping, tag):
             "source object %s not found in the source project" % src_guid,
             recorded=exec_skips is not None,
         )
-    return _walk_lex_entry_closure(
+    new_entry = _walk_lex_entry_closure(
         src_entry, context, tag, GrammarCategory.AFFIXES)
+    if new_entry is None:
+        recorded = _exec_skip_recorded_for(
+            context, GrammarCategory.AFFIXES, src_guid)
+        return ActionOutcome.skipped(
+            "entry closure for %s declined (nothing written)" % src_guid,
+            recorded=recorded)
+    return new_entry
 
 
 # ----- slots (Phase 3c US2, memo step 16) ----------------------------------
@@ -16562,9 +16952,48 @@ def slots_execute_action(action, context, ws_mapping, tag):
     cache = getattr(target, "Cache")
     ws = cache.DefaultAnalWs
     factory = IMoInflAffixSlotFactory(target.GetFactory(IMoInflAffixSlotFactory))
-    new_slot = factory.Create(DotNetGuid.Parse(src_guid))
-    _safe_add_to_owner(new_slot, target_pos.AffixSlotsOC,
-                       "IMoInflAffixSlotFactory", src_guid)
+
+    def _outcome_slot_create_failed(detail: str):
+        """Issue #705: Create/Add failures must reach exec_skips (#138), not raise."""
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="MoInflAffixSlot",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="AffixSlotsOC",
+                item_name=src_guid or "AffixSlot",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.SLOTS,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        if dropped is not None or exec_skips is not None:
+            return ActionOutcome.skipped(detail, recorded=True)
+        return None
+
+    try:
+        new_slot = factory.Create(DotNetGuid.Parse(src_guid))
+    except Exception as e:
+        err = _create_guid_failure("IMoInflAffixSlotFactory", src_guid, e)
+        outcome = _outcome_slot_create_failed(str(err))
+        if outcome is not None:
+            return outcome
+        raise err from e
+    try:
+        _safe_add_to_owner(new_slot, target_pos.AffixSlotsOC,
+                           "IMoInflAffixSlotFactory", src_guid)
+    except RuntimeError as e:
+        outcome = _outcome_slot_create_failed(str(e))
+        if outcome is not None:
+            return outcome
+        raise
     new_slot = IMoInflAffixSlot(new_slot)
 
     src_typed = IMoInflAffixSlot(src_slot)
@@ -16872,71 +17301,117 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
             ws = cache.DefaultAnalWs
             factory = IMoInflAffixTemplateFactory(
                 target.GetFactory(IMoInflAffixTemplateFactory))
-            new_tpl = factory.Create(DotNetGuid.Parse(src_guid))
-            _safe_add_to_owner(new_tpl, target_pos.AffixTemplatesOS,
-                               "IMoInflAffixTemplateFactory", src_guid)
-            dropped = getattr(context, "_dropped", None)
+
+            def _outcome_tpl_create_failed(detail: str):
+                """Issue #707: Create/Add failures must reach exec_skips (#138), not raise."""
+                dropped = getattr(context, "_dropped", None)
+                exec_skips = getattr(context, "_exec_skips", None)
+                if dropped is not None:
+                    _append_dropped_once(dropped, DroppedItemRecord(
+                        owner_kind="MoInflAffixTemplate",
+                        owner_guid=src_guid or "",
+                        owner_label="",
+                        field_name="AffixTemplatesOS",
+                        item_name=src_guid or "AffixTemplate",
+                        item_guid=src_guid or "",
+                        reason=detail,
+                    ))
+                if exec_skips is not None:
+                    exec_skips.append(Skip(
+                        category=GrammarCategory.AFFIX_TEMPLATES,
+                        source_guid=src_guid or "",
+                        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                        detail=detail,
+                    ))
+                if dropped is not None or exec_skips is not None:
+                    return ActionOutcome.skipped(detail, recorded=True)
+                return None
+
             try:
-                props = source.MorphRules.GetSyncableProperties(src_tpl)
-                target.MorphRules.ApplySyncableProperties(new_tpl, props, ws_map=ws_mapping)
-            except (AttributeError, TypeError) as exc:
-                # Issue #595: MorphRules sync must not vanish when only exec_skips is wired.
-                _report_affix_template_drop(
-                    dropped,
-                    template_guid=src_guid,
-                    field_name="SyncableProperties",
-                    item_name=src_guid or "AffixTemplate",
-                    reason=f"MorphRules sync failed: {type(exc).__name__}: {exc}",
-                    ctx=context,
-                )
-            new_typed = IMoInflAffixTemplate(new_tpl)
-            # Wire all 5 slot ref sequences in source order (T010).
-            all_target_slots = None
-            for seq_name in _TEMPLATE_SLOT_SEQS:
-                src_seq = getattr(src_tpl, seq_name, None)
-                if not src_seq:
-                    continue
-                tgt_seq = getattr(new_typed, seq_name, None)
-                if tgt_seq is None:
-                    continue
-                if all_target_slots is None:
-                    all_target_slots = []
-                    for pos in _iter_pos(target):
-                        for slot in getattr(_as_pos(pos), "AffixSlotsOC", None) or []:
-                            all_target_slots.append(slot)
-                for src_slot in src_seq:
-                    sg = _guid_str_from(src_slot)
-                    tgt_slot = _find_target_obj_by_guid(all_target_slots, sg)
-                    if tgt_slot is not None:
-                        _try_add_affix_template_slot_member(
-                            tgt_seq, tgt_slot, template_guid=src_guid,
-                            seq_name=seq_name, src_slot=src_slot,
-                            dropped=dropped, context=context)
-            # Final / Disabled scalars.
-            for bool_prop in ("Final", "Disabled"):
+                new_tpl = factory.Create(DotNetGuid.Parse(src_guid))
+            except Exception as e:
+                err = _create_guid_failure(
+                    "IMoInflAffixTemplateFactory", src_guid, e)
+                outcome = _outcome_tpl_create_failed(str(err))
+                if outcome is not None:
+                    _outcome = outcome
+                else:
+                    raise err from e
+            else:
                 try:
-                    setattr(new_typed, bool_prop,
-                            bool(getattr(src_tpl, bool_prop)))
-                except (AttributeError, TypeError):
-                    pass
-            # StratumRA (FR-336).
-            _wire_stratum(src_tpl, new_typed, target, context,
-                          category=GrammarCategory.AFFIX_TEMPLATES,
-                          source_guid=src_guid)
-            try:
-                apply_carrier_b(new_typed, ws, tag, strict=False)
-            except Exception as exc:
-                # Issue #589: Carrier B must not vanish when only exec_skips is wired.
-                _report_affix_template_drop(
-                    dropped,
-                    template_guid=src_guid,
-                    field_name="ImportResidue",
-                    item_name=src_guid or "AffixTemplate",
-                    reason=(
-                        f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
-                    ),
-                    ctx=context,
-                )
+                    _safe_add_to_owner(new_tpl, target_pos.AffixTemplatesOS,
+                                       "IMoInflAffixTemplateFactory", src_guid)
+                except RuntimeError as e:
+                    outcome = _outcome_tpl_create_failed(str(e))
+                    if outcome is not None:
+                        _outcome = outcome
+                    else:
+                        raise
+            if _outcome is None:
+                dropped = getattr(context, "_dropped", None)
+                try:
+                    props = source.MorphRules.GetSyncableProperties(src_tpl)
+                    target.MorphRules.ApplySyncableProperties(
+                        new_tpl, props, ws_map=ws_mapping)
+                except (AttributeError, TypeError) as exc:
+                    # Issue #595: MorphRules sync must not vanish when only exec_skips is wired.
+                    _report_affix_template_drop(
+                        dropped,
+                        template_guid=src_guid,
+                        field_name="SyncableProperties",
+                        item_name=src_guid or "AffixTemplate",
+                        reason=f"MorphRules sync failed: {type(exc).__name__}: {exc}",
+                        ctx=context,
+                    )
+                new_typed = IMoInflAffixTemplate(new_tpl)
+                # Wire all 5 slot ref sequences in source order (T010).
+                dropped = getattr(context, "_dropped", None)
+                all_target_slots = None
+                for seq_name in _TEMPLATE_SLOT_SEQS:
+                    src_seq = getattr(src_tpl, seq_name, None)
+                    if not src_seq:
+                        continue
+                    tgt_seq = getattr(new_typed, seq_name, None)
+                    if tgt_seq is None:
+                        continue
+                    if all_target_slots is None:
+                        all_target_slots = []
+                        for pos in _iter_pos(target):
+                            for slot in getattr(_as_pos(pos), "AffixSlotsOC", None) or []:
+                                all_target_slots.append(slot)
+                    for src_slot in src_seq:
+                        sg = _guid_str_from(src_slot)
+                        tgt_slot = _find_target_obj_by_guid(all_target_slots, sg)
+                        if tgt_slot is not None:
+                            _try_add_affix_template_slot_member(
+                                tgt_seq, tgt_slot, template_guid=src_guid,
+                                seq_name=seq_name, src_slot=src_slot,
+                                dropped=dropped, context=context)
+                # Final / Disabled scalars.
+                for bool_prop in ("Final", "Disabled"):
+                    try:
+                        setattr(new_typed, bool_prop,
+                                bool(getattr(src_tpl, bool_prop)))
+                    except (AttributeError, TypeError):
+                        pass
+                # StratumRA (FR-336).
+                _wire_stratum(src_tpl, new_typed, target, context,
+                              category=GrammarCategory.AFFIX_TEMPLATES,
+                              source_guid=src_guid)
+                try:
+                    apply_carrier_b(new_typed, ws, tag, strict=False)
+                except Exception as exc:
+                    # Issue #589: Carrier B must not vanish when only exec_skips is wired.
+                    _report_affix_template_drop(
+                        dropped,
+                        template_guid=src_guid,
+                        field_name="ImportResidue",
+                        item_name=src_guid or "AffixTemplate",
+                        reason=(
+                            f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+                        ),
+                        ctx=context,
+                    )
     else:
         exec_skips = getattr(context, "_exec_skips", None)
         if exec_skips is not None:
@@ -17117,8 +17592,11 @@ def stems_execute_action(action, context, ws_mapping, tag):
     new_entry = _walk_lex_entry_closure(
         src_entry, context, tag, GrammarCategory.STEMS)
     if new_entry is None:
+        recorded = _exec_skip_recorded_for(
+            context, GrammarCategory.STEMS, src_guid)
         return ActionOutcome.skipped(
-            "entry closure for %s declined (nothing written)" % src_guid)
+            "entry closure for %s declined (nothing written)" % src_guid,
+            recorded=recorded)
     return new_entry
 
 
@@ -17778,9 +18256,36 @@ def phonological_features_execute_action(action, context, ws_mapping, tag):
         from residue import apply_carrier_b  # type: ignore
     cache = getattr(target, "Cache")
     owner = cache.LangProject.PhFeatureSystemOA.FeaturesOC
-    new_feat, _preserved = _create_with_guid(
-        IFsClosedFeatureFactory, owner, src_guid, target,
-    )
+    try:
+        new_feat, _preserved = _create_with_guid(
+            IFsClosedFeatureFactory, owner, src_guid, target,
+        )
+    except RuntimeError as exc:
+        # Issue #693: shell create failures must reach exec_skips (#138).
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        detail = f"phonological feature {src_guid} not created: {exc}"
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="FsClosedFeature",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="FeaturesOC",
+                item_name=src_guid or "FsClosedFeature",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PHONOLOGICAL_FEATURES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        if recorded:
+            return ActionOutcome.skipped(detail, recorded=True)
+        raise
     dropped = getattr(context, "_dropped", None)
     try:
         props = source.PhonFeatures.GetSyncableProperties(src_feat)
@@ -17909,20 +18414,61 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
             "source object %s not found in the source project" % src_guid,
             recorded=exec_skips is not None,
         )
+    cache = getattr(target, "Cache")
+    phoneme_sets = cache.LangProject.PhonologicalDataOA.PhonemeSetsOS
+    if len(phoneme_sets) == 0:
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PHONEMES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "phoneme %s was not created: destination has no "
+                    "phoneme set (PhonemeSetsOS empty)" % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "destination has no phoneme set to own the phoneme",
+            recorded=exec_skips is not None,
+        )
     from SIL.LCModel import IPhPhonemeFactory
     if __package__:
         from .residue import apply_carrier_b
     else:
         from residue import apply_carrier_b  # type: ignore
-    cache = getattr(target, "Cache")
-    phoneme_sets = cache.LangProject.PhonologicalDataOA.PhonemeSetsOS
-    if len(phoneme_sets) == 0:
-        # No phoneme set exists in target -- defer to runtime error.
-        return ActionOutcome.skipped("destination has no phoneme set to own the phoneme")
     owner = phoneme_sets[0].PhonemesOC
-    new_phon, _preserved = _create_with_guid(
-        IPhPhonemeFactory, owner, src_guid, target,
-    )
+    try:
+        new_phon, _preserved = _create_with_guid(
+            IPhPhonemeFactory, owner, src_guid, target,
+        )
+    except RuntimeError as exc:
+        # Issue #687: shell create failures must reach exec_skips (#138).
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        detail = f"phoneme {src_guid} not created: {exc}"
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="PhPhoneme",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="PhonemesOC",
+                item_name=src_guid or "PhPhoneme",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PHONEMES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        if recorded:
+            return ActionOutcome.skipped(detail, recorded=True)
+        raise
+
     dropped = getattr(context, "_dropped", None)
     try:
         props = source.Phonemes.GetSyncableProperties(src_phon)
@@ -18675,9 +19221,36 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
         )
         class_name = "PhNCSegments"
     factory_iface = IPhNCFeaturesFactory if class_name == "PhNCFeatures" else IPhNCSegmentsFactory
-    new_nc, _preserved = _create_with_guid(
-        factory_iface, owner, src_guid, target,
-    )
+    try:
+        new_nc, _preserved = _create_with_guid(
+            factory_iface, owner, src_guid, target,
+        )
+    except RuntimeError as exc:
+        # Issue #685: shell create failures must reach exec_skips (#138).
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        detail = f"natural class {src_guid} not created: {exc}"
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=class_name or "PhNCSegments",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="NaturalClassesOS",
+                item_name=src_guid or class_name or "",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.NATURAL_CLASSES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        if recorded:
+            return ActionOutcome.skipped(detail, recorded=True)
+        raise
 
     if class_name == "PhNCFeatures":
         # Track this GUID for the post-transfer guard (task 4) regardless of
@@ -19076,27 +19649,31 @@ def ph_environment_plan_action(piece, context, ws_mapping):
 def _report_ph_environment_drop(dropped, *, env_guid, field_name, item_name,
                                 reason, ctx=None) -> None:
     """PhEnvironment field reporting: drop list when wired, else Skip (#138)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhEnvironment",
-            owner_guid=env_guid or "",
-            owner_label="",
-            field_name=field_name,
-            item_name=item_name or env_guid or "PhEnvironment",
-            item_guid=env_guid or "",
-            reason=reason,
-        ))
+    record = DroppedItemRecord(
+        owner_kind="PhEnvironment",
+        owner_guid=env_guid or "",
+        owner_label="",
+        field_name=field_name,
+        item_name=item_name or env_guid or "PhEnvironment",
+        item_guid=env_guid or "",
+        reason=reason,
+    )
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (env_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.PH_ENVIRONMENT,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+        ))
         return
-    guid_for_skip = (env_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.PH_ENVIRONMENT,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
-    ))
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
 def ph_environment_execute_action(action, context, ws_mapping, tag):
@@ -19131,9 +19708,37 @@ def ph_environment_execute_action(action, context, ws_mapping, tag):
         from residue import apply_carrier_b  # type: ignore
     cache = getattr(target, "Cache")
     owner = cache.LangProject.PhonologicalDataOA.EnvironmentsOS
-    new_env, _preserved = _create_with_guid(
-        IPhEnvironmentFactory, owner, src_guid, target,
-    )
+    try:
+        new_env, _preserved = _create_with_guid(
+            IPhEnvironmentFactory, owner, src_guid, target,
+        )
+    except RuntimeError as exc:
+        # Issue #689: shell create failures must reach exec_skips (#138).
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        detail = f"environment {src_guid} not created: {exc}"
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="PhEnvironment",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="EnvironmentsOS",
+                item_name=src_guid or "PhEnvironment",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PH_ENVIRONMENT,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        if recorded:
+            return ActionOutcome.skipped(detail, recorded=True)
+        raise
+
     dropped = getattr(context, "_dropped", None)
     try:
         props = source.Environments.GetSyncableProperties(src_env)
@@ -19253,9 +19858,37 @@ def strata_execute_action(action, context, ws_mapping, tag):
         from residue import apply_carrier_b  # type: ignore
     cache = getattr(target, "Cache")
     owner = cache.LangProject.MorphologicalDataOA.StrataOS
-    new_stratum, _preserved = _create_with_guid(
-        IMoStratumFactory, owner, src_guid, target,
-    )
+    try:
+        new_stratum, _preserved = _create_with_guid(
+            IMoStratumFactory, owner, src_guid, target,
+        )
+    except RuntimeError as exc:
+        # Issue #691: shell create failures must reach exec_skips (#138).
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        detail = f"stratum {src_guid} not created: {exc}"
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind="MoStratum",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="StrataOS",
+                item_name=src_guid or "MoStratum",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.STRATA,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        if recorded:
+            return ActionOutcome.skipped(detail, recorded=True)
+        raise
+
     dropped = getattr(context, "_dropped", None)
     try:
         props = source.Strata.GetSyncableProperties(src_stratum)
@@ -19303,8 +19936,65 @@ def strata_execute_action(action, context, ws_mapping, tag):
     return new_stratum
 
 
+def _report_phon_rule_stratum_wire_drop(dropped, *, rule_guid, strat_attr,
+                                       strat_guid, reason, context=None,
+                                       owner_kind="PhRegularRule") -> None:
+    """Issue #132 / #792 / #806: stratum RA wire loss — canonical sink (#138)."""
+    record = DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=rule_guid or "",
+        owner_label="",
+        field_name=strat_attr,
+        item_name=f"stratum={strat_guid[:8]}..." if strat_guid else strat_attr,
+        item_guid=strat_guid or "",
+        reason=reason,
+    )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (rule_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.PHONOLOGICAL_RULES,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{strat_attr}: {record.item_name} — {reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+def _report_phon_rule_stratum_drain_failure(context, dropped, *, rule_guid,
+                                            strat_attr, strat_guid, reason,
+                                            owner_kind="PhRegularRule"):
+    """Issue #132 / #794 / #806: deferred stratum wire loss — canonical sink."""
+    _report_phon_rule_stratum_wire_drop(
+        dropped, rule_guid=rule_guid, strat_attr=strat_attr,
+        strat_guid=strat_guid, reason=reason, context=context,
+        owner_kind=owner_kind)
+
+
+def _cast_phon_rule_for_stratum_wiring(tgt_rule):
+    """Return an interface that exposes Initial/FinalStratumRA, or None."""
+    casts = []
+    for name in ("IPhRegularRule", "IPhMetathesisRule"):
+        try:
+            import importlib
+            casts.append(getattr(importlib.import_module("SIL.LCModel"), name))
+        except (ImportError, AttributeError):
+            continue
+    for cast in casts:
+        try:
+            return cast(tgt_rule)
+        except (TypeError, AttributeError):
+            continue
+    return None
+
+
 def _try_wire_phon_rule_stratum_ra(tgt_rr, strat_attr, tgt_strat, *, rule_guid,
-                                   dropped):
+                                   dropped=None, context=None):
     """Issue #132: never-silent ``InitialStratumRA`` / ``FinalStratumRA`` wire.
 
     When the target stratum is already resolved but pythonnet/LCM rejects the
@@ -19321,16 +20011,14 @@ def _try_wire_phon_rule_stratum_ra(tgt_rr, strat_attr, tgt_strat, *, rule_guid,
             "phon rule %s: %s assignment failed (stratum=%s): %s",
             rule_guid, strat_attr, strat_guid, exc, exc_info=True,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="PhRegularRule",
-                owner_guid=rule_guid or "",
-                owner_label="",
-                field_name=strat_attr,
-                item_name=f"stratum={strat_guid[:8]}...",
-                item_guid=strat_guid or "",
-                reason=f"{strat_attr} assignment failed: {exc}",
-            ))
+        _report_phon_rule_stratum_wire_drop(
+            dropped,
+            rule_guid=rule_guid,
+            strat_attr=strat_attr,
+            strat_guid=strat_guid,
+            reason=f"{strat_attr} assignment failed: {exc}",
+            context=context,
+        )
         return False
     wired = getattr(tgt_rr, strat_attr, None)
     if wired is None or _guid_str_from(wired) != strat_guid:
@@ -19339,18 +20027,16 @@ def _try_wire_phon_rule_stratum_ra(tgt_rr, strat_attr, tgt_strat, *, rule_guid,
             "phon rule %s: %s read-back did not confirm stratum %s",
             rule_guid, strat_attr, strat_guid,
         )
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="PhRegularRule",
-                owner_guid=rule_guid or "",
-                owner_label="",
-                field_name=strat_attr,
-                item_name=f"stratum={strat_guid[:8]}...",
-                item_guid=strat_guid or "",
-                reason=(
-                    f"{strat_attr} assignment did not stick on read-back "
-                    f"(expected stratum {strat_guid})"),
-            ))
+        _report_phon_rule_stratum_wire_drop(
+            dropped,
+            rule_guid=rule_guid,
+            strat_attr=strat_attr,
+            strat_guid=strat_guid,
+            reason=(
+                f"{strat_attr} assignment did not stick on read-back "
+                f"(expected stratum {strat_guid})"),
+            context=context,
+        )
         return False
     return True
 
@@ -19362,7 +20048,7 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
     MoStratum created during this run is reachable via target.Strata.GetAll().
     """
     try:
-        from SIL.LCModel import IPhRegularRule, ICmObject
+        from SIL.LCModel import ICmObject
     except ImportError:
         return []
     pending = getattr(context, "_phon_rule_stratum_wiring", None)
@@ -19390,14 +20076,38 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
     for rule_guid, initial_sg, final_sg in pending:
         tgt_rule = tgt_rule_by_guid.get(rule_guid)
         if tgt_rule is None:
-            print(
-                f"[WARN] stratum wiring drain: rule guid={rule_guid} not found "
-                f"in target PhonRulesOS; stratum refs left unset"
-            )
+            for strat_attr, sg in (("InitialStratumRA", initial_sg),
+                                   ("FinalStratumRA", final_sg)):
+                if sg is None:
+                    continue
+                _report_phon_rule_stratum_drain_failure(
+                    context, dropped,
+                    rule_guid=rule_guid,
+                    strat_attr=strat_attr,
+                    strat_guid=sg,
+                    reason="rule guid not found in target PhonRulesOS",
+                )
             continue
-        try:
-            tgt_rr = IPhRegularRule(tgt_rule)
-        except (TypeError, AttributeError):
+        tgt_rr = _cast_phon_rule_for_stratum_wiring(tgt_rule)
+        if tgt_rr is None:
+            try:
+                class_name = ICmObject(tgt_rule).ClassName
+            except (AttributeError, TypeError):
+                class_name = "PhSegmentRule"
+            for strat_attr, sg in (("InitialStratumRA", initial_sg),
+                                   ("FinalStratumRA", final_sg)):
+                if sg is None:
+                    continue
+                _report_phon_rule_stratum_drain_failure(
+                    context, dropped,
+                    rule_guid=rule_guid,
+                    strat_attr=strat_attr,
+                    strat_guid=sg,
+                    owner_kind=class_name or "PhSegmentRule",
+                    reason=(
+                        "target rule is not castable to IPhRegularRule or "
+                        "IPhMetathesisRule for stratum wiring drain"),
+                )
             continue
         for strat_attr, sg in (("InitialStratumRA", initial_sg),
                                 ("FinalStratumRA", final_sg)):
@@ -19405,15 +20115,18 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
                 continue
             tgt_strat = tgt_strat_by_guid.get(sg)
             if tgt_strat is None:
-                print(
-                    f"[WARN] stratum wiring drain: rule guid={rule_guid}: "
-                    f"{strat_attr} guid={sg} not found in target strata after "
-                    f"STRATA step; left unset"
+                _report_phon_rule_stratum_drain_failure(
+                    context, dropped,
+                    rule_guid=rule_guid,
+                    strat_attr=strat_attr,
+                    strat_guid=sg,
+                    reason=(
+                        "stratum guid not found in target after STRATA step"),
                 )
             else:
                 _try_wire_phon_rule_stratum_ra(
                     tgt_rr, strat_attr, tgt_strat, rule_guid=rule_guid,
-                    dropped=dropped,
+                    dropped=dropped, context=context,
                 )
     return []
 
@@ -20567,38 +21280,80 @@ def _phon_rule_guid_preflight(src_rule, target, rule_guid):
 
 
 def _report_guid_collision_blocked(dropped, rule_guid, problems, *,
-                                    category=None):
+                                    category=None, context=None):
     """DroppedItemRecord for a rule left untouched because the issue #47
     preflight found an unreusable GUID collision.
 
     When ``dropped`` is unwired, return a run-report ``Skip`` for the UPDATE
-  loop to fold into ``extra_skips`` (issue #398 / #138)."""
+    loop to fold into ``extra_skips`` (issue #398 / #138). Issue #773:
+    ``context._dropped`` then ``context._exec_skips`` beat a throwaway local
+    ``dropped`` list."""
     reason = (
         "rule left unchanged: its rebuild would collide with an existing "
         "target object that cannot be reused (issue #47): "
         + "; ".join(problems[:5])
         + (f" (+{len(problems) - 5} more)" if len(problems) > 5 else "")
     )
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhRegularRule",
-            owner_guid=rule_guid or "",
-            owner_label=f"rule={_short_guid(rule_guid)}",
-            field_name="StrucDescOS/RightHandSidesOS",
-            item_name=f"rule={_short_guid(rule_guid)}",
-            item_guid=rule_guid or "",
-            reason=reason,
-        ))
+    record = DroppedItemRecord(
+        owner_kind="PhRegularRule",
+        owner_guid=rule_guid or "",
+        owner_label=f"rule={_short_guid(rule_guid)}",
+        field_name="StrucDescOS/RightHandSidesOS",
+        item_name=f"rule={_short_guid(rule_guid)}",
+        item_guid=rule_guid or "",
+        reason=reason,
+    )
+
+    def _collision_skip():
+        cat = category if category is not None else GrammarCategory.PHONOLOGICAL_RULES
+        return Skip(
+            category=cat,
+            source_guid=rule_guid or "",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"PhRegularRule {rule_guid or '?'} structural_rebuild refused: "
+                f"{reason}"
+            ),
+        )
+
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return None
-    cat = category if category is not None else GrammarCategory.PHONOLOGICAL_RULES
-    return Skip(
-        category=cat,
-        source_guid=rule_guid or "",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"PhRegularRule {rule_guid or '?'} structural_rebuild refused: "
-            f"{reason}"
-        ),
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        exec_skips.append(_collision_skip())
+        return None
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return None
+    return _collision_skip()
+
+
+_PHON_RULE_SUPPORTED_CLASSES = frozenset({
+    "PhRegularRule",
+    "PhSegmentRule",
+    "PhMetathesisRule",
+})
+
+
+def _skip_phon_rule_unsupported_subclass(context, src_guid, class_name):
+    """Unrecognised phon-rule subclass — exec_skips sink when wired (#804 / #138)."""
+    detail = (
+        "unrecognised phonological rule subclass %r for guid=%s"
+        % (class_name, src_guid)
+    )
+    exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.PHONOLOGICAL_RULES,
+            source_guid=src_guid,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=detail,
+        ))
+    return ActionOutcome.skipped(
+        "unrecognised phonological rule subclass for %s" % src_guid,
+        recorded=exec_skips is not None,
     )
 
 
@@ -20631,26 +21386,25 @@ def phonological_rules_execute_action(action, context, ws_mapping, tag):
             "source object %s not found in the source project" % src_guid,
             recorded=exec_skips is not None,
         )
-    from SIL.LCModel import (
-        IPhRegularRuleFactory, IPhSegmentRuleFactory, IPhMetathesisRuleFactory,
-        ICmObject,
-    )
-    try:
-        class_name = ICmObject(src_rule).ClassName
-    except (AttributeError, TypeError) as _cast_exc:
-        # #27 sibling: log the cast failure before defaulting the factory.
+    class_name = _class_name_of(src_rule)
+    if not class_name:
         import logging as _logging
         _logging.getLogger("gramtrans.Lib.categories").warning(
-            "phonological_rules_execute_action: ICmObject(...).ClassName cast "
-            "failed for guid=%s obj=%r: %r -- defaulting to PhRegularRule",
-            src_guid, src_rule, _cast_exc,
+            "phonological_rules_execute_action: could not read ClassName for "
+            "guid=%s obj=%r -- defaulting to PhRegularRule",
+            src_guid, src_rule,
         )
         class_name = "PhRegularRule"
+    if class_name not in _PHON_RULE_SUPPORTED_CLASSES:
+        return _skip_phon_rule_unsupported_subclass(context, src_guid, class_name)
+    from SIL.LCModel import (
+        IPhRegularRuleFactory, IPhSegmentRuleFactory, IPhMetathesisRuleFactory,
+    )
     factory_iface = {
         "PhRegularRule": IPhRegularRuleFactory,
         "PhSegmentRule": IPhSegmentRuleFactory,
         "PhMetathesisRule": IPhMetathesisRuleFactory,
-    }.get(class_name, IPhRegularRuleFactory)
+    }[class_name]
     cache = getattr(target, "Cache")
     owner = cache.LangProject.PhonologicalDataOA.PhonRulesOS
     # Issue #47: detect an unreusable GUID collision BEFORE the rule shell is
@@ -20658,13 +21412,49 @@ def phonological_rules_execute_action(action, context, ws_mapping, tag):
     if class_name == "PhRegularRule":
         problems = _phon_rule_guid_preflight(src_rule, target, src_guid)
         if problems:
-            raise RuntimeError(
-                f"phonological rule {src_guid} not created: its owned tree "
-                f"would collide with existing target objects that cannot be "
-                f"reused (issue #47): " + "; ".join(problems[:5]))
-    new_rule, _preserved = _create_with_guid(
-        factory_iface, owner, src_guid, target,
-    )
+            # Issue #665: ADD-path refusal must reach exec_skips (#398 UPDATE path).
+            dropped = getattr(context, "_dropped", None)
+            skip = _report_guid_collision_blocked(
+                dropped, src_guid, problems,
+                category=GrammarCategory.PHONOLOGICAL_RULES,
+            )
+            exec_skips = getattr(context, "_exec_skips", None)
+            if skip is not None and exec_skips is not None:
+                exec_skips.append(skip)
+            recorded = dropped is not None or exec_skips is not None
+            return ActionOutcome.skipped(
+                "phon rule %s not created: GUID collision (issue #47)"
+                % src_guid,
+                recorded=recorded,
+            )
+    try:
+        new_rule, _preserved = _create_with_guid(
+            factory_iface, owner, src_guid, target,
+        )
+    except RuntimeError as exc:
+        # Issue #667: shell create failures must reach exec_skips (#138).
+        dropped = getattr(context, "_dropped", None)
+        exec_skips = getattr(context, "_exec_skips", None)
+        detail = f"phonological rule {src_guid} not created: {exc}"
+        if dropped is not None:
+            _append_dropped_once(dropped, DroppedItemRecord(
+                owner_kind=class_name or "PhRegularRule",
+                owner_guid=src_guid or "",
+                owner_label="",
+                field_name="PhonRulesOS",
+                item_name=src_guid or class_name or "",
+                item_guid=src_guid or "",
+                reason=detail,
+            ))
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PHONOLOGICAL_RULES,
+                source_guid=src_guid or "",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        recorded = dropped is not None or exec_skips is not None
+        return ActionOutcome.skipped(detail, recorded=recorded)
     return _phon_rule_apply_body(
         src_rule, new_rule, class_name, source, target, ws_mapping, tag,
         src_guid, context=context,
@@ -20683,30 +21473,92 @@ def _short_guid(guid) -> str:
     return str(guid)[:8]
 
 
+def _report_phon_rule_drop_sink(
+    dropped,
+    record,
+    context=None,
+    *,
+    skip_source_guid=None,
+    skip_detail=None,
+) -> None:
+    """Phon-rule losses: ``context._dropped``, then ``context._exec_skips``,
+    else the closure-local ``dropped`` list (#138 / #741)."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = skip_source_guid
+        if guid_for_skip is None:
+            guid_for_skip = (
+                (record.owner_guid or record.item_guid or "").lower() or "?"
+            )
+        detail = skip_detail
+        if detail is None:
+            detail = (
+                f"{record.field_name}: {record.item_name} — {record.reason}"
+            )
+        exec_skips.append(Skip(
+            category=GrammarCategory.PHONOLOGICAL_RULES,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=detail,
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+
+def _report_phon_constraint_prepass_drop(
+    dropped, *, rule_guid, constraint_guid, field_name, reason, ctx=None,
+) -> None:
+    """NC constraint pre-pass losses: canonical sink (#800 / #138)."""
+    _report_phon_rule_drop_sink(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="PhFeatureConstraint",
+            owner_guid=constraint_guid or "",
+            owner_label=(
+                f"rule={_short_guid(rule_guid)} "
+                f"constraint={_short_guid(constraint_guid)}"
+            ),
+            field_name=field_name,
+            item_name=f"constraint={_short_guid(constraint_guid)}",
+            item_guid=constraint_guid or "",
+            reason=reason,
+        ),
+        ctx,
+        skip_source_guid=(rule_guid or constraint_guid or "").lower() or "?",
+        skip_detail=(
+            f"PhFeatureConstraint {constraint_guid or '?'} "
+            f"({field_name}): {reason}"
+        ),
+    )
+
+
 def _report_phon_rule_flat_drop(dropped, *, class_name, rule_guid, field_name,
                                 item_name, reason, ctx=None) -> None:
     """Flat phon-rule field reporting: drop list when wired, else Skip (#138)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind=class_name or "PhSegmentRule",
-            owner_guid=rule_guid or "",
-            owner_label="",
-            field_name=field_name,
-            item_name=item_name or rule_guid or class_name or "",
-            item_guid=rule_guid or "",
-            reason=reason,
-        ))
-        return
-    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
-        return
     guid_for_skip = (rule_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.PHONOLOGICAL_RULES,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
-    ))
+    record = DroppedItemRecord(
+        owner_kind=class_name or "PhSegmentRule",
+        owner_guid=rule_guid or "",
+        owner_label="",
+        field_name=field_name,
+        item_name=item_name or rule_guid or class_name or "",
+        item_guid=rule_guid or "",
+        reason=reason,
+    )
+    _report_phon_rule_drop_sink(
+        dropped,
+        record,
+        ctx,
+        skip_source_guid=guid_for_skip or "?",
+        skip_detail=(
+            f"{field_name}: {item_name or guid_for_skip} — {reason}"
+        ),
+    )
 
 
 def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc, *, context=None):
@@ -20741,28 +21593,24 @@ def _report_dropped_rhs(dropped, rule_guid, rhs_guid, exc, *, context=None):
         f"its StrucChange/LeftContext/RightContext children are lost with "
         f"it. Remaining right-hand sides of this rule were still attempted."
     )
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhSegRuleRHS",
-            owner_guid=rhs_guid or "",
-            owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
-            field_name="RightHandSidesOS",
-            item_name=f"rhs={_short_guid(rhs_guid)}",
-            item_guid=rhs_guid or "",
-            reason=reason,
-        ))
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    exec_skips.append(Skip(
-        category=GrammarCategory.PHONOLOGICAL_RULES,
-        source_guid=rule_guid or f"rhs:{rhs_guid}",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
+    record = DroppedItemRecord(
+        owner_kind="PhSegRuleRHS",
+        owner_guid=rhs_guid or "",
+        owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
+        field_name="RightHandSidesOS",
+        item_name=f"rhs={_short_guid(rhs_guid)}",
+        item_guid=rhs_guid or "",
+        reason=reason,
+    )
+    _report_phon_rule_drop_sink(
+        dropped,
+        record,
+        context,
+        skip_source_guid=rule_guid or f"rhs:{rhs_guid}",
+        skip_detail=(
             f"PhSegRuleRHS {rhs_guid or '?'} (RightHandSidesOS): {reason}"
         ),
-    ))
+    )
 
 
 def _report_dropped_nc_constraint_rs(
@@ -20778,32 +21626,71 @@ def _report_dropped_nc_constraint_rs(
         f"{rs_attr} constraint could not be wired "
         f"({type(exc).__name__}: {exc})"
     )
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhSimpleContextNC",
-            owner_guid=cell_guid or "",
-            owner_label=(
-                f"rule={_short_guid(rule_guid)} "
-                f"cell={_short_guid(cell_guid)}"
-            ),
-            field_name=rs_attr,
-            item_name=f"constraint={_short_guid(constr_guid)}",
-            item_guid=constr_guid or "",
-            reason=reason,
-        ))
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    exec_skips.append(Skip(
-        category=GrammarCategory.PHONOLOGICAL_RULES,
-        source_guid=rule_guid or f"nc-cell:{cell_guid}",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
+    record = DroppedItemRecord(
+        owner_kind="PhSimpleContextNC",
+        owner_guid=cell_guid or "",
+        owner_label=(
+            f"rule={_short_guid(rule_guid)} "
+            f"cell={_short_guid(cell_guid)}"
+        ),
+        field_name=rs_attr,
+        item_name=f"constraint={_short_guid(constr_guid)}",
+        item_guid=constr_guid or "",
+        reason=reason,
+    )
+    _report_phon_rule_drop_sink(
+        dropped,
+        record,
+        context,
+        skip_source_guid=rule_guid or f"nc-cell:{cell_guid}",
+        skip_detail=(
             f"PhSimpleContextNC {rs_attr} constraint {constr_guid or '?'}: "
             f"{reason}"
         ),
-    ))
+    )
+
+
+def _report_dropped_bdry_feature_structure(
+    dropped, rule_guid, cell_guid, bdry_guid, *, context=None,
+) -> None:
+    """Issue #798: ``PhSimpleContextBdry.FeatureStructureRA`` miss — drop or Skip.
+
+    Replaces the previous ``[WARN] print`` on this path (invisible on
+    export-mode report sinks). Precedence: ``context._dropped`` →
+    ``context._exec_skips`` → ``dropped``."""
+    reason = (
+        "boundary marker absent from target; FeatureStructureRA left unset"
+    )
+    record = DroppedItemRecord(
+        owner_kind="PhSimpleContextBdry",
+        owner_guid=cell_guid or "",
+        owner_label=(
+            f"rule={_short_guid(rule_guid)} cell={_short_guid(cell_guid)}"
+        ),
+        field_name="FeatureStructureRA",
+        item_name=f"boundary marker guid={_short_guid(bdry_guid)}",
+        item_guid=bdry_guid or "",
+        reason=reason,
+    )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (rule_guid or "").lower() or f"bdry-cell:{cell_guid}"
+        exec_skips.append(Skip(
+            category=GrammarCategory.PHONOLOGICAL_RULES,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"PhSimpleContextBdry {cell_guid or '?'} "
+                f"FeatureStructureRA {bdry_guid or '?'}: {reason}"
+            ),
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
 def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc, *,
@@ -20848,29 +21735,25 @@ def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc, *,
         f"record the loss is invisible. Remaining StrucDescOS cells and "
         f"the rule's right-hand sides were still attempted."
     )
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhRegularRule",
-            owner_guid=rule_guid or "",
-            owner_label=f"rule={_short_guid(rule_guid)}",
-            field_name="StrucDescOS",
-            item_name=f"cell={_short_guid(cell_guid)}",
-            item_guid=cell_guid or "",
-            reason=reason,
-        ))
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    exec_skips.append(Skip(
-        category=GrammarCategory.PHONOLOGICAL_RULES,
-        source_guid=rule_guid or f"cell:{cell_guid}",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
+    record = DroppedItemRecord(
+        owner_kind="PhRegularRule",
+        owner_guid=rule_guid or "",
+        owner_label=f"rule={_short_guid(rule_guid)}",
+        field_name="StrucDescOS",
+        item_name=f"cell={_short_guid(cell_guid)}",
+        item_guid=cell_guid or "",
+        reason=reason,
+    )
+    _report_phon_rule_drop_sink(
+        dropped,
+        record,
+        context,
+        skip_source_guid=rule_guid or f"cell:{cell_guid}",
+        skip_detail=(
             f"PhRegularRule {rule_guid or '?'} StrucDescOS cell "
             f"{cell_guid or '?'}: {reason}"
         ),
-    ))
+    )
 
 
 def _rule_ref_display_name(src_item):
@@ -20914,29 +21797,25 @@ def _report_dropped_rule_ref(dropped, rule_guid, rhs_guid, field_name, item_guid
     full_reason = reason or default_reason
     item_name = _rule_ref_display_name(src_item)
     label = item_name or f"guid={_short_guid(item_guid)}"
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhSegRuleRHS",
-            owner_guid=rhs_guid or "",
-            owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
-            field_name=field_name,
-            item_name=label,
-            item_guid=item_guid or "",
-            reason=full_reason,
-        ))
-        return
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return
-    exec_skips.append(Skip(
-        category=GrammarCategory.PHONOLOGICAL_RULES,
-        source_guid=rule_guid or f"rhs:{rhs_guid}",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
+    record = DroppedItemRecord(
+        owner_kind="PhSegRuleRHS",
+        owner_guid=rhs_guid or "",
+        owner_label=f"rule={_short_guid(rule_guid)} rhs={_short_guid(rhs_guid)}",
+        field_name=field_name,
+        item_name=label,
+        item_guid=item_guid or "",
+        reason=full_reason,
+    )
+    _report_phon_rule_drop_sink(
+        dropped,
+        record,
+        context,
+        skip_source_guid=rule_guid or f"rhs:{rhs_guid}",
+        skip_detail=(
             f"PhSegRuleRHS {field_name} {item_guid or '?'} ({label}): "
             f"{full_reason}"
         ),
-    ))
+    )
 
 
 def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
@@ -21064,9 +21943,16 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
         if hasattr(src_rule, "Disabled") and hasattr(new_rule, "Disabled"):
             new_rule.Disabled = bool(src_rule.Disabled)
     except (AttributeError, TypeError) as e:
-        print(
-            f"[WARN] phonological_rules: failed to copy Disabled flag for "
-            f"rule guid={src_guid}: {e!r}"
+        # Issue #796: Disabled is outside GetSyncableProperties; copy failures
+        # must reach dropped or exec_skips (#138), not only stderr.
+        _report_phon_rule_flat_drop(
+            _dropped_list,
+            class_name=class_name,
+            rule_guid=src_guid,
+            field_name="Disabled",
+            item_name=src_guid or class_name,
+            reason=f"Disabled copy failed: {type(e).__name__}: {e}",
+            ctx=context,
         )
 
     # PhRegularRule: StrucDescOS + RightHandSidesOS. PhMetathesisRule: StrucDescOS
@@ -21295,18 +22181,32 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                             if tgt_feat is not None:
                                 new_constr.FeatureRA = tgt_feat
                             else:
-                                print(
-                                    f"[WARN] phonological_rules constraint pre-pass: "
-                                    f"FsClosedFeature guid={feat_guid} not in target; "
-                                    f"constraint guid={cg} created without FeatureRA"
+                                _report_phon_constraint_prepass_drop(
+                                    _dropped_list,
+                                    rule_guid=src_guid,
+                                    constraint_guid=cg,
+                                    field_name="FeatureRA",
+                                    reason=(
+                                        f"FsClosedFeature guid={feat_guid} not "
+                                        f"in target; constraint created without "
+                                        f"FeatureRA"
+                                    ),
+                                    ctx=context,
                                 )
                     except (AttributeError, TypeError):
                         pass
                     tgt_constraint_by_guid[cg] = new_constr
                 except RuntimeError as e:
-                    print(
-                        f"[WARN] phonological_rules constraint pre-pass: "
-                        f"failed to create constraint guid={cg}: {e!r}"
+                    _report_phon_constraint_prepass_drop(
+                        _dropped_list,
+                        rule_guid=src_guid,
+                        constraint_guid=cg,
+                        field_name="FeatConstraintsOS",
+                        reason=(
+                            f"constraint could not be created: "
+                            f"{type(e).__name__}: {e}"
+                        ),
+                        ctx=context,
                     )
 
     # Run pre-pass over StrucDescOS and all RHS contexts
@@ -21478,10 +22378,9 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                     bg = _guid_str_from(src_feat_struct)
                     tgt_bm = tgt_bdry_by_guid.get(bg)
                     if tgt_bm is None:
-                        print(
-                            f"[WARN] PhSimpleContextBdry guid={cell_guid}: "
-                            f"boundary marker guid={bg} absent from target; "
-                            f"FeatureStructureRA left unset"
+                        _report_dropped_bdry_feature_structure(
+                            _dropped_list, src_guid, cell_guid, bg,
+                            context=context,
                         )
                     else:
                         IPhSimpleContextBdry(new_cell).FeatureStructureRA = tgt_bm
@@ -21788,12 +22687,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             if resolved_initial is not None:
                 _try_wire_phon_rule_stratum_ra(
                     new_rr, "InitialStratumRA", resolved_initial,
-                    rule_guid=src_guid, dropped=_dropped_list,
+                    rule_guid=src_guid, dropped=_dropped_list, context=context,
                 )
             if resolved_final is not None:
                 _try_wire_phon_rule_stratum_ra(
                     new_rr, "FinalStratumRA", resolved_final,
-                    rule_guid=src_guid, dropped=_dropped_list,
+                    rule_guid=src_guid, dropped=_dropped_list, context=context,
                 )
         elif context is not None:
             pending = getattr(context, "_phon_rule_stratum_wiring", None)
@@ -21805,16 +22704,31 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                     pass
             pending.append((src_guid, deferred_initial_sg, deferred_final_sg))
         else:
-            # UPDATE/rebuild path: no exec_ctx available on this call path to
-            # defer through (see docstring) -- surface the gap loudly rather
-            # than silently leaving the stratum reference unset.
-            print(
-                f"[WARN] phonological_rules structural update: rule "
-                f"guid={src_guid} references a stratum "
-                f"(initial={deferred_initial_sg!r}, final={deferred_final_sg!r}) "
-                f"not yet present in target and no deferred-wiring context is "
-                f"available on this path; stratum reference(s) left unset."
+            # UPDATE/rebuild path: no exec_ctx to defer through (see docstring).
+            miss_reason = (
+                "stratum guid not present in target on structural UPDATE path "
+                "(no deferred-wiring context); reference left unset"
             )
+            if deferred_initial_sg is not None and resolved_initial is None:
+                _report_phon_rule_flat_drop(
+                    _dropped_list,
+                    class_name="PhRegularRule",
+                    rule_guid=src_guid,
+                    field_name="InitialStratumRA",
+                    item_name=f"stratum={deferred_initial_sg[:8]}...",
+                    reason=miss_reason,
+                    ctx=context,
+                )
+            if deferred_final_sg is not None and resolved_final is None:
+                _report_phon_rule_flat_drop(
+                    _dropped_list,
+                    class_name="PhRegularRule",
+                    rule_guid=src_guid,
+                    field_name="FinalStratumRA",
+                    item_name=f"stratum={deferred_final_sg[:8]}...",
+                    reason=miss_reason,
+                    ctx=context,
+                )
 
     try:
         apply_carrier_b(new_rule, cache.DefaultAnalWs, tag, strict=False)
@@ -21984,7 +22898,8 @@ def _restore_detached_leftovers(rule, placements, pooled_guids, keep_guids):
 
 
 def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
-                                          tag, ws_map=None, dropped=None):
+                                          tag, ws_map=None, dropped=None,
+                                          context=None):
     """Rebuild an EXISTING target phonological rule's owned structure from
     source (task 7, feature 037): the UPDATE leg of "already-present-by-GUID
     rules that are the same should be skipped; if different, updated."
@@ -22100,6 +23015,7 @@ def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
             skip = _report_guid_collision_blocked(
                 dropped, src_guid, problems,
                 category=overwrite.category,
+                context=context,
             )
             return [skip] if skip is not None else []
         walked = list(_walk_phon_rule_tree(src_rule))
@@ -23096,7 +24012,7 @@ def _late_ref_guid_chain(items):
 
 
 def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
-                               skips):
+                               skips, *, context=None):
     """Complete one adhoc prohibition's `First*RA` + `RestOf*RS` members.
 
     Measured live (Mbugwe -> Target): the create path wires the members that
@@ -23136,15 +24052,15 @@ def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
             by_guid[g] = obj
 
     def _drop(field, src_obj, g):
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind=class_name, owner_guid=rule_guid,
-                owner_label=label, field_name=field,
-                item_name=_rule_ref_display_name(src_obj)
-                or f"guid={_short_guid(g)}",
-                item_guid=g or "",
-                reason="member absent from target -- prohibition left "
-                       "incomplete"))
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=class_name, owner_guid=rule_guid,
+            owner_label=label, field_name=field,
+            item_name=_rule_ref_display_name(src_obj)
+            or f"guid={_short_guid(g)}",
+            item_guid=g or "",
+            reason="member absent from target -- prohibition left "
+                   "incomplete"),
+            ctx=context)
 
     writes = 0
     if src_first is not None and tgt_first is None:
@@ -23193,7 +24109,7 @@ def _repair_adhoc_prohib_refs(context, target, picks, dropped, skips):
         try:
             writes += _repair_adhoc_prohib_chain(
                 src_rule, _cast_rule_concrete(tgt_rule), class_name, target,
-                dropped, skips)
+                dropped, skips, context=context)
         except Exception as exc:  # noqa: BLE001 -- one rule must not abort
             skips.append(Skip(
                 category=GrammarCategory.ADHOC_COMPOUND_RULES,
@@ -23320,18 +24236,76 @@ def _insert_missing_in_order(tgt_seq, src_items, by_guid, on_absent,
     return writes
 
 
-def _set_ref_if_null(src_o, tgt_o, attr, pool):
+def _report_late_set_ref_miss(dropped, record, *, category, ctx=None) -> None:
+    """#814 / #134: StratumRA and PartOfSpeechRA late set_ref misses."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    if category is GrammarCategory.ADHOC_COMPOUND_RULES:
+        _report_adhoc_drop(dropped, record, ctx=ctx)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=category,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(f"{record.field_name}: {record.item_name or record.item_guid} "
+                f"— {record.reason}"),
+    ))
+
+
+def _set_ref_if_null(src_o, tgt_o, attr, pool, *, dropped=None, context=None,
+                     category=None, owner_kind=None, owner_guid=None,
+                     owner_label=""):
     src_v = getattr(src_o, attr, None)
     if src_v is None or getattr(tgt_o, attr, None) is not None:
         return 0
-    found = pool.get(_guid_str_from(src_v))
+    sg = _guid_str_from(src_v)
+    found = pool.get(sg)
     if found is None:
+        if category is not None:
+            _report_late_set_ref_miss(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind=owner_kind or "",
+                    owner_guid=owner_guid or "",
+                    owner_label=owner_label,
+                    field_name=attr,
+                    item_name=_rule_ref_display_name(src_v)
+                    or f"guid={_short_guid(sg)}",
+                    item_guid=sg or "",
+                    reason=f"{attr} absent from target -- left incomplete",
+                ),
+                category=category,
+                ctx=context,
+            )
         return 0
     setattr(tgt_o, attr, found)
     return 1
 
 
-def _repair_template_slot_seqs(src_tpl, tgt_tpl, all_slots, dropped, skips):
+def _report_template_late_drop(dropped, record, ctx=None) -> None:
+    """#134 template slot late repair: drop list when wired, else exec_skips."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.AFFIX_TEMPLATES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name or record.item_guid} — {record.reason}",
+    ))
+
+
+def _repair_template_slot_seqs(src_tpl, tgt_tpl, all_slots, dropped, skips,
+                               *, context=None):
     from SIL.LCModel import IMoInflAffixTemplate
     tg = _guid_str_from(src_tpl)
     src_t = IMoInflAffixTemplate(src_tpl)
@@ -23344,25 +24318,26 @@ def _repair_template_slot_seqs(src_tpl, tgt_tpl, all_slots, dropped, skips):
             continue
 
         def _absent(o, g, _f=seq_name):
-            if dropped is not None:
-                _append_dropped_once(dropped, DroppedItemRecord(
-                    owner_kind="MoInflAffixTemplate", owner_guid=tg,
-                    owner_label="", field_name=_f,
-                    item_name=_rule_ref_display_name(o)
-                    or f"guid={_short_guid(g)}",
-                    item_guid=g or "",
-                    reason="slot absent from target -- template left "
-                           "incomplete"))
+            _report_template_late_drop(dropped, DroppedItemRecord(
+                owner_kind="MoInflAffixTemplate", owner_guid=tg,
+                owner_label="", field_name=_f,
+                item_name=_rule_ref_display_name(o)
+                or f"guid={_short_guid(g)}",
+                item_guid=g or "",
+                reason="slot absent from target -- template left "
+                       "incomplete"),
+                ctx=context)
+
         def _insert_fail(o, og, detail, _f=seq_name):
-            if dropped is not None:
-                _append_dropped_once(dropped, DroppedItemRecord(
-                    owner_kind="MoInflAffixTemplate", owner_guid=tg,
-                    owner_label="", field_name=_f,
-                    item_name=_rule_ref_display_name(o)
-                    or f"guid={_short_guid(og)}",
-                    item_guid=og or "",
-                    reason=("slot resolved in target but Insert failed during "
-                            f"late repair ({detail})")))
+            _report_template_late_drop(dropped, DroppedItemRecord(
+                owner_kind="MoInflAffixTemplate", owner_guid=tg,
+                owner_label="", field_name=_f,
+                item_name=_rule_ref_display_name(o)
+                or f"guid={_short_guid(og)}",
+                item_guid=og or "",
+                reason=("slot resolved in target but Insert failed during "
+                        f"late repair ({detail})")),
+                ctx=context)
 
         n = _insert_missing_in_order(
             tgt_seq, src_seq, all_slots, _absent, _insert_fail)
@@ -23425,9 +24400,13 @@ def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
             try:
                 writes += _set_ref_if_null(
                     IMoInflAffixTemplate(src_tpl),
-                    IMoInflAffixTemplate(tgt_tpl), "StratumRA", strata)
+                    IMoInflAffixTemplate(tgt_tpl), "StratumRA", strata,
+                    dropped=dropped, context=context,
+                    category=GrammarCategory.AFFIX_TEMPLATES,
+                    owner_kind="MoInflAffixTemplate", owner_guid=tg)
                 writes += _repair_template_slot_seqs(
-                    src_tpl, tgt_tpl, all_slots, dropped, skips)
+                    src_tpl, tgt_tpl, all_slots, dropped, skips,
+                    context=context)
             except Exception as exc:  # noqa: BLE001 -- one template only
                 skips.append(Skip(
                     category=GrammarCategory.AFFIX_TEMPLATES, source_guid=tg,
@@ -23452,7 +24431,12 @@ def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
         try:
             tgt_c = _cast_rule_concrete(tgt_rule)
             src_c = _cast_rule_concrete(src_rule)
-            writes += _set_ref_if_null(src_c, tgt_c, "StratumRA", strata)
+            writes += _set_ref_if_null(
+                src_c, tgt_c, "StratumRA", strata,
+                dropped=dropped, context=context,
+                category=GrammarCategory.ADHOC_COMPOUND_RULES,
+                owner_kind=cn, owner_guid=g,
+                owner_label=_owner_label_for(cn, src_rule))
             slots = ["LeftMsaOA", "RightMsaOA"] + (
                 ["OverridingMsaOA"] if cn == "MoEndoCompound" else ["ToMsaOA"])
             for slot in slots:
@@ -23460,9 +24444,15 @@ def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
                 t_msa = getattr(tgt_c, slot, None)
                 if s_msa is None or t_msa is None:
                     continue
+                msa_guid = _guid_str_from(s_msa)
                 writes += _set_ref_if_null(
                     _cast_to_concrete(s_msa), _cast_to_concrete(t_msa),
-                    "PartOfSpeechRA", pos_by_guid)
+                    "PartOfSpeechRA", pos_by_guid,
+                    dropped=dropped, context=context,
+                    category=GrammarCategory.ADHOC_COMPOUND_RULES,
+                    owner_kind=getattr(s_msa, "ClassName", None)
+                    or "MoMorphSynAnalysis",
+                    owner_guid=msa_guid or g)
         except Exception as exc:  # noqa: BLE001 -- one rule only
             skips.append(Skip(
                 category=GrammarCategory.ADHOC_COMPOUND_RULES, source_guid=g,
@@ -23523,7 +24513,8 @@ def _repair_allomorph_refs(context, target, picks, dropped, skips):
                 continue
             try:
                 writes += _repair_one_allomorph(
-                    src_form, tgt_form, g, envs, target, dropped, skips)
+                    src_form, tgt_form, g, envs, target, dropped, skips,
+                    context=context)
             except Exception as exc:  # noqa: BLE001 -- one allomorph only
                 skips.append(Skip(
                     category=GrammarCategory.STEMS, source_guid=g,
@@ -23533,8 +24524,29 @@ def _repair_allomorph_refs(context, target, picks, dropped, skips):
     return writes
 
 
+def _report_moform_late_drop(dropped, record, ctx=None) -> None:
+    """#134 late allomorph repair: drop list when wired, else exec_skips."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"{record.field_name}: {record.item_name or record.item_guid} — "
+            f"{record.reason}"
+        ),
+    ))
+
+
 def _try_wire_allomorph_stem_name_ra(tgt_allo, target_sn, sn_guid, *,
-                                     owner_guid, src_allo, dropped):
+                                     owner_guid, src_allo, dropped,
+                                     context=None):
     """Issue #132: never-silent ``StemNameRA`` assignment on allomorph wiring.
 
     Used by create-time hung-data reproduce and #134 late allomorph repair."""
@@ -23560,35 +24572,35 @@ def _try_wire_allomorph_stem_name_ra(tgt_allo, target_sn, sn_guid, *,
         return True
     detail = write_error or (
         "StemNameRA absent on read-back after assignment")
-    if dropped is not None:
-        src_sn = getattr(src_allo, "StemNameRA", None)
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="MoForm",
-            owner_guid=owner_guid,
-            owner_label=_owner_label_for("MoForm", src_allo),
-            field_name="StemNameRA",
-            item_name=_rule_ref_display_name(src_sn)
-            or f"guid={_short_guid(sn_guid)}",
-            item_guid=sn_guid or "",
-            reason=f"WRITE_FAILED: {detail}",
-        ))
+    src_sn = getattr(src_allo, "StemNameRA", None)
+    _report_moform_late_drop(dropped, DroppedItemRecord(
+        owner_kind="MoForm",
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for("MoForm", src_allo),
+        field_name="StemNameRA",
+        item_name=_rule_ref_display_name(src_sn)
+        or f"guid={_short_guid(sn_guid)}",
+        item_guid=sn_guid or "",
+        reason=f"WRITE_FAILED: {detail}",
+    ), ctx=context)
     return False
 
 
-def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips):
+def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips,
+                          *, context=None):
     src_c = _cast_to_concrete(src_form)
     tgt_c = _cast_to_concrete(tgt_form)
     writes = 0
 
     def _drop(field, o, og, reason):
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="MoForm", owner_guid=g,
-                owner_label=_owner_label_for("MoForm", src_form),
-                field_name=field,
-                item_name=_rule_ref_display_name(o)
-                or f"guid={_short_guid(og)}",
-                item_guid=og or "", reason=reason))
+        _report_moform_late_drop(dropped, DroppedItemRecord(
+            owner_kind="MoForm", owner_guid=g,
+            owner_label=_owner_label_for("MoForm", src_form),
+            field_name=field,
+            item_name=_rule_ref_display_name(o)
+            or f"guid={_short_guid(og)}",
+            item_guid=og or "", reason=reason),
+            ctx=context)
 
     src_envs = list(getattr(src_c, "PhoneEnvRC", None) or [])
     tgt_envs = getattr(tgt_c, "PhoneEnvRC", None)
@@ -23667,7 +24679,7 @@ def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips):
         if found is not None:
             if _try_wire_allomorph_stem_name_ra(
                     tgt_c, found, sg, owner_guid=g, src_allo=src_form,
-                    dropped=dropped):
+                    dropped=dropped, context=context):
                 _retract_moform_member_drop(dropped, g, "StemNameRA", sg)
                 writes += 1
         else:

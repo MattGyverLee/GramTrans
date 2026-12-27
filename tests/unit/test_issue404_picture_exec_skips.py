@@ -39,10 +39,7 @@ def test_picture_drop_still_uses_dropped_list_when_wired():
     sense = _Sense("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
     pic = _Pic("11111111-2222-3333-4444-555555555555")
     dropped = []
-    exec_skips = []
-    ctx = SimpleNamespace(_exec_skips=exec_skips)
     pictures._report_picture_dropped(
-        dropped, sense, pic, "unreadable source", ctx)
+        dropped, sense, pic, "unreadable source", None)
     assert len(dropped) == 1
     assert dropped[0].field_name == "PicturesOS"
-    assert exec_skips == []

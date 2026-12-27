@@ -89,7 +89,7 @@ def test_plan_morph_bundles_form_ws_drop_uses_exec_skips():
 
 def test_plan_analyses_still_appends_drop_collector():
     source, target, ctx = _ws_gate_setup()
-    ctx._exec_skips = []
+    ctx._exec_skips = None  # collector path; wired exec_skips wins (#733)
     dropped: list = []
     wf = FakeWordform(
         guid="wf-2",
@@ -105,4 +105,4 @@ def test_plan_analyses_still_appends_drop_collector():
     assert len(dropped) == 1
     assert dropped[0].field_name == "Form"
     assert dropped[0].reason == "writing system not mapped"
-    assert not ctx._exec_skips
+    assert ctx._exec_skips is None
