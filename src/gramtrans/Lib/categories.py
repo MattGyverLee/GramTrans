@@ -19163,11 +19163,6 @@ def _report_strata_drop(dropped, *, stratum_guid, field_name, item_name,
 
 
 def strata_execute_action(action, context, ws_mapping, tag):
-    from SIL.LCModel import IMoStratumFactory, IPhRegularRule, ICmObject
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
@@ -19177,7 +19172,25 @@ def strata_execute_action(action, context, ws_mapping, tag):
             src_stratum = s
             break
     if src_stratum is None:
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.STRATA,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source stratum %s not found in the source project" % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
+    from SIL.LCModel import IMoStratumFactory, IPhRegularRule, ICmObject
+    if __package__:
+        from .residue import apply_carrier_b
+    else:
+        from residue import apply_carrier_b  # type: ignore
     cache = getattr(target, "Cache")
     owner = cache.LangProject.MorphologicalDataOA.StrataOS
     new_stratum, _preserved = _create_with_guid(
