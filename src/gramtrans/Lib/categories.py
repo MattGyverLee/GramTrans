@@ -8970,7 +8970,7 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                                     type(exc).__name__, owner_class,
                                     spec.field_name, exc, exc_info=True,
                                 )
-                                _append_dropped_once(dropped, DroppedItemRecord(
+                                _append_dropped_once_or_exec_skip(dropped, DroppedItemRecord(
                                     owner_kind=owner_class,
                                     owner_guid=owner_guid,
                                     owner_label=owner_label,
@@ -8982,7 +8982,7 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
                                         "failed during OVERWRITE: "
                                         f"{type(exc).__name__}: {exc}"
                                     ),
-                                ))
+                                ), context=context)
                                 clear_failed_fields.add(spec.field_name)
                                 continue
                         cleared_fields.add(spec.field_name)

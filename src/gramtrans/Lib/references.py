@@ -67,8 +67,8 @@ def append_dropped_once(dropped, record, context=None) -> None:
     `_append_dropped_once` / `_append_dropped` seam.
 
     When ``dropped`` is None and ``context._exec_skips`` is wired, routes to
-    that sink (#466). Issue #749: throwaway ``dropped=[]`` must not hide
-    ``context._exec_skips`` — precedence is ``context._dropped`` →
+    that sink (#466). Issue #749 / #761: throwaway ``dropped=[]`` must not
+    hide ``context._exec_skips`` — precedence is ``context._dropped`` →
     ``context._exec_skips`` → local ``dropped``. No-ops when no sink is
     available. Never raises."""
     if record is None:
