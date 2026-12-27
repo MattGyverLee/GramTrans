@@ -561,7 +561,7 @@ def _report_owned_child_ref_drop(dropped, record, ctx=None) -> None:
 
 
 def _report_owned_drop(dropped, record, ctx=None) -> None:
-    """Issue #446 / #725: owned-child loss -- ``context._dropped`` when wired,
+    """Issue #446 / #725 / #729: owned-child loss -- ``context._dropped`` when wired,
     else ``context._exec_skips``, else the closure's local ``dropped`` list."""
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
