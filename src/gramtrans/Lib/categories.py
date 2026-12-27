@@ -15353,23 +15353,28 @@ def _infl_pair_key(pos_guid, feature_guid):
 
 def _report_infl_reconcile_drop(dropped, record, context=None) -> bool:
     """Deferred-pair reconcile: drop list when wired, else run-report Skip (#428)."""
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        before = len(wired_dropped)
+        _append_dropped_once(wired_dropped, record)
+        return len(wired_dropped) > before
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        pos_guid = (record.owner_guid or "").lower()
+        feature_guid = (record.item_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.POS_INFLECTABLE_FEATS,
+            source_guid=pos_guid or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"InflectableFeatsRC feature={feature_guid}: {record.reason}"),
+        ))
+        return True
     if dropped is not None:
         before = len(dropped)
         _append_dropped_once(dropped, record)
         return len(dropped) > before
-    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-    if exec_skips is None:
-        return False
-    pos_guid = (record.owner_guid or "").lower()
-    feature_guid = (record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.POS_INFLECTABLE_FEATS,
-        source_guid=pos_guid or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"InflectableFeatsRC feature={feature_guid}: {record.reason}"),
-    ))
-    return True
+    return False
 
 
 def _reconcile_deferred_infl_pairs(context, cause=None):
