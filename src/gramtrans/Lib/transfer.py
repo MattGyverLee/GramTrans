@@ -997,7 +997,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     # dispatch; fill them now that features/values/types all exist.
     try:
         _complete_reference_form_structs(plan, source, target, report_sink,
-                                         _dropped)
+                                         _dropped, context=exec_ctx)
     except Exception as exc:  # noqa: BLE001 -- must not lose the run's writes
         _log.exception("execute: ReferenceForms completion FAILED (swallowed)")
         _record_post_pass_failure(
@@ -3417,8 +3417,42 @@ def _copy_reference_form_feat_struc(src_child, new_child, target, report_sink,
     return "; ".join(problems)
 
 
+def _report_reference_form_struct_failure(dropped, context, *, pos_guid, reason):
+    """Issue #753 / #138: drop list when wired, else run-report Skip."""
+    cats = _categories_mod()
+    if __package__:
+        from .models import DroppedItemRecord, GrammarCategory, Skip, SkipReason
+    else:
+        from models import (  # type: ignore
+            DroppedItemRecord, GrammarCategory, Skip, SkipReason,
+        )
+    record = DroppedItemRecord(
+        owner_kind=_ENRICH_OWNER_KIND,
+        owner_guid=pos_guid,
+        owner_label=pos_guid,
+        field_name="ReferenceFormsOC.FeatureSpecsOC",
+        item_name="IFsFeatStruc",
+        item_guid="",
+        reason="feature structure not (fully) copied: " + reason,
+    )
+    if dropped is not None:
+        cats._append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.GRAM_CATEGORIES,
+            source_guid=(pos_guid or "?").lower(),
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"ReferenceFormsOC.FeatureSpecsOC: {pos_guid[:8] if pos_guid else '?'} "
+                f"— {record.reason}"
+            ),
+        ))
+
+
 def _complete_reference_form_structs(plan, source, target, report_sink,
-                                     dropped=None):
+                                     dropped=None, context=None):
     """Issue #137: SINGLE WRITER of a POS `ReferenceFormsOC` structure's content.
 
     `_enrich_one_collection` creates each `IFsFeatStruc` (GUID-preserved) as an
@@ -3472,14 +3506,8 @@ def _complete_reference_form_structs(plan, source, target, report_sink,
             report_sink.Warning(
                 f"  [enrich] ReferenceFormsOC: feature structure not copied --"
                 f" {reason}  guid={pos_guid[:8]}")
-            if dropped is not None:
-                cats._append_dropped_once(dropped, DroppedItemRecord(
-                    owner_kind=_ENRICH_OWNER_KIND, owner_guid=pos_guid,
-                    owner_label=pos_guid,
-                    field_name="ReferenceFormsOC.FeatureSpecsOC",
-                    item_name="IFsFeatStruc",
-                    item_guid=cats._guid_str_from(child) or "",
-                    reason="feature structure not (fully) copied: " + reason))
+            _report_reference_form_struct_failure(
+                dropped, context, pos_guid=pos_guid, reason=reason)
     if filled or failed:
         report_sink.Info(
             f"  [enrich] ReferenceFormsOC feature structures: filled={filled}"
