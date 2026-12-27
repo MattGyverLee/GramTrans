@@ -22301,7 +22301,25 @@ def _set_ref_if_null(src_o, tgt_o, attr, pool):
     return 1
 
 
-def _repair_template_slot_seqs(src_tpl, tgt_tpl, all_slots, dropped, skips):
+def _report_template_late_drop(dropped, record, ctx=None) -> None:
+    """#134 template slot late repair: drop list when wired, else exec_skips."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.AFFIX_TEMPLATES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.field_name}: {record.item_name or record.item_guid} — {record.reason}",
+    ))
+
+
+def _repair_template_slot_seqs(src_tpl, tgt_tpl, all_slots, dropped, skips,
+                               *, context=None):
     from SIL.LCModel import IMoInflAffixTemplate
     tg = _guid_str_from(src_tpl)
     src_t = IMoInflAffixTemplate(src_tpl)
@@ -22314,25 +22332,26 @@ def _repair_template_slot_seqs(src_tpl, tgt_tpl, all_slots, dropped, skips):
             continue
 
         def _absent(o, g, _f=seq_name):
-            if dropped is not None:
-                _append_dropped_once(dropped, DroppedItemRecord(
-                    owner_kind="MoInflAffixTemplate", owner_guid=tg,
-                    owner_label="", field_name=_f,
-                    item_name=_rule_ref_display_name(o)
-                    or f"guid={_short_guid(g)}",
-                    item_guid=g or "",
-                    reason="slot absent from target -- template left "
-                           "incomplete"))
+            _report_template_late_drop(dropped, DroppedItemRecord(
+                owner_kind="MoInflAffixTemplate", owner_guid=tg,
+                owner_label="", field_name=_f,
+                item_name=_rule_ref_display_name(o)
+                or f"guid={_short_guid(g)}",
+                item_guid=g or "",
+                reason="slot absent from target -- template left "
+                       "incomplete"),
+                ctx=context)
+
         def _insert_fail(o, og, detail, _f=seq_name):
-            if dropped is not None:
-                _append_dropped_once(dropped, DroppedItemRecord(
-                    owner_kind="MoInflAffixTemplate", owner_guid=tg,
-                    owner_label="", field_name=_f,
-                    item_name=_rule_ref_display_name(o)
-                    or f"guid={_short_guid(og)}",
-                    item_guid=og or "",
-                    reason=("slot resolved in target but Insert failed during "
-                            f"late repair ({detail})")))
+            _report_template_late_drop(dropped, DroppedItemRecord(
+                owner_kind="MoInflAffixTemplate", owner_guid=tg,
+                owner_label="", field_name=_f,
+                item_name=_rule_ref_display_name(o)
+                or f"guid={_short_guid(og)}",
+                item_guid=og or "",
+                reason=("slot resolved in target but Insert failed during "
+                        f"late repair ({detail})")),
+                ctx=context)
 
         n = _insert_missing_in_order(
             tgt_seq, src_seq, all_slots, _absent, _insert_fail)
@@ -22397,7 +22416,8 @@ def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
                     IMoInflAffixTemplate(src_tpl),
                     IMoInflAffixTemplate(tgt_tpl), "StratumRA", strata)
                 writes += _repair_template_slot_seqs(
-                    src_tpl, tgt_tpl, all_slots, dropped, skips)
+                    src_tpl, tgt_tpl, all_slots, dropped, skips,
+                    context=context)
             except Exception as exc:  # noqa: BLE001 -- one template only
                 skips.append(Skip(
                     category=GrammarCategory.AFFIX_TEMPLATES, source_guid=tg,
