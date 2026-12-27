@@ -18167,27 +18167,31 @@ def ph_environment_plan_action(piece, context, ws_mapping):
 def _report_ph_environment_drop(dropped, *, env_guid, field_name, item_name,
                                 reason, ctx=None) -> None:
     """PhEnvironment field reporting: drop list when wired, else Skip (#138)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhEnvironment",
-            owner_guid=env_guid or "",
-            owner_label="",
-            field_name=field_name,
-            item_name=item_name or env_guid or "PhEnvironment",
-            item_guid=env_guid or "",
-            reason=reason,
-        ))
+    record = DroppedItemRecord(
+        owner_kind="PhEnvironment",
+        owner_guid=env_guid or "",
+        owner_label="",
+        field_name=field_name,
+        item_name=item_name or env_guid or "PhEnvironment",
+        item_guid=env_guid or "",
+        reason=reason,
+    )
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (env_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.PH_ENVIRONMENT,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+        ))
         return
-    guid_for_skip = (env_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.PH_ENVIRONMENT,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
-    ))
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
 def ph_environment_execute_action(action, context, ws_mapping, tag):
