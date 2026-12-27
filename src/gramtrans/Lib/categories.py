@@ -17687,11 +17687,6 @@ def _report_phonological_feature_drop(dropped, *, feat_guid, field_name, item_na
 
 
 def phonological_features_execute_action(action, context, ws_mapping, tag):
-    from SIL.LCModel import IFsClosedFeatureFactory
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
@@ -17701,7 +17696,26 @@ def phonological_features_execute_action(action, context, ws_mapping, tag):
             src_feat = f
             break
     if src_feat is None:
-        return ActionOutcome.skipped("source object %s not found in the source project" % src_guid)
+        exec_skips = getattr(context, "_exec_skips", None)
+        if exec_skips is not None:
+            exec_skips.append(Skip(
+                category=GrammarCategory.PHONOLOGICAL_FEATURES,
+                source_guid=src_guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=(
+                    "source phonological feature %s not found in the source project"
+                    % src_guid
+                ),
+            ))
+        return ActionOutcome.skipped(
+            "source object %s not found in the source project" % src_guid,
+            recorded=exec_skips is not None,
+        )
+    from SIL.LCModel import IFsClosedFeatureFactory
+    if __package__:
+        from .residue import apply_carrier_b
+    else:
+        from residue import apply_carrier_b  # type: ignore
     cache = getattr(target, "Cache")
     owner = cache.LangProject.PhFeatureSystemOA.FeaturesOC
     new_feat, _preserved = _create_with_guid(
