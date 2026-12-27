@@ -477,7 +477,7 @@ def _report_owned_drop(dropped, record, ctx=None) -> None:
 
 
 def _append_owned_report(dropped, record, ctx=None) -> None:
-    """FR-010 owned report: drop list when wired, else run-report Skip (#444 / #727)."""
+    """FR-010 owned report: drop list when wired, else run-report Skip (#444 / #727 / #778)."""
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         _append_dropped(wired_dropped, record)
