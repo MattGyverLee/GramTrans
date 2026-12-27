@@ -24169,11 +24169,49 @@ def _repair_rule_input_poses(context, target, picks, dropped, skips):
                                     dropped, rule_guid, rhs_guid, rc_attr,
                                     ig, src_item, context=context)
                             continue
-                        if _guid_str_from(found) not in have:
-                            tgt_rc.Add(found)
-                            have.add(_guid_str_from(found))
-                            writes += 1
-                        if dropped is not None:
+                        landed = _guid_str_from(found) in have
+                        if not landed:
+                            # Issue #821: read back after Add -- a silent
+                            # no-op (or a raise) must not count as a write
+                            # or pass unreported.
+                            add_error = None
+                            try:
+                                tgt_rc.Add(found)
+                            except Exception as exc:  # noqa: BLE001 -- #132/#821
+                                add_error = f"{type(exc).__name__}: {exc}"
+                            confirmed, readback_error = \
+                                _infl_feat_in_collection(tgt_rc, found, ig)
+                            if confirmed:
+                                landed = True
+                                have.add(ig)
+                                if add_error is None:
+                                    writes += 1
+                                else:
+                                    import logging as _logging
+                                    _logging.getLogger(
+                                        "gramtrans.Lib.categories").warning(
+                                        "late %s repair: rule %s rhs %s "
+                                        "Add(%s) raised but read-back shows "
+                                        "member present (%s)",
+                                        rc_attr, rule_guid, rhs_guid, ig,
+                                        add_error,
+                                    )
+                            else:
+                                reason = add_error or readback_error or (
+                                    "Add returned normally but item is absent "
+                                    f"from {rc_attr} on read-back")
+                                _report_dropped_rule_ref(
+                                    dropped, rule_guid, rhs_guid, rc_attr,
+                                    ig, src_item,
+                                    reason=(
+                                        f"{rc_attr} item resolved in target "
+                                        f"but could not be added ({reason}) "
+                                        f"-- rule lost this conditioning "
+                                        f"restriction"
+                                    ),
+                                    context=context,
+                                )
+                        if landed and dropped is not None:
                             stale = []
                             _report_dropped_rule_ref(
                                 stale, rule_guid, rhs_guid, rc_attr, ig,
