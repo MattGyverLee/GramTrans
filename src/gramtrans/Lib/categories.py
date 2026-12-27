@@ -1349,6 +1349,32 @@ def pos_plan_action(piece, context: RunContext, ws_mapping: WSMapping):
     return _plan_pos_piece(piece, context, GrammarCategory.POS)
 
 
+def _report_gram_category_drop(dropped, *, pos_guid, field_name, item_name,
+                               reason, ctx=None) -> None:
+    """PartOfSpeech create-path reporting: drop list when wired, else Skip (#138, #607)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PartOfSpeech",
+            owner_guid=pos_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or pos_guid or "PartOfSpeech",
+            item_guid=pos_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (pos_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.GRAM_CATEGORIES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def gram_categories_execute_action(action: PlannedAction, context: RunContext, ws_mapping: WSMapping, tag: ImportResidueTag):
     """Create a Part of Speech in the target with GUID preserved.
 
@@ -1494,7 +1520,21 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
     src_props = source.POS.GetSyncableProperties(src_obj)
     target.POS.ApplySyncableProperties(new_pos, src_props, ws_map=ws_mapping)
 
-    apply_carrier_b(new_pos, ws, tag)
+    dropped = getattr(context, "_dropped", None)
+    try:
+        apply_carrier_b(new_pos, ws, tag)
+    except Exception as exc:
+        # Issue #607: Carrier B must not vanish when only exec_skips is wired.
+        _report_gram_category_drop(
+            dropped,
+            pos_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "PartOfSpeech",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     return new_pos
 
 
