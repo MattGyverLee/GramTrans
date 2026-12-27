@@ -1763,6 +1763,54 @@ def _copy_multistrings_ws_mapped(src_typed, new_typed, prop_names, *,
             tgt_prop.set_String(tgt_handle, mk(text, tgt_handle))
 
 
+def _report_infl_feature_drop(dropped, *, feat_guid, owner_kind, field_name,
+                              item_name, reason, ctx=None) -> None:
+    """Inflection-feature create-path reporting: drop list when wired, else Skip (#138, #609)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind=owner_kind or "IFsClosedFeature",
+            owner_guid=feat_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or feat_guid or "InflectionFeature",
+            item_guid=feat_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (feat_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.INFLECTION_FEATURES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
+def _stamp_infl_feature_carrier_b(new_feat, ws, tag, *, dropped, feat_guid,
+                                  owner_kind, ctx):
+    if __package__:
+        from .residue import apply_carrier_b
+    else:
+        from residue import apply_carrier_b  # type: ignore
+    try:
+        apply_carrier_b(new_feat, ws, tag)
+    except Exception as exc:
+        _report_infl_feature_drop(
+            dropped,
+            feat_guid=feat_guid,
+            owner_kind=owner_kind,
+            field_name="ImportResidue",
+            item_name=feat_guid or "InflectionFeature",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=ctx,
+        )
+
+
 def inflection_features_execute_action(action: PlannedAction, context: RunContext, ws_mapping: WSMapping, tag: ImportResidueTag):
     """Create an IFsFeatDefn subtype in the target with GUID preserved.
 
@@ -1814,14 +1862,10 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
     from SIL.LCModel import IFsClosedFeatureFactory, IFsClosedFeature, IFsSymFeatValFactory, IFsSymFeatVal
     from System import Guid as DotNetGuid
 
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
-
     source = context.source_handle
     target = context.target_handle
     src_guid = action.source_guid
+    dropped = getattr(context, "_dropped", None)
 
     # Locate source feature.
     src_feat = None
@@ -1911,7 +1955,10 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
         # NO ValuesOC loop -- complex features have no symbolic values.
         _copy_fs_gloss_fields("FsFeatDefn", src_feat_typed, new_feat, context,
                               ws_map, src_guid)
-        apply_carrier_b(new_feat, ws, tag)
+        _stamp_infl_feature_carrier_b(
+            new_feat, ws, tag, dropped=dropped, feat_guid=src_guid,
+            owner_kind="FsComplexFeature", ctx=context,
+        )
         return new_feat
 
     # ------------------------------------------------------------
@@ -1976,7 +2023,10 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
 
         _copy_fs_gloss_fields("FsFeatDefn", src_feat_typed, new_feat, context,
                               ws_map, src_guid)
-        apply_carrier_b(new_feat, ws, tag)
+        _stamp_infl_feature_carrier_b(
+            new_feat, ws, tag, dropped=dropped, feat_guid=src_guid,
+            owner_kind="FsOpenFeature", ctx=context,
+        )
         return new_feat
 
     # ------------------------------------------------------------
@@ -2082,7 +2132,10 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
     _copy_fs_gloss_fields("FsFeatDefn", src_feat_typed, new_feat, context,
                           ws_map, src_guid)
     # Carrier B: Description-append on the feature.
-    apply_carrier_b(new_feat, ws, tag)
+    _stamp_infl_feature_carrier_b(
+        new_feat, ws, tag, dropped=dropped, feat_guid=src_guid,
+        owner_kind="IFsClosedFeature", ctx=context,
+    )
     return new_feat
     # Issue #133: the feature->category link pass is NOT anchored to the last
     # INFLECTION_FEATURES action. It is the single InflectableFeatsRC writer and
