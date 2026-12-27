@@ -24051,15 +24051,16 @@ def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
         if g and g not in by_guid:
             by_guid[g] = obj
 
-    def _drop(field, src_obj, g):
+    def _drop(field, src_obj, g, *, reason=None):
         _report_adhoc_drop(dropped, DroppedItemRecord(
             owner_kind=class_name, owner_guid=rule_guid,
             owner_label=label, field_name=field,
             item_name=_rule_ref_display_name(src_obj)
             or f"guid={_short_guid(g)}",
             item_guid=g or "",
-            reason="member absent from target -- prohibition left "
-                   "incomplete"),
+            reason=reason or (
+                "member absent from target -- prohibition left "
+                "incomplete")),
             ctx=context)
 
     writes = 0
@@ -24068,9 +24069,21 @@ def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
         found = by_guid.get(g)
         if found is None:
             _drop(first_attr, src_first, g)
-        else:
-            setattr(tgt_rule, first_attr, found)
-            writes += 1
+        elif _try_wire_adhoc_first_ra(
+                tgt_rule, first_attr, found, rule_guid, dropped,
+                owner_kind=class_name, ctx=context):
+            wired_g = _guid_str_from(getattr(tgt_rule, first_attr, None))
+            if wired_g == g:
+                writes += 1
+            else:
+                _drop(
+                    first_attr, src_first, g,
+                    reason=(
+                        f"WRITE_FAILED: {first_attr} assignment returned "
+                        "normally but head reference is absent or wrong "
+                        "GUID on read-back"
+                    ),
+                )
     idx = 0
     present = set(tgt_rest_g)
     for src_obj in src_rest:
