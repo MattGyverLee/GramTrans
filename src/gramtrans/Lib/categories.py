@@ -22601,6 +22601,7 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                                 context=context,
                             )
                             continue
+                        add_error = None
                         try:
                             new_rc.Add(tgt_item)
                         except Exception as add_exc:  # noqa: BLE001
@@ -22608,18 +22609,35 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                             # loop-wide `except (AttributeError, TypeError):
                             # pass` below and vanish -- the reference was
                             # resolved and still never wired, with no trace.
-                            _report_dropped_rule_ref(
-                                _dropped_list, src_guid, rhs_guid, rc_attr,
-                                ig, src_item,
-                                reason=(
-                                    f"{rc_attr} item resolved in target but "
-                                    f"could not be added "
-                                    f"({type(add_exc).__name__}: {add_exc}) "
-                                    f"-- rule lost this conditioning "
-                                    f"feature/POS restriction"
-                                ),
-                                context=context,
-                            )
+                            add_error = f"{type(add_exc).__name__}: {add_exc}"
+                        confirmed, readback_error = _infl_feat_in_collection(
+                            new_rc, tgt_item, ig)
+                        if confirmed:
+                            if add_error:
+                                import logging as _logging
+                                _logging.getLogger(
+                                    "gramtrans.Lib.categories").warning(
+                                    "phon-rule RHS %s: rule %s rhs %s Add(%s) "
+                                    "raised but read-back shows member "
+                                    "present (%s)",
+                                    rc_attr, src_guid, rhs_guid, ig,
+                                    add_error,
+                                )
+                            continue
+                        reason = add_error or readback_error or (
+                            "Add returned normally but item is absent from "
+                            f"{rc_attr} on read-back")
+                        _report_dropped_rule_ref(
+                            _dropped_list, src_guid, rhs_guid, rc_attr,
+                            ig, src_item,
+                            reason=(
+                                f"{rc_attr} item resolved in target but "
+                                f"could not be added ({reason}) "
+                                f"-- rule lost this conditioning "
+                                f"feature/POS restriction"
+                            ),
+                            context=context,
+                        )
                 except (AttributeError, TypeError):
                     pass
         except Exception as exc:  # noqa: BLE001,PERF203
@@ -24051,15 +24069,16 @@ def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
         if g and g not in by_guid:
             by_guid[g] = obj
 
-    def _drop(field, src_obj, g):
+    def _drop(field, src_obj, g, *, reason=None):
         _report_adhoc_drop(dropped, DroppedItemRecord(
             owner_kind=class_name, owner_guid=rule_guid,
             owner_label=label, field_name=field,
             item_name=_rule_ref_display_name(src_obj)
             or f"guid={_short_guid(g)}",
             item_guid=g or "",
-            reason="member absent from target -- prohibition left "
-                   "incomplete"),
+            reason=reason or (
+                "member absent from target -- prohibition left "
+                "incomplete")),
             ctx=context)
 
     writes = 0
@@ -24068,9 +24087,21 @@ def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
         found = by_guid.get(g)
         if found is None:
             _drop(first_attr, src_first, g)
-        else:
-            setattr(tgt_rule, first_attr, found)
-            writes += 1
+        elif _try_wire_adhoc_first_ra(
+                tgt_rule, first_attr, found, rule_guid, dropped,
+                owner_kind=class_name, ctx=context):
+            wired_g = _guid_str_from(getattr(tgt_rule, first_attr, None))
+            if wired_g == g:
+                writes += 1
+            else:
+                _drop(
+                    first_attr, src_first, g,
+                    reason=(
+                        f"WRITE_FAILED: {first_attr} assignment returned "
+                        "normally but head reference is absent or wrong "
+                        "GUID on read-back"
+                    ),
+                )
     idx = 0
     present = set(tgt_rest_g)
     for src_obj in src_rest:
@@ -24082,9 +24113,28 @@ def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
         if found is None:
             _drop(rest_attr, src_obj, g)
             continue
-        tgt_rest.Insert(idx, found)
-        idx += 1
-        writes += 1
+        write_error = None
+        try:
+            tgt_rest.Insert(idx, found)
+        except Exception as exc:  # noqa: BLE001 -- never silent (#132)
+            write_error = f"{type(exc).__name__}: {exc}"
+        chain = _late_ref_guid_chain(tgt_rest)
+        confirmed = idx < len(chain) and chain[idx] == g
+        if confirmed:
+            idx += 1
+            if write_error is None:
+                writes += 1
+            else:
+                import logging as _logging
+                _logging.getLogger("gramtrans.Lib.categories").warning(
+                    "late adhoc repair: rule %s %s Insert(%s) raised but "
+                    "read-back shows member present (%s)",
+                    rule_guid, rest_attr, g, write_error)
+            continue
+        fail_reason = write_error or (
+            "Insert returned normally but member is absent from "
+            f"{rest_attr} on read-back")
+        _drop(rest_attr, src_obj, g, reason=f"WRITE_FAILED: {fail_reason}")
     return writes
 
 
@@ -24120,8 +24170,9 @@ def _repair_adhoc_prohib_refs(context, target, picks, dropped, skips):
 
 
 def _repair_rule_input_poses(context, target, picks, dropped, skips):
-    """Add the `InputPOSesRC` members a PHONOLOGICAL_RULES-time wiring missed
-    (POS created later in the run), and retire the stale drop record."""
+    """Add the `InputPOSesRC` / `ReqRuleFeatsRC` / `ExclRuleFeatsRC` members a
+    PHONOLOGICAL_RULES-time wiring missed (target refs created later in the
+    run), and retire stale drop records when a member lands."""
     source = context.source_handle
     try:
         phon_data = target.Cache.LangProject.PhonologicalDataOA
@@ -24150,37 +24201,79 @@ def _repair_rule_input_poses(context, target, picks, dropped, skips):
                 new_rhs = tgt_rhs.get(rhs_guid)
                 if new_rhs is None:
                     continue
-                have = set(_late_ref_guid_chain(new_rhs.InputPOSesRC))
-                for src_item in list(src_rhs.InputPOSesRC):
-                    ig = _guid_str_from(src_item)
-                    found = _resolve_rule_rc_item(
-                        context, "InputPOSesRC", src_item, index)
-                    if found is None:
-                        if ig not in have:
-                            # Issue #816: exec-skips-only harnesses may have no
-                            # create-time drop (ALREADY_PRESENT rules, unwired
-                            # collectors). Still report when the RHS lacks it.
-                            _report_dropped_rule_ref(
-                                dropped, rule_guid, rhs_guid, "InputPOSesRC",
-                                ig, src_item, context=context)
+                for rc_attr in _RULE_RC_ATTRS:
+                    src_rc = getattr(src_rhs, rc_attr, None)
+                    tgt_rc = getattr(new_rhs, rc_attr, None)
+                    if src_rc is None or tgt_rc is None:
                         continue
-                    if _guid_str_from(found) not in have:
-                        new_rhs.InputPOSesRC.Add(found)
-                        have.add(_guid_str_from(found))
-                        writes += 1
-                    if dropped is not None:
-                        stale = []
-                        _report_dropped_rule_ref(
-                            stale, rule_guid, rhs_guid, "InputPOSesRC", ig,
-                            src_item)
-                        key = _dropped_key(stale[0])
-                        dropped[:] = [d for d in dropped
-                                      if _dropped_key(d) != key]
+                    have = set(_late_ref_guid_chain(tgt_rc))
+                    for src_item in list(src_rc):
+                        ig = _guid_str_from(src_item)
+                        found = _resolve_rule_rc_item(
+                            context, rc_attr, src_item, index)
+                        if found is None:
+                            if ig not in have:
+                                # Issue #816 / #819: exec-skips-only harnesses
+                                # may have no create-time drop.
+                                _report_dropped_rule_ref(
+                                    dropped, rule_guid, rhs_guid, rc_attr,
+                                    ig, src_item, context=context)
+                            continue
+                        landed = _guid_str_from(found) in have
+                        if not landed:
+                            # Issue #821: read back after Add -- a silent
+                            # no-op (or a raise) must not count as a write
+                            # or pass unreported.
+                            add_error = None
+                            try:
+                                tgt_rc.Add(found)
+                            except Exception as exc:  # noqa: BLE001 -- #132/#821
+                                add_error = f"{type(exc).__name__}: {exc}"
+                            confirmed, readback_error = \
+                                _infl_feat_in_collection(tgt_rc, found, ig)
+                            if confirmed:
+                                landed = True
+                                have.add(ig)
+                                if add_error is None:
+                                    writes += 1
+                                else:
+                                    import logging as _logging
+                                    _logging.getLogger(
+                                        "gramtrans.Lib.categories").warning(
+                                        "late %s repair: rule %s rhs %s "
+                                        "Add(%s) raised but read-back shows "
+                                        "member present (%s)",
+                                        rc_attr, rule_guid, rhs_guid, ig,
+                                        add_error,
+                                    )
+                            else:
+                                reason = add_error or readback_error or (
+                                    "Add returned normally but item is absent "
+                                    f"from {rc_attr} on read-back")
+                                _report_dropped_rule_ref(
+                                    dropped, rule_guid, rhs_guid, rc_attr,
+                                    ig, src_item,
+                                    reason=(
+                                        f"{rc_attr} item resolved in target "
+                                        f"but could not be added ({reason}) "
+                                        f"-- rule lost this conditioning "
+                                        f"restriction"
+                                    ),
+                                    context=context,
+                                )
+                        if landed and dropped is not None:
+                            stale = []
+                            _report_dropped_rule_ref(
+                                stale, rule_guid, rhs_guid, rc_attr, ig,
+                                src_item)
+                            key = _dropped_key(stale[0])
+                            dropped[:] = [d for d in dropped
+                                          if _dropped_key(d) != key]
         except Exception as exc:  # noqa: BLE001 -- one rule must not abort
             skips.append(Skip(
                 category=GrammarCategory.PHONOLOGICAL_RULES,
                 source_guid=rule_guid, reason=SkipReason.DEPENDENCY_UNRESOLVED,
-                detail=(f"InputPOSesRC repair failed "
+                detail=(f"rule RHS RC repair failed "
                         f"({type(exc).__name__}: {exc})")))
     return writes
 
