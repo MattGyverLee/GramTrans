@@ -24461,7 +24461,8 @@ def _repair_allomorph_refs(context, target, picks, dropped, skips):
                 continue
             try:
                 writes += _repair_one_allomorph(
-                    src_form, tgt_form, g, envs, target, dropped, skips)
+                    src_form, tgt_form, g, envs, target, dropped, skips,
+                    context=context)
             except Exception as exc:  # noqa: BLE001 -- one allomorph only
                 skips.append(Skip(
                     category=GrammarCategory.STEMS, source_guid=g,
@@ -24471,8 +24472,29 @@ def _repair_allomorph_refs(context, target, picks, dropped, skips):
     return writes
 
 
+def _report_moform_late_drop(dropped, record, ctx=None) -> None:
+    """#134 late allomorph repair: drop list when wired, else exec_skips."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"{record.field_name}: {record.item_name or record.item_guid} — "
+            f"{record.reason}"
+        ),
+    ))
+
+
 def _try_wire_allomorph_stem_name_ra(tgt_allo, target_sn, sn_guid, *,
-                                     owner_guid, src_allo, dropped):
+                                     owner_guid, src_allo, dropped,
+                                     context=None):
     """Issue #132: never-silent ``StemNameRA`` assignment on allomorph wiring.
 
     Used by create-time hung-data reproduce and #134 late allomorph repair."""
@@ -24498,35 +24520,35 @@ def _try_wire_allomorph_stem_name_ra(tgt_allo, target_sn, sn_guid, *,
         return True
     detail = write_error or (
         "StemNameRA absent on read-back after assignment")
-    if dropped is not None:
-        src_sn = getattr(src_allo, "StemNameRA", None)
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="MoForm",
-            owner_guid=owner_guid,
-            owner_label=_owner_label_for("MoForm", src_allo),
-            field_name="StemNameRA",
-            item_name=_rule_ref_display_name(src_sn)
-            or f"guid={_short_guid(sn_guid)}",
-            item_guid=sn_guid or "",
-            reason=f"WRITE_FAILED: {detail}",
-        ))
+    src_sn = getattr(src_allo, "StemNameRA", None)
+    _report_moform_late_drop(dropped, DroppedItemRecord(
+        owner_kind="MoForm",
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for("MoForm", src_allo),
+        field_name="StemNameRA",
+        item_name=_rule_ref_display_name(src_sn)
+        or f"guid={_short_guid(sn_guid)}",
+        item_guid=sn_guid or "",
+        reason=f"WRITE_FAILED: {detail}",
+    ), ctx=context)
     return False
 
 
-def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips):
+def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips,
+                          *, context=None):
     src_c = _cast_to_concrete(src_form)
     tgt_c = _cast_to_concrete(tgt_form)
     writes = 0
 
     def _drop(field, o, og, reason):
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="MoForm", owner_guid=g,
-                owner_label=_owner_label_for("MoForm", src_form),
-                field_name=field,
-                item_name=_rule_ref_display_name(o)
-                or f"guid={_short_guid(og)}",
-                item_guid=og or "", reason=reason))
+        _report_moform_late_drop(dropped, DroppedItemRecord(
+            owner_kind="MoForm", owner_guid=g,
+            owner_label=_owner_label_for("MoForm", src_form),
+            field_name=field,
+            item_name=_rule_ref_display_name(o)
+            or f"guid={_short_guid(og)}",
+            item_guid=og or "", reason=reason),
+            ctx=context)
 
     src_envs = list(getattr(src_c, "PhoneEnvRC", None) or [])
     tgt_envs = getattr(tgt_c, "PhoneEnvRC", None)
@@ -24605,7 +24627,7 @@ def _repair_one_allomorph(src_form, tgt_form, g, envs, target, dropped, skips):
         if found is not None:
             if _try_wire_allomorph_stem_name_ra(
                     tgt_c, found, sg, owner_guid=g, src_allo=src_form,
-                    dropped=dropped):
+                    dropped=dropped, context=context):
                 _retract_moform_member_drop(dropped, g, "StemNameRA", sg)
                 writes += 1
         else:
