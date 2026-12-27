@@ -24051,15 +24051,16 @@ def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
         if g and g not in by_guid:
             by_guid[g] = obj
 
-    def _drop(field, src_obj, g):
+    def _drop(field, src_obj, g, *, reason=None):
         _report_adhoc_drop(dropped, DroppedItemRecord(
             owner_kind=class_name, owner_guid=rule_guid,
             owner_label=label, field_name=field,
             item_name=_rule_ref_display_name(src_obj)
             or f"guid={_short_guid(g)}",
             item_guid=g or "",
-            reason="member absent from target -- prohibition left "
-                   "incomplete"),
+            reason=reason or (
+                "member absent from target -- prohibition left "
+                "incomplete")),
             ctx=context)
 
     writes = 0
@@ -24082,9 +24083,28 @@ def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
         if found is None:
             _drop(rest_attr, src_obj, g)
             continue
-        tgt_rest.Insert(idx, found)
-        idx += 1
-        writes += 1
+        write_error = None
+        try:
+            tgt_rest.Insert(idx, found)
+        except Exception as exc:  # noqa: BLE001 -- never silent (#132)
+            write_error = f"{type(exc).__name__}: {exc}"
+        chain = _late_ref_guid_chain(tgt_rest)
+        confirmed = idx < len(chain) and chain[idx] == g
+        if confirmed:
+            idx += 1
+            if write_error is None:
+                writes += 1
+            else:
+                import logging as _logging
+                _logging.getLogger("gramtrans.Lib.categories").warning(
+                    "late adhoc repair: rule %s %s Insert(%s) raised but "
+                    "read-back shows member present (%s)",
+                    rule_guid, rest_attr, g, write_error)
+            continue
+        fail_reason = write_error or (
+            "Insert returned normally but member is absent from "
+            f"{rest_attr} on read-back")
+        _drop(rest_attr, src_obj, g, reason=f"WRITE_FAILED: {fail_reason}")
     return writes
 
 
