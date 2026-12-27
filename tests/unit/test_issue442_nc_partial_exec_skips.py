@@ -21,8 +21,12 @@ from test_categories_phonology import (
 )
 
 
-def test_nc_execute_partial_spec_loss_appends_skip_when_only_exec_skips_wired():
+def test_nc_execute_partial_spec_loss_appends_skip_when_only_exec_skips_wired(monkeypatch):
     """Create-time partial FeaturesOA loss is visible on RunReport.extra_skips."""
+    # Isolate partial-spec reporting: Carrier B stamping succeeds here
+    # (its failure reporting is covered by test_issue581_*; the bare
+    # "test-tag" string would otherwise fail apply_carrier_b, #581).
+    monkeypatch.setattr("gramtrans.Lib.residue.apply_carrier_b", lambda *a, **k: True)
     src_nc = _FakeNCFeaturesSrc(
         "nc-partial-442",
         features_oa=_FakeFeatStrucForExecute(spec_count=3),
@@ -59,7 +63,8 @@ def test_nc_execute_partial_spec_loss_appends_skip_when_only_exec_skips_wired():
     assert "partial feature-structure loss" in skip.detail
 
 
-def test_nc_execute_partial_spec_loss_appends_dropped_when_dropped_wired():
+def test_nc_execute_partial_spec_loss_appends_dropped_when_dropped_wired(monkeypatch):
+    monkeypatch.setattr("gramtrans.Lib.residue.apply_carrier_b", lambda *a, **k: True)
     src_nc = _FakeNCFeaturesSrc(
         "nc-partial-442b",
         features_oa=_FakeFeatStrucForExecute(spec_count=2),
