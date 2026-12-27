@@ -16987,6 +16987,32 @@ def phonological_features_plan_action(piece, context, ws_mapping):
     )
 
 
+def _report_phonological_feature_drop(dropped, *, feat_guid, field_name, item_name,
+                                      reason, ctx=None) -> None:
+    """FsClosedFeature field reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="FsClosedFeature",
+            owner_guid=feat_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or feat_guid or "FsClosedFeature",
+            item_guid=feat_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (feat_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONOLOGICAL_FEATURES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def phonological_features_execute_action(action, context, ws_mapping, tag):
     from SIL.LCModel import IFsClosedFeatureFactory
     if __package__:
@@ -17008,17 +17034,40 @@ def phonological_features_execute_action(action, context, ws_mapping, tag):
     new_feat, _preserved = _create_with_guid(
         IFsClosedFeatureFactory, owner, src_guid, target,
     )
+    dropped = getattr(context, "_dropped", None)
     try:
         props = source.PhonFeatures.GetSyncableProperties(src_feat)
         target.PhonFeatures.ApplySyncableProperties(new_feat, props, ws_map=ws_mapping)
-    except (AttributeError, TypeError):
-        pass
+    except Exception as exc:  # noqa: BLE001
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "phonological feature %s created GUID-only; property copy failed: %s: %s",
+            src_guid, type(exc).__name__, exc)
+        _report_phonological_feature_drop(
+            dropped,
+            feat_guid=src_guid,
+            field_name="SyncableProperties",
+            item_name=src_guid,
+            reason=(
+                f"PhonFeatures sync failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     _copy_fs_gloss_fields("FsFeatDefn", src_feat, new_feat, context,
                           _ws_map_dict(ws_mapping), src_guid)
     try:
         apply_carrier_b(new_feat, cache.DefaultAnalWs, tag, strict=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        _report_phonological_feature_drop(
+            dropped,
+            feat_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "FsClosedFeature",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     return new_feat
 
 
