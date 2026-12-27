@@ -24087,9 +24087,21 @@ def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
         found = by_guid.get(g)
         if found is None:
             _drop(first_attr, src_first, g)
-        else:
-            setattr(tgt_rule, first_attr, found)
-            writes += 1
+        elif _try_wire_adhoc_first_ra(
+                tgt_rule, first_attr, found, rule_guid, dropped,
+                owner_kind=class_name, ctx=context):
+            wired_g = _guid_str_from(getattr(tgt_rule, first_attr, None))
+            if wired_g == g:
+                writes += 1
+            else:
+                _drop(
+                    first_attr, src_first, g,
+                    reason=(
+                        f"WRITE_FAILED: {first_attr} assignment returned "
+                        "normally but head reference is absent or wrong "
+                        "GUID on read-back"
+                    ),
+                )
     idx = 0
     present = set(tgt_rest_g)
     for src_obj in src_rest:
