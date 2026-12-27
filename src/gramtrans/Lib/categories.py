@@ -24014,7 +24014,7 @@ def _late_ref_guid_chain(items):
 
 
 def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
-                               skips):
+                               skips, *, context=None):
     """Complete one adhoc prohibition's `First*RA` + `RestOf*RS` members.
 
     Measured live (Mbugwe -> Target): the create path wires the members that
@@ -24054,15 +24054,15 @@ def _repair_adhoc_prohib_chain(src_rule, tgt_rule, class_name, target, dropped,
             by_guid[g] = obj
 
     def _drop(field, src_obj, g):
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind=class_name, owner_guid=rule_guid,
-                owner_label=label, field_name=field,
-                item_name=_rule_ref_display_name(src_obj)
-                or f"guid={_short_guid(g)}",
-                item_guid=g or "",
-                reason="member absent from target -- prohibition left "
-                       "incomplete"))
+        _report_adhoc_drop(dropped, DroppedItemRecord(
+            owner_kind=class_name, owner_guid=rule_guid,
+            owner_label=label, field_name=field,
+            item_name=_rule_ref_display_name(src_obj)
+            or f"guid={_short_guid(g)}",
+            item_guid=g or "",
+            reason="member absent from target -- prohibition left "
+                   "incomplete"),
+            ctx=context)
 
     writes = 0
     if src_first is not None and tgt_first is None:
@@ -24111,7 +24111,7 @@ def _repair_adhoc_prohib_refs(context, target, picks, dropped, skips):
         try:
             writes += _repair_adhoc_prohib_chain(
                 src_rule, _cast_rule_concrete(tgt_rule), class_name, target,
-                dropped, skips)
+                dropped, skips, context=context)
         except Exception as exc:  # noqa: BLE001 -- one rule must not abort
             skips.append(Skip(
                 category=GrammarCategory.ADHOC_COMPOUND_RULES,
