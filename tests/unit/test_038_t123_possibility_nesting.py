@@ -57,7 +57,9 @@ def _code(fn):
     satisfied by prose that merely mentions the same words."""
     src = inspect.getsource(fn)
     parts = src.split('"""')
-    return parts[2] if len(parts) > 2 else src
+    # Join the rest: nested helpers (create-failure sinks) carry their own
+    # docstrings, and truncating at the next """ hid the demotion code.
+    return '"""'.join(parts[2:]) if len(parts) > 2 else src
 
 
 def _code_no_comments(fn):
@@ -135,7 +137,7 @@ def test_a_missing_parent_no_longer_abandons_the_created_object():
     object. Every site must now place it and report instead."""
     for fn in _SITES:
         code = _code_no_comments(fn)
-        m = re.search(r"if target_parent_raw is None:\s*\n(.*?)\n\s*_safe_add_to_owner",
+        m = re.search(r"if target_parent_raw is None:\s*\n(.*?)\n\s*(?:outcome = )?_(?:safe_add_to_owner|add_or_sink)",
                       code, re.S)
         assert m, fn.__name__
         assert "return None" not in m.group(1), fn.__name__

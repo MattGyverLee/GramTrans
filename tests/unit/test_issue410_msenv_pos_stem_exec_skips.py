@@ -78,7 +78,9 @@ def test_stem_name_still_uses_dropped_list_when_wired(monkeypatch):
     monkeypatch.setattr(owned, "_owner_of", lambda _sn: _pos())
     dropped = []
     exec_skips = []
-    ctx = SimpleNamespace(_exec_skips=exec_skips, target_handle=SimpleNamespace(),
+    # Collector path: exec_skips unwired (wired exec_skips now takes
+    # precedence over the local list, #727 throwaway-dropped fix).
+    ctx = SimpleNamespace(_exec_skips=None, target_handle=SimpleNamespace(),
                           source_handle=None)
     src = _allo(ClassName="MoStemAllomorph", StemNameRA=stem)
     owned._reproduce_stem_name_ra(src, _allo(ClassName="MoStemAllomorph"), ctx, dropped)

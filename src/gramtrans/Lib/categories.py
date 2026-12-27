@@ -18414,11 +18414,6 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
             "source object %s not found in the source project" % src_guid,
             recorded=exec_skips is not None,
         )
-    from SIL.LCModel import IPhPhonemeFactory
-    if __package__:
-        from .residue import apply_carrier_b
-    else:
-        from residue import apply_carrier_b  # type: ignore
     cache = getattr(target, "Cache")
     phoneme_sets = cache.LangProject.PhonologicalDataOA.PhonemeSetsOS
     if len(phoneme_sets) == 0:
@@ -19983,11 +19978,14 @@ def _report_phon_rule_stratum_drain_failure(context, dropped, *, rule_guid,
 
 def _cast_phon_rule_for_stratum_wiring(tgt_rule):
     """Return an interface that exposes Initial/FinalStratumRA, or None."""
-    try:
-        from SIL.LCModel import IPhMetathesisRule, IPhRegularRule
-    except ImportError:
-        return None
-    for cast in (IPhRegularRule, IPhMetathesisRule):
+    casts = []
+    for name in ("IPhRegularRule", "IPhMetathesisRule"):
+        try:
+            import importlib
+            casts.append(getattr(importlib.import_module("SIL.LCModel"), name))
+        except (ImportError, AttributeError):
+            continue
+    for cast in casts:
         try:
             return cast(tgt_rule)
         except (TypeError, AttributeError):

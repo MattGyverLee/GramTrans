@@ -106,4 +106,4 @@ def test_report_entry_ref_drop_direct_helper_throwaway_dropped():
     categories._report_entry_ref_drop([], rec, ctx)
 
     assert len(exec_skips) == 1
-    assert exec_skips[0].detail.startswith("EntryRefsOS:")
+    assert exec_skips[0].detail.startswith("EntryRefsOS ")  # canonical sink format
