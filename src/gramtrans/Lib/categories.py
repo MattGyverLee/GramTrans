@@ -21453,6 +21453,33 @@ def _report_phon_rule_drop_sink(
         _append_dropped_once(dropped, record)
 
 
+def _report_phon_constraint_prepass_drop(
+    dropped, *, rule_guid, constraint_guid, field_name, reason, ctx=None,
+) -> None:
+    """NC constraint pre-pass losses: canonical sink (#800 / #138)."""
+    _report_phon_rule_drop_sink(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="PhFeatureConstraint",
+            owner_guid=constraint_guid or "",
+            owner_label=(
+                f"rule={_short_guid(rule_guid)} "
+                f"constraint={_short_guid(constraint_guid)}"
+            ),
+            field_name=field_name,
+            item_name=f"constraint={_short_guid(constraint_guid)}",
+            item_guid=constraint_guid or "",
+            reason=reason,
+        ),
+        ctx,
+        skip_source_guid=(rule_guid or constraint_guid or "").lower() or "?",
+        skip_detail=(
+            f"PhFeatureConstraint {constraint_guid or '?'} "
+            f"({field_name}): {reason}"
+        ),
+    )
+
+
 def _report_phon_rule_flat_drop(dropped, *, class_name, rule_guid, field_name,
                                 item_name, reason, ctx=None) -> None:
     """Flat phon-rule field reporting: drop list when wired, else Skip (#138)."""
@@ -22097,18 +22124,32 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                             if tgt_feat is not None:
                                 new_constr.FeatureRA = tgt_feat
                             else:
-                                print(
-                                    f"[WARN] phonological_rules constraint pre-pass: "
-                                    f"FsClosedFeature guid={feat_guid} not in target; "
-                                    f"constraint guid={cg} created without FeatureRA"
+                                _report_phon_constraint_prepass_drop(
+                                    _dropped_list,
+                                    rule_guid=src_guid,
+                                    constraint_guid=cg,
+                                    field_name="FeatureRA",
+                                    reason=(
+                                        f"FsClosedFeature guid={feat_guid} not "
+                                        f"in target; constraint created without "
+                                        f"FeatureRA"
+                                    ),
+                                    ctx=context,
                                 )
                     except (AttributeError, TypeError):
                         pass
                     tgt_constraint_by_guid[cg] = new_constr
                 except RuntimeError as e:
-                    print(
-                        f"[WARN] phonological_rules constraint pre-pass: "
-                        f"failed to create constraint guid={cg}: {e!r}"
+                    _report_phon_constraint_prepass_drop(
+                        _dropped_list,
+                        rule_guid=src_guid,
+                        constraint_guid=cg,
+                        field_name="FeatConstraintsOS",
+                        reason=(
+                            f"constraint could not be created: "
+                            f"{type(e).__name__}: {e}"
+                        ),
+                        ctx=context,
                     )
 
     # Run pre-pass over StrucDescOS and all RHS contexts
