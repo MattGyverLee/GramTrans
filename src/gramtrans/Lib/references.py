@@ -67,19 +67,34 @@ def append_dropped_once(dropped, record, context=None) -> None:
     `_append_dropped_once` / `_append_dropped` seam.
 
     When ``dropped`` is None and ``context._exec_skips`` is wired, routes to
-    that sink (#466). No-ops when neither collector is available. Never raises."""
+    that sink (#466). Issue #749: throwaway ``dropped=[]`` must not hide
+    ``context._exec_skips`` — precedence is ``context._dropped`` →
+    ``context._exec_skips`` → local ``dropped``. No-ops when no sink is
+    available. Never raises."""
     if record is None:
         return
-    if dropped is not None:
-        for existing in dropped:
+
+    def _append_to(collector) -> None:
+        for existing in collector:
             if existing == record:
                 return
-        dropped.append(record)
+        collector.append(record)
+
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_to(wired_dropped)
         return
-    if context is None:
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        cats = _categories_mod()
+        cats._append_dropped_once_or_exec_skip(None, record, context)
         return
-    cats = _categories_mod()
-    cats._append_dropped_once_or_exec_skip(None, record, context)
+    if dropped is not None:
+        _append_to(dropped)
+        return
+    if context is not None:
+        cats = _categories_mod()
+        cats._append_dropped_once_or_exec_skip(None, record, context)
 
 
 def _categories_mod():
