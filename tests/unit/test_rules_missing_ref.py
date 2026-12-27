@@ -8,13 +8,14 @@ Exercises:
 - No warnings when no rules planned.
 - P1-A: _guid_str_from normalizes lowercase.
 - P1-B: GOLD piece => GOLD_INVIOLABLE Skip from plan_action.
-- P2-B: execute_action raises RuntimeError on missing source GUID.
+- P2-B: execute_action skips on missing source GUID (issue #661).
 """
 from __future__ import annotations
 import pytest
 from unittest.mock import patch, MagicMock
 from gramtrans.Lib import categories
 from gramtrans.Lib.models import (
+    ActionOutcome,
     ExcludedLossy, GrammarCategory, PlannedAction, RunContext,
     Selection, Skip, SkipReason, WSMapping,
 )
@@ -160,7 +161,7 @@ def test_p1b_gold_piece_transfers_like_ordinary():
     assert result.category == GrammarCategory.ADHOC_COMPOUND_RULES
 
 
-def test_p2b_execute_action_raises_on_missing_source_guid():
+def test_p2b_execute_action_skips_on_missing_source_guid():
     src = FakeProject()
     tgt = FakeProject()
     ctx = _ctx(src, tgt)
@@ -168,8 +169,7 @@ def test_p2b_execute_action_raises_on_missing_source_guid():
         category=GrammarCategory.ADHOC_COMPOUND_RULES,
         source_guid='no-such-guid', intended_target_guid='no-such-guid',
         summary='x')
-    lcm_mock = MagicMock()
-    with patch.dict('sys.modules', {'SIL': lcm_mock, 'SIL.LCModel': lcm_mock}):
-        with pytest.raises(RuntimeError, match='not found in source project'):
-            categories.adhoc_compound_rules_execute_action(
-                missing_action, ctx, WSM, 'test-tag')
+    outcome = categories.adhoc_compound_rules_execute_action(
+        missing_action, ctx, WSM, 'test-tag')
+    assert isinstance(outcome, ActionOutcome)
+    assert outcome.recorded is False
