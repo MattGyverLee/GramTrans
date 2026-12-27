@@ -1429,29 +1429,33 @@ def _report_bundle_ref_set_failure(dropped, ctx, plan, ref, exc) -> None:
     """Issue #380 / #138: never discard a morph-bundle reference set failure."""
     owner_guid = getattr(plan, "source_guid", "") or "?"
     reason = BUNDLE_REF_SET_FAILED_REASON
-    if dropped is not None:
-        dropped.append(DroppedItemRecord(
-            owner_kind="WfiMorphBundle", owner_guid=owner_guid,
-            owner_label="", field_name=ref.field_name,
-            item_name=_first_text(getattr(plan, "form", None) or {}),
-            item_guid=ref.source_guid or "",
-            reason=reason,
-        ))
+    record = DroppedItemRecord(
+        owner_kind="WfiMorphBundle", owner_guid=owner_guid,
+        owner_label="", field_name=ref.field_name,
+        item_name=_first_text(getattr(plan, "form", None) or {}),
+        item_guid=ref.source_guid or "",
+        reason=reason,
+    )
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        wired_dropped.append(record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        if __package__:
+            from .models import GrammarCategory, Skip, SkipReason
+        else:
+            from models import GrammarCategory, Skip, SkipReason  # type: ignore
+        exec_skips.append(Skip(
+            category=GrammarCategory.TEXTS,
+            source_guid=owner_guid,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(f"WfiMorphBundle {owner_guid} {ref.field_name}: "
+                    f"{reason} ({type(exc).__name__}: {exc})"),
+        ))
         return
-    if __package__:
-        from .models import GrammarCategory, Skip, SkipReason
-    else:
-        from models import GrammarCategory, Skip, SkipReason  # type: ignore
-    exec_skips.append(Skip(
-        category=GrammarCategory.TEXTS,
-        source_guid=owner_guid,
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(f"WfiMorphBundle {owner_guid} {ref.field_name}: "
-                f"{reason} ({type(exc).__name__}: {exc})"),
-    ))
+    if dropped is not None:
+        dropped.append(record)
 
 
 def _wire_ref(mb_ops, setter_name, bundle, ref, plan=None, dropped=None, ctx=None):
