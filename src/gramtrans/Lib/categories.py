@@ -21196,39 +21196,54 @@ def _phon_rule_guid_preflight(src_rule, target, rule_guid):
 
 
 def _report_guid_collision_blocked(dropped, rule_guid, problems, *,
-                                    category=None):
+                                    category=None, context=None):
     """DroppedItemRecord for a rule left untouched because the issue #47
     preflight found an unreusable GUID collision.
 
     When ``dropped`` is unwired, return a run-report ``Skip`` for the UPDATE
-  loop to fold into ``extra_skips`` (issue #398 / #138)."""
+    loop to fold into ``extra_skips`` (issue #398 / #138). Issue #773:
+    ``context._dropped`` then ``context._exec_skips`` beat a throwaway local
+    ``dropped`` list."""
     reason = (
         "rule left unchanged: its rebuild would collide with an existing "
         "target object that cannot be reused (issue #47): "
         + "; ".join(problems[:5])
         + (f" (+{len(problems) - 5} more)" if len(problems) > 5 else "")
     )
-    if dropped is not None:
-        _append_dropped_once(dropped, DroppedItemRecord(
-            owner_kind="PhRegularRule",
-            owner_guid=rule_guid or "",
-            owner_label=f"rule={_short_guid(rule_guid)}",
-            field_name="StrucDescOS/RightHandSidesOS",
-            item_name=f"rule={_short_guid(rule_guid)}",
-            item_guid=rule_guid or "",
-            reason=reason,
-        ))
-        return None
-    cat = category if category is not None else GrammarCategory.PHONOLOGICAL_RULES
-    return Skip(
-        category=cat,
-        source_guid=rule_guid or "",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=(
-            f"PhRegularRule {rule_guid or '?'} structural_rebuild refused: "
-            f"{reason}"
-        ),
+    record = DroppedItemRecord(
+        owner_kind="PhRegularRule",
+        owner_guid=rule_guid or "",
+        owner_label=f"rule={_short_guid(rule_guid)}",
+        field_name="StrucDescOS/RightHandSidesOS",
+        item_name=f"rule={_short_guid(rule_guid)}",
+        item_guid=rule_guid or "",
+        reason=reason,
     )
+
+    def _collision_skip():
+        cat = category if category is not None else GrammarCategory.PHONOLOGICAL_RULES
+        return Skip(
+            category=cat,
+            source_guid=rule_guid or "",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"PhRegularRule {rule_guid or '?'} structural_rebuild refused: "
+                f"{reason}"
+            ),
+        )
+
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return None
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        exec_skips.append(_collision_skip())
+        return None
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return None
+    return _collision_skip()
 
 
 def phonological_rules_execute_action(action, context, ws_mapping, tag):
@@ -22668,7 +22683,8 @@ def _restore_detached_leftovers(rule, placements, pooled_guids, keep_guids):
 
 
 def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
-                                          tag, ws_map=None, dropped=None):
+                                          tag, ws_map=None, dropped=None,
+                                          context=None):
     """Rebuild an EXISTING target phonological rule's owned structure from
     source (task 7, feature 037): the UPDATE leg of "already-present-by-GUID
     rules that are the same should be skipped; if different, updated."
@@ -22784,6 +22800,7 @@ def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
             skip = _report_guid_collision_blocked(
                 dropped, src_guid, problems,
                 category=overwrite.category,
+                context=context,
             )
             return [skip] if skip is not None else []
         walked = list(_walk_phon_rule_tree(src_rule))
