@@ -24383,8 +24383,45 @@ def _set_ref_if_null(src_o, tgt_o, attr, pool, *, dropped=None, context=None,
                 ctx=context,
             )
         return 0
-    setattr(tgt_o, attr, found)
-    return 1
+    write_error = None
+    try:
+        setattr(tgt_o, attr, found)
+    except Exception as exc:  # noqa: BLE001 -- never silent (#132/#831)
+        write_error = f"{type(exc).__name__}: {exc}"
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "late set_ref_if_null: %s assignment failed for %s: %s",
+            attr, sg, write_error, exc_info=True,
+        )
+    wired_g = _guid_str_from(getattr(tgt_o, attr, None))
+    if wired_g == sg:
+        if write_error:
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "late set_ref_if_null: %s assignment raised but read-back "
+                "shows %s present (%s)",
+                attr, sg, write_error,
+            )
+        return 1
+    fail_detail = write_error or (
+        f"{attr} absent on read-back after assignment")
+    if category is not None:
+        _report_late_set_ref_miss(
+            dropped,
+            DroppedItemRecord(
+                owner_kind=owner_kind or "",
+                owner_guid=owner_guid or "",
+                owner_label=owner_label,
+                field_name=attr,
+                item_name=_rule_ref_display_name(src_v)
+                or f"guid={_short_guid(sg)}",
+                item_guid=sg or "",
+                reason=f"WRITE_FAILED: {fail_detail}",
+            ),
+            category=category,
+            ctx=context,
+        )
+    return 0
 
 
 def _report_template_late_drop(dropped, record, ctx=None) -> None:
