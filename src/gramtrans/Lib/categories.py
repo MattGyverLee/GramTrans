@@ -24120,8 +24120,9 @@ def _repair_adhoc_prohib_refs(context, target, picks, dropped, skips):
 
 
 def _repair_rule_input_poses(context, target, picks, dropped, skips):
-    """Add the `InputPOSesRC` members a PHONOLOGICAL_RULES-time wiring missed
-    (POS created later in the run), and retire the stale drop record."""
+    """Add the `InputPOSesRC` / `ReqRuleFeatsRC` / `ExclRuleFeatsRC` members a
+    PHONOLOGICAL_RULES-time wiring missed (target refs created later in the
+    run), and retire stale drop records when a member lands."""
     source = context.source_handle
     try:
         phon_data = target.Cache.LangProject.PhonologicalDataOA
@@ -24150,37 +24151,41 @@ def _repair_rule_input_poses(context, target, picks, dropped, skips):
                 new_rhs = tgt_rhs.get(rhs_guid)
                 if new_rhs is None:
                     continue
-                have = set(_late_ref_guid_chain(new_rhs.InputPOSesRC))
-                for src_item in list(src_rhs.InputPOSesRC):
-                    ig = _guid_str_from(src_item)
-                    found = _resolve_rule_rc_item(
-                        context, "InputPOSesRC", src_item, index)
-                    if found is None:
-                        if ig not in have:
-                            # Issue #816: exec-skips-only harnesses may have no
-                            # create-time drop (ALREADY_PRESENT rules, unwired
-                            # collectors). Still report when the RHS lacks it.
-                            _report_dropped_rule_ref(
-                                dropped, rule_guid, rhs_guid, "InputPOSesRC",
-                                ig, src_item, context=context)
+                for rc_attr in _RULE_RC_ATTRS:
+                    src_rc = getattr(src_rhs, rc_attr, None)
+                    tgt_rc = getattr(new_rhs, rc_attr, None)
+                    if src_rc is None or tgt_rc is None:
                         continue
-                    if _guid_str_from(found) not in have:
-                        new_rhs.InputPOSesRC.Add(found)
-                        have.add(_guid_str_from(found))
-                        writes += 1
-                    if dropped is not None:
-                        stale = []
-                        _report_dropped_rule_ref(
-                            stale, rule_guid, rhs_guid, "InputPOSesRC", ig,
-                            src_item)
-                        key = _dropped_key(stale[0])
-                        dropped[:] = [d for d in dropped
-                                      if _dropped_key(d) != key]
+                    have = set(_late_ref_guid_chain(tgt_rc))
+                    for src_item in list(src_rc):
+                        ig = _guid_str_from(src_item)
+                        found = _resolve_rule_rc_item(
+                            context, rc_attr, src_item, index)
+                        if found is None:
+                            if ig not in have:
+                                # Issue #816 / #819: exec-skips-only harnesses
+                                # may have no create-time drop.
+                                _report_dropped_rule_ref(
+                                    dropped, rule_guid, rhs_guid, rc_attr,
+                                    ig, src_item, context=context)
+                            continue
+                        if _guid_str_from(found) not in have:
+                            tgt_rc.Add(found)
+                            have.add(_guid_str_from(found))
+                            writes += 1
+                        if dropped is not None:
+                            stale = []
+                            _report_dropped_rule_ref(
+                                stale, rule_guid, rhs_guid, rc_attr, ig,
+                                src_item)
+                            key = _dropped_key(stale[0])
+                            dropped[:] = [d for d in dropped
+                                          if _dropped_key(d) != key]
         except Exception as exc:  # noqa: BLE001 -- one rule must not abort
             skips.append(Skip(
                 category=GrammarCategory.PHONOLOGICAL_RULES,
                 source_guid=rule_guid, reason=SkipReason.DEPENDENCY_UNRESOLVED,
-                detail=(f"InputPOSesRC repair failed "
+                detail=(f"rule RHS RC repair failed "
                         f"({type(exc).__name__}: {exc})")))
     return writes
 
