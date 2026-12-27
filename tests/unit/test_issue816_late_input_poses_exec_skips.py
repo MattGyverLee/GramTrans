@@ -92,7 +92,8 @@ def test_unresolved_input_pos_appends_dropped_when_collector_wired(monkeypatch):
         PhonRules=SimpleNamespace(GetAll=lambda: [tgt_rule]),
     )
     dropped = []
-    ctx = SimpleNamespace(source_handle=source, _exec_skips=[])
+    # Collector path; wired exec_skips wins (#727/#733 precedence, train #818).
+    ctx = SimpleNamespace(source_handle=source, _exec_skips=None)
     n = categories._repair_rule_input_poses(ctx, target, None, dropped, [])
     assert n == 0
     assert len(dropped) == 1
