@@ -630,16 +630,8 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
                 _log.warning(
                     "_set_reversal_form_alt: %s (entry %s)", reason, entry_guid,
                 )
-                if dropped is not None:
-                    dropped.append(DroppedItemRecord(
-                        owner_kind="ReversalIndexEntry",
-                        owner_guid=entry_guid,
-                        owner_label=text,
-                        field_name="ReversalForm",
-                        item_name=ws_id,
-                        item_guid=ws_id,
-                        reason=reason,
-                    ))
+                _report_reversal_form_write_failure(
+                    dropped, ctx, entry_guid, ws_id, text, reason)
         return
 
     try:
