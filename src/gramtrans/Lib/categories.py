@@ -18320,6 +18320,37 @@ def strata_execute_action(action, context, ws_mapping, tag):
     return new_stratum
 
 
+def _report_phon_rule_stratum_drain_failure(context, dropped, *, rule_guid,
+                                            strat_attr, strat_guid, reason):
+    """Issue #132 / #794: deferred stratum wire loss — canonical sink (#138)."""
+    label = f"stratum={strat_guid[:8]}..." if strat_guid else strat_attr
+    record = DroppedItemRecord(
+        owner_kind="PhRegularRule",
+        owner_guid=rule_guid or "",
+        owner_label="",
+        field_name=strat_attr,
+        item_name=label,
+        item_guid=strat_guid or "",
+        reason=reason,
+    )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (rule_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.PHONOLOGICAL_RULES,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=f"{strat_attr}: {label} — {reason}",
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+
 def _try_wire_phon_rule_stratum_ra(tgt_rr, strat_attr, tgt_strat, *, rule_guid,
                                    dropped):
     """Issue #132: never-silent ``InitialStratumRA`` / ``FinalStratumRA`` wire.
@@ -18407,10 +18438,17 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
     for rule_guid, initial_sg, final_sg in pending:
         tgt_rule = tgt_rule_by_guid.get(rule_guid)
         if tgt_rule is None:
-            print(
-                f"[WARN] stratum wiring drain: rule guid={rule_guid} not found "
-                f"in target PhonRulesOS; stratum refs left unset"
-            )
+            for strat_attr, sg in (("InitialStratumRA", initial_sg),
+                                   ("FinalStratumRA", final_sg)):
+                if sg is None:
+                    continue
+                _report_phon_rule_stratum_drain_failure(
+                    context, dropped,
+                    rule_guid=rule_guid,
+                    strat_attr=strat_attr,
+                    strat_guid=sg,
+                    reason="rule guid not found in target PhonRulesOS",
+                )
             continue
         try:
             tgt_rr = IPhRegularRule(tgt_rule)
@@ -18422,10 +18460,13 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
                 continue
             tgt_strat = tgt_strat_by_guid.get(sg)
             if tgt_strat is None:
-                print(
-                    f"[WARN] stratum wiring drain: rule guid={rule_guid}: "
-                    f"{strat_attr} guid={sg} not found in target strata after "
-                    f"STRATA step; left unset"
+                _report_phon_rule_stratum_drain_failure(
+                    context, dropped,
+                    rule_guid=rule_guid,
+                    strat_attr=strat_attr,
+                    strat_guid=sg,
+                    reason=(
+                        "stratum guid not found in target after STRATA step"),
                 )
             else:
                 _try_wire_phon_rule_stratum_ra(
