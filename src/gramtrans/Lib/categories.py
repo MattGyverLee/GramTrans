@@ -22647,16 +22647,31 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                     pass
             pending.append((src_guid, deferred_initial_sg, deferred_final_sg))
         else:
-            # UPDATE/rebuild path: no exec_ctx available on this call path to
-            # defer through (see docstring) -- surface the gap loudly rather
-            # than silently leaving the stratum reference unset.
-            print(
-                f"[WARN] phonological_rules structural update: rule "
-                f"guid={src_guid} references a stratum "
-                f"(initial={deferred_initial_sg!r}, final={deferred_final_sg!r}) "
-                f"not yet present in target and no deferred-wiring context is "
-                f"available on this path; stratum reference(s) left unset."
+            # UPDATE/rebuild path: no exec_ctx to defer through (see docstring).
+            miss_reason = (
+                "stratum guid not present in target on structural UPDATE path "
+                "(no deferred-wiring context); reference left unset"
             )
+            if deferred_initial_sg is not None and resolved_initial is None:
+                _report_phon_rule_flat_drop(
+                    _dropped_list,
+                    class_name="PhRegularRule",
+                    rule_guid=src_guid,
+                    field_name="InitialStratumRA",
+                    item_name=f"stratum={deferred_initial_sg[:8]}...",
+                    reason=miss_reason,
+                    ctx=context,
+                )
+            if deferred_final_sg is not None and resolved_final is None:
+                _report_phon_rule_flat_drop(
+                    _dropped_list,
+                    class_name="PhRegularRule",
+                    rule_guid=src_guid,
+                    field_name="FinalStratumRA",
+                    item_name=f"stratum={deferred_final_sg[:8]}...",
+                    reason=miss_reason,
+                    ctx=context,
+                )
 
     try:
         apply_carrier_b(new_rule, cache.DefaultAnalWs, tag, strict=False)
