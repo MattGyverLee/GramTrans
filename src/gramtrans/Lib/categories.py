@@ -20260,8 +20260,19 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     if class_name not in ("PhRegularRule", "PhMetathesisRule"):
         try:
             apply_carrier_b(new_rule, cache.DefaultAnalWs, tag, strict=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Issue #585: Carrier B must not vanish when only exec_skips is wired.
+            _report_phon_rule_flat_drop(
+                _dropped_list,
+                class_name=class_name,
+                rule_guid=src_guid,
+                field_name="ImportResidue",
+                item_name=src_guid or class_name or "PhSegmentRule",
+                reason=(
+                    f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+                ),
+                ctx=context,
+            )
         return new_rule
 
     # --- Cast to typed interfaces ---
@@ -20285,8 +20296,19 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
         # Can't cast; rule shell is all we can produce.
         try:
             apply_carrier_b(new_rule, cache.DefaultAnalWs, tag, strict=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Issue #585: Carrier B must not vanish when only exec_skips is wired.
+            _report_phon_rule_flat_drop(
+                _dropped_list,
+                class_name=class_name,
+                rule_guid=src_guid,
+                field_name="ImportResidue",
+                item_name=src_guid or class_name or "PhSegmentRule",
+                reason=(
+                    f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+                ),
+                ctx=context,
+            )
         return new_rule
 
     # --- Copy Direction scalar ---
@@ -20980,8 +21002,19 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
 
     try:
         apply_carrier_b(new_rule, cache.DefaultAnalWs, tag, strict=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #585: Carrier B must not vanish when only exec_skips is wired.
+        _report_phon_rule_flat_drop(
+            _dropped_list,
+            class_name=class_name,
+            rule_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or class_name or "PhSegmentRule",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     return new_rule
 
 
