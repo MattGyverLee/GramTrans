@@ -22601,6 +22601,7 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                                 context=context,
                             )
                             continue
+                        add_error = None
                         try:
                             new_rc.Add(tgt_item)
                         except Exception as add_exc:  # noqa: BLE001
@@ -22608,18 +22609,35 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                             # loop-wide `except (AttributeError, TypeError):
                             # pass` below and vanish -- the reference was
                             # resolved and still never wired, with no trace.
-                            _report_dropped_rule_ref(
-                                _dropped_list, src_guid, rhs_guid, rc_attr,
-                                ig, src_item,
-                                reason=(
-                                    f"{rc_attr} item resolved in target but "
-                                    f"could not be added "
-                                    f"({type(add_exc).__name__}: {add_exc}) "
-                                    f"-- rule lost this conditioning "
-                                    f"feature/POS restriction"
-                                ),
-                                context=context,
-                            )
+                            add_error = f"{type(add_exc).__name__}: {add_exc}"
+                        confirmed, readback_error = _infl_feat_in_collection(
+                            new_rc, tgt_item, ig)
+                        if confirmed:
+                            if add_error:
+                                import logging as _logging
+                                _logging.getLogger(
+                                    "gramtrans.Lib.categories").warning(
+                                    "phon-rule RHS %s: rule %s rhs %s Add(%s) "
+                                    "raised but read-back shows member "
+                                    "present (%s)",
+                                    rc_attr, src_guid, rhs_guid, ig,
+                                    add_error,
+                                )
+                            continue
+                        reason = add_error or readback_error or (
+                            "Add returned normally but item is absent from "
+                            f"{rc_attr} on read-back")
+                        _report_dropped_rule_ref(
+                            _dropped_list, src_guid, rhs_guid, rc_attr,
+                            ig, src_item,
+                            reason=(
+                                f"{rc_attr} item resolved in target but "
+                                f"could not be added ({reason}) "
+                                f"-- rule lost this conditioning "
+                                f"feature/POS restriction"
+                            ),
+                            context=context,
+                        )
                 except (AttributeError, TypeError):
                     pass
         except Exception as exc:  # noqa: BLE001,PERF203
