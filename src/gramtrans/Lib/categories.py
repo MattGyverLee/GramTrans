@@ -3160,11 +3160,22 @@ def feature_struct_types_execute_action(
             src_guid, e,
         )
 
+    dropped = getattr(context, "_dropped", None)
     try:
         cache = getattr(target, "Cache")
         apply_carrier_b(new_type, cache.DefaultAnalWs, tag)
-    except Exception:
-        pass
+    except Exception as exc:
+        _report_feat_struc_type_carrier_drop(
+            dropped,
+            category=GrammarCategory.FEATURE_STRUCT_TYPES,
+            type_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "FeatStrucType",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
 
     return new_type
 
@@ -3419,11 +3430,22 @@ def phon_feat_types_execute_action(
             src_guid, e,
         )
 
+    dropped = getattr(context, "_dropped", None)
     try:
         cache = getattr(target, "Cache")
         apply_carrier_b(new_type, cache.DefaultAnalWs, tag)
-    except Exception:
-        pass
+    except Exception as exc:
+        _report_feat_struc_type_carrier_drop(
+            dropped,
+            category=GrammarCategory.PHON_FEAT_TYPES,
+            type_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "FeatStrucType",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
 
     return new_type
 
@@ -3748,6 +3770,33 @@ def _record_features_rs_add_failure(context, *, type_guid, type_label,
         detail=(
             f"FeaturesRS member {member_guid or member_label}: {reason}"
         ),
+    ))
+
+
+def _report_feat_struc_type_carrier_drop(dropped, *, category, type_guid,
+                                         field_name, item_name, reason,
+                                         ctx=None) -> None:
+    """Struct-type Carrier B: drop list when wired, else Skip (#138, #587)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="FsFeatStrucType",
+            owner_guid=type_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or type_guid or "FeatStrucType",
+            item_guid=type_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (type_guid or "").lower()
+    exec_skips.append(Skip(
+        category=category,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
     ))
 
 
@@ -7014,18 +7063,58 @@ def _guid_arg_for_create(guid_str: str):
         return guid_str
 
 
+def _report_closure_pos_drop(dropped, *, pos_guid, field_name, item_name,
+                             reason, ctx=None) -> None:
+    """Closure-created POS reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PartOfSpeech",
+            owner_guid=pos_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or pos_guid or "PartOfSpeech",
+            item_guid=pos_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (pos_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.GRAM_CATEGORIES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def _sync_pos_properties(context, new_pos, src_pos, ws_mapping, tag) -> None:
     """Best-effort Name/Abbreviation/Description sync + Carrier B residue on a
     freshly-created POS -- the same `GetSyncableProperties` /
     `ApplySyncableProperties(ws_map=...)` remap the closure path applies. Every
     step is host-only and wrapped: host-free fakes skip it (props are a no-op
     for a fake POS)."""
+    dropped = getattr(context, "_dropped", None)
+    pos_guid = _guid_str_from(src_pos) or _guid_str_from(new_pos)
     try:
         props = context.source_handle.POS.GetSyncableProperties(src_pos)
         context.target_handle.POS.ApplySyncableProperties(
             new_pos, props, ws_map=ws_mapping)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #591: closure POS sync must not vanish when only exec_skips is wired.
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "closure POS %s: sync failed: %s: %s",
+            pos_guid, type(exc).__name__, exc)
+        _report_closure_pos_drop(
+            dropped,
+            pos_guid=pos_guid,
+            field_name="SyncableProperties",
+            item_name=pos_guid,
+            reason=f"POS sync failed: {type(exc).__name__}: {exc}",
+            ctx=context,
+        )
     try:
         if __package__:
             from .residue import apply_carrier_b
@@ -7034,8 +7123,18 @@ def _sync_pos_properties(context, new_pos, src_pos, ws_mapping, tag) -> None:
         ws = getattr(getattr(context.target_handle, "Cache", None),
                      "DefaultAnalWs", None)
         apply_carrier_b(new_pos, ws, tag)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #591: Carrier B must not vanish when only exec_skips is wired.
+        _report_closure_pos_drop(
+            dropped,
+            pos_guid=pos_guid,
+            field_name="ImportResidue",
+            item_name=pos_guid or "PartOfSpeech",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
 
 
 def resolve_or_create_target_pos(context, src_pos, ws_mapping, tag, _seen=None):
@@ -7239,18 +7338,61 @@ def can_create_inflection_class(target, src_class, *,
     return _get_inflection_class_factory(target) is not None
 
 
+def _report_closure_inflection_class_drop(dropped, *, class_guid, field_name,
+                                          item_name, reason, ctx=None) -> None:
+    """Closure-created inflection class reporting: drop list or Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="MoInflClass",
+            owner_guid=class_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or class_guid or "InflectionClass",
+            item_guid=class_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (class_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.INFLECTION_CLASSES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def _sync_inflection_class_properties(context, new_ic, src_class, ws_mapping,
                                       tag) -> None:
     """Best-effort Name/Abbreviation/Description sync + Carrier B residue --
     the same `InflectionFeatures` sync-ops `inflection_classes_execute_action`
     applies; host-free fakes skip it."""
+    dropped = getattr(context, "_dropped", None)
+    class_guid = _guid_str_from(src_class) or _guid_str_from(new_ic)
     try:
         props = context.source_handle.InflectionFeatures.GetSyncableProperties(
             src_class)
         context.target_handle.InflectionFeatures.ApplySyncableProperties(
             new_ic, props, ws_map=ws_mapping)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #593: closure infl-class sync must not vanish when only exec_skips
+        # is wired.
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "closure inflection class %s: sync failed: %s: %s",
+            class_guid, type(exc).__name__, exc)
+        _report_closure_inflection_class_drop(
+            dropped,
+            class_guid=class_guid,
+            field_name="SyncableProperties",
+            item_name=class_guid,
+            reason=(
+                f"Inflection class sync failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     try:
         if __package__:
             from .residue import apply_carrier_b
@@ -7259,8 +7401,18 @@ def _sync_inflection_class_properties(context, new_ic, src_class, ws_mapping,
         ws = getattr(getattr(context.target_handle, "Cache", None),
                      "DefaultAnalWs", None)
         apply_carrier_b(new_ic, ws, tag)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #593: Carrier B must not vanish when only exec_skips is wired.
+        _report_closure_inflection_class_drop(
+            dropped,
+            class_guid=class_guid,
+            field_name="ImportResidue",
+            item_name=class_guid or "InflectionClass",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
 
 
 def resolve_or_create_inflection_class(context, src_class, ws_mapping, tag,
@@ -16262,8 +16414,18 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
                           source_guid=src_guid)
             try:
                 apply_carrier_b(new_typed, ws, tag, strict=False)
-            except Exception:
-                pass
+            except Exception as exc:
+                # Issue #589: Carrier B must not vanish when only exec_skips is wired.
+                _report_affix_template_drop(
+                    dropped,
+                    template_guid=src_guid,
+                    field_name="ImportResidue",
+                    item_name=src_guid or "AffixTemplate",
+                    reason=(
+                        f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+                    ),
+                    ctx=context,
+                )
     else:
         _outcome = ActionOutcome.skipped(
             "source affix template %s not found in the source project" % src_guid)
@@ -16278,7 +16440,7 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
 
 def _report_affix_template_drop(dropped, *, template_guid, field_name,
                                 item_name, reason, ctx=None) -> None:
-    """Affix-template field failure: drop list when wired, else Skip (#138, #595)."""
+    """Affix-template field failure: drop list when wired, else Skip (#138, #589, #595)."""
     if dropped is not None:
         _append_dropped_once(dropped, DroppedItemRecord(
             owner_kind="MoInflAffixTemplate",
@@ -17021,6 +17183,32 @@ def phonological_features_plan_action(piece, context, ws_mapping):
     )
 
 
+def _report_phonological_feature_drop(dropped, *, feat_guid, field_name, item_name,
+                                      reason, ctx=None) -> None:
+    """FsClosedFeature field reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="FsClosedFeature",
+            owner_guid=feat_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or feat_guid or "FsClosedFeature",
+            item_guid=feat_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (feat_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONOLOGICAL_FEATURES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def phonological_features_execute_action(action, context, ws_mapping, tag):
     from SIL.LCModel import IFsClosedFeatureFactory
     if __package__:
@@ -17042,17 +17230,40 @@ def phonological_features_execute_action(action, context, ws_mapping, tag):
     new_feat, _preserved = _create_with_guid(
         IFsClosedFeatureFactory, owner, src_guid, target,
     )
+    dropped = getattr(context, "_dropped", None)
     try:
         props = source.PhonFeatures.GetSyncableProperties(src_feat)
         target.PhonFeatures.ApplySyncableProperties(new_feat, props, ws_map=ws_mapping)
-    except (AttributeError, TypeError):
-        pass
+    except Exception as exc:  # noqa: BLE001
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "phonological feature %s created GUID-only; property copy failed: %s: %s",
+            src_guid, type(exc).__name__, exc)
+        _report_phonological_feature_drop(
+            dropped,
+            feat_guid=src_guid,
+            field_name="SyncableProperties",
+            item_name=src_guid,
+            reason=(
+                f"PhonFeatures sync failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     _copy_fs_gloss_fields("FsFeatDefn", src_feat, new_feat, context,
                           _ws_map_dict(ws_mapping), src_guid)
     try:
         apply_carrier_b(new_feat, cache.DefaultAnalWs, tag, strict=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        _report_phonological_feature_drop(
+            dropped,
+            feat_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "FsClosedFeature",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     return new_feat
 
 
@@ -17096,6 +17307,32 @@ def phonemes_plan_action(piece, context, ws_mapping):
     )
 
 
+def _report_phoneme_drop(dropped, *, phon_guid, field_name, item_name,
+                         reason, ctx=None) -> None:
+    """PhPhoneme field reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhPhoneme",
+            owner_guid=phon_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or phon_guid or "PhPhoneme",
+            item_guid=phon_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (phon_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONEMES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def phonemes_execute_action(action, context, ws_mapping, tag):
     from SIL.LCModel import IPhPhonemeFactory
     if __package__:
@@ -17121,6 +17358,7 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
     new_phon, _preserved = _create_with_guid(
         IPhPhonemeFactory, owner, src_guid, target,
     )
+    dropped = getattr(context, "_dropped", None)
     try:
         props = source.Phonemes.GetSyncableProperties(src_phon)
         target.Phonemes.ApplySyncableProperties(new_phon, props, ws_map=ws_mapping)
@@ -17136,10 +17374,30 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
         _logging.getLogger("gramtrans.Lib.categories").warning(
             "phoneme %s created GUID-only; property copy failed: %s: %s",
             src_guid, type(exc).__name__, exc)
+        _report_phoneme_drop(
+            dropped,
+            phon_guid=src_guid,
+            field_name="SyncableProperties",
+            item_name=src_guid,
+            reason=(
+                f"Phonemes sync failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     try:
         apply_carrier_b(new_phon, cache.DefaultAnalWs, tag, strict=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #577: Carrier B must not vanish when only exec_skips is wired.
+        _report_phoneme_drop(
+            dropped,
+            phon_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "PhPhoneme",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     try:
         return new_phon
     finally:
@@ -17994,16 +18252,54 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
                     f"but SegmentsRC wiring failed mid-loop: {e!r}. "
                     f"Investigate target LCM state before retrying."
                 ) from e
+        dropped = getattr(context, "_dropped", None)
         try:
             apply_carrier_b(new_nc, cache.DefaultAnalWs, tag, strict=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Issue #581: Carrier B must not vanish when only exec_skips is wired.
+            _report_natural_class_drop(
+                dropped,
+                nc_guid=src_guid,
+                class_name=class_name,
+                field_name="ImportResidue",
+                item_name=src_guid or class_name or "NaturalClass",
+                reason=(
+                    f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+                ),
+                ctx=context,
+            )
         return new_nc
     finally:
         _run_tail_once(
             context, target, tag, "_did_nc_features_guard",
             GrammarCategory.NATURAL_CLASSES, _guard_nc_features_transferred,
         )
+
+
+def _report_natural_class_drop(dropped, *, nc_guid, class_name, field_name,
+                               item_name, reason, ctx=None) -> None:
+    """Natural-class field reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind=class_name or "PhNCSegments",
+            owner_guid=nc_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or nc_guid or class_name or "",
+            item_guid=nc_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (nc_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.NATURAL_CLASSES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
 
 
 def _report_nc_segments_drop(dropped, record, context=None) -> None:
@@ -18307,6 +18603,32 @@ def strata_plan_action(piece, context, ws_mapping):
     )
 
 
+def _report_strata_drop(dropped, *, stratum_guid, field_name, item_name,
+                        reason, ctx=None) -> None:
+    """MoStratum field reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="MoStratum",
+            owner_guid=stratum_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or stratum_guid or "MoStratum",
+            item_guid=stratum_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (stratum_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.STRATA,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def strata_execute_action(action, context, ws_mapping, tag):
     from SIL.LCModel import IMoStratumFactory, IPhRegularRule, ICmObject
     if __package__:
@@ -18328,15 +18650,36 @@ def strata_execute_action(action, context, ws_mapping, tag):
     new_stratum, _preserved = _create_with_guid(
         IMoStratumFactory, owner, src_guid, target,
     )
+    dropped = getattr(context, "_dropped", None)
     try:
         props = source.Strata.GetSyncableProperties(src_stratum)
         target.Strata.ApplySyncableProperties(new_stratum, props, ws_map=ws_mapping)
-    except (AttributeError, TypeError):
-        pass
+    except Exception as exc:  # noqa: BLE001
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "stratum %s created GUID-only; property copy failed: %s: %s",
+            src_guid, type(exc).__name__, exc)
+        _report_strata_drop(
+            dropped,
+            stratum_guid=src_guid,
+            field_name="SyncableProperties",
+            item_name=src_guid,
+            reason=f"Strata sync failed: {type(exc).__name__}: {exc}",
+            ctx=context,
+        )
     try:
         apply_carrier_b(new_stratum, cache.DefaultAnalWs, tag, strict=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        _report_strata_drop(
+            dropped,
+            stratum_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "MoStratum",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
 
     # -------------------------------------------------------------------
     # Deferred stratum wiring: drain context._phon_rule_stratum_wiring
@@ -20113,8 +20456,19 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     if class_name not in ("PhRegularRule", "PhMetathesisRule"):
         try:
             apply_carrier_b(new_rule, cache.DefaultAnalWs, tag, strict=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Issue #585: Carrier B must not vanish when only exec_skips is wired.
+            _report_phon_rule_flat_drop(
+                _dropped_list,
+                class_name=class_name,
+                rule_guid=src_guid,
+                field_name="ImportResidue",
+                item_name=src_guid or class_name or "PhSegmentRule",
+                reason=(
+                    f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+                ),
+                ctx=context,
+            )
         return new_rule
 
     # --- Cast to typed interfaces ---
@@ -20138,8 +20492,19 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
         # Can't cast; rule shell is all we can produce.
         try:
             apply_carrier_b(new_rule, cache.DefaultAnalWs, tag, strict=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Issue #585: Carrier B must not vanish when only exec_skips is wired.
+            _report_phon_rule_flat_drop(
+                _dropped_list,
+                class_name=class_name,
+                rule_guid=src_guid,
+                field_name="ImportResidue",
+                item_name=src_guid or class_name or "PhSegmentRule",
+                reason=(
+                    f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+                ),
+                ctx=context,
+            )
         return new_rule
 
     # --- Copy Direction scalar ---
@@ -20833,8 +21198,19 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
 
     try:
         apply_carrier_b(new_rule, cache.DefaultAnalWs, tag, strict=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #585: Carrier B must not vanish when only exec_skips is wired.
+        _report_phon_rule_flat_drop(
+            _dropped_list,
+            class_name=class_name,
+            rule_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or class_name or "PhSegmentRule",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     return new_rule
 
 
