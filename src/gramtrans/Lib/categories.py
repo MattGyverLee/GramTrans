@@ -24158,9 +24158,41 @@ def _repair_rule_input_poses(context, target, picks, dropped, skips):
                     if found is None:
                         continue  # still absent: the create-time drop stands
                     if _guid_str_from(found) not in have:
-                        new_rhs.InputPOSesRC.Add(found)
-                        have.add(_guid_str_from(found))
-                        writes += 1
+                        add_error = None
+                        try:
+                            new_rhs.InputPOSesRC.Add(found)
+                        except Exception as exc:  # noqa: BLE001 -- #132/#821
+                            add_error = f"{type(exc).__name__}: {exc}"
+                        confirmed, readback_error = _infl_feat_in_collection(
+                            new_rhs.InputPOSesRC, found, ig)
+                        if confirmed:
+                            have.add(ig)
+                            if add_error is None:
+                                writes += 1
+                            else:
+                                import logging as _logging
+                                _logging.getLogger(
+                                    "gramtrans.Lib.categories").warning(
+                                    "late InputPOSesRC repair: rule %s rhs %s "
+                                    "Add(%s) raised but read-back shows "
+                                    "member present (%s)",
+                                    rule_guid, rhs_guid, ig, add_error,
+                                )
+                        else:
+                            reason = add_error or readback_error or (
+                                "Add returned normally but item is absent "
+                                "from InputPOSesRC on read-back")
+                            _report_dropped_rule_ref(
+                                dropped, rule_guid, rhs_guid, "InputPOSesRC",
+                                ig, src_item,
+                                reason=(
+                                    f"InputPOSesRC item resolved in target "
+                                    f"but could not be added ({reason}) "
+                                    f"-- rule lost this conditioning "
+                                    f"POS restriction"
+                                ),
+                                context=context,
+                            )
                     if dropped is not None:
                         stale = []
                         _report_dropped_rule_ref(
