@@ -11864,7 +11864,8 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
     if dropped is None:
         dropped = getattr(context, "_dropped", None)
     if dropped is None:
-        dropped = []
+        if getattr(context, "_exec_skips", None) is None:
+            dropped = []
 
     object.__setattr__(context, "_closure_category", category)
 
@@ -13383,7 +13384,8 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
     if dropped is None:
         dropped = getattr(context, "_dropped", None)
     if dropped is None:
-        dropped = []
+        if getattr(context, "_exec_skips", None) is None:
+            dropped = []
     resolver_cache = _get_resolver_cache(context)
     target = context.target_handle
     cache = getattr(target, "Cache")
