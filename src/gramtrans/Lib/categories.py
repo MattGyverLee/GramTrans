@@ -16364,14 +16364,22 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
             new_tpl = factory.Create(DotNetGuid.Parse(src_guid))
             _safe_add_to_owner(new_tpl, target_pos.AffixTemplatesOS,
                                "IMoInflAffixTemplateFactory", src_guid)
+            dropped = getattr(context, "_dropped", None)
             try:
                 props = source.MorphRules.GetSyncableProperties(src_tpl)
                 target.MorphRules.ApplySyncableProperties(new_tpl, props, ws_map=ws_mapping)
-            except (AttributeError, TypeError):
-                pass
+            except (AttributeError, TypeError) as exc:
+                # Issue #595: MorphRules sync must not vanish when only exec_skips is wired.
+                _report_affix_template_drop(
+                    dropped,
+                    template_guid=src_guid,
+                    field_name="SyncableProperties",
+                    item_name=src_guid or "AffixTemplate",
+                    reason=f"MorphRules sync failed: {type(exc).__name__}: {exc}",
+                    ctx=context,
+                )
             new_typed = IMoInflAffixTemplate(new_tpl)
             # Wire all 5 slot ref sequences in source order (T010).
-            dropped = getattr(context, "_dropped", None)
             all_target_slots = None
             for seq_name in _TEMPLATE_SLOT_SEQS:
                 src_seq = getattr(src_tpl, seq_name, None)
@@ -16408,7 +16416,7 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
                 apply_carrier_b(new_typed, ws, tag, strict=False)
             except Exception as exc:
                 # Issue #589: Carrier B must not vanish when only exec_skips is wired.
-                _report_affix_template_carrier_drop(
+                _report_affix_template_drop(
                     dropped,
                     template_guid=src_guid,
                     field_name="ImportResidue",
@@ -16430,9 +16438,9 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
     return _outcome
 
 
-def _report_affix_template_carrier_drop(dropped, *, template_guid, field_name,
-                                        item_name, reason, ctx=None) -> None:
-    """Affix-template Carrier B: drop list when wired, else Skip (#138, #589)."""
+def _report_affix_template_drop(dropped, *, template_guid, field_name,
+                                item_name, reason, ctx=None) -> None:
+    """Affix-template field failure: drop list when wired, else Skip (#138, #589, #595)."""
     if dropped is not None:
         _append_dropped_once(dropped, DroppedItemRecord(
             owner_kind="MoInflAffixTemplate",
