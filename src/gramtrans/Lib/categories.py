@@ -21299,6 +21299,33 @@ def _report_guid_collision_blocked(dropped, rule_guid, problems, *,
     return _collision_skip()
 
 
+_PHON_RULE_SUPPORTED_CLASSES = frozenset({
+    "PhRegularRule",
+    "PhSegmentRule",
+    "PhMetathesisRule",
+})
+
+
+def _skip_phon_rule_unsupported_subclass(context, src_guid, class_name):
+    """Unrecognised phon-rule subclass — exec_skips sink when wired (#804 / #138)."""
+    detail = (
+        "unrecognised phonological rule subclass %r for guid=%s"
+        % (class_name, src_guid)
+    )
+    exec_skips = getattr(context, "_exec_skips", None)
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.PHONOLOGICAL_RULES,
+            source_guid=src_guid,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=detail,
+        ))
+    return ActionOutcome.skipped(
+        "unrecognised phonological rule subclass for %s" % src_guid,
+        recorded=exec_skips is not None,
+    )
+
+
 def phonological_rules_execute_action(action, context, ws_mapping, tag):
     """Create a phonological rule in target (GUID-preserving) and delegate
     the property/tree copy to `_phon_rule_apply_body` (shared with the task 7
@@ -21328,26 +21355,25 @@ def phonological_rules_execute_action(action, context, ws_mapping, tag):
             "source object %s not found in the source project" % src_guid,
             recorded=exec_skips is not None,
         )
-    from SIL.LCModel import (
-        IPhRegularRuleFactory, IPhSegmentRuleFactory, IPhMetathesisRuleFactory,
-        ICmObject,
-    )
-    try:
-        class_name = ICmObject(src_rule).ClassName
-    except (AttributeError, TypeError) as _cast_exc:
-        # #27 sibling: log the cast failure before defaulting the factory.
+    class_name = _class_name_of(src_rule)
+    if not class_name:
         import logging as _logging
         _logging.getLogger("gramtrans.Lib.categories").warning(
-            "phonological_rules_execute_action: ICmObject(...).ClassName cast "
-            "failed for guid=%s obj=%r: %r -- defaulting to PhRegularRule",
-            src_guid, src_rule, _cast_exc,
+            "phonological_rules_execute_action: could not read ClassName for "
+            "guid=%s obj=%r -- defaulting to PhRegularRule",
+            src_guid, src_rule,
         )
         class_name = "PhRegularRule"
+    if class_name not in _PHON_RULE_SUPPORTED_CLASSES:
+        return _skip_phon_rule_unsupported_subclass(context, src_guid, class_name)
+    from SIL.LCModel import (
+        IPhRegularRuleFactory, IPhSegmentRuleFactory, IPhMetathesisRuleFactory,
+    )
     factory_iface = {
         "PhRegularRule": IPhRegularRuleFactory,
         "PhSegmentRule": IPhSegmentRuleFactory,
         "PhMetathesisRule": IPhMetathesisRuleFactory,
-    }.get(class_name, IPhRegularRuleFactory)
+    }[class_name]
     cache = getattr(target, "Cache")
     owner = cache.LangProject.PhonologicalDataOA.PhonRulesOS
     # Issue #47: detect an unreusable GUID collision BEFORE the rule shell is
