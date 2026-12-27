@@ -20067,9 +20067,16 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
         if hasattr(src_rule, "Disabled") and hasattr(new_rule, "Disabled"):
             new_rule.Disabled = bool(src_rule.Disabled)
     except (AttributeError, TypeError) as e:
-        print(
-            f"[WARN] phonological_rules: failed to copy Disabled flag for "
-            f"rule guid={src_guid}: {e!r}"
+        # Issue #796: Disabled is outside GetSyncableProperties; copy failures
+        # must reach dropped or exec_skips (#138), not only stderr.
+        _report_phon_rule_flat_drop(
+            _dropped_list,
+            class_name=class_name,
+            rule_guid=src_guid,
+            field_name="Disabled",
+            item_name=src_guid or class_name,
+            reason=f"Disabled copy failed: {type(e).__name__}: {e}",
+            ctx=context,
         )
 
     # PhRegularRule: StrucDescOS + RightHandSidesOS. PhMetathesisRule: StrucDescOS
