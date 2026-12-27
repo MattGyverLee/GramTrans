@@ -17062,6 +17062,32 @@ def phonemes_plan_action(piece, context, ws_mapping):
     )
 
 
+def _report_phoneme_drop(dropped, *, phon_guid, field_name, item_name,
+                         reason, ctx=None) -> None:
+    """PhPhoneme field reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="PhPhoneme",
+            owner_guid=phon_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or phon_guid or "PhPhoneme",
+            item_guid=phon_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (phon_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.PHONEMES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def phonemes_execute_action(action, context, ws_mapping, tag):
     from SIL.LCModel import IPhPhonemeFactory
     if __package__:
@@ -17087,6 +17113,7 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
     new_phon, _preserved = _create_with_guid(
         IPhPhonemeFactory, owner, src_guid, target,
     )
+    dropped = getattr(context, "_dropped", None)
     try:
         props = source.Phonemes.GetSyncableProperties(src_phon)
         target.Phonemes.ApplySyncableProperties(new_phon, props, ws_map=ws_mapping)
@@ -17102,10 +17129,30 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
         _logging.getLogger("gramtrans.Lib.categories").warning(
             "phoneme %s created GUID-only; property copy failed: %s: %s",
             src_guid, type(exc).__name__, exc)
+        _report_phoneme_drop(
+            dropped,
+            phon_guid=src_guid,
+            field_name="SyncableProperties",
+            item_name=src_guid,
+            reason=(
+                f"Phonemes sync failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     try:
         apply_carrier_b(new_phon, cache.DefaultAnalWs, tag, strict=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        # Issue #577: Carrier B must not vanish when only exec_skips is wired.
+        _report_phoneme_drop(
+            dropped,
+            phon_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "PhPhoneme",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     try:
         return new_phon
     finally:
