@@ -6544,20 +6544,26 @@ def _skip_adhoc_unsupported_subclass(context, src_guid, detail):
 
 
 def _report_adhoc_drop(dropped, record, ctx=None) -> None:
-    """Adhoc rule reporting: drop list when wired, else run-report Skip (#418/#420)."""
-    if dropped is not None:
-        _append_dropped_once(dropped, record)
+    """Adhoc rule reporting: drop list when wired, else run-report Skip (#418/#765)."""
+    wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
         return
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
-    if exec_skips is None:
+    if exec_skips is not None:
+        guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+        exec_skips.append(Skip(
+            category=GrammarCategory.ADHOC_COMPOUND_RULES,
+            source_guid=guid_for_skip or "?",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"{record.field_name}: {record.item_name or record.item_guid} — "
+                f"{record.reason}"
+            ),
+        ))
         return
-    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
-    exec_skips.append(Skip(
-        category=GrammarCategory.ADHOC_COMPOUND_RULES,
-        source_guid=guid_for_skip or "?",
-        reason=SkipReason.DEPENDENCY_UNRESOLVED,
-        detail=f"{record.field_name}: {record.item_name or record.item_guid} — {record.reason}",
-    ))
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
 
 
 def _report_adhoc_unresolved_member(dropped, *, owner_kind, rule_guid, field_name,
