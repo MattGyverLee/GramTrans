@@ -24156,7 +24156,14 @@ def _repair_rule_input_poses(context, target, picks, dropped, skips):
                     found = _resolve_rule_rc_item(
                         context, "InputPOSesRC", src_item, index)
                     if found is None:
-                        continue  # still absent: the create-time drop stands
+                        if ig not in have:
+                            # Issue #816: exec-skips-only harnesses may have no
+                            # create-time drop (ALREADY_PRESENT rules, unwired
+                            # collectors). Still report when the RHS lacks it.
+                            _report_dropped_rule_ref(
+                                dropped, rule_guid, rhs_guid, "InputPOSesRC",
+                                ig, src_item, context=context)
+                        continue
                     if _guid_str_from(found) not in have:
                         new_rhs.InputPOSesRC.Add(found)
                         have.add(_guid_str_from(found))
