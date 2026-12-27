@@ -4535,9 +4535,30 @@ def _overwrite_msa_slots(src_ia, new_ia, target_slots_by_guid, *, src_msa_guid,
     try:
         snapshot = list(new_ia.SlotsRC)
     except Exception as exc:  # noqa: BLE001 -- reported
+        detail = f"{type(exc).__name__}: {exc}"
         report_sink.Warning(
             f"  IMoInflAffMsa slot re-sync skipped: could not snapshot the "
-            f"target SlotsRC ({type(exc).__name__}: {exc}); left unchanged")
+            f"target SlotsRC ({detail}); left unchanged")
+        if src_slot_guids:
+            reason = (
+                "could not snapshot target SlotsRC; OVERWRITE kept existing "
+                f"slot membership ({detail})")
+            for sg in src_slot_guids:
+                skips.append(Skip(
+                    category=GrammarCategory.AFFIX_TEMPLATES, source_guid=sg,
+                    reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                    detail=(f"slot_guid={sg} not re-synced for OVERWRITE of "
+                            f"msa_guid={src_msa_guid} because target SlotsRC "
+                            f"was unreadable ({detail})")))
+                _append_dropped_once(dropped, DroppedItemRecord(
+                    owner_kind="MoInflAffMsa", owner_guid=src_msa_guid,
+                    owner_label="", field_name="SlotsRC", item_name="",
+                    item_guid=sg, reason=reason))
+            affix_slot_links.append(AffixSlotLinkRecord(
+                msa_guid=src_msa_guid, outcome=AffixSlotLinkOutcome.WRITE_FAILED,
+                entry_guid=entry_guid, source_slot_guids=src_slot_guids,
+                unwritten_slot_guids=src_slot_guids,
+                detail=f"could not snapshot target SlotsRC ({detail})"))
         return skips
     snapshot_pairs = [(sl, _guid_str_from(sl)) for sl in snapshot]
 
