@@ -1962,7 +1962,7 @@ def build_thesaurus_spec(target_list) -> "ReferenceFieldSpec":
 
 
 def _thesaurus_drop(src_item, reason, owner_guid="", owner_label="",
-                    dropped=None) -> "ReferenceDecision":
+                    dropped=None, context=None) -> "ReferenceDecision":
     """A REPORT_DROPPED decision carrying a 030-specific `DroppedItemRecord`
     (never-silent) for a thesaurus item whose owning list could not be
     discovered/mirrored. Already owned (#285); appended exactly once when
@@ -1976,7 +1976,8 @@ def _thesaurus_drop(src_item, reason, owner_guid="", owner_label="",
         item_guid=_guid_str(src_item),
         reason=reason,
     )
-    append_dropped_once(dropped, record)
+    cats = _categories_mod()
+    cats._report_entry_closure_create_failure(dropped, record, context)
     return ReferenceDecision(
         action=ReferenceAction.REPORT_DROPPED,
         source_item=src_item,
@@ -1999,7 +2000,8 @@ def _mirror_failure_reason(errors) -> str:
 
 
 def resolve_thesaurus_item(src_item, target, cache: dict, source=None,
-                           owner_guid="", owner_label="", dropped=None):
+                           owner_guid="", owner_label="", dropped=None,
+                           context=None):
     """Resolve one `LexSense.ThesaurusItemsRC` `CmPossibility` (030 US2,
     contracts/thesaurus-dynamic-owner.md). Returns `(decision, spec)`:
 
@@ -2021,6 +2023,7 @@ def resolve_thesaurus_item(src_item, target, cache: dict, source=None,
             "owning CmPossibilityList not found on source item "
             "(030 dynamic-owner)",
             owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+            context=context,
         ), None
     mirror_errors: list = []
     tgt_list = mirror_possibility_list_to_target(
@@ -2029,9 +2032,11 @@ def resolve_thesaurus_item(src_item, target, cache: dict, source=None,
         return _thesaurus_drop(
             src_item, _mirror_failure_reason(mirror_errors),
             owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+            context=context,
         ), None
     spec = build_thesaurus_spec(tgt_list)
     return decide_reference(
         src_item, target, spec, cache, source=source,
         owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+        context=context,
     ), spec
