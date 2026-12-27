@@ -24238,12 +24238,52 @@ def _insert_missing_in_order(tgt_seq, src_items, by_guid, on_absent,
     return writes
 
 
-def _set_ref_if_null(src_o, tgt_o, attr, pool):
+def _report_late_set_ref_miss(dropped, record, *, category, ctx=None) -> None:
+    """#814 / #134: StratumRA and PartOfSpeechRA late set_ref misses."""
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+        return
+    if category is GrammarCategory.ADHOC_COMPOUND_RULES:
+        _report_adhoc_drop(dropped, record, ctx=ctx)
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (record.owner_guid or record.item_guid or "").lower()
+    exec_skips.append(Skip(
+        category=category,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(f"{record.field_name}: {record.item_name or record.item_guid} "
+                f"— {record.reason}"),
+    ))
+
+
+def _set_ref_if_null(src_o, tgt_o, attr, pool, *, dropped=None, context=None,
+                     category=None, owner_kind=None, owner_guid=None,
+                     owner_label=""):
     src_v = getattr(src_o, attr, None)
     if src_v is None or getattr(tgt_o, attr, None) is not None:
         return 0
-    found = pool.get(_guid_str_from(src_v))
+    sg = _guid_str_from(src_v)
+    found = pool.get(sg)
     if found is None:
+        if category is not None:
+            _report_late_set_ref_miss(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind=owner_kind or "",
+                    owner_guid=owner_guid or "",
+                    owner_label=owner_label,
+                    field_name=attr,
+                    item_name=_rule_ref_display_name(src_v)
+                    or f"guid={_short_guid(sg)}",
+                    item_guid=sg or "",
+                    reason=f"{attr} absent from target -- left incomplete",
+                ),
+                category=category,
+                ctx=context,
+            )
         return 0
     setattr(tgt_o, attr, found)
     return 1
@@ -24362,7 +24402,10 @@ def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
             try:
                 writes += _set_ref_if_null(
                     IMoInflAffixTemplate(src_tpl),
-                    IMoInflAffixTemplate(tgt_tpl), "StratumRA", strata)
+                    IMoInflAffixTemplate(tgt_tpl), "StratumRA", strata,
+                    dropped=dropped, context=context,
+                    category=GrammarCategory.AFFIX_TEMPLATES,
+                    owner_kind="MoInflAffixTemplate", owner_guid=tg)
                 writes += _repair_template_slot_seqs(
                     src_tpl, tgt_tpl, all_slots, dropped, skips,
                     context=context)
@@ -24390,7 +24433,12 @@ def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
         try:
             tgt_c = _cast_rule_concrete(tgt_rule)
             src_c = _cast_rule_concrete(src_rule)
-            writes += _set_ref_if_null(src_c, tgt_c, "StratumRA", strata)
+            writes += _set_ref_if_null(
+                src_c, tgt_c, "StratumRA", strata,
+                dropped=dropped, context=context,
+                category=GrammarCategory.ADHOC_COMPOUND_RULES,
+                owner_kind=cn, owner_guid=g,
+                owner_label=_owner_label_for(cn, src_rule))
             slots = ["LeftMsaOA", "RightMsaOA"] + (
                 ["OverridingMsaOA"] if cn == "MoEndoCompound" else ["ToMsaOA"])
             for slot in slots:
@@ -24398,9 +24446,15 @@ def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
                 t_msa = getattr(tgt_c, slot, None)
                 if s_msa is None or t_msa is None:
                     continue
+                msa_guid = _guid_str_from(s_msa)
                 writes += _set_ref_if_null(
                     _cast_to_concrete(s_msa), _cast_to_concrete(t_msa),
-                    "PartOfSpeechRA", pos_by_guid)
+                    "PartOfSpeechRA", pos_by_guid,
+                    dropped=dropped, context=context,
+                    category=GrammarCategory.ADHOC_COMPOUND_RULES,
+                    owner_kind=getattr(s_msa, "ClassName", None)
+                    or "MoMorphSynAnalysis",
+                    owner_guid=msa_guid or g)
         except Exception as exc:  # noqa: BLE001 -- one rule only
             skips.append(Skip(
                 category=GrammarCategory.ADHOC_COMPOUND_RULES, source_guid=g,
