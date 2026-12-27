@@ -19942,10 +19942,11 @@ def strata_execute_action(action, context, ws_mapping, tag):
 
 
 def _report_phon_rule_stratum_wire_drop(dropped, *, rule_guid, strat_attr,
-                                       strat_guid, reason, context=None) -> None:
-    """Issue #132 / #792: stratum RA wire loss — canonical sink (#138)."""
+                                       strat_guid, reason, context=None,
+                                       owner_kind="PhRegularRule") -> None:
+    """Issue #132 / #792 / #806: stratum RA wire loss — canonical sink (#138)."""
     record = DroppedItemRecord(
-        owner_kind="PhRegularRule",
+        owner_kind=owner_kind,
         owner_guid=rule_guid or "",
         owner_label="",
         field_name=strat_attr,
@@ -19971,12 +19972,27 @@ def _report_phon_rule_stratum_wire_drop(dropped, *, rule_guid, strat_attr,
         _append_dropped_once(dropped, record)
 
 def _report_phon_rule_stratum_drain_failure(context, dropped, *, rule_guid,
-                                            strat_attr, strat_guid, reason):
-    """Issue #132 / #794: deferred stratum wire loss — canonical sink (#138)."""
+                                            strat_attr, strat_guid, reason,
+                                            owner_kind="PhRegularRule"):
+    """Issue #132 / #794 / #806: deferred stratum wire loss — canonical sink."""
     _report_phon_rule_stratum_wire_drop(
         dropped, rule_guid=rule_guid, strat_attr=strat_attr,
-        strat_guid=strat_guid, reason=reason, context=context)
+        strat_guid=strat_guid, reason=reason, context=context,
+        owner_kind=owner_kind)
 
+
+def _cast_phon_rule_for_stratum_wiring(tgt_rule):
+    """Return an interface that exposes Initial/FinalStratumRA, or None."""
+    try:
+        from SIL.LCModel import IPhMetathesisRule, IPhRegularRule
+    except ImportError:
+        return None
+    for cast in (IPhRegularRule, IPhMetathesisRule):
+        try:
+            return cast(tgt_rule)
+        except (TypeError, AttributeError):
+            continue
+    return None
 
 
 def _try_wire_phon_rule_stratum_ra(tgt_rr, strat_attr, tgt_strat, *, rule_guid,
@@ -20034,7 +20050,7 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
     MoStratum created during this run is reachable via target.Strata.GetAll().
     """
     try:
-        from SIL.LCModel import IPhRegularRule, ICmObject
+        from SIL.LCModel import ICmObject
     except ImportError:
         return []
     pending = getattr(context, "_phon_rule_stratum_wiring", None)
@@ -20074,9 +20090,26 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
                     reason="rule guid not found in target PhonRulesOS",
                 )
             continue
-        try:
-            tgt_rr = IPhRegularRule(tgt_rule)
-        except (TypeError, AttributeError):
+        tgt_rr = _cast_phon_rule_for_stratum_wiring(tgt_rule)
+        if tgt_rr is None:
+            try:
+                class_name = ICmObject(tgt_rule).ClassName
+            except (AttributeError, TypeError):
+                class_name = "PhSegmentRule"
+            for strat_attr, sg in (("InitialStratumRA", initial_sg),
+                                   ("FinalStratumRA", final_sg)):
+                if sg is None:
+                    continue
+                _report_phon_rule_stratum_drain_failure(
+                    context, dropped,
+                    rule_guid=rule_guid,
+                    strat_attr=strat_attr,
+                    strat_guid=sg,
+                    owner_kind=class_name or "PhSegmentRule",
+                    reason=(
+                        "target rule is not castable to IPhRegularRule or "
+                        "IPhMetathesisRule for stratum wiring drain"),
+                )
             continue
         for strat_attr, sg in (("InitialStratumRA", initial_sg),
                                 ("FinalStratumRA", final_sg)):
