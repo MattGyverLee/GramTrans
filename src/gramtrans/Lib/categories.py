@@ -19970,6 +19970,14 @@ def _report_phon_rule_stratum_wire_drop(dropped, *, rule_guid, strat_attr,
     if dropped is not None:
         _append_dropped_once(dropped, record)
 
+def _report_phon_rule_stratum_drain_failure(context, dropped, *, rule_guid,
+                                            strat_attr, strat_guid, reason):
+    """Issue #132 / #794: deferred stratum wire loss — canonical sink (#138)."""
+    _report_phon_rule_stratum_wire_drop(
+        dropped, rule_guid=rule_guid, strat_attr=strat_attr,
+        strat_guid=strat_guid, reason=reason, context=context)
+
+
 
 def _try_wire_phon_rule_stratum_ra(tgt_rr, strat_attr, tgt_strat, *, rule_guid,
                                    dropped=None, context=None):
@@ -20054,10 +20062,17 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
     for rule_guid, initial_sg, final_sg in pending:
         tgt_rule = tgt_rule_by_guid.get(rule_guid)
         if tgt_rule is None:
-            print(
-                f"[WARN] stratum wiring drain: rule guid={rule_guid} not found "
-                f"in target PhonRulesOS; stratum refs left unset"
-            )
+            for strat_attr, sg in (("InitialStratumRA", initial_sg),
+                                   ("FinalStratumRA", final_sg)):
+                if sg is None:
+                    continue
+                _report_phon_rule_stratum_drain_failure(
+                    context, dropped,
+                    rule_guid=rule_guid,
+                    strat_attr=strat_attr,
+                    strat_guid=sg,
+                    reason="rule guid not found in target PhonRulesOS",
+                )
             continue
         try:
             tgt_rr = IPhRegularRule(tgt_rule)
@@ -20069,10 +20084,13 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
                 continue
             tgt_strat = tgt_strat_by_guid.get(sg)
             if tgt_strat is None:
-                print(
-                    f"[WARN] stratum wiring drain: rule guid={rule_guid}: "
-                    f"{strat_attr} guid={sg} not found in target strata after "
-                    f"STRATA step; left unset"
+                _report_phon_rule_stratum_drain_failure(
+                    context, dropped,
+                    rule_guid=rule_guid,
+                    strat_attr=strat_attr,
+                    strat_guid=sg,
+                    reason=(
+                        "stratum guid not found in target after STRATA step"),
                 )
             else:
                 _try_wire_phon_rule_stratum_ra(
