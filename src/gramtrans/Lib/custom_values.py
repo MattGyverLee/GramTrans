@@ -72,7 +72,12 @@ def _skip_category_for_custom(owner_class, ctx=None):
 
 
 def _report_custom_field_drop(dropped, record, ctx=None) -> None:
-    """Drop list when wired, else one run-report Skip (#416 / #138 / #735)."""
+    """Drop list when wired, else one run-report Skip (#416 / #138 / #319 / #735).
+
+    Precedence: ``context._dropped`` → ``context._exec_skips`` → local
+    ``dropped``. Host-free closure walks pass throwaway ``dropped=[]`` while
+    only ``_exec_skips`` is wired (#735 class); routing on the local list
+    first would discard multiparagraph and other custom-field losses."""
     wired_dropped = getattr(ctx, "_dropped", None) if ctx is not None else None
     if wired_dropped is not None:
         _cats()._append_dropped_once(wired_dropped, record)
