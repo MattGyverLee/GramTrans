@@ -2921,6 +2921,32 @@ def inflection_classes_plan_action(piece, context: RunContext, ws_mapping: WSMap
     )
 
 
+def _report_inflection_class_drop(dropped, *, class_guid, field_name,
+                                  item_name, reason, ctx=None) -> None:
+    """Leaf-created inflection class reporting: drop list when wired, else Skip (#138)."""
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="MoInflClass",
+            owner_guid=class_guid or "",
+            owner_label="",
+            field_name=field_name,
+            item_name=item_name or class_guid or "InflectionClass",
+            item_guid=class_guid or "",
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is None:
+        return
+    guid_for_skip = (class_guid or "").lower()
+    exec_skips.append(Skip(
+        category=GrammarCategory.INFLECTION_CLASSES,
+        source_guid=guid_for_skip or "?",
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{field_name}: {item_name or guid_for_skip} — {reason}",
+    ))
+
+
 def inflection_classes_execute_action(action: PlannedAction, context: RunContext, ws_mapping: WSMapping, tag: ImportResidueTag):
     """Create IMoInflClass in target with GUID preserved, owned by the
     same POS (by source GUID) that owns it in the source.
@@ -2996,11 +3022,42 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
                        "IMoInflClassFactory", src_guid)
     new_ic = IMoInflClass(new_ic)
 
-    # Apply syncable properties.
-    src_props = source.InflectionFeatures.GetSyncableProperties(src_obj)
-    target.InflectionFeatures.ApplySyncableProperties(new_ic, src_props, ws_map=ws_mapping)
+    dropped = getattr(context, "_dropped", None)
 
-    apply_carrier_b(new_ic, ws, tag)
+    # Apply syncable properties.
+    try:
+        src_props = source.InflectionFeatures.GetSyncableProperties(src_obj)
+        target.InflectionFeatures.ApplySyncableProperties(
+            new_ic, src_props, ws_map=ws_mapping)
+    except Exception as exc:  # noqa: BLE001
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "inflection class %s: sync failed: %s: %s",
+            src_guid, type(exc).__name__, exc)
+        _report_inflection_class_drop(
+            dropped,
+            class_guid=src_guid,
+            field_name="SyncableProperties",
+            item_name=src_guid,
+            reason=(
+                f"Inflection class sync failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
+
+    try:
+        apply_carrier_b(new_ic, ws, tag)
+    except Exception as exc:  # noqa: BLE001
+        _report_inflection_class_drop(
+            dropped,
+            class_guid=src_guid,
+            field_name="ImportResidue",
+            item_name=src_guid or "InflectionClass",
+            reason=(
+                f"Carrier B residue stamp failed: {type(exc).__name__}: {exc}"
+            ),
+            ctx=context,
+        )
     return new_ic
 
 
