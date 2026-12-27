@@ -21566,6 +21566,49 @@ def _report_dropped_nc_constraint_rs(
     )
 
 
+def _report_dropped_bdry_feature_structure(
+    dropped, rule_guid, cell_guid, bdry_guid, *, context=None,
+) -> None:
+    """Issue #798: ``PhSimpleContextBdry.FeatureStructureRA`` miss — drop or Skip.
+
+    Replaces the previous ``[WARN] print`` on this path (invisible on
+    export-mode report sinks). Precedence: ``context._dropped`` →
+    ``context._exec_skips`` → ``dropped``."""
+    reason = (
+        "boundary marker absent from target; FeatureStructureRA left unset"
+    )
+    record = DroppedItemRecord(
+        owner_kind="PhSimpleContextBdry",
+        owner_guid=cell_guid or "",
+        owner_label=(
+            f"rule={_short_guid(rule_guid)} cell={_short_guid(cell_guid)}"
+        ),
+        field_name="FeatureStructureRA",
+        item_name=f"boundary marker guid={_short_guid(bdry_guid)}",
+        item_guid=bdry_guid or "",
+        reason=reason,
+    )
+    wired_dropped = getattr(context, "_dropped", None) if context is not None else None
+    if wired_dropped is not None:
+        _append_dropped_once(wired_dropped, record)
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        guid_for_skip = (rule_guid or "").lower() or f"bdry-cell:{cell_guid}"
+        exec_skips.append(Skip(
+            category=GrammarCategory.PHONOLOGICAL_RULES,
+            source_guid=guid_for_skip,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(
+                f"PhSimpleContextBdry {cell_guid or '?'} "
+                f"FeatureStructureRA {bdry_guid or '?'}: {reason}"
+            ),
+        ))
+        return
+    if dropped is not None:
+        _append_dropped_once(dropped, record)
+
+
 def _report_dropped_struc_desc_cell(dropped, rule_guid, cell_guid, exc, *,
                                     context=None):
     """DroppedItemRecord for ONE `StrucDescOS` context cell of a
@@ -22237,10 +22280,9 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                     bg = _guid_str_from(src_feat_struct)
                     tgt_bm = tgt_bdry_by_guid.get(bg)
                     if tgt_bm is None:
-                        print(
-                            f"[WARN] PhSimpleContextBdry guid={cell_guid}: "
-                            f"boundary marker guid={bg} absent from target; "
-                            f"FeatureStructureRA left unset"
+                        _report_dropped_bdry_feature_structure(
+                            _dropped_list, src_guid, cell_guid, bg,
+                            context=context,
                         )
                     else:
                         IPhSimpleContextBdry(new_cell).FeatureStructureRA = tgt_bm
