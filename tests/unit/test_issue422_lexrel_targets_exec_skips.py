@@ -44,7 +44,7 @@ def test_try_add_lex_rel_targets_rs_member_uses_exec_skips_when_dropped_unwired(
     assert sk.source_guid == "rel-1"
     assert sk.reason is SkipReason.DEPENDENCY_UNRESOLVED
     assert "TargetsRS" in sk.detail
-    assert "TargetsRS.Add failed" in sk.detail
+    assert "WRITE_FAILED" in sk.detail  # R6/#843 reason shape
 
 
 def test_try_add_lex_rel_targets_rs_member_still_records_dropped_when_wired():
