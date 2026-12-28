@@ -35,12 +35,12 @@ if __package__:
     from .models import (
         CustomFieldFill, DroppedItemRecord, GrammarCategory, Skip, SkipReason,
     )
-    from .verified_write import verified_add
+    from .verified_write import verified_add, verified_write
 else:  # pragma: no cover - script-mode import shim
     from models import (  # type: ignore
         CustomFieldFill, DroppedItemRecord, GrammarCategory, Skip, SkipReason,
     )
-    from verified_write import verified_add  # type: ignore
+    from verified_write import verified_add, verified_write  # type: ignore
 
 _log = logging.getLogger("gramtrans.Lib.custom_values")
 
@@ -621,10 +621,38 @@ class ValueFiller:
             if not ok:
                 drop("value", f"WRITE_FAILED: {detail}")
                 continue
+            want = str(text or "")
+
+            def _paragraph_contents_text() -> str:
+                tss_out = getattr(new_para, "Contents", None)
+                if tss_out is None:
+                    return ""
+                got = c._tss_read_text(tss_out)
+                if got is tss_out:
+                    low = getattr(tss_out, "text", None)
+                    if low is not None:
+                        return str(low)
+                    return ""
+                return "" if got is None else str(got)
+
             if tss is not None and c._is_dotnet(tss):
-                new_para.Contents = self._localize(tss, default_ws)
+                contents_value = self._localize(tss, default_ws)
             else:
-                new_para.Contents = TsStringUtils.MakeString(text, default_ws)
+                contents_value = TsStringUtils.MakeString(text, default_ws)
+
+            ok, detail = verified_write(
+                lambda: setattr(new_para, "Contents", contents_value),
+                lambda: _paragraph_contents_text() == want,
+                label="IStTxtPara.Contents", catch=(Exception,), log=_log)
+            if not ok:
+                if "returned normally" in detail:
+                    got = _paragraph_contents_text()
+                    detail = (
+                        "Contents write returned normally but paragraph text "
+                        f"is absent or differs on read-back (got {got!r}, "
+                        f"wanted {want!r})")
+                drop("value", f"WRITE_FAILED: {detail}")
+                continue
             landed = True
         return landed
 
