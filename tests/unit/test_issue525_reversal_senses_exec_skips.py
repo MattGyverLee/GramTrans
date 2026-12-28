@@ -33,7 +33,8 @@ def test_senses_rs_add_failure_reports_exec_skip():
     assert sk.reason == SkipReason.DEPENDENCY_UNRESOLVED
     assert sk.source_guid == "e-guid"
     assert "ReversalIndexEntry.SensesRS" in sk.detail
-    assert "SensesRS link failed: TypeError" in sk.detail
+    assert "WRITE_FAILED" in sk.detail
+    assert "TypeError" in sk.detail
 
 
 def test_missing_senses_rs_reports_exec_skip_per_sense():

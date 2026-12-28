@@ -70,6 +70,12 @@ def test_dotnet_path_success_when_import_works(monkeypatch):
         def set_String(self, ws, ts):  # noqa: N802
             self.calls.append((ws, ts))
 
+        def get_String(self, ws):  # noqa: N802 -- R6 read-back
+            for w, ts in reversed(self.calls):
+                if w == ws:
+                    return SimpleNamespace(Text=ts[1])
+            return None
+
     ms = _Ms()
     entry = SimpleNamespace(ReversalForm=ms)
     dropped: list = []

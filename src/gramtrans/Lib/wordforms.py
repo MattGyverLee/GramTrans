@@ -52,6 +52,7 @@ if __package__:
     from . import categories as _categories_mod
     from . import references as _references
     from . import texts as _texts
+    from . import verified_write as _verified_write
     from .lcm_unwrap import unwrap as _unwrap
 else:  # pragma: no cover
     import categories as _categories_mod  # type: ignore
@@ -74,6 +75,7 @@ else:  # pragma: no cover
     import categories as _categories_mod  # type: ignore
     import references as _references  # type: ignore
     import texts as _texts  # type: ignore
+    import verified_write as _verified_write  # type: ignore
     from lcm_unwrap import unwrap as _unwrap  # type: ignore
 
 _log = logging.getLogger("gramtrans.Lib.wordforms")
@@ -1581,7 +1583,32 @@ def apply_alignment(target_segment, tokens, ctx, dropped) -> None:
                 _categories_mod._append_dropped_once_or_exec_skip(
                     dropped, drop, ctx, category=GrammarCategory.TEXTS)
             continue
-        _texts._safe(lambda r=ref: seq.Add(r))
+        # R6 verified write (#853): already-present is success; a silent
+        # Add no-op (or raised Add that did not land) reports a Segment
+        # WRITE_FAILED drop and the walk continues with the next token --
+        # never silently counted as aligned. Broad catch: the old _safe
+        # swallowed every Add failure.
+        ok, detail = _verified_write.verified_add(
+            seq, ref, item_guid=_guid_str(ref) or tok.source_guid or "",
+            label="AnalysesRS", catch=(Exception,),
+            skip_if_present=True, log=_log)
+        if not ok:
+            if "returned normally" in detail:
+                detail = ("Add returned normally but the referent is "
+                          "absent from AnalysesRS on read-back")
+            _report_texts_drop(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Segment",
+                    owner_guid=_guid_str(target_segment) or "?",
+                    owner_label="",
+                    field_name="AnalysesRS",
+                    item_name="",
+                    item_guid=tok.source_guid,
+                    reason=f"WRITE_FAILED: {detail}",
+                ),
+                ctx,
+            )
     return None
 
 

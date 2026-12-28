@@ -35,10 +35,12 @@ if __package__:
     from .models import (
         CustomFieldFill, DroppedItemRecord, GrammarCategory, Skip, SkipReason,
     )
+    from .verified_write import verified_add
 else:  # pragma: no cover - script-mode import shim
     from models import (  # type: ignore
         CustomFieldFill, DroppedItemRecord, GrammarCategory, Skip, SkipReason,
     )
+    from verified_write import verified_add  # type: ignore
 
 _log = logging.getLogger("gramtrans.Lib.custom_values")
 
@@ -606,7 +608,19 @@ class ValueFiller:
             if not str(text or "").strip():
                 continue
             new_para = para_factory.Create()
-            tgt_iface.ParagraphsOS.Add(new_para)
+            # R6: `landed` only on verified read-back. A raising or
+            # silently-no-op Add drops this paragraph (WRITE_FAILED) and
+            # the remaining paragraphs still copy; the caller's content
+            # verify then reports the value incomplete, so a partial
+            # copy is never claimed landed whole. (Previously a raising
+            # Add aborted the field via fill()'s sink and a silent one
+            # set landed=True on an unowned paragraph.)
+            ok, detail = verified_add(
+                tgt_iface.ParagraphsOS, new_para, label="ParagraphsOS",
+                catch=Exception, log=_log)
+            if not ok:
+                drop("value", f"WRITE_FAILED: {detail}")
+                continue
             if tss is not None and c._is_dotnet(tss):
                 new_para.Contents = self._localize(tss, default_ws)
             else:

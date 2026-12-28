@@ -46,6 +46,7 @@ if __package__:
     from . import references
     from . import residue
     from . import texts as _texts
+    from . import verified_write as _verified_write
     from . import ws_mapping
     from .models import (
         DroppedItemRecord,
@@ -66,6 +67,7 @@ else:
     import references
     import residue
     import texts as _texts  # type: ignore
+    import verified_write as _verified_write  # type: ignore
     import ws_mapping
     from models import (  # type: ignore
         DroppedItemRecord,
@@ -616,22 +618,95 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
     if ms is None:
         return
 
+    # R6 verified write (#873): every shape below writes through
+    # verified_write and reads the alt back -- a setter that returns
+    # normally but stores nothing is WRITE_FAILED, never silent; a
+    # setter that raised but landed is success (logged by the helper).
+    got_box: list = []
+
+    def _read_alt() -> bool:
+        got = None
+        if not _texts._is_dotnet_object(ms):
+            getter = getattr(ms, "get_string", None)
+            lcm_get = getattr(ms, "get_String", None)
+            data = getattr(ms, "_data", None)
+            calls = getattr(ms, "calls", None)
+            if callable(getter):
+                try:
+                    got = getter(ws_id)
+                except Exception:  # noqa: BLE001 -- verifies nothing
+                    got = None
+            elif callable(lcm_get):
+                try:
+                    val = lcm_get(ws_id)
+                except Exception:  # noqa: BLE001 -- verifies nothing
+                    val = None
+                if val is not None:
+                    text_attr = getattr(val, "Text", None)
+                    got = text_attr if text_attr is not None else val
+            elif isinstance(data, dict):
+                got = data.get(ws_id)
+            elif isinstance(calls, list):
+                for ws_key, val in reversed(calls):
+                    if ws_key == ws_id:
+                        text_attr = getattr(val, "Text", None)
+                        got = text_attr if text_attr is not None else val
+                        break
+        else:
+            try:
+                ws_handle = target.WSHandle(ws_id)
+                ts = (ms.get_String(ws_handle)
+                      if ws_handle is not None else None)
+            except Exception:  # noqa: BLE001 -- verifies nothing
+                ts = None
+            if ts is not None:
+                try:
+                    if __package__:
+                        from . import categories as _categories
+                    else:  # pragma: no cover
+                        import categories as _categories  # type: ignore
+                    got = _categories._tss_read_text(ts)
+                except Exception:  # noqa: BLE001 -- verifies nothing
+                    got = None
+        got_box[:] = [got]
+        return got == text
+
+    def _confirm(write, catch, *, log_write_error: bool) -> None:
+        ok, detail = _verified_write.verified_write(
+            write, _read_alt, label="ReversalForm", catch=catch, log=_log)
+        if ok:
+            return
+        got = got_box[0] if got_box else None
+        if "returned normally" in detail:
+            detail = (
+                "ReversalForm alt absent on read-back after write"
+                if got is None
+                else f"read-back differs (got {got!r}, wanted {text!r})")
+        else:
+            write_error = f"ReversalForm write failed: {detail}"
+            if log_write_error:
+                _log.warning(
+                    "_set_reversal_form_alt: %s (entry %s)",
+                    write_error, entry_guid)
+            detail = (
+                f"{write_error}; read-back shows {got!r}, wanted {text!r}"
+                if got is not None
+                else f"{write_error}; alt absent on read-back")
+        reason = (detail if detail.startswith("WRITE_FAILED:")
+                  else f"WRITE_FAILED: {detail}")
+        _report_reversal_form_write_failure(
+            dropped, ctx, entry_guid, ws_id, text, reason)
+
     if not _texts._is_dotnet_object(ms):
         fake_setter = getattr(ms, "set_string", None)
         if callable(fake_setter):
-            fake_setter(ws_id, text)
+            _confirm(lambda: fake_setter(ws_id, text),
+                     (AttributeError, TypeError), log_write_error=True)
             return
         lcm_shaped = getattr(ms, "set_String", None)
         if callable(lcm_shaped):
-            try:
-                lcm_shaped(ws_id, text)
-            except (AttributeError, TypeError) as exc:
-                reason = f"ReversalForm write failed: {type(exc).__name__}: {exc}"
-                _log.warning(
-                    "_set_reversal_form_alt: %s (entry %s)", reason, entry_guid,
-                )
-                _report_reversal_form_write_failure(
-                    dropped, ctx, entry_guid, ws_id, text, reason)
+            _confirm(lambda: lcm_shaped(ws_id, text),
+                     (AttributeError, TypeError), log_write_error=True)
         return
 
     try:
@@ -644,16 +719,22 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
         return
     try:
         ws_handle = target.WSHandle(ws_id)
-        if ws_handle is None:
-            reason = f"writing system '{ws_id}' absent in target"
-        else:
-            ms.set_String(ws_handle, TsStringUtils.MakeString(text, ws_handle))
-            return
     except Exception as exc:  # noqa: BLE001 -- .NET exceptions are not TypeError
         reason = f"ReversalForm write failed: {type(exc).__name__}: {exc}"
-    _log.warning("_set_reversal_form_alt: %s (entry %s)", reason, entry_guid)
-    _report_reversal_form_write_failure(
-        dropped, ctx, entry_guid, ws_id, text, reason)
+        _log.warning("_set_reversal_form_alt: %s (entry %s)", reason, entry_guid)
+        _report_reversal_form_write_failure(
+            dropped, ctx, entry_guid, ws_id, text, reason)
+        return
+    if ws_handle is None:
+        reason = f"writing system '{ws_id}' absent in target"
+        _log.warning("_set_reversal_form_alt: %s (entry %s)", reason, entry_guid)
+        _report_reversal_form_write_failure(
+            dropped, ctx, entry_guid, ws_id, text, reason)
+        return
+    _confirm(
+        lambda: ms.set_String(
+            ws_handle, TsStringUtils.MakeString(text, ws_handle)),
+        (Exception,), log_write_error=False)
 
 
 def _primary_form(decision: "ReversalDecision"):
@@ -894,7 +975,6 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
             factory, decision.source_entry_guid, "ReversalIndexEntry")
         if new_sub is None:
             raise RuntimeError("IReversalIndexEntryFactory create returned None")
-        parent_entry.SubentriesOS.Add(new_sub)
     except Exception as exc:
         _log.warning(
             "reversals._create_sub_entry: create failed for %s: %s",
@@ -908,6 +988,40 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
             item_name=primary_text,
             item_guid=decision.source_entry_guid,
             reason=f"create failed: {exc}",
+        ))
+        return None
+    # R6 verified write (#861): a silent SubentriesOS Add no-op must not
+    # return an unattached sub-entry as created -- WRITE_FAILED drop and
+    # None, exactly like a raised Add that did not land. Already-present
+    # is success without re-Adding.
+    subentries = getattr(parent_entry, "SubentriesOS", None)
+    if subentries is None:
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
+            owner_kind="ReversalIndexEntry",
+            owner_guid=decision.source_entry_guid,
+            owner_label="",
+            field_name="SubentriesOS",
+            item_name=primary_text,
+            item_guid=decision.source_entry_guid,
+            reason="SubentriesOS unavailable on parent entry",
+        ))
+        return None
+    ok, detail = _verified_write.verified_add(
+        subentries, new_sub,
+        item_guid=references._guid_str(new_sub) or decision.source_entry_guid,
+        label="SubentriesOS", catch=(Exception,),
+        skip_if_present=True, log=_log)
+    if not ok:
+        if "returned normally" in detail:
+            detail = "Add returned normally but member absent on read-back"
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
+            owner_kind="ReversalIndexEntry",
+            owner_guid=decision.source_entry_guid,
+            owner_label="",
+            field_name="SubentriesOS",
+            item_name=primary_text,
+            item_guid=decision.source_entry_guid,
+            reason=f"WRITE_FAILED: {detail}",
         ))
         return None
     _set_reversal_form_alt(
@@ -974,24 +1088,34 @@ def _link_remaining_senses(
                 continue
         except TypeError:
             pass
-        try:
-            coll.Add(sense)
-        except (AttributeError, TypeError) as exc:
+        # R6 verified write (#859): already-present (by GUID) is success;
+        # a silent Add no-op and a raised Add that did not land both
+        # report WRITE_FAILED. Catch stays (AttributeError, TypeError) --
+        # other exceptions propagate as before.
+        ok, detail = _verified_write.verified_add(
+            coll, sense, item_guid=references._guid_str(sense),
+            label="SensesRS", catch=(AttributeError, TypeError),
+            skip_if_present=True, log=_log)
+        if ok:
+            continue
+        if "returned normally" in detail:
+            detail = "Add returned normally but member absent on read-back"
+        else:
             _log.warning(
                 "reversals._link_remaining_senses: SensesRS.Add failed "
                 "for entry=%s sense=%s: %s",
                 owner_guid or references._guid_str(entry),
-                references._guid_str(sense), exc, exc_info=True,
+                references._guid_str(sense), detail,
             )
-            _report_reversal_drop(dropped, ctx, DroppedItemRecord(
-                owner_kind="ReversalIndexEntry",
-                owner_guid=owner_guid or references._guid_str(entry),
-                owner_label=owner_label,
-                field_name="SensesRS",
-                item_name=references._item_label(sense),
-                item_guid=references._guid_str(sense),
-                reason=f"SensesRS link failed: {type(exc).__name__}: {exc}",
-            ))
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
+            owner_kind="ReversalIndexEntry",
+            owner_guid=owner_guid or references._guid_str(entry),
+            owner_label=owner_label,
+            field_name="SensesRS",
+            item_name=references._item_label(sense),
+            item_guid=references._guid_str(sense),
+            reason=f"WRITE_FAILED: {detail}",
+        ))
 
 
 def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, resolver_cache,

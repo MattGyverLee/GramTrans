@@ -69,6 +69,7 @@ if __package__:
         SkipReason,
     )
     from . import references as _references
+    from . import verified_write as _verified_write
 else:
     from models import (  # type: ignore
         dropped_dedup_key as _dropped_dedup_key,
@@ -85,6 +86,7 @@ else:
         SkipReason,
     )
     import references as _references  # type: ignore
+    import verified_write as _verified_write  # type: ignore
 
 _log = logging.getLogger("gramtrans.Lib.owned")
 
@@ -967,7 +969,19 @@ def _create_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, dr
 
     if spec.create_kind == OwnedCreateKind.UNOWNED_THEN_ADD:
         new_child = factory.Create(parsed_guid)
-        getattr(new_owner, spec.owning_field).Add(new_child)
+        # R6 verified write (#865): a silent Add no-op must not return an
+        # unowned child as created -- raise so the caller's create-failure
+        # sink reports it. Already-present (factory auto-owned) is success.
+        ok, detail = _verified_write.verified_add(
+            getattr(new_owner, spec.owning_field), new_child,
+            item_guid=guid or _references._guid_str(new_child),
+            label=spec.owning_field, catch=(Exception,),
+            skip_if_present=True, log=_log)
+        if not ok:
+            if "returned normally" in detail:
+                detail = ("Add returned normally but the child is absent "
+                          "from the owning collection on read-back")
+            raise RuntimeError(detail)
         return new_child
 
     if spec.create_kind == OwnedCreateKind.OWNER_PLUS_TYPE:
@@ -1603,14 +1617,34 @@ def _target_phonological_environments(target) -> list:
 
 def _link_resolved_item(dropped, coll, target_item, src_item, *, owner_kind,
                         owner_guid, owner_label, field_name, ctx=None) -> None:
-    """`coll.Add(target_item)`, reporting a failure instead of losing the link
-    (#316). `coll` may be None (the new object does not expose the field). The
-    catch is broad because a live LCM failure is a .NET exception, not an
-    `AttributeError`/`TypeError`."""
+    """`coll.Add(target_item)` with read-back; report failures (#316, #851).
+
+    `coll` may be None (the new object does not expose the field). The catch is
+    broad because a live LCM failure is a .NET exception, not an
+    `AttributeError`/`TypeError`. A non-raising Add that does not change
+    membership is `WRITE_FAILED` (never-silent parity with grammar paths);
+    already-present is idempotent success."""
+    item_guid = (_references._guid_str(src_item)
+                 or _references._guid_str(target_item))
     try:
         if coll is None:
             raise ValueError("the target object does not expose this collection")
-        coll.Add(target_item)
+        ok, detail = _verified_write.verified_add(
+            coll, target_item, item_guid=item_guid, label=field_name,
+            catch=(Exception,), skip_if_present=True, log=_log)
+        if ok:
+            return
+        # Silent no-op / unreadable read-back is WRITE_FAILED; an Add that
+        # raised keeps the plain "write failed: Type: msg" reason (#851).
+        silent = ("returned normally" in detail
+                  or detail.startswith("read-back raised"))
+        if "returned normally" in detail:
+            detail = ("Add returned normally but the item is absent from "
+                      "the collection on read-back")
+        _drop_failed_write(dropped, RuntimeError(detail), src_item,
+                           owner_kind=owner_kind, owner_guid=owner_guid,
+                           owner_label=owner_label, field_name=field_name,
+                           ctx=ctx, write_failed=silent)
     except Exception as exc:  # noqa: BLE001 -- reported, never silent
         _drop_failed_write(dropped, exc, src_item, owner_kind=owner_kind,
                            owner_guid=owner_guid, owner_label=owner_label,
@@ -1618,15 +1652,21 @@ def _link_resolved_item(dropped, coll, target_item, src_item, *, owner_kind,
 
 
 def _drop_failed_write(dropped, exc, src_item, *, owner_kind, owner_guid,
-                       owner_label, field_name, ctx=None) -> None:
+                       owner_label, field_name, ctx=None,
+                       write_failed: bool = False) -> None:
     """Report one item that resolved in the target but could not be written."""
     _log.warning("owned: %s write failed for %s %s: %s", field_name, owner_kind,
                  owner_guid, exc, exc_info=True)
+    text = (str(exc).strip().splitlines() or [""])[0].strip()
+    if write_failed:
+        reason = f"WRITE_FAILED: {text}"
+    else:
+        reason = f"write failed: {type(exc).__name__}: {text}"
     _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind=owner_kind, owner_guid=owner_guid, owner_label=owner_label,
         field_name=field_name, item_name=_references._item_label(src_item),
         item_guid=_references._guid_str(src_item),
-        reason=f"write failed: {type(exc).__name__}: {exc}"), ctx)
+        reason=reason), ctx)
 
 
 def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
@@ -1887,10 +1927,10 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
     try:
         factory = _get_owned_factory(target, "IMoAlloAdhocProhibFactory")
         new_apr = factory.Create(_guid_for_create(apr_guid))
-        target.Cache.LangProject.MorphologicalDataOA.AdhocCoProhibitionsOC.Add(new_apr)
+        oc = target.Cache.LangProject.MorphologicalDataOA.AdhocCoProhibitionsOC
     except Exception as exc:
         _log.warning(
-            "owned._reproduce_one_apr: create/add failed for APR %s: %s",
+            "owned._reproduce_one_apr: create failed for APR %s: %s",
             apr_guid, exc, exc_info=True,
         )
         _append_owned_drop(dropped, DroppedItemRecord(
@@ -1901,6 +1941,37 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
             item_name="",
             item_guid=apr_guid,
             reason=f"create failed: {exc}",
+        ), ctx)
+        return
+
+    # R6 verified write (#863): silent Add no-op is WRITE_FAILED, an Add
+    # that raised (and did not land) keeps its own reason; either way the
+    # APR is not reproduced and its members are not wired onto an orphan.
+    ok, detail = _verified_write.verified_add(
+        oc, new_apr,
+        item_guid=_references._guid_str(new_apr) or apr_guid,
+        label="AdhocCoProhibitionsOC", catch=(Exception,), log=_log)
+    if not ok:
+        if "returned normally" in detail:
+            detail = ("Add returned normally but APR absent from "
+                      "AdhocCoProhibitionsOC on read-back")
+            reason = f"WRITE_FAILED: {detail}"
+        elif detail.startswith("read-back raised"):
+            reason = f"WRITE_FAILED: {detail}"
+        else:
+            reason = f"AdhocCoProhibitionsOC.Add failed: {detail}"
+        _log.warning(
+            "owned._reproduce_one_apr: attach failed for APR %s: %s",
+            apr_guid, detail,
+        )
+        _append_owned_drop(dropped, DroppedItemRecord(
+            owner_kind="MoAlloAdhocProhib",
+            owner_guid=apr_guid,
+            owner_label="",
+            field_name="AdhocCoProhibitionsOC",
+            item_name="",
+            item_guid=apr_guid,
+            reason=reason,
         ), ctx)
         return
 
@@ -2606,8 +2677,7 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
                 raise ValueError("closed-value factory created nothing")
             new_cv.FeatureRA = target_feat
             new_cv.ValueRA = target_val
-            new_fs.FeatureSpecsOC.Add(new_cv)
-            landed = True
+            specs_coll = new_fs.FeatureSpecsOC
         except Exception as exc:  # noqa: BLE001 -- reported, never silent
             _log.warning(
                 "owned._reproduce_msenv_features_oa: feature spec write failed "
@@ -2615,6 +2685,25 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
             _drop_msenv_spec(dropped, owner_guid, owner_label,
                              target_feat, target_val,
                              _MSENV_FEATSPEC_WRITE_FAILED_REASON, ctx=ctx)
+            continue
+        # R6 verified write (#869): only a read-back-confirmed spec counts
+        # as landed; a silent Add no-op drops like a raised write, with
+        # the detail appended to the WRITE_FAILED reason.
+        ok, detail = _verified_write.verified_add(
+            specs_coll, new_cv, item_guid=_references._guid_str(new_cv),
+            label="FeatureSpecsOC", catch=(Exception,), log=_log)
+        if ok:
+            landed = True
+            continue
+        if "returned normally" in detail:
+            detail = ("FeatureSpecsOC.Add returned normally but closed "
+                      "value absent on read-back")
+        _log.warning(
+            "owned._reproduce_msenv_features_oa: feature spec Add failed "
+            "for allomorph %s: %s", owner_guid, detail)
+        _drop_msenv_spec(
+            dropped, owner_guid, owner_label, target_feat, target_val,
+            f"{_MSENV_FEATSPEC_WRITE_FAILED_REASON} ({detail})", ctx=ctx)
     if not landed and not have:  # every spec failed (each reported)
         _clear_msenv_struct(new_allo)
         return

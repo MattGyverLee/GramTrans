@@ -546,9 +546,9 @@ def _build_nc_execute_context(src_nc, src_phonemes, tgt_phonemes):
     factory = MagicMock()
     factory.Create.return_value = tgt_nc
 
-    # Target owner collection.
-    owner_os = MagicMock()
-    owner_os.Add.return_value = None
+    # Target owner collection. Real collection, not MagicMock: R6
+    # verified_add read-backs membership, a mock records nothing.
+    owner_os = _FakeCollection()
 
     # Cache chain.
     sl = MagicMock()
@@ -719,14 +719,13 @@ def test_nc_execute_logs_warning_on_classname_cast_failure(caplog):
 
 def test_safe_add_to_owner_success_returns_silently():
     """Happy path: Add succeeds → helper returns None without raising."""
-    owner = MagicMock()
-    owner.Add = MagicMock()  # no exception
+    owner = _FakeCollection()  # real membership for R6 read-back
     result = categories._safe_add_to_owner(
         new_obj="sentinel", owner_collection=owner,
         factory_label="IFsFactory", src_guid="abc-123",
     )
     assert result is None
-    owner.Add.assert_called_once_with("sentinel")
+    assert owner._items == ["sentinel"]
 
 
 def test_safe_add_to_owner_raises_orphan_risk_on_add_failure():
@@ -875,7 +874,7 @@ def _build_nc_features_execute_context(src_nc, apply_sets_features_oa):
     sl.GetService.return_value = factory
     cache = MagicMock()
     cache.ServiceLocator = sl
-    cache.LangProject.PhonologicalDataOA.NaturalClassesOS = MagicMock()
+    cache.LangProject.PhonologicalDataOA.NaturalClassesOS = _FakeCollection()  # R6 read-back
     target.Cache = cache
 
     return source, target, tgt_nc

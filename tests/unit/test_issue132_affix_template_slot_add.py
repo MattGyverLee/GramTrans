@@ -32,7 +32,7 @@ def test_template_slot_add_failure_records_drop():
     assert rec.owner_guid == "tpl-guid"
     assert rec.field_name == "PrefixSlotsRS"
     assert rec.item_guid == "slot-guid"
-    assert "Add failed on PrefixSlotsRS" in rec.reason
+    assert "WRITE_FAILED" in rec.reason
     assert "TypeError" in rec.reason
 
 
