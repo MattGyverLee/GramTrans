@@ -1564,15 +1564,19 @@ def _create_text_tag(target, target_text, tgt_seg, possibility, tt_ops,
         created = _safe(lambda: tt_ops.Create(target_text, possibility, tgt_seg, tgt_seg))
         if created is not None:
             return created
+    write_failures = []
     created = _safe(lambda: _raw_create_text_tag(
-        target, target_text, tgt_seg, possibility, src_tag_guid=src_tag_guid))
+        target, target_text, tgt_seg, possibility, src_tag_guid=src_tag_guid,
+        _failure_out=write_failures))
     if created is None:
+        reason = (write_failures[0] if write_failures
+                  else "text-markup tag reference could not be created")
         _categories_mod._append_dropped_once_or_exec_skip(
             dropped,
             DroppedItemRecord(
                 owner_kind="TextTag", owner_guid=seg_plan.source_guid or "?",
                 owner_label="", field_name="TagRA", item_name="",
-                item_guid="", reason="text-markup tag reference could not be created",
+                item_guid="", reason=reason,
             ),
             ctx,
             category=GrammarCategory.TEXTS,
@@ -1747,8 +1751,45 @@ def _log_segment_guid_loss(tgt_segments, seg_plans, text_label) -> int:
     return lost
 
 
+def _iter_tags_oc_members(tags_oc):
+    """Members of `IStText.TagsOC` for read-back (#132/#855)."""
+    for attr in ("items", "added"):
+        backing = getattr(tags_oc, attr, None)
+        if backing is not None:
+            return list(backing)
+    try:
+        return list(tags_oc)
+    except Exception:
+        count = getattr(tags_oc, "Count", None)
+        if isinstance(count, int):
+            gathered = []
+            for i in range(count):
+                try:
+                    gathered.append(tags_oc[i])
+                except Exception:
+                    break
+            return gathered
+        return []
+
+
+def _tags_oc_has_member(tags_oc, tag_obj, tag_guid):
+    """Issue #132/#855: is `tag_obj` present on `tags_oc` after Add?"""
+    try:
+        present = _iter_tags_oc_members(tags_oc)
+    except Exception as exc:  # noqa: BLE001 -- caller reports
+        return False, f"read-back raised {type(exc).__name__}: {exc}"
+    tag_guid = (tag_guid or "").lower()
+    for member in present:
+        if member is tag_obj:
+            return True, None
+        member_guid = (_guid_str(member) or "").lower()
+        if tag_guid and member_guid == tag_guid:
+            return True, None
+    return False, None
+
+
 def _raw_create_text_tag(target, target_text, tgt_seg, possibility,
-                         src_tag_guid=""):
+                         src_tag_guid="", *, _failure_out=None):
     """Raw-LCM per-segment `ITextTag` creation (R6 [PROBE]/T039).
 
     No flexicon wrapper exists for text-markup tags, so this is the Principle II
@@ -1763,16 +1804,49 @@ def _raw_create_text_tag(target, target_text, tgt_seg, possibility,
     from SIL.LCModel import IStText, ITextTagFactory  # lazy — absent offline
     contents = target.Texts.GetContents(target_text)
     st_text = IStText(contents)
+    tags_oc = st_text.TagsOC
     tag_obj = _owned._create_owned_via_factory(
         ITextTagFactory(target.GetFactory(ITextTagFactory)),
         src_tag_guid, "TextTag")
     if tag_obj is None:
         return None
-    st_text.TagsOC.Add(tag_obj)
+    tag_guid = src_tag_guid or _guid_str(tag_obj)
+    confirmed, readback_error = _tags_oc_has_member(tags_oc, tag_obj, tag_guid)
+    if confirmed:
+        return tag_obj
+    write_error = None
+    try:
+        tags_oc.Add(tag_obj)
+    except Exception as exc:  # noqa: BLE001 -- surfaced via read-back / return None
+        write_error = f"{type(exc).__name__}: {exc}"
+        _log.warning(
+            "texts._raw_create_text_tag: TagsOC.Add failed for tag %s: %s",
+            tag_guid, write_error,
+            exc_info=True,
+        )
     tag_obj.TagRA = possibility
     tag_obj.BeginSegmentRA = tgt_seg
     tag_obj.EndSegmentRA = tgt_seg
-    return tag_obj
+    confirmed, readback_error2 = _tags_oc_has_member(tags_oc, tag_obj, tag_guid)
+    readback_error = readback_error2 or readback_error
+    if confirmed:
+        if write_error:
+            _log.warning(
+                "texts._raw_create_text_tag: TagsOC.Add raised but read-back "
+                "shows tag %s present (%s)",
+                tag_guid, write_error,
+            )
+        return tag_obj
+    detail = write_error or readback_error or (
+        "Add returned normally but the tag is absent from TagsOC on read-back"
+    )
+    _log.warning(
+        "texts._raw_create_text_tag: TagsOC write failed for tag %s: %s",
+        tag_guid, detail,
+    )
+    if _failure_out is not None:
+        _failure_out.append(f"WRITE_FAILED: {detail}")
+    return None
 
 
 def _raw_create_blank_paragraph(target, target_text, ws_handle, guid=None):
