@@ -25017,6 +25017,67 @@ def compute_ref_repoints(source, target, selection):
     return rows
 
 
+def _report_ref_repoint_write_fail(skips, *, owner_guid, owner_label, reason,
+                                   ctx=None):
+    """Issue #833: failed re-point assign must surface on skips / exec_skips."""
+    detail = (f"{_REPOINT_FIELD} on allomorph {owner_label or owner_guid}: "
+              f"{reason}")
+    skips.append(Skip(
+        category=GrammarCategory.AFFIXES,
+        source_guid=owner_guid,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=detail,
+    ))
+    exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.AFFIXES,
+            source_guid=owner_guid,
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=detail,
+        ))
+
+
+def _try_wire_ref_repoint_msenv(tgt_form, referent, ref_guid, *, owner_guid,
+                                owner_label, skips, ctx=None):
+    """Issue #833: read-back `MsEnvPartOfSpeechRA` before counting a re-point write."""
+    if __package__:
+        from .owned import _cast_moaffix_allomorph
+    else:
+        from owned import _cast_moaffix_allomorph  # type: ignore
+    import logging as _logging
+    log = _logging.getLogger("gramtrans.Lib.categories")
+    allo = _cast_moaffix_allomorph(tgt_form)
+    write_error = None
+    try:
+        setattr(allo, _REPOINT_FIELD, referent)
+    except Exception as exc:  # noqa: BLE001 -- never silent (#132/#833)
+        write_error = f"{type(exc).__name__}: {exc}"
+        log.warning(
+            "ref repoint: allomorph %s %s assignment failed for POS %s: %s",
+            owner_guid, _REPOINT_FIELD, ref_guid, write_error, exc_info=True,
+        )
+    wired_g = _guid_str_from(getattr(allo, _REPOINT_FIELD, None))
+    if wired_g == ref_guid:
+        if write_error:
+            log.warning(
+                "ref repoint: allomorph %s %s assignment raised but read-back "
+                "shows POS %s present (%s)",
+                owner_guid, _REPOINT_FIELD, ref_guid, write_error,
+            )
+        return True
+    fail_detail = write_error or (
+        f"{_REPOINT_FIELD} absent on read-back after assignment")
+    _report_ref_repoint_write_fail(
+        skips,
+        owner_guid=owner_guid,
+        owner_label=owner_label,
+        reason=f"WRITE_FAILED: {fail_detail}",
+        ctx=ctx,
+    )
+    return False
+
+
 def _run_ref_repoint_pass(context, target):
     """Move: apply `compute_ref_repoints`. Returns Skips (one per non-REPOINT
     row); write count is left on `context._ref_repoint_writes`. Idempotent: a
@@ -25025,10 +25086,6 @@ def _run_ref_repoint_pass(context, target):
     selection = getattr(plan, "selection", None)
     skips = []
     writes = 0
-    if __package__:
-        from .owned import _cast_moaffix_allomorph
-    else:
-        from owned import _cast_moaffix_allomorph  # type: ignore
     for g, label, outcome, referent, tgt_form in compute_ref_repoints(
             context.source_handle, target, selection):
         if outcome != REPOINT:
@@ -25038,8 +25095,11 @@ def _run_ref_repoint_pass(context, target):
                 detail=(f"{_REPOINT_FIELD} on allomorph {label or g}: "
                         f"{REPOINT_REASONS[outcome]}")))
             continue
-        setattr(_cast_moaffix_allomorph(tgt_form), _REPOINT_FIELD, referent)
-        writes += 1
+        ref_g = _guid_str_from(referent)
+        if _try_wire_ref_repoint_msenv(
+                tgt_form, referent, ref_g, owner_guid=g, owner_label=label,
+                skips=skips, ctx=context):
+            writes += 1
     try:
         object.__setattr__(context, "_ref_repoint_writes", writes)
     except (AttributeError, TypeError):
