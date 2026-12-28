@@ -8838,30 +8838,40 @@ def _add_resolved_to_reference_collection(
         return
     if _collection_already_has(owner_coll, resolved):
         return
+    import logging as _logging
+    log = _logging.getLogger("gramtrans.Lib.categories")
+    item = source_item if source_item is not None else resolved
+    item_guid = _guid_str_from(item)
+    add_error = None
     try:
         owner_coll.Add(resolved)
     except (AttributeError, TypeError) as exc:
-        import logging as _logging
-        item = source_item if source_item is not None else resolved
-        item_guid = _guid_str_from(item)
-        _logging.getLogger("gramtrans.Lib.categories").warning(
+        add_error = f"{type(exc).__name__}: {exc}"
+        log.warning(
             "_add_resolved_to_reference_collection: %s adding %s.%s "
             "(item=%s): %s",
-            type(exc).__name__, owner_class, field_name, item_guid, exc,
+            type(exc).__name__, owner_class, field_name, item_guid, add_error,
             exc_info=True,
         )
-        _report_ref_collection_add_drop(dropped, DroppedItemRecord(
-            owner_kind=owner_class,
-            owner_guid=owner_guid,
-            owner_label=_owner_label_for(owner_class, src_obj),
-            field_name=field_name,
-            item_name=_references_item_label(item),
-            item_guid=item_guid,
-            reason=(
-                f"reference collection Add failed: "
-                f"{type(exc).__name__}: {exc}"
-            ),
-        ), context)
+    if _collection_already_has(owner_coll, resolved):
+        if add_error:
+            log.warning(
+                "_add_resolved_to_reference_collection: %s.%s Add raised "
+                "but read-back shows item %s present (%s)",
+                owner_class, field_name, item_guid, add_error,
+            )
+        return
+    fail_detail = add_error or (
+        "Add returned normally but member absent on read-back")
+    _report_ref_collection_add_drop(dropped, DroppedItemRecord(
+        owner_kind=owner_class,
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for(owner_class, src_obj),
+        field_name=field_name,
+        item_name=_references_item_label(item),
+        item_guid=item_guid,
+        reason=f"WRITE_FAILED: {fail_detail}",
+    ), context)
 
 
 def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
