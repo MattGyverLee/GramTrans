@@ -51,7 +51,8 @@ def test_first_allomorph_ra_assignment_failure_records_drop():
     assert isinstance(rec, DroppedItemRecord)
     assert rec.field_name == "FirstAllomorphRA"
     assert rec.owner_guid == "rule-1"
-    assert "assignment failed" in rec.reason
+    assert "WRITE_FAILED" in rec.reason
+    assert "TypeError" in rec.reason
 
 
 def test_first_morpheme_ra_assignment_failure_records_drop():
@@ -65,4 +66,4 @@ def test_first_morpheme_ra_assignment_failure_records_drop():
     assert ok is False
     assert len(dropped) == 1
     assert dropped[0].field_name == "FirstMorphemeRA"
-    assert "assignment failed" in dropped[0].reason
+    assert "WRITE_FAILED" in dropped[0].reason
