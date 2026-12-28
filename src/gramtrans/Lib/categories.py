@@ -10084,25 +10084,40 @@ def _try_add_lex_rel_targets_rs_member(rel, member, rel_guid, dropped, ctx=None)
     else:
         import references as _references  # type: ignore
     m_guid = _guid_str_from(member)
-    try:
-        rel.TargetsRS.Add(member)
+    targets_rs = getattr(rel, "TargetsRS", None)
+    if _collection_already_has(targets_rs, member):
         return True
+    import logging as _logging
+    log = _logging.getLogger("gramtrans.Lib.categories")
+    add_error = None
+    try:
+        targets_rs.Add(member)
     except (AttributeError, TypeError) as exc:
-        import logging as _logging
-        _logging.getLogger("gramtrans.Lib.categories").warning(
+        add_error = f"{type(exc).__name__}: {exc}"
+        log.warning(
             "LexReference %s TargetsRS.Add failed for member %s: %s",
-            rel_guid, m_guid, exc, exc_info=True,
+            rel_guid, m_guid, add_error, exc_info=True,
         )
-        _report_lex_rel_drop(dropped, DroppedItemRecord(
-            owner_kind="LexReference",
-            owner_guid=rel_guid,
-            owner_label="",
-            field_name="TargetsRS",
-            item_name=_references._item_label(member),
-            item_guid=m_guid,
-            reason=f"TargetsRS.Add failed: {exc}",
-        ), ctx)
-        return False
+    if _collection_already_has(targets_rs, member):
+        if add_error:
+            log.warning(
+                "LexReference %s TargetsRS.Add raised but read-back shows "
+                "member %s present (%s)",
+                rel_guid, m_guid, add_error,
+            )
+        return True
+    fail_detail = add_error or (
+        "Add returned normally but member absent on read-back")
+    _report_lex_rel_drop(dropped, DroppedItemRecord(
+        owner_kind="LexReference",
+        owner_guid=rel_guid,
+        owner_label="",
+        field_name="TargetsRS",
+        item_name=_references._item_label(member),
+        item_guid=m_guid,
+        reason=f"WRITE_FAILED: {fail_detail}",
+    ), ctx)
+    return False
 
 
 def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
