@@ -15006,6 +15006,21 @@ class _DuckComplexValue:
         self.ValueOA = None
 
 
+def _coll_has_resolved_member(coll, target_item, item_guid):
+    """Issue #132/#871: membership read-back after FeatureSpecsOC Add."""
+    try:
+        present = list(coll)
+    except Exception:  # noqa: BLE001
+        return False
+    guid = item_guid or _guid_str_from(target_item)
+    for member in present:
+        if member is target_item:
+            return True
+        if guid and _guid_str_from(member) == guid:
+            return True
+    return False
+
+
 def _existing_infl_feat_pairs(target_msa, attr="InflFeatsOA"):
     """{(feature_guid, value_guid)} already on an owner's feature structure.
 
@@ -15116,13 +15131,28 @@ def _add_closed_value(target, struc, spec_guid, tgt_feat, tgt_val):
             except Exception:  # noqa: BLE001
                 return False
     try:
-        struc.FeatureSpecsOC.Add(cv)
         cv = _cast_lcm(cv, "IFsClosedValue")
         cv.FeatureRA = tgt_feat
         cv.ValueRA = tgt_val
     except Exception:  # noqa: BLE001
         return False
-    return True
+    coll = struc.FeatureSpecsOC
+    cv_guid = _guid_str_from(cv)
+    write_error = None
+    try:
+        coll.Add(cv)
+    except Exception as exc:  # noqa: BLE001 -- read-back below (#871)
+        write_error = exc
+    if _coll_has_resolved_member(coll, cv, cv_guid):
+        if write_error is not None:
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "FeatureSpecsOC.Add raised but read-back shows closed value "
+                "%s present (%s: %s)",
+                cv_guid, type(write_error).__name__, write_error,
+            )
+        return True
+    return False
 
 
 def _add_complex_value(target, struc, spec_guid, tgt_feat, nested_guid,
@@ -15175,12 +15205,27 @@ def _add_complex_value(target, struc, spec_guid, tgt_feat, nested_guid,
             except Exception:  # noqa: BLE001
                 return None
     try:
-        struc.FeatureSpecsOC.Add(cv)
         cv = _cast_lcm(cv, "IFsComplexValue")
         cv.FeatureRA = tgt_feat
         cv.ValueOA = nested
     except Exception:  # noqa: BLE001
         return None
+    coll = struc.FeatureSpecsOC
+    cv_guid = _guid_str_from(cv)
+    write_error = None
+    try:
+        coll.Add(cv)
+    except Exception as exc:  # noqa: BLE001 -- read-back below (#871)
+        write_error = exc
+    if not _coll_has_resolved_member(coll, cv, cv_guid):
+        return None
+    if write_error is not None:
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "FeatureSpecsOC.Add raised but read-back shows complex value %s "
+            "present (%s: %s)",
+            cv_guid, type(write_error).__name__, write_error,
+        )
     if nested_type_guid:
         tgt_type = _resolve_target_by_guid(target, nested_type_guid)
         if tgt_type is not None:
