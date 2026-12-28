@@ -1601,6 +1601,21 @@ def _target_phonological_environments(target) -> list:
         return []
 
 
+def _coll_has_resolved_member(coll, target_item, item_guid):
+    """Issue #132/#869: membership read-back after collection Add."""
+    try:
+        present = list(coll)
+    except Exception as exc:  # noqa: BLE001 -- caller reports
+        return False, f"read-back raised {type(exc).__name__}: {exc}"
+    guid = item_guid or _references._guid_str(target_item)
+    for member in present:
+        if member is target_item:
+            return True, None
+        if guid and _references._guid_str(member) == guid:
+            return True, None
+    return False, None
+
+
 def _link_resolved_item(dropped, coll, target_item, src_item, *, owner_kind,
                         owner_guid, owner_label, field_name, ctx=None) -> None:
     """`coll.Add(target_item)`, reporting a failure instead of losing the link
@@ -2606,8 +2621,6 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
                 raise ValueError("closed-value factory created nothing")
             new_cv.FeatureRA = target_feat
             new_cv.ValueRA = target_val
-            new_fs.FeatureSpecsOC.Add(new_cv)
-            landed = True
         except Exception as exc:  # noqa: BLE001 -- reported, never silent
             _log.warning(
                 "owned._reproduce_msenv_features_oa: feature spec write failed "
@@ -2615,6 +2628,39 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
             _drop_msenv_spec(dropped, owner_guid, owner_label,
                              target_feat, target_val,
                              _MSENV_FEATSPEC_WRITE_FAILED_REASON, ctx=ctx)
+            continue
+        specs_coll = new_fs.FeatureSpecsOC
+        cv_guid = _references._guid_str(new_cv)
+        write_error = None
+        try:
+            specs_coll.Add(new_cv)
+        except Exception as exc:  # noqa: BLE001 -- read-back / drop below
+            write_error = f"{type(exc).__name__}: {exc}"
+        confirmed, readback_error = _coll_has_resolved_member(
+            specs_coll, new_cv, cv_guid)
+        if confirmed:
+            if write_error is not None:
+                _log.warning(
+                    "owned._reproduce_msenv_features_oa: FeatureSpecsOC.Add "
+                    "raised but read-back shows closed value %s present "
+                    "(%s)",
+                    cv_guid, write_error,
+                )
+            landed = True
+            continue
+        fail_detail = write_error or readback_error or (
+            "FeatureSpecsOC.Add returned normally but closed value absent "
+            "on read-back")
+        _log.warning(
+            "owned._reproduce_msenv_features_oa: feature spec Add failed for "
+            "allomorph %s: %s",
+            owner_guid, fail_detail, exc_info=bool(write_error),
+        )
+        _drop_msenv_spec(
+            dropped, owner_guid, owner_label, target_feat, target_val,
+            f"{_MSENV_FEATSPEC_WRITE_FAILED_REASON} ({fail_detail})",
+            ctx=ctx,
+        )
     if not landed and not have:  # every spec failed (each reported)
         _clear_msenv_struct(new_allo)
         return
