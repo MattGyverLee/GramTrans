@@ -968,30 +968,49 @@ def _link_remaining_senses(
                 reason="SensesRS unavailable on entry",
             ))
         return
+    if __package__:
+        from . import categories as _categories_mod
+    else:  # pragma: no cover
+        import categories as _categories_mod  # type: ignore
+    _already_has = _categories_mod._collection_already_has
     for sense in senses:
         try:
             if sense in coll:
                 continue
         except TypeError:
             pass
+        if _already_has(coll, sense):
+            continue
+        add_error = None
         try:
             coll.Add(sense)
         except (AttributeError, TypeError) as exc:
+            add_error = f"{type(exc).__name__}: {exc}"
             _log.warning(
                 "reversals._link_remaining_senses: SensesRS.Add failed "
                 "for entry=%s sense=%s: %s",
                 owner_guid or references._guid_str(entry),
                 references._guid_str(sense), exc, exc_info=True,
             )
-            _report_reversal_drop(dropped, ctx, DroppedItemRecord(
-                owner_kind="ReversalIndexEntry",
-                owner_guid=owner_guid or references._guid_str(entry),
-                owner_label=owner_label,
-                field_name="SensesRS",
-                item_name=references._item_label(sense),
-                item_guid=references._guid_str(sense),
-                reason=f"SensesRS link failed: {type(exc).__name__}: {exc}",
-            ))
+        if _already_has(coll, sense):
+            if add_error:
+                _log.warning(
+                    "reversals._link_remaining_senses: SensesRS.Add raised "
+                    "but read-back shows sense %s present (%s)",
+                    references._guid_str(sense), add_error,
+                )
+            continue
+        fail_detail = add_error or (
+            "Add returned normally but member absent on read-back")
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
+            owner_kind="ReversalIndexEntry",
+            owner_guid=owner_guid or references._guid_str(entry),
+            owner_label=owner_label,
+            field_name="SensesRS",
+            item_name=references._item_label(sense),
+            item_guid=references._guid_str(sense),
+            reason=f"WRITE_FAILED: {fail_detail}",
+        ))
 
 
 def _apply_pos_decision(pos_decision, target_project, target_index, new_entry, resolver_cache,
