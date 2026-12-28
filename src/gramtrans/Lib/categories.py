@@ -11394,6 +11394,8 @@ def _report_sense_list_add_failure(
     item_name: str,
     item_guid: str,
     exc: Optional[BaseException] = None,
+    *,
+    fail_detail: str = "",
     context=None,
 ) -> None:
     """Issue #132: LINK-by-GUID / thesaurus LINK with a failed `.Add()` used to
@@ -11401,7 +11403,9 @@ def _report_sense_list_add_failure(
 
     Issue #432 / #138: when `context._dropped` is unwired and callers pass a
     throwaway local list, route to `context._exec_skips` instead."""
-    if exc is None:
+    if fail_detail:
+        reason = f"WRITE_FAILED: {fail_detail}"
+    elif exc is None:
         reason = (
             f"{field_name} collection missing on target sense; "
             "reference resolved in target but link not written"
@@ -11438,6 +11442,41 @@ def _report_sense_list_add_failure(
         return
     if dropped is not None:
         _append_dropped_once(dropped, record)
+
+
+def _try_add_sense_list_member(
+    coll, item, *, dropped, owner_guid, owner_label, field_name,
+    item_name, item_guid, context=None,
+) -> None:
+    """Issue #841 (#839 parity): read back sense-list RC membership after Add."""
+    import logging as _logging
+    log = _logging.getLogger("gramtrans.Lib.categories")
+    add_error = None
+    try:
+        coll.Add(item)
+    except Exception as exc:  # noqa: BLE001 -- never silent (#132)
+        add_error = exc
+    if _collection_already_has(coll, item):
+        if add_error is not None:
+            log.warning(
+                "sense %s: %s Add raised but read-back shows item %s present "
+                "(%s: %s)",
+                owner_guid, field_name, item_guid,
+                type(add_error).__name__, add_error,
+            )
+        return
+    if add_error is not None:
+        _report_sense_list_add_failure(
+            dropped, owner_guid, owner_label, field_name,
+            item_name, item_guid, add_error, context=context,
+        )
+        return
+    _report_sense_list_add_failure(
+        dropped, owner_guid, owner_label, field_name,
+        item_name, item_guid,
+        fail_detail="Add returned normally but member absent on read-back",
+        context=context,
+    )
 
 
 def _resolve_sense_appendixes(
@@ -11503,12 +11542,11 @@ def _resolve_sense_appendixes(
             continue
         if _collection_already_has(coll, tgt_ap):
             continue
-        try:
-            coll.Add(tgt_ap)
-        except Exception as exc:  # noqa: BLE001 -- never silent (#132)
-            _report_sense_list_add_failure(
-                dropped, owner_guid, owner_label, "AppendixesRC",
-                label, guid, exc, context=context)
+        _try_add_sense_list_member(
+            coll, tgt_ap, dropped=dropped, owner_guid=owner_guid,
+            owner_label=owner_label, field_name="AppendixesRC",
+            item_name=label, item_guid=guid, context=context,
+        )
     return tuple(records)
 
 
@@ -11633,12 +11671,11 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
             continue
         if _collection_already_has(coll, resolved):
             continue
-        try:
-            coll.Add(resolved)
-        except Exception as exc:  # noqa: BLE001 -- never silent (#132)
-            _report_sense_list_add_failure(
-                dropped, owner_guid, owner_label, "ThesaurusItemsRC",
-                item_name, item_guid, exc, context=context)
+        _try_add_sense_list_member(
+            coll, resolved, dropped=dropped, owner_guid=owner_guid,
+            owner_label=owner_label, field_name="ThesaurusItemsRC",
+            item_name=item_name, item_guid=item_guid, context=context,
+        )
     return tuple(records)
 
 
