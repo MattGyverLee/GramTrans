@@ -551,6 +551,87 @@ def plan_reversals(copied_senses, src_project, target, ctx, resolver_cache, drop
 _INDEX_CREATED_KEY = "__reversals_index_created__"
 
 
+def _read_reversal_form_alt_text(ms, target, ws_id: str):
+    """Issue #132/#873: read one `ReversalForm` alt after a write attempt."""
+    if not _texts._is_dotnet_object(ms):
+        getter = getattr(ms, "get_string", None)
+        if callable(getter):
+            try:
+                return getter(ws_id)
+            except Exception:  # noqa: BLE001
+                return None
+        lcm_get = getattr(ms, "get_String", None)
+        if callable(lcm_get):
+            try:
+                val = lcm_get(ws_id)
+            except Exception:  # noqa: BLE001
+                return None
+            if val is None:
+                return None
+            text_attr = getattr(val, "Text", None)
+            return text_attr if text_attr is not None else val
+        data = getattr(ms, "_data", None)
+        if isinstance(data, dict):
+            return data.get(ws_id)
+        calls = getattr(ms, "calls", None)
+        if isinstance(calls, list):
+            for ws_key, val in reversed(calls):
+                if ws_key == ws_id:
+                    text_attr = getattr(val, "Text", None)
+                    return text_attr if text_attr is not None else val
+        return None
+    try:
+        ws_handle = target.WSHandle(ws_id)
+    except Exception:  # noqa: BLE001
+        return None
+    if ws_handle is None:
+        return None
+    try:
+        ts = ms.get_String(ws_handle)
+    except Exception:  # noqa: BLE001
+        return None
+    if ts is None:
+        return None
+    if __package__:
+        from . import categories as _categories
+    else:
+        import categories as _categories  # type: ignore
+    return _categories._tss_read_text(ts)
+
+
+def _confirm_reversal_form_alt_written(
+    ms, target, ws_id: str, text: str, write_error, *,
+    dropped, entry_guid: str, ctx,
+) -> bool:
+    """True when read-back shows `text` for `ws_id`; else report and return False."""
+    got = _read_reversal_form_alt_text(ms, target, ws_id)
+    if got == text:
+        if write_error is not None:
+            _log.warning(
+                "_set_reversal_form_alt: write raised but read-back shows %s "
+                "alt %r present (%s) (entry %s)",
+                ws_id, text, write_error, entry_guid,
+            )
+        return True
+    if write_error is not None:
+        detail = (
+            f"{write_error}; read-back shows {got!r}, wanted {text!r}"
+            if got is not None
+            else f"{write_error}; alt absent on read-back"
+        )
+    elif got is None:
+        detail = "ReversalForm alt absent on read-back after write"
+    else:
+        detail = f"read-back differs (got {got!r}, wanted {text!r})"
+    reason = (
+        detail if detail.startswith("WRITE_FAILED:")
+        else f"WRITE_FAILED: {detail}"
+    )
+    _report_reversal_form_write_failure(
+        dropped, ctx, entry_guid, ws_id, text, reason)
+    return False
+
+
 def _report_reversal_form_write_failure(
     dropped, ctx, entry_guid: str, ws_id: str, text: str, reason: str,
 ) -> None:
@@ -619,19 +700,31 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
     if not _texts._is_dotnet_object(ms):
         fake_setter = getattr(ms, "set_string", None)
         if callable(fake_setter):
-            fake_setter(ws_id, text)
+            write_error = None
+            try:
+                fake_setter(ws_id, text)
+            except (AttributeError, TypeError) as exc:
+                write_error = f"ReversalForm write failed: {type(exc).__name__}: {exc}"
+                _log.warning(
+                    "_set_reversal_form_alt: %s (entry %s)", write_error, entry_guid,
+                )
+            _confirm_reversal_form_alt_written(
+                ms, target, ws_id, text, write_error,
+                dropped=dropped, entry_guid=entry_guid, ctx=ctx)
             return
         lcm_shaped = getattr(ms, "set_String", None)
         if callable(lcm_shaped):
+            write_error = None
             try:
                 lcm_shaped(ws_id, text)
             except (AttributeError, TypeError) as exc:
-                reason = f"ReversalForm write failed: {type(exc).__name__}: {exc}"
+                write_error = f"ReversalForm write failed: {type(exc).__name__}: {exc}"
                 _log.warning(
-                    "_set_reversal_form_alt: %s (entry %s)", reason, entry_guid,
+                    "_set_reversal_form_alt: %s (entry %s)", write_error, entry_guid,
                 )
-                _report_reversal_form_write_failure(
-                    dropped, ctx, entry_guid, ws_id, text, reason)
+            _confirm_reversal_form_alt_written(
+                ms, target, ws_id, text, write_error,
+                dropped=dropped, entry_guid=entry_guid, ctx=ctx)
         return
 
     try:
@@ -642,13 +735,24 @@ def _set_reversal_form_alt(entry, target, ws_id: str, text: str,
         _report_reversal_form_write_failure(
             dropped, ctx, entry_guid, ws_id, text, reason)
         return
+    write_error = None
     try:
         ws_handle = target.WSHandle(ws_id)
         if ws_handle is None:
-            reason = f"writing system '{ws_id}' absent in target"
-        else:
-            ms.set_String(ws_handle, TsStringUtils.MakeString(text, ws_handle))
+            _report_reversal_form_write_failure(
+                dropped, ctx, entry_guid, ws_id, text,
+                f"writing system '{ws_id}' absent in target")
             return
+        try:
+            ms.set_String(ws_handle, TsStringUtils.MakeString(text, ws_handle))
+        except Exception as exc:  # noqa: BLE001 -- read-back below (#873)
+            write_error = f"ReversalForm write failed: {type(exc).__name__}: {exc}"
+        if _confirm_reversal_form_alt_written(
+            ms, target, ws_id, text, write_error,
+            dropped=dropped, entry_guid=entry_guid, ctx=ctx,
+        ):
+            return
+        return
     except Exception as exc:  # noqa: BLE001 -- .NET exceptions are not TypeError
         reason = f"ReversalForm write failed: {type(exc).__name__}: {exc}"
     _log.warning("_set_reversal_form_alt: %s (entry %s)", reason, entry_guid)
