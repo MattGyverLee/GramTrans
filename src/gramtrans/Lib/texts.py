@@ -1876,8 +1876,39 @@ def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None):
         _log.warning(
             "texts._raw_create_paragraph: WRITE_FAILED: %s", detail)
         return None
-    # VERBATIM -- no strip(). This is the whole point of the raw path.
-    para.Contents = TsStringUtils.MakeString(content or "", ws_handle)
+    # VERBATIM -- no strip(). R6 verified write (#878): the Add half only
+    # proves ownership; `Contents` must read back or the paragraph is not
+    # reported as created (same class as #873 multistring writes).
+    want = content or ""
+
+    def _paragraph_contents_text() -> str:
+        tss = getattr(para, "Contents", None)
+        if tss is None:
+            return ""
+        got = _categories_mod._tss_read_text(tss)
+        if got is tss:
+            low = getattr(tss, "text", None)
+            if low is not None:
+                return str(low)
+            return ""
+        return "" if got is None else str(got)
+
+    ok, detail = _verified_write.verified_write(
+        lambda: setattr(
+            para, "Contents",
+            TsStringUtils.MakeString(want, ws_handle)),
+        lambda: _paragraph_contents_text() == want,
+        label="IStTxtPara.Contents", catch=(Exception,), log=_log)
+    if not ok:
+        if "returned normally" in detail:
+            got = _paragraph_contents_text()
+            detail = (
+                "Contents write returned normally but paragraph text is "
+                f"absent or differs on read-back (got {got!r}, wanted "
+                f"{want!r})")
+        _log.warning(
+            "texts._raw_create_paragraph: WRITE_FAILED: %s", detail)
+        return None
     return para
 
 
