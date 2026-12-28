@@ -15,11 +15,18 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Optional
 
+if __package__:
+    from .verified_write import verified_write as _verified_write
+else:  # pragma: no cover
+    from verified_write import verified_write as _verified_write  # type: ignore
+
+_log = logging.getLogger("gramtrans.Lib.residue")
 
 _GT_TAG_LINE_MARKER = "[GT-Tag]: "
 _RUN_ID_PATTERN = re.compile(r"^GT-\d{8}-\d{6}$")
@@ -271,11 +278,58 @@ def apply_carrier_a(obj, ws, tag: ImportResidueTag) -> bool:
         else:
             from texts import _is_dotnet_object  # type: ignore
         text = tag.serialize()
-        if _is_dotnet_object(lift):
-            from SIL.LCModel.Core.Text import TsStringUtils  # lazy -- host-only
-            setter(ws, TsStringUtils.MakeString(text, ws))
-        else:
-            setter(ws, text)  # duck-typed multistring: plain text
+        got_box: list = []
+
+        def _read_lift() -> bool:
+            got = None
+            if not _is_dotnet_object(lift):
+                calls = getattr(lift, "calls", None)
+                if calls:
+                    for ws_arg, val_arg in reversed(calls):
+                        if ws_arg == ws:
+                            if isinstance(val_arg, str):
+                                got = val_arg
+                            else:
+                                got = getattr(val_arg, "Text", None)
+                            break
+            else:
+                getter = getattr(lift, "get_String", None)
+                if callable(getter):
+                    try:
+                        ts = getter(ws)
+                    except Exception:  # noqa: BLE001 -- verifies nothing
+                        ts = None
+                    if ts is not None:
+                        try:
+                            if __package__:
+                                from . import categories as _categories
+                            else:  # pragma: no cover
+                                import categories as _categories  # type: ignore
+                            got = _categories._tss_read_text(ts)
+                        except Exception:  # noqa: BLE001 -- verifies nothing
+                            got = getattr(ts, "Text", None)
+            got_box[:] = [got]
+            return got == text
+
+        def _write_lift() -> None:
+            if _is_dotnet_object(lift):
+                from SIL.LCModel.Core.Text import TsStringUtils  # lazy -- host-only
+                setter(ws, TsStringUtils.MakeString(text, ws))
+            else:
+                setter(ws, text)  # duck-typed multistring: plain text
+
+        ok, detail = _verified_write(
+            _write_lift, _read_lift, label="LiftResidue",
+            catch=(Exception,), log=_log)
+        if not ok:
+            if "returned normally" in detail:
+                got = got_box[0] if got_box else None
+                detail = (
+                    "LiftResidue absent on read-back after write"
+                    if got is None
+                    else f"read-back differs (got {got!r}, wanted {text!r})")
+            _log.warning("apply_carrier_a: WRITE_FAILED: %s", detail)
+            return False
         return True
     # lift is None, str (empty or populated), or some other non-multistring
     # value.  For Unicode single-string properties (ILexEntry /
