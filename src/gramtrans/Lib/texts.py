@@ -1454,18 +1454,30 @@ def _apply_genres(plan, target, target_text, resolver_cache, tag, source,
         if genre is None:
             _drop(src, "text genre could not be linked or created in the target")
             continue
+        if coll is None:
+            coll = _text_genres_rc(target_text)
+        if _categories_mod._collection_already_has(coll, genre):
+            continue  # already attached -- idempotent
+        add_error = None
         try:
-            if coll is None:
-                coll = _text_genres_rc(target_text)
-            genre_guid = _guid_str(genre)
-            if genre_guid and any(_guid_str(g) == genre_guid for g in coll):
-                continue  # already attached -- idempotent
             coll.Add(genre)
         except Exception as e:
+            add_error = f"{type(e).__name__}: {e}"
             _log.warning("texts.apply: adding genre %s to text %s failed: %s: %s",
-                         _guid_str(genre), text_guid, type(e).__name__, e)
-            _drop(src, "text genre could not be added to the target text's "
-                       f"GenresRC: {type(e).__name__}: {e}")
+                         _guid_str(genre), text_guid, type(e).__name__, e,
+                         exc_info=True)
+        if _categories_mod._collection_already_has(coll, genre):
+            if add_error:
+                _log.warning(
+                    "texts.apply: GenresRC Add raised but read-back shows "
+                    "genre %s on text %s (%s)",
+                    _guid_str(genre), text_guid, add_error,
+                )
+            continue
+        fail_detail = add_error or (
+            "Add returned normally but member absent on read-back")
+        _drop(src, f"WRITE_FAILED: text genre could not be added to the "
+                    f"target text's GenresRC: {fail_detail}")
 
 
 def _apply_segment_notes(seg_plan, tgt_seg, dropped, ctx=None):
