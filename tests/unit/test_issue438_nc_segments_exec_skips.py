@@ -23,6 +23,17 @@ class _RaisingSegmentsRC:
         return iter(self._items)
 
 
+class _NoopSegmentsRC:
+    def __init__(self, items=()):
+        self._items = list(items)
+
+    def Add(self, member):  # noqa: N802
+        return None
+
+    def __iter__(self):
+        return iter(self._items)
+
+
 class _Phoneme:
     def __init__(self, guid):
         self.Guid = guid
@@ -70,3 +81,15 @@ def test_explicit_dropped_still_used_for_unit_harness():
         segs, phon, owner_guid="nc-2", dropped=dropped, context=None)
     assert ok is False
     assert len(dropped) == 1
+
+
+def test_silent_noop_routes_to_exec_skips_when_dropped_unwired():
+    segs = _NoopSegmentsRC()
+    phon = _Phoneme("phon-3")
+    ctx = SimpleNamespace(_exec_skips=[])
+    ok = categories._try_add_nc_segments_rc_member(
+        segs, phon, owner_guid="nc-3", dropped=None, context=ctx)
+    assert ok is False
+    assert len(ctx._exec_skips) == 1
+    assert "WRITE_FAILED" in ctx._exec_skips[0].detail
+    assert "read-back" in ctx._exec_skips[0].detail

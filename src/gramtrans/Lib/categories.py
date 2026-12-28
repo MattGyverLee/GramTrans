@@ -19525,6 +19525,29 @@ def _try_add_nc_segments_rc_member(tgt_segs, tgt_phon, *, owner_guid, dropped,
         )
         return False
     if not _collection_already_has(tgt_segs, tgt_phon):
+        import logging as _logging
+        reason = (
+            "Add returned normally but phoneme is absent from "
+            "SegmentsRC on read-back"
+        )
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "_try_add_nc_segments_rc_member: SegmentsRC silent no-op for "
+            "PhNCSegments %s (phoneme=%s)",
+            owner_guid, tgt_guid,
+        )
+        _report_nc_segments_drop(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="PhNCSegments",
+                owner_guid=owner_guid,
+                owner_label="guid=%s" % _short_guid(owner_guid),
+                field_name="SegmentsRC",
+                item_name="guid=%s" % _short_guid(tgt_guid),
+                item_guid=tgt_guid,
+                reason=f"WRITE_FAILED: {reason}",
+            ),
+            context,
+        )
         return False
     return True
 
