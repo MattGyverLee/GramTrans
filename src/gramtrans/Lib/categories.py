@@ -8360,12 +8360,41 @@ def resolve_or_create_inflection_class(context, src_class, ws_mapping, tag,
     owner_coll = getattr(target_owner, owner_coll_attr, None)
     if owner_coll is None:
         return None
+    dropped = getattr(context, "_dropped", None)
+    import logging as _logging
+    log = _logging.getLogger("gramtrans.Lib.categories")
+    add_error = None
     try:
         owner_coll.Add(new_ic)
-    except (AttributeError, TypeError):
-        pass
-    _sync_inflection_class_properties(context, new_ic, src_class, ws_mapping, tag)
-    return new_ic
+    except (AttributeError, TypeError) as exc:
+        add_error = f"{type(exc).__name__}: {exc}"
+        log.warning(
+            "resolve_or_create_inflection_class: %s.Add failed for class "
+            "%s: %s",
+            owner_coll_attr, class_guid, add_error, exc_info=True,
+        )
+    if _collection_already_has(owner_coll, new_ic):
+        if add_error:
+            log.warning(
+                "resolve_or_create_inflection_class: %s.Add raised but "
+                "read-back shows class %s present (%s)",
+                owner_coll_attr, class_guid, add_error,
+            )
+        _sync_inflection_class_properties(
+            context, new_ic, src_class, ws_mapping, tag)
+        return new_ic
+    fail_detail = add_error or (
+        f"{owner_coll_attr}.Add returned normally but class absent on "
+        "read-back")
+    _report_closure_inflection_class_drop(
+        dropped,
+        class_guid=class_guid,
+        field_name=owner_coll_attr,
+        item_name=class_guid,
+        reason=f"WRITE_FAILED: {fail_detail}",
+        ctx=context,
+    )
+    return None
 
 
 def _resolve_possibility_by_guid(possibility_list, guid):
