@@ -1537,6 +1537,87 @@ def plan_alignment(segment, ctx, dropped) -> List:
     return out
 
 
+def _iter_analyses_rs_members(seq):
+    """Members of an `AnalysesRS` sequence for read-back (#132/#853)."""
+    for attr in ("items", "added"):
+        backing = getattr(seq, attr, None)
+        if backing is not None:
+            return list(backing)
+    try:
+        return list(seq)
+    except Exception:
+        n = _seq_len(seq)
+        gathered = []
+        for i in range(n):
+            try:
+                gathered.append(seq[i])
+            except Exception:
+                break
+        return gathered
+
+
+def _analyses_rs_has_member(seq, ref, ref_guid):
+    """Issue #132/#853: is `ref` present on `seq` after Add?"""
+    try:
+        present = _iter_analyses_rs_members(seq)
+    except Exception as exc:  # noqa: BLE001 -- reported via caller
+        return False, f"read-back raised {type(exc).__name__}: {exc}"
+    ref_guid = (ref_guid or "").lower()
+    for member in present:
+        if member is ref:
+            return True, None
+        member_guid = (_guid_str(member) or "").lower()
+        if ref_guid and member_guid == ref_guid:
+            return True, None
+    return False, None
+
+
+def _try_append_analyses_rs_member(seq, ref, *, tok, target_segment, dropped, ctx):
+    """Append one aligned referent with read-back; never silent (#853)."""
+    ref_guid = _guid_str(ref) or tok.source_guid or ""
+    confirmed, readback_error = _analyses_rs_has_member(seq, ref, ref_guid)
+    if confirmed:
+        return True
+    write_error = None
+    try:
+        seq.Add(ref)
+    except Exception as exc:  # noqa: BLE001 -- reported, not swallowed
+        write_error = f"{type(exc).__name__}: {exc}"
+        _log.warning(
+            "apply_alignment: segment %s AnalysesRS.Add failed for token %s: %s",
+            _guid_str(target_segment), tok.source_guid, write_error,
+            exc_info=True,
+        )
+    confirmed, readback_error2 = _analyses_rs_has_member(seq, ref, ref_guid)
+    readback_error = readback_error2 or readback_error
+    if confirmed:
+        if write_error:
+            _log.warning(
+                "apply_alignment: AnalysesRS.Add raised but read-back shows "
+                "token %s present (%s)",
+                tok.source_guid, write_error,
+            )
+        return True
+    detail = write_error or readback_error or (
+        "Add returned normally but the referent is absent from AnalysesRS "
+        "on read-back"
+    )
+    _report_texts_drop(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="Segment",
+            owner_guid=_guid_str(target_segment) or "?",
+            owner_label="",
+            field_name="AnalysesRS",
+            item_name="",
+            item_guid=tok.source_guid,
+            reason=f"WRITE_FAILED: {detail}",
+        ),
+        ctx,
+    )
+    return False
+
+
 def apply_alignment(target_segment, tokens, ctx, dropped) -> None:
     """Move-mode — rebuild the target `AnalysesRS` in source order.
 
@@ -1581,7 +1662,9 @@ def apply_alignment(target_segment, tokens, ctx, dropped) -> None:
                 _categories_mod._append_dropped_once_or_exec_skip(
                     dropped, drop, ctx, category=GrammarCategory.TEXTS)
             continue
-        _texts._safe(lambda r=ref: seq.Add(r))
+        _try_append_analyses_rs_member(
+            seq, ref, tok=tok, target_segment=target_segment,
+            dropped=dropped, ctx=ctx)
     return None
 
 
