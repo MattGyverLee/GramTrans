@@ -59,7 +59,10 @@ def test_first_ra_assign_failure_reaches_exec_skips():
     )
     assert ok is False
     assert len(ctx._exec_skips) == 1
-    assert "assignment failed" in ctx._exec_skips[0].detail
+    # #835: assign failures now report WRITE_FAILED detail (parity with
+    # test_issue132 / test_issue835) instead of "assignment failed".
+    assert "WRITE_FAILED" in ctx._exec_skips[0].detail
+    assert "assign rejected" in ctx._exec_skips[0].detail
 
 
 def test_rest_rs_add_failure_reaches_exec_skips():

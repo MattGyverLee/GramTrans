@@ -6593,26 +6593,39 @@ def _try_wire_adhoc_first_ra(new_rule, field_name, tgt_member, rule_guid, droppe
 
     After GUID resolution succeeds, a rejected owning-atomic write must not
     leave the adhoc rule with a null head reference and no report line."""
+    import logging as _logging
+    log = _logging.getLogger("gramtrans.Lib.categories")
     m_guid = _guid_str_from(tgt_member)
+    write_error = None
     try:
         setattr(new_rule, field_name, tgt_member)
-        return True
     except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
-        import logging as _logging
-        _logging.getLogger("gramtrans.Lib.categories").warning(
+        write_error = f"{type(exc).__name__}: {exc}"
+        log.warning(
             "adhoc rule %s: %s assignment failed for member %s: %s",
-            rule_guid, field_name, m_guid, exc, exc_info=True,
+            rule_guid, field_name, m_guid, write_error, exc_info=True,
         )
-        _report_adhoc_drop(dropped, DroppedItemRecord(
-            owner_kind=owner_kind,
-            owner_guid=rule_guid,
-            owner_label="",
-            field_name=field_name,
-            item_name=m_guid or field_name,
-            item_guid=m_guid or "",
-            reason=f"{field_name} assignment failed: {exc}",
-        ), ctx)
-        return False
+    wired = getattr(new_rule, field_name, None)
+    if wired is not None and _guid_str_from(wired) == m_guid:
+        if write_error:
+            log.warning(
+                "adhoc rule %s: %s assignment raised but read-back shows "
+                "member %s present (%s)",
+                rule_guid, field_name, m_guid, write_error,
+            )
+        return True
+    fail_detail = write_error or (
+        f"{field_name} absent on read-back after assignment")
+    _report_adhoc_drop(dropped, DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=rule_guid,
+        owner_label="",
+        field_name=field_name,
+        item_name=m_guid or field_name,
+        item_guid=m_guid or "",
+        reason=f"WRITE_FAILED: {fail_detail}",
+    ), ctx)
+    return False
 
 
 def _try_add_adhoc_rest_rs_member(rule, field_name, member, rule_guid, dropped,
