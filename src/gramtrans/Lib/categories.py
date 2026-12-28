@@ -17225,34 +17225,51 @@ def _try_add_affix_template_slot_member(tgt_seq, tgt_slot, *, template_guid,
     if tgt_seq is None:
         return
     sg = _guid_str_from(src_slot) or ""
+    if _collection_already_has(tgt_seq, tgt_slot):
+        return
+    import logging as _logging
+    log = _logging.getLogger("gramtrans.Lib.categories")
+    add_error = None
     try:
         tgt_seq.Add(tgt_slot)
     except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
-        import logging as _logging
-        reason = (f"template slot reference Add failed on {seq_name}: "
-                  f"{type(exc).__name__}: {exc}")
-        _logging.getLogger("gramtrans.Lib.categories").warning(
-            "affix template %s: %s", template_guid, reason, exc_info=True)
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="MoInflAffixTemplate",
-                owner_guid=template_guid,
-                owner_label="",
-                field_name=seq_name,
-                item_name=_rule_ref_display_name(src_slot)
-                or f"guid={_short_guid(sg)}",
-                item_guid=sg,
-                reason=reason,
-            ))
-            return
-        exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-        if exec_skips is not None:
-            exec_skips.append(Skip(
-                category=GrammarCategory.AFFIX_TEMPLATES,
-                source_guid=template_guid or f"template:{sg}",
-                reason=SkipReason.DEPENDENCY_UNRESOLVED,
-                detail=(f"{seq_name} slot {sg or '?'}: {reason}"),
-            ))
+        add_error = f"{type(exc).__name__}: {exc}"
+        log.warning(
+            "affix template %s: template slot reference Add failed on %s: %s",
+            template_guid, seq_name, add_error, exc_info=True)
+    if _collection_already_has(tgt_seq, tgt_slot):
+        if add_error:
+            log.warning(
+                "affix template %s: %s.Add raised but read-back shows "
+                "slot %s present (%s)",
+                template_guid, seq_name, sg, add_error,
+            )
+        return
+    fail_detail = add_error or (
+        "Add returned normally but slot absent on read-back")
+    reason = (f"WRITE_FAILED: template slot reference Add failed on "
+              f"{seq_name}: {fail_detail}")
+    log.warning("affix template %s: %s", template_guid, reason)
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="MoInflAffixTemplate",
+            owner_guid=template_guid,
+            owner_label="",
+            field_name=seq_name,
+            item_name=_rule_ref_display_name(src_slot)
+            or f"guid={_short_guid(sg)}",
+            item_guid=sg,
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.AFFIX_TEMPLATES,
+            source_guid=template_guid or f"template:{sg}",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(f"{seq_name} slot {sg or '?'}: {reason}"),
+        ))
 
 
 def affix_templates_execute_action(action, context, ws_mapping, tag):
