@@ -967,7 +967,32 @@ def _create_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, dr
 
     if spec.create_kind == OwnedCreateKind.UNOWNED_THEN_ADD:
         new_child = factory.Create(parsed_guid)
-        getattr(new_owner, spec.owning_field).Add(new_child)
+        owner_coll = getattr(new_owner, spec.owning_field)
+        item_guid = guid or _references._guid_str(new_child)
+        confirmed, readback_error = _coll_has_resolved_member(
+            owner_coll, new_child, item_guid)
+        if not confirmed:
+            write_error = None
+            try:
+                owner_coll.Add(new_child)
+            except Exception as exc:  # noqa: BLE001 -- raised below
+                write_error = f"{type(exc).__name__}: {exc}"
+            confirmed, readback_error2 = _coll_has_resolved_member(
+                owner_coll, new_child, item_guid)
+            readback_error = readback_error2 or readback_error
+            if confirmed:
+                if write_error is not None:
+                    _log.warning(
+                        "owned._create_owned_child: %s Add raised but read-back "
+                        "shows child %s present (%s)",
+                        spec.owning_field, item_guid, write_error,
+                    )
+                return new_child
+            detail = write_error or readback_error or (
+                "Add returned normally but the child is absent from the "
+                "owning collection on read-back"
+            )
+            raise RuntimeError(detail)
         return new_child
 
     if spec.create_kind == OwnedCreateKind.OWNER_PLUS_TYPE:
@@ -1599,6 +1624,18 @@ def _target_phonological_environments(target) -> list:
         return list(target.Cache.LangProject.PhonologicalDataOA.EnvironmentsOS or [])
     except (AttributeError, TypeError):
         return []
+
+
+def _coll_has_resolved_member(coll, target_item, item_guid):
+    """Issue #132/#865: membership read-back after collection Add."""
+    try:
+        present = list(coll)
+    except Exception as exc:  # noqa: BLE001 -- caller reports
+        return False, f"read-back raised {type(exc).__name__}: {exc}"
+    return any(
+        (p is target_item) or (_references._guid_str(p) == item_guid)
+        for p in present
+    ), None
 
 
 def _link_resolved_item(dropped, coll, target_item, src_item, *, owner_kind,
