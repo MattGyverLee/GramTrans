@@ -1601,16 +1601,65 @@ def _target_phonological_environments(target) -> list:
         return []
 
 
+def _coll_has_resolved_member(coll, target_item, item_guid):
+    """Issue #132/#851: membership read-back after collection Add."""
+    try:
+        present = list(coll)
+    except Exception as exc:  # noqa: BLE001 -- caller reports
+        return False, f"read-back raised {type(exc).__name__}: {exc}"
+    return any(
+        (p is target_item) or (_references._guid_str(p) == item_guid)
+        for p in present
+    ), None
+
+
 def _link_resolved_item(dropped, coll, target_item, src_item, *, owner_kind,
                         owner_guid, owner_label, field_name, ctx=None) -> None:
-    """`coll.Add(target_item)`, reporting a failure instead of losing the link
-    (#316). `coll` may be None (the new object does not expose the field). The
-    catch is broad because a live LCM failure is a .NET exception, not an
-    `AttributeError`/`TypeError`."""
+    """`coll.Add(target_item)` with read-back; report failures (#316, #851).
+
+    `coll` may be None (the new object does not expose the field). The catch is
+    broad because a live LCM failure is a .NET exception, not an
+    `AttributeError`/`TypeError`. A non-raising Add that does not change
+    membership is `WRITE_FAILED` (never-silent parity with grammar paths)."""
+    item_guid = _references._guid_str(src_item) or _references._guid_str(target_item)
     try:
         if coll is None:
             raise ValueError("the target object does not expose this collection")
-        coll.Add(target_item)
+        confirmed, readback_error = _coll_has_resolved_member(
+            coll, target_item, item_guid)
+        if confirmed:
+            return
+        write_error = None
+        try:
+            coll.Add(target_item)
+        except Exception as exc:  # noqa: BLE001 -- reported, never silent
+            write_error = f"{type(exc).__name__}: {exc}"
+        confirmed, readback_error2 = _coll_has_resolved_member(
+            coll, target_item, item_guid)
+        readback_error = readback_error2 or readback_error
+        if confirmed:
+            if write_error is not None:
+                _log.warning(
+                    "owned: %s Add raised but read-back shows member %s present "
+                    "(%s)",
+                    field_name, item_guid, write_error,
+                )
+            return
+        detail = write_error or readback_error or (
+            "Add returned normally but the item is absent from the "
+            "collection on read-back"
+        )
+        _drop_failed_write(
+            dropped,
+            RuntimeError(detail),
+            src_item,
+            owner_kind=owner_kind,
+            owner_guid=owner_guid,
+            owner_label=owner_label,
+            field_name=field_name,
+            ctx=ctx,
+            write_failed=not write_error,
+        )
     except Exception as exc:  # noqa: BLE001 -- reported, never silent
         _drop_failed_write(dropped, exc, src_item, owner_kind=owner_kind,
                            owner_guid=owner_guid, owner_label=owner_label,
@@ -1618,15 +1667,21 @@ def _link_resolved_item(dropped, coll, target_item, src_item, *, owner_kind,
 
 
 def _drop_failed_write(dropped, exc, src_item, *, owner_kind, owner_guid,
-                       owner_label, field_name, ctx=None) -> None:
+                       owner_label, field_name, ctx=None,
+                       write_failed: bool = False) -> None:
     """Report one item that resolved in the target but could not be written."""
     _log.warning("owned: %s write failed for %s %s: %s", field_name, owner_kind,
                  owner_guid, exc, exc_info=True)
+    text = (str(exc).strip().splitlines() or [""])[0].strip()
+    if write_failed:
+        reason = f"WRITE_FAILED: {text}"
+    else:
+        reason = f"write failed: {type(exc).__name__}: {text}"
     _append_owned_drop(dropped, DroppedItemRecord(
         owner_kind=owner_kind, owner_guid=owner_guid, owner_label=owner_label,
         field_name=field_name, item_name=_references._item_label(src_item),
         item_guid=_references._guid_str(src_item),
-        reason=f"write failed: {type(exc).__name__}: {exc}"), ctx)
+        reason=reason), ctx)
 
 
 def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
