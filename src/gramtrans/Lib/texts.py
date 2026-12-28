@@ -1747,6 +1747,43 @@ def _log_segment_guid_loss(tgt_segments, seg_plans, text_label) -> int:
     return lost
 
 
+def _iter_paragraphs_os_members(paragraphs_os):
+    """Members of `IText.ContentsOA.ParagraphsOS` for read-back (#132/#875)."""
+    for attr in ("items", "added"):
+        backing = getattr(paragraphs_os, attr, None)
+        if backing is not None:
+            return list(backing)
+    try:
+        return list(paragraphs_os)
+    except Exception:
+        count = getattr(paragraphs_os, "Count", None)
+        if isinstance(count, int):
+            gathered = []
+            for i in range(count):
+                try:
+                    gathered.append(paragraphs_os[i])
+                except Exception:
+                    break
+            return gathered
+        return []
+
+
+def _paragraphs_os_has_member(paragraphs_os, para_obj, para_guid):
+    """Issue #132/#875: is `para_obj` present on `paragraphs_os` after Add?"""
+    try:
+        present = _iter_paragraphs_os_members(paragraphs_os)
+    except Exception as exc:  # noqa: BLE001 -- caller reports
+        return False, f"read-back raised {type(exc).__name__}: {exc}"
+    para_guid = (para_guid or "").lower()
+    for member in present:
+        if member is para_obj:
+            return True, None
+        member_guid = (_guid_str(member) or "").lower()
+        if para_guid and member_guid == para_guid:
+            return True, None
+    return False, None
+
+
 def _raw_create_text_tag(target, target_text, tgt_seg, possibility,
                          src_tag_guid=""):
     """Raw-LCM per-segment `ITextTag` creation (R6 [PROBE]/T039).
@@ -1780,7 +1817,8 @@ def _raw_create_blank_paragraph(target, target_text, ws_handle, guid=None):
     return _raw_create_paragraph(target, target_text, "", ws_handle, guid)
 
 
-def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None):
+def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None,
+                          *, _failure_out=None):
     """Raw-LCM paragraph create that writes `content` VERBATIM.
 
     Reproduces `ParagraphOperations.Create`'s OWN internal raw path
@@ -1819,13 +1857,51 @@ def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None):
         except Exception:  # noqa: BLE001 -- malformed -> fall back to a new GUID
             parsed = None
     para = factory.Create(parsed) if parsed is not None else factory.Create()
-    text_obj.ContentsOA.ParagraphsOS.Add(para)
+    paragraphs_os = text_obj.ContentsOA.ParagraphsOS
+    para_guid = guid or _guid_str(para)
+    confirmed, readback_error = _paragraphs_os_has_member(
+        paragraphs_os, para, para_guid)
+    if not confirmed:
+        write_error = None
+        try:
+            paragraphs_os.Add(para)
+        except Exception as exc:  # noqa: BLE001 -- surfaced via read-back
+            write_error = f"{type(exc).__name__}: {exc}"
+            _log.warning(
+                "texts._raw_create_paragraph: ParagraphsOS.Add failed for para "
+                "%s: %s",
+                para_guid, write_error,
+                exc_info=True,
+            )
+        confirmed, readback_error2 = _paragraphs_os_has_member(
+            paragraphs_os, para, para_guid)
+        readback_error = readback_error2 or readback_error
+        if not confirmed:
+            detail = write_error or readback_error or (
+                "Add returned normally but the paragraph is absent from "
+                "ParagraphsOS on read-back"
+            )
+            _log.warning(
+                "texts._raw_create_paragraph: ParagraphsOS write failed for "
+                "para %s: %s",
+                para_guid, detail,
+            )
+            if _failure_out is not None:
+                _failure_out.append(f"WRITE_FAILED: {detail}")
+            return None
+        if write_error:
+            _log.warning(
+                "texts._raw_create_paragraph: ParagraphsOS.Add raised but "
+                "read-back shows para %s present (%s)",
+                para_guid, write_error,
+            )
     # VERBATIM -- no strip(). This is the whole point of the raw path.
     para.Contents = TsStringUtils.MakeString(content or "", ws_handle)
     return para
 
 
-def _create_paragraph(para_ops, target, target_text, content, ws_handle, guid=None):
+def _create_paragraph(para_ops, target, target_text, content, ws_handle,
+                      guid=None, *, _failure_out=None):
     """Create one target paragraph, faithfully reproducing a blank source
     paragraph instead of letting `ParagraphOperations.Create`'s empty-content
     guard cascade into a generic "paragraph create failed" drop (and, in turn,
@@ -1854,7 +1930,8 @@ def _create_paragraph(para_ops, target, target_text, content, ws_handle, guid=No
             # flexicon#242: the wrapper would silently drop the surrounding
             # whitespace. Write it verbatim instead.
             raw = _safe(lambda: _raw_create_paragraph(
-                target, target_text, content, ws_handle, guid))
+                target, target_text, content, ws_handle, guid,
+                _failure_out=_failure_out))
             if raw is not None:
                 return raw
             # Raw surface unavailable (host-free/older LCM): fall through to
@@ -1866,7 +1943,8 @@ def _create_paragraph(para_ops, target, target_text, content, ws_handle, guid=No
                 "be lost (flexicon#242).", content[:40])
         return para_ops.Create(target_text, content, ws_handle, guid=guid)
     return _safe(lambda: _raw_create_paragraph(
-        target, target_text, content or "", ws_handle, guid))
+        target, target_text, content or "", ws_handle, guid,
+        _failure_out=_failure_out))
 
 
 def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
@@ -1903,10 +1981,11 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
                 (_first_mapped(s.baseline, ws_map, tgt_id2h) or "")
                 for s in para_plan.segments
             ).strip()
+        write_failures = []
         try:
             new_para = _create_paragraph(
                 para_ops, target, target_text, content, default_vern_handle,
-                guid=para_plan.source_guid or None)
+                guid=para_plan.source_guid or None, _failure_out=write_failures)
         except Exception as e:
             _categories_mod._append_dropped_once_or_exec_skip(
                 dropped,
@@ -1921,20 +2000,35 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
             )
             continue
         if new_para is None:
-            # A genuinely blank source paragraph whose raw-create fallback
-            # also failed (no confirmed write surface) — a DISTINCT reason
-            # from the generic exception label above, per FIX 3.
-            _categories_mod._append_dropped_once_or_exec_skip(
-                dropped,
-                DroppedItemRecord(
-                    owner_kind="StTxtPara", owner_guid=para_plan.source_guid or "?",
-                    owner_label=plan.title, field_name="Create",
-                    item_name="", item_guid="",
-                    reason="paragraph has no mappable baseline text",
-                ),
-                ctx,
-                category=GrammarCategory.TEXTS,
-            )
+            if write_failures:
+                _categories_mod._append_dropped_once_or_exec_skip(
+                    dropped,
+                    DroppedItemRecord(
+                        owner_kind="StTxtPara",
+                        owner_guid=para_plan.source_guid or "?",
+                        owner_label=plan.title, field_name="ParagraphsOS",
+                        item_name=(content or "")[:60], item_guid="",
+                        reason=write_failures[0],
+                    ),
+                    ctx,
+                    category=GrammarCategory.TEXTS,
+                )
+            else:
+                # A genuinely blank source paragraph whose raw-create fallback
+                # also failed (no confirmed write surface) — a DISTINCT reason
+                # from the generic exception label above, per FIX 3.
+                _categories_mod._append_dropped_once_or_exec_skip(
+                    dropped,
+                    DroppedItemRecord(
+                        owner_kind="StTxtPara",
+                        owner_guid=para_plan.source_guid or "?",
+                        owner_label=plan.title, field_name="Create",
+                        item_name="", item_guid="",
+                        reason="paragraph has no mappable baseline text",
+                    ),
+                    ctx,
+                    category=GrammarCategory.TEXTS,
+                )
             continue
         _created_paras += 1
         _safe(lambda: apply_residue(new_para, default_vern_handle, tag, class_name="StTxtPara"))
