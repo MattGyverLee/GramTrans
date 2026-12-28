@@ -1857,6 +1857,19 @@ def _wipe_stale_apr_dropped_records(dropped, apr_guid) -> None:
     ]
 
 
+def _adhoc_co_prohibitions_has_apr(oc, new_apr, apr_guid):
+    """Issue #132/#863: membership read-back after AdhocCoProhibitionsOC Add."""
+    item_guid = _references._guid_str(new_apr) or apr_guid
+    try:
+        members = list(oc)
+    except Exception:  # noqa: BLE001 -- caller treats as absent
+        return False
+    return any(
+        (m is new_apr) or (_references._guid_str(m) == item_guid)
+        for m in members
+    )
+
+
 def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
                         dropped, reproduced_guids) -> None:
     src_apr = _categories()._cast_rule_concrete(src_apr)
@@ -1887,10 +1900,9 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
     try:
         factory = _get_owned_factory(target, "IMoAlloAdhocProhibFactory")
         new_apr = factory.Create(_guid_for_create(apr_guid))
-        target.Cache.LangProject.MorphologicalDataOA.AdhocCoProhibitionsOC.Add(new_apr)
     except Exception as exc:
         _log.warning(
-            "owned._reproduce_one_apr: create/add failed for APR %s: %s",
+            "owned._reproduce_one_apr: create failed for APR %s: %s",
             apr_guid, exc, exc_info=True,
         )
         _append_owned_drop(dropped, DroppedItemRecord(
@@ -1901,6 +1913,43 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
             item_name="",
             item_guid=apr_guid,
             reason=f"create failed: {exc}",
+        ), ctx)
+        return
+
+    oc = target.Cache.LangProject.MorphologicalDataOA.AdhocCoProhibitionsOC
+    write_error = None
+    try:
+        oc.Add(new_apr)
+    except Exception as exc:  # noqa: BLE001 -- reported below
+        write_error = f"{type(exc).__name__}: {exc}"
+    if _adhoc_co_prohibitions_has_apr(oc, new_apr, apr_guid):
+        if write_error is not None:
+            _log.warning(
+                "owned._reproduce_one_apr: AdhocCoProhibitionsOC.Add raised "
+                "but read-back shows APR %s present (%s)",
+                apr_guid, write_error,
+            )
+    else:
+        detail = write_error or (
+            "Add returned normally but APR absent from "
+            "AdhocCoProhibitionsOC on read-back"
+        )
+        if write_error is None:
+            reason = f"WRITE_FAILED: {detail}"
+        else:
+            reason = f"AdhocCoProhibitionsOC.Add failed: {detail}"
+        _log.warning(
+            "owned._reproduce_one_apr: attach failed for APR %s: %s",
+            apr_guid, detail,
+        )
+        _append_owned_drop(dropped, DroppedItemRecord(
+            owner_kind="MoAlloAdhocProhib",
+            owner_guid=apr_guid,
+            owner_label="",
+            field_name="AdhocCoProhibitionsOC",
+            item_name="",
+            item_guid=apr_guid,
+            reason=reason,
         ), ctx)
         return
 
