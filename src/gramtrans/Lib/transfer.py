@@ -3295,6 +3295,43 @@ def _wire_enriched_template_slots(src_tpl, new_tpl, tgt_pos, target,
     return drops
 
 
+def _coll_has_live_member(live, new_child, child_guid):
+    """Issue #132/#867: membership read-back after enrichment collection Add."""
+    try:
+        present = list(live)
+    except Exception as exc:  # noqa: BLE001 -- caller reports
+        return False, f"read-back raised {type(exc).__name__}: {exc}"
+    cats = _categories_mod()
+    for member in present:
+        if member is new_child:
+            return True, None
+        if child_guid and cats._guid_str_from(member) == child_guid:
+            return True, None
+    return False, None
+
+
+def _attach_collection_child(live, new_child, child_guid, field_name):
+    """Add `new_child` to `live` and confirm membership (#867)."""
+    write_error = None
+    try:
+        live.Add(new_child)
+    except Exception as exc:  # noqa: BLE001 -- reported via return reason
+        write_error = f"{type(exc).__name__}: {exc}"
+    confirmed, readback_error = _coll_has_live_member(live, new_child, child_guid)
+    if confirmed:
+        if write_error is not None:
+            _log.warning(
+                "_create_collection_child: %s Add raised but read-back shows "
+                "child %s present (%s)",
+                field_name, child_guid, write_error,
+            )
+        return ""
+    detail = write_error or readback_error or (
+        f"{field_name}: Add returned normally but child absent on read-back"
+    )
+    return detail
+
+
 def _create_collection_child(spec, child, receiver, live, target):
     """Create one owned child, GUID preserved, and attach it.
 
@@ -3338,13 +3375,19 @@ def _create_collection_child(spec, child, receiver, live, target):
                 new_child = factory.Create()
             except Exception as exc:  # noqa: BLE001
                 return None, f"create failed: {type(exc).__name__}: {exc}"
-            live.Add(new_child)
+            reason = _attach_collection_child(
+                live, new_child, child_guid, spec.owning_field)
+            if reason:
+                return None, reason
         return new_child, ""
 
     new_child = cats.create_with_guid(factory, child_guid, spec.owning_field)
     if new_child is None:
         return None, f"create failed for {spec.owning_field} via {factory_name}"
-    live.Add(new_child)
+    reason = _attach_collection_child(
+        live, new_child, child_guid, spec.owning_field)
+    if reason:
+        return None, reason
     return new_child, ""
 
 
