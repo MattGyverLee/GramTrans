@@ -90,6 +90,10 @@ if __package__:
     from . import matcher as _matcher
     from .lcm_unwrap import unwrap as _shared_unwrap
     from .models import MatchBasis as _MatchBasis
+    from .verified_write import (
+        verified_add as _verified_add,
+        verified_insert as _verified_insert,
+    )
 else:
     from models import (  # type: ignore
         dropped_identity as _dropped_identity,
@@ -125,6 +129,10 @@ else:
     import matcher as _matcher  # type: ignore
     from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
     from models import MatchBasis as _MatchBasis  # type: ignore
+    from verified_write import (  # type: ignore
+        verified_add as _verified_add,
+        verified_insert as _verified_insert,
+    )
 
 
 # ============================================================================
@@ -3517,14 +3525,15 @@ def feature_struct_types_execute_action(
                         defn_guid,
                     )
                     continue
-                try:
-                    new_type.FeaturesRS.Add(tgt_defn)
-                except Exception as add_err:
+                _ok, _detail = _verified_add(
+                    new_type.FeaturesRS, tgt_defn, item_guid=defn_guid,
+                    label="FeaturesRS", catch=Exception)
+                if not _ok:
                     log.warning(
                         "feature_struct_types_execute_action: FeaturesRS.Add() "
-                        "failed for defn %s in type %s: %r -- FeaturesRS left "
+                        "failed for defn %s in type %s: %s -- FeaturesRS left "
                         "partially wired.",
-                        defn_guid, src_guid, add_err,
+                        defn_guid, src_guid, _detail,
                     )
                     _record_features_rs_add_failure(
                         context,
@@ -3532,7 +3541,7 @@ def feature_struct_types_execute_action(
                         type_guid=src_guid, type_label=type_label,
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
-                        exc=add_err,
+                        exc=f"WRITE_FAILED: {_detail}",
                     )
     except Exception as e:
         log.warning(
@@ -3845,14 +3854,15 @@ def phon_feat_types_execute_action(
                         defn_guid,
                     )
                     continue
-                try:
-                    new_type.FeaturesRS.Add(tgt_defn)
-                except Exception as add_err:
+                _ok, _detail = _verified_add(
+                    new_type.FeaturesRS, tgt_defn, item_guid=defn_guid,
+                    label="FeaturesRS", catch=Exception)
+                if not _ok:
                     log.warning(
                         "phon_feat_types_execute_action: FeaturesRS.Add() "
-                        "failed for defn %s in type %s: %r -- FeaturesRS left "
+                        "failed for defn %s in type %s: %s -- FeaturesRS left "
                         "partially wired.",
-                        defn_guid, src_guid, add_err,
+                        defn_guid, src_guid, _detail,
                     )
                     _record_features_rs_add_failure(
                         context,
@@ -3860,7 +3870,7 @@ def phon_feat_types_execute_action(
                         type_guid=src_guid, type_label=type_label,
                         member_guid=defn_guid,
                         member_label=_references_item_label(src_defn),
-                        exc=add_err,
+                        exc=f"WRITE_FAILED: {_detail}",
                     )
     except Exception as e:
         log.warning(
@@ -4144,7 +4154,11 @@ def _rewrite_features_rs(tgt_type, source_order, defn_by_guid, inserted=None):
                     break
         if idx is None:
             idx = 0
-        seq.Insert(idx, defn_by_guid[g])
+        _ok, _detail = _verified_insert(
+            seq, idx, defn_by_guid[g], item_guid=g, label="FeaturesRS",
+            catch=())
+        if not _ok:
+            raise RuntimeError(f"WRITE_FAILED: {_detail}")
         if inserted is not None:
             inserted.append(g)
 
@@ -4167,6 +4181,7 @@ def _features_rs_drop(type_guid, ref, member_guid, member_label):
 def _features_rs_add_failed_drop(type_guid, type_label, member_guid,
                                  member_label, exc):
     """Issue #132: create-time ``FeaturesRS.Add`` raised -- never log-only."""
+    detail = exc if isinstance(exc, str) else f"{type(exc).__name__}: {exc}"
     return DroppedItemRecord(
         owner_kind="FsFeatStrucType",
         owner_guid=type_guid,
@@ -4174,7 +4189,7 @@ def _features_rs_add_failed_drop(type_guid, type_label, member_guid,
         field_name="FeaturesRS",
         item_name=member_label or "",
         item_guid=member_guid or "",
-        reason=(f"FeaturesRS.Add() failed ({type(exc).__name__}: {exc}); "
+        reason=(f"FeaturesRS.Add() failed ({detail}); "
                 "member left unwired at create"),
     )
 
@@ -6655,25 +6670,26 @@ def _try_add_adhoc_rest_rs_member(rule, field_name, member, rule_guid, dropped,
             ),
         ), ctx)
         return False
-    try:
-        coll.Add(member)
+    _ok, _detail = _verified_add(
+        coll, member, item_guid=m_guid, label=field_name,
+        catch=(AttributeError, TypeError))
+    if _ok:
         return True
-    except (AttributeError, TypeError) as exc:
-        import logging as _logging
-        _logging.getLogger("gramtrans.Lib.categories").warning(
-            "adhoc rule %s %s.Add failed for member %s: %s",
-            rule_guid, field_name, m_guid, exc, exc_info=True,
-        )
-        _report_adhoc_drop(dropped, DroppedItemRecord(
-            owner_kind=owner_kind,
-            owner_guid=rule_guid,
-            owner_label="",
-            field_name=field_name,
-            item_name=m_guid or field_name,
-            item_guid=m_guid or "",
-            reason=f"{field_name}.Add failed: {exc}",
-        ), ctx)
-        return False
+    import logging as _logging
+    _logging.getLogger("gramtrans.Lib.categories").warning(
+        "adhoc rule %s %s.Add failed for member %s: %s",
+        rule_guid, field_name, m_guid, _detail,
+    )
+    _report_adhoc_drop(dropped, DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=rule_guid,
+        owner_label="",
+        field_name=field_name,
+        item_name=m_guid or field_name,
+        item_guid=m_guid or "",
+        reason=f"WRITE_FAILED: {_detail}",
+    ), ctx)
+    return False
 
 
 
@@ -7016,10 +7032,11 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
             tgt_child = _find_target_obj_by_guid(
                 list(morph_data.AdhocCoProhibitionsOC), child_guid)
             if tgt_child is not None:
-                try:
-                    # Owning-collection Add MOVES; never Remove() first.
-                    new_rule.MembersOC.Add(tgt_child)
-                except Exception as exc:  # noqa: BLE001 -- see above
+                # Owning-collection Add MOVES; never Remove() first.
+                _ok, _detail = _verified_add(
+                    new_rule.MembersOC, tgt_child, item_guid=child_guid,
+                    label="MembersOC", catch=Exception)
+                if not _ok:  # see above -- per-child, never silent
                     _report_adhoc_drop(dropped, DroppedItemRecord(
                         owner_kind="MoAdhocProhibGr",
                         owner_guid=src_guid or "",
@@ -7029,8 +7046,8 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
                         item_guid=child_guid or "",
                         reason=(
                             "ad-hoc prohibition could not be "
-                            "re-parented into its group ("
-                            + type(exc).__name__ + ") -- the rule "
+                            "re-parented into its group (WRITE_FAILED: "
+                            + _detail + ") -- the rule "
                             "exists in the target but hangs off "
                             "MoMorphData instead of its group, which "
                             "no class count can show"
@@ -8360,10 +8377,23 @@ def resolve_or_create_inflection_class(context, src_class, ws_mapping, tag,
     owner_coll = getattr(target_owner, owner_coll_attr, None)
     if owner_coll is None:
         return None
-    try:
-        owner_coll.Add(new_ic)
-    except (AttributeError, TypeError):
-        pass
+    _ok, _detail = _verified_add(
+        owner_coll, new_ic, item_guid=class_guid, label=owner_coll_attr,
+        catch=(AttributeError, TypeError))
+    if not _ok:
+        import logging as _logging
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "resolve_or_create_inflection_class: %s.Add failed for class "
+            "%s: %s", owner_coll_attr, class_guid, _detail)
+        _report_closure_inflection_class_drop(
+            getattr(context, "_dropped", None),
+            class_guid=class_guid,
+            field_name=owner_coll_attr,
+            item_name=class_guid,
+            reason=f"WRITE_FAILED: {_detail}",
+            ctx=context,
+        )
+        return None
     _sync_inflection_class_properties(context, new_ic, src_class, ws_mapping, tag)
     return new_ic
 
@@ -8838,30 +8868,28 @@ def _add_resolved_to_reference_collection(
         return
     if _collection_already_has(owner_coll, resolved):
         return
-    try:
-        owner_coll.Add(resolved)
-    except (AttributeError, TypeError) as exc:
-        import logging as _logging
-        item = source_item if source_item is not None else resolved
-        item_guid = _guid_str_from(item)
-        _logging.getLogger("gramtrans.Lib.categories").warning(
-            "_add_resolved_to_reference_collection: %s adding %s.%s "
-            "(item=%s): %s",
-            type(exc).__name__, owner_class, field_name, item_guid, exc,
-            exc_info=True,
-        )
-        _report_ref_collection_add_drop(dropped, DroppedItemRecord(
-            owner_kind=owner_class,
-            owner_guid=owner_guid,
-            owner_label=_owner_label_for(owner_class, src_obj),
-            field_name=field_name,
-            item_name=_references_item_label(item),
-            item_guid=item_guid,
-            reason=(
-                f"reference collection Add failed: "
-                f"{type(exc).__name__}: {exc}"
-            ),
-        ), context)
+    _ok, _detail = _verified_add(
+        owner_coll, resolved, label=field_name,
+        catch=(AttributeError, TypeError))
+    if _ok:
+        return
+    import logging as _logging
+    item = source_item if source_item is not None else resolved
+    item_guid = _guid_str_from(item)
+    _logging.getLogger("gramtrans.Lib.categories").warning(
+        "_add_resolved_to_reference_collection: adding %s.%s "
+        "(item=%s): %s",
+        owner_class, field_name, item_guid, _detail,
+    )
+    _report_ref_collection_add_drop(dropped, DroppedItemRecord(
+        owner_kind=owner_class,
+        owner_guid=owner_guid,
+        owner_label=_owner_label_for(owner_class, src_obj),
+        field_name=field_name,
+        item_name=_references_item_label(item),
+        item_guid=item_guid,
+        reason=f"WRITE_FAILED: {_detail}",
+    ), context)
 
 
 def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
@@ -10084,25 +10112,26 @@ def _try_add_lex_rel_targets_rs_member(rel, member, rel_guid, dropped, ctx=None)
     else:
         import references as _references  # type: ignore
     m_guid = _guid_str_from(member)
-    try:
-        rel.TargetsRS.Add(member)
+    _ok, _detail = _verified_add(
+        rel.TargetsRS, member, item_guid=m_guid, label="TargetsRS",
+        catch=(AttributeError, TypeError), skip_if_present=True)
+    if _ok:
         return True
-    except (AttributeError, TypeError) as exc:
-        import logging as _logging
-        _logging.getLogger("gramtrans.Lib.categories").warning(
-            "LexReference %s TargetsRS.Add failed for member %s: %s",
-            rel_guid, m_guid, exc, exc_info=True,
-        )
-        _report_lex_rel_drop(dropped, DroppedItemRecord(
-            owner_kind="LexReference",
-            owner_guid=rel_guid,
-            owner_label="",
-            field_name="TargetsRS",
-            item_name=_references._item_label(member),
-            item_guid=m_guid,
-            reason=f"TargetsRS.Add failed: {exc}",
-        ), ctx)
-        return False
+    import logging as _logging
+    _logging.getLogger("gramtrans.Lib.categories").warning(
+        "LexReference %s TargetsRS.Add failed for member %s: %s",
+        rel_guid, m_guid, _detail,
+    )
+    _report_lex_rel_drop(dropped, DroppedItemRecord(
+        owner_kind="LexReference",
+        owner_guid=rel_guid,
+        owner_label="",
+        field_name="TargetsRS",
+        item_name=_references._item_label(member),
+        item_guid=m_guid,
+        reason=f"WRITE_FAILED: {_detail}",
+    ), ctx)
+    return False
 
 
 def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
@@ -10148,9 +10177,16 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
     try:
         fresh = type(existing.TargetsRS)()
         for member in copied_members:
-            fresh.Add(member)
+            _ok, _detail = _verified_add(
+                fresh, member, label="TargetsRS",
+                catch=(AttributeError, TypeError))
+            if not _ok:
+                # Mirror the raising path: the half-built replacement is
+                # NOT assigned; the old sequence stays and the loss is
+                # reported, never counted as a rebuilt order.
+                raise RuntimeError(f"WRITE_FAILED: {_detail}")
         existing.TargetsRS = fresh
-    except (AttributeError, TypeError) as exc:
+    except (AttributeError, TypeError, RuntimeError) as exc:
         import logging as _logging
         _logging.getLogger("gramtrans.Lib.categories").warning(
             "LexReference %s TargetsRS rebuild (replace path) failed: %s",
@@ -11393,7 +11429,9 @@ def _report_sense_list_add_failure(
     field_name: str,
     item_name: str,
     item_guid: str,
-    exc: Optional[BaseException] = None,
+    exc=None,
+    *,
+    fail_detail: str = "",
     context=None,
 ) -> None:
     """Issue #132: LINK-by-GUID / thesaurus LINK with a failed `.Add()` used to
@@ -11401,15 +11439,18 @@ def _report_sense_list_add_failure(
 
     Issue #432 / #138: when `context._dropped` is unwired and callers pass a
     throwaway local list, route to `context._exec_skips` instead."""
-    if exc is None:
+    if fail_detail:
+        reason = f"WRITE_FAILED: {fail_detail}"
+    elif exc is None:
         reason = (
             f"{field_name} collection missing on target sense; "
             "reference resolved in target but link not written"
         )
     else:
+        detail = exc if isinstance(exc, str) else f"{type(exc).__name__}: {exc}"
         reason = (
             f"{field_name} item present in target but could not be added "
-            f"({type(exc).__name__}: {exc})"
+            f"({detail})"
         )
     record = DroppedItemRecord(
         owner_kind="LexSense",
@@ -11503,12 +11544,22 @@ def _resolve_sense_appendixes(
             continue
         if _collection_already_has(coll, tgt_ap):
             continue
-        try:
-            coll.Add(tgt_ap)
-        except Exception as exc:  # noqa: BLE001 -- never silent (#132)
-            _report_sense_list_add_failure(
-                dropped, owner_guid, owner_label, "AppendixesRC",
-                label, guid, exc, context=context)
+        _ok, _detail = _verified_add(
+            coll, tgt_ap, item_guid=guid, label="AppendixesRC",
+            catch=Exception)
+        if not _ok:  # never silent (#132)
+            if "returned normally" in _detail or "read-back" in _detail:
+                _report_sense_list_add_failure(
+                    dropped, owner_guid, owner_label, "AppendixesRC",
+                    label, guid,
+                    fail_detail=(
+                        "Add returned normally but member absent on "
+                        "read-back"),
+                    context=context)
+            else:
+                _report_sense_list_add_failure(
+                    dropped, owner_guid, owner_label, "AppendixesRC",
+                    label, guid, _detail, context=context)
     return tuple(records)
 
 
@@ -11633,12 +11684,22 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
             continue
         if _collection_already_has(coll, resolved):
             continue
-        try:
-            coll.Add(resolved)
-        except Exception as exc:  # noqa: BLE001 -- never silent (#132)
-            _report_sense_list_add_failure(
-                dropped, owner_guid, owner_label, "ThesaurusItemsRC",
-                item_name, item_guid, exc, context=context)
+        _ok, _detail = _verified_add(
+            coll, resolved, item_guid=item_guid, label="ThesaurusItemsRC",
+            catch=Exception)
+        if not _ok:  # never silent (#132)
+            if "returned normally" in _detail or "read-back" in _detail:
+                _report_sense_list_add_failure(
+                    dropped, owner_guid, owner_label, "ThesaurusItemsRC",
+                    item_name, item_guid,
+                    fail_detail=(
+                        "Add returned normally but member absent on "
+                        "read-back"),
+                    context=context)
+            else:
+                _report_sense_list_add_failure(
+                    dropped, owner_guid, owner_label, "ThesaurusItemsRC",
+                    item_name, item_guid, _detail, context=context)
     return tuple(records)
 
 
@@ -12997,10 +13058,13 @@ def _create_shared_process_context(spec, target):
     obj = create_with_guid(factory, spec["guid"], spec["class"])
     if obj is None:
         return None, "creating the %s returned nothing" % spec["class"]
-    try:
-        contexts_os.Add(obj)
-    except Exception as exc:  # noqa: BLE001
-        return None, "adding it to PhPhonData.ContextsOS failed: %s" % exc
+    _ok, _detail = _verified_add(
+        contexts_os, obj, item_guid=spec["guid"], label="ContextsOS",
+        catch=Exception)
+    if not _ok:
+        return None, (
+            "adding it to PhPhonData.ContextsOS failed: "
+            "WRITE_FAILED: %s" % _detail)
     try:
         _cast_lcm(obj, "I" + spec["class"]).FeatureStructureRA = (
             spec["referent"])
@@ -13042,7 +13106,13 @@ def _create_process_graph(new_rule, script, target):
                 "creating input member %d (%s) returned nothing"
                 % (row["index"], row["class"])
             )
-        rule_ie.InputOS.Add(obj)
+        _ok, _detail = _verified_add(
+            rule_ie.InputOS, obj, item_guid=row["guid"], label="InputOS",
+            catch=Exception)
+        if not _ok:
+            return None, None, (
+                "adding input member %d (%s) to InputOS failed: "
+                "WRITE_FAILED: %s" % (row["index"], row["class"], _detail))
         if row["guid"]:
             new_by_src_guid[row["guid"]] = obj
         row["new"] = obj
@@ -13089,7 +13159,15 @@ def _create_process_graph(new_rule, script, target):
                         "at position %d between resolution and creation"
                         % (row["index"], position)
                     )
-                members.Add(target_obj)
+                _ok, _detail = _verified_add(
+                    members, target_obj, item_guid=ref_guid,
+                    label="MembersRS", catch=Exception)
+                if not _ok:
+                    return None, None, (
+                        "input member %d (PhSequenceContext) member at "
+                        "position %d could not be added to MembersRS: "
+                        "WRITE_FAILED: %s"
+                        % (row["index"], position, _detail))
         input_specs.append(ProcessContextSpec(
             context_class=row["class"],
             index=row["index"],
@@ -13114,7 +13192,13 @@ def _create_process_graph(new_rule, script, target):
                 "creating output step %d (%s) returned nothing"
                 % (row["index"], row["class"])
             )
-        rule_ie.OutputOS.Add(obj)
+        _ok, _detail = _verified_add(
+            rule_ie.OutputOS, obj, item_guid=row["guid"], label="OutputOS",
+            catch=Exception)
+        if not _ok:
+            return None, None, (
+                "adding output step %d (%s) to OutputOS failed: "
+                "WRITE_FAILED: %s" % (row["index"], row["class"], _detail))
         if row["class"] == "MoCopyFromInput":
             # T081: an EMPTY `content_guid` means the source step's ContentRA
             # was null, which the plan step now reproduces rather than refuses.
@@ -13146,7 +13230,13 @@ def _create_process_graph(new_rule, script, target):
             try:
                 seq = _cast_lcm(obj, "IMoInsertPhones").ContentRS
                 for referent in row["referents"]:
-                    seq.Add(referent)
+                    _ok, _detail = _verified_add(
+                        seq, referent, label="ContentRS", catch=Exception)
+                    if not _ok:
+                        return None, None, (
+                            "wiring output step %d (MoInsertPhones) "
+                            "ContentRS failed: WRITE_FAILED: %s"
+                            % (row["index"], _detail))
             except Exception as exc:  # noqa: BLE001
                 return None, None, (
                     "wiring output step %d (MoInsertPhones) ContentRS "
@@ -13242,7 +13332,15 @@ def _reproduce_affix_process(src_rule, src_entry, entry_ie, is_lexeme_form,
         entry_ie.LexemeFormOA = new_rule
         attached_as_lexeme_form = True
     else:
-        entry_ie.AlternateFormsOS.Add(new_rule)
+        _ok, _detail = _verified_add(
+            entry_ie.AlternateFormsOS, new_rule, item_guid=rule_guid,
+            label="AlternateFormsOS", catch=Exception)
+        if not _ok:
+            _discard_partial_process_rule(new_rule, entry_ie, False)
+            return _skip(
+                "MoAffixProcess %s could not be attached to "
+                "AlternateFormsOS: WRITE_FAILED: %s. Nothing was left "
+                "in its place" % (rule_guid, _detail))
         attached_as_lexeme_form = False
 
     input_specs, output_specs, failure = _create_process_graph(
@@ -13491,7 +13589,17 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
         if is_lexeme_form and entry_ie.LexemeFormOA is None:
             entry_ie.LexemeFormOA = new_allo
         else:
-            entry_ie.AlternateFormsOS.Add(new_allo)
+            _ok, _detail = _verified_add(
+                entry_ie.AlternateFormsOS, new_allo,
+                item_guid=_guid_str_from(src_allo),
+                label="AlternateFormsOS", catch=Exception)
+            if not _ok:
+                _report_dropped_allomorph_create_failure(
+                    dropped, src_entry, src_allo, is_lexeme_form,
+                    "allomorph create failed: could not be attached to "
+                    f"AlternateFormsOS: WRITE_FAILED: {_detail}",
+                    context)
+                return
         src_g = _guid_str_from(src_allo)
         try:
             new_g = str(ICmObject(new_allo).Guid).lower()
@@ -13659,8 +13767,21 @@ def _create_msa_with_guid(target, new_entry, new_sense, subclass, src_guid, pos_
         _log_guid_fallback(subclass, src_guid, exc)
         return None
     try:
+        _msa_coll = ilexentry(new_entry).MorphoSyntaxAnalysesOC
+    except Exception as exc:  # noqa: BLE001
+        _log_guid_fallback(subclass, src_guid, exc)
+        return None
+    _ok, _detail = _verified_add(
+        _msa_coll, new_msa,
+        item_guid=src_guid, label="MorphoSyntaxAnalysesOC",
+        catch=Exception)
+    if not _ok:
+        _log_guid_fallback(
+            subclass, src_guid,
+            RuntimeError(f"WRITE_FAILED: {_detail}"))
+        return None
+    try:
         # MSAs are owned by the ENTRY; the sense only references one.
-        ilexentry(new_entry).MorphoSyntaxAnalysesOC.Add(new_msa)
         for attr, value in pos_fields.items():
             setattr(new_msa, attr, value)
         if new_sense is not None:
@@ -15116,13 +15237,19 @@ def _add_closed_value(target, struc, spec_guid, tgt_feat, tgt_val):
             except Exception:  # noqa: BLE001
                 return False
     try:
-        struc.FeatureSpecsOC.Add(cv)
         cv = _cast_lcm(cv, "IFsClosedValue")
         cv.FeatureRA = tgt_feat
         cv.ValueRA = tgt_val
     except Exception:  # noqa: BLE001
         return False
-    return True
+    try:
+        _coll = struc.FeatureSpecsOC
+    except Exception:  # noqa: BLE001
+        return False
+    _ok, _detail = _verified_add(
+        _coll, cv, item_guid=_guid_str_from(cv),
+        label="FeatureSpecsOC", catch=Exception)
+    return _ok
 
 
 def _add_complex_value(target, struc, spec_guid, tgt_feat, nested_guid,
@@ -15175,11 +15302,19 @@ def _add_complex_value(target, struc, spec_guid, tgt_feat, nested_guid,
             except Exception:  # noqa: BLE001
                 return None
     try:
-        struc.FeatureSpecsOC.Add(cv)
         cv = _cast_lcm(cv, "IFsComplexValue")
         cv.FeatureRA = tgt_feat
         cv.ValueOA = nested
     except Exception:  # noqa: BLE001
+        return None
+    try:
+        _coll = struc.FeatureSpecsOC
+    except Exception:  # noqa: BLE001
+        return None
+    _ok, _detail = _verified_add(
+        _coll, cv, item_guid=_guid_str_from(cv),
+        label="FeatureSpecsOC", catch=Exception)
+    if not _ok:
         return None
     if nested_type_guid:
         tgt_type = _resolve_target_by_guid(target, nested_type_guid)
@@ -15889,36 +16024,24 @@ def _add_post_pass_a_ref_member(seq, target_lex, *, field_name, src_entry_guid,
     are reported as Skips; when Add raises but read-back shows the member, we
     log and continue (read-back is the source of truth, issue #111 parity).
     """
-    if _post_pass_a_seq_has_member(seq, target_lex):
-        return
     lex_g = _guid_str_from(target_lex)
-    write_error = None
-    try:
-        seq.Add(target_lex)
-    except Exception as exc:  # noqa: BLE001 -- reported per item
-        import logging as _logging
-        write_error = f"{type(exc).__name__}: {exc}"
-        _logging.getLogger("gramtrans.Lib.categories").warning(
-            "post-pass A: entry_guid=%s %s Add(%s) raised: %s",
-            src_entry_guid, field_name, lex_g, write_error,
-            exc_info=True,
-        )
-    if write_error and _post_pass_a_seq_has_member(seq, target_lex):
-        import logging as _logging
-        _logging.getLogger("gramtrans.Lib.categories").warning(
-            "post-pass A: entry_guid=%s %s Add raised but read-back shows "
-            "lexeme %s present (%s)",
-            src_entry_guid, field_name, lex_g, write_error,
-        )
+    _ok, _detail = _verified_add(
+        seq, target_lex, item_guid=lex_g, label=field_name,
+        catch=Exception, skip_if_present=True)
+    if _ok:
         return
-    if write_error:
-        skips.append(Skip(
-            category=GrammarCategory.STEMS,
-            source_guid=src_entry_guid,
-            reason=SkipReason.DEPENDENCY_UNRESOLVED,
-            detail=(f"{field_name} Add failed for lexeme {lex_g}: "
-                    f"{write_error}"),
-        ))
+    import logging as _logging
+    _logging.getLogger("gramtrans.Lib.categories").warning(
+        "post-pass A: entry_guid=%s %s Add(%s) failed: %s",
+        src_entry_guid, field_name, lex_g, _detail,
+    )
+    skips.append(Skip(
+        category=GrammarCategory.STEMS,
+        source_guid=src_entry_guid,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(f"{field_name} Add failed for lexeme {lex_g}: "
+                f"WRITE_FAILED: {_detail}"),
+    ))
 
 
 def _run_post_pass_a(context, target, tag=None):
@@ -17225,34 +17348,36 @@ def _try_add_affix_template_slot_member(tgt_seq, tgt_slot, *, template_guid,
     if tgt_seq is None:
         return
     sg = _guid_str_from(src_slot) or ""
-    try:
-        tgt_seq.Add(tgt_slot)
-    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
-        import logging as _logging
-        reason = (f"template slot reference Add failed on {seq_name}: "
-                  f"{type(exc).__name__}: {exc}")
-        _logging.getLogger("gramtrans.Lib.categories").warning(
-            "affix template %s: %s", template_guid, reason, exc_info=True)
-        if dropped is not None:
-            _append_dropped_once(dropped, DroppedItemRecord(
-                owner_kind="MoInflAffixTemplate",
-                owner_guid=template_guid,
-                owner_label="",
-                field_name=seq_name,
-                item_name=_rule_ref_display_name(src_slot)
-                or f"guid={_short_guid(sg)}",
-                item_guid=sg,
-                reason=reason,
-            ))
-            return
-        exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
-        if exec_skips is not None:
-            exec_skips.append(Skip(
-                category=GrammarCategory.AFFIX_TEMPLATES,
-                source_guid=template_guid or f"template:{sg}",
-                reason=SkipReason.DEPENDENCY_UNRESOLVED,
-                detail=(f"{seq_name} slot {sg or '?'}: {reason}"),
-            ))
+    _ok, _detail = _verified_add(
+        tgt_seq, tgt_slot, item_guid=_guid_str_from(tgt_slot) or sg,
+        label=seq_name, catch=Exception, skip_if_present=True)
+    if _ok:
+        return
+    import logging as _logging
+    reason = (f"WRITE_FAILED: template slot reference Add failed on "
+              f"{seq_name}: {_detail}")
+    _logging.getLogger("gramtrans.Lib.categories").warning(
+        "affix template %s: %s", template_guid, reason)
+    if dropped is not None:
+        _append_dropped_once(dropped, DroppedItemRecord(
+            owner_kind="MoInflAffixTemplate",
+            owner_guid=template_guid,
+            owner_label="",
+            field_name=seq_name,
+            item_name=_rule_ref_display_name(src_slot)
+            or f"guid={_short_guid(sg)}",
+            item_guid=sg,
+            reason=reason,
+        ))
+        return
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if exec_skips is not None:
+        exec_skips.append(Skip(
+            category=GrammarCategory.AFFIX_TEMPLATES,
+            source_guid=template_guid or f"template:{sg}",
+            reason=SkipReason.DEPENDENCY_UNRESOLVED,
+            detail=(f"{seq_name} slot {sg or '?'}: {reason}"),
+        ))
 
 
 def affix_templates_execute_action(action, context, ws_mapping, tag):
@@ -18131,14 +18256,16 @@ def _safe_add_to_owner(new_obj, owner_collection, factory_label, src_guid):
     (gram_categories, inflection_features value loop,
     inflection_classes, stem_names) get the same protection.
     """
-    try:
-        owner_collection.Add(new_obj)
-    except Exception as e:
+    _ok, _detail = _verified_add(
+        owner_collection, new_obj, item_guid=src_guid,
+        label="owner collection", catch=Exception)
+    if not _ok:
         raise RuntimeError(
             f"Orphan risk: Create({src_guid}) succeeded for "
-            f"{factory_label} but Add-to-owner failed: {e!r}. "
+            f"{factory_label} but Add-to-owner failed: "
+            f"WRITE_FAILED: {_detail}. "
             f"Investigate target LCM state before retrying."
-        ) from e
+        )
 
 
 def _create_with_guid(factory_iface, owner_collection, guid_str, target):
@@ -18178,14 +18305,16 @@ def _create_with_guid(factory_iface, owner_collection, guid_str, target):
         new_obj = factory.Create(parsed_guid)
     except Exception as e:
         raise _create_guid_failure(factory_name, guid_str, e) from e
-    try:
-        owner_collection.Add(new_obj)
-    except Exception as e:
+    _ok, _detail = _verified_add(
+        owner_collection, new_obj, item_guid=guid_str,
+        label="owner collection", catch=Exception)
+    if not _ok:
         raise RuntimeError(
             f"Orphan risk: Create({guid_str}) succeeded for "
-            f"{factory_name} but Add-to-owner failed: {e!r}. "
+            f"{factory_name} but Add-to-owner failed: "
+            f"WRITE_FAILED: {_detail}. "
             f"Investigate target LCM state before retrying."
-        ) from e
+        )
     return new_obj, True
 
 
@@ -19405,10 +19534,33 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
                             f"name).  Transfer the phoneme "
                             f"before transferring natural classes."
                         )
+                    # One logical write, two spellings: the cast
+                    # collection first, the direct attribute only when
+                    # the cast spelling's Add raised Attribute/TypeError
+                    # and the member is absent on read-back.
                     try:
-                        IPhNCSegments(new_nc).SegmentsRC.Add(tgt_phon)
+                        _segs = IPhNCSegments(new_nc).SegmentsRC
                     except (AttributeError, TypeError):
-                        new_nc.SegmentsRC.Add(tgt_phon)
+                        _segs = new_nc.SegmentsRC
+                    _ok, _detail = _verified_add(
+                        _segs, tgt_phon, item_guid=phon_guid,
+                        label="SegmentsRC",
+                        catch=(AttributeError, TypeError))
+                    if not _ok and _detail.startswith(
+                            ("AttributeError", "TypeError")):
+                        _direct = new_nc.SegmentsRC
+                        if _direct is not _segs:
+                            _ok, _detail = _verified_add(
+                                _direct, tgt_phon, item_guid=phon_guid,
+                                label="SegmentsRC",
+                                catch=(AttributeError, TypeError))
+                    if not _ok:
+                        raise RuntimeError(
+                            f"Orphan risk: NC {nc_label} was added to "
+                            f"target but SegmentsRC wiring failed "
+                            f"mid-loop: WRITE_FAILED: {_detail}. "
+                            f"Investigate target LCM state before "
+                            f"retrying.")
             except RuntimeError:
                 raise
             except Exception as e:
@@ -19498,35 +19650,42 @@ def _try_add_nc_segments_rc_member(tgt_segs, tgt_phon, *, owner_guid, dropped,
     if tgt_segs is None or tgt_phon is None:
         return False
     tgt_guid = _guid_str_from(tgt_phon)
-    if _collection_already_has(tgt_segs, tgt_phon):
+    _ok, _detail = _verified_add(
+        tgt_segs, tgt_phon, item_guid=tgt_guid, label="SegmentsRC",
+        catch=(AttributeError, TypeError), skip_if_present=True)
+    if _ok:
         return True
-    try:
-        tgt_segs.Add(tgt_phon)
-    except (AttributeError, TypeError) as exc:
-        import logging as _logging
+    import logging as _logging
+    if "returned normally" in _detail or "read-back" in _detail:
+        reason = (
+            "WRITE_FAILED: Add returned normally but phoneme is absent "
+            "from SegmentsRC on read-back")
+        _logging.getLogger("gramtrans.Lib.categories").warning(
+            "_try_add_nc_segments_rc_member: SegmentsRC silent no-op for "
+            "PhNCSegments %s (phoneme=%s)",
+            owner_guid, tgt_guid,
+        )
+    else:
+        reason = f"SegmentsRC.Add failed: {_detail}"
         _logging.getLogger("gramtrans.Lib.categories").warning(
             "_try_add_nc_segments_rc_member: SegmentsRC.Add failed for "
             "PhNCSegments %s (phoneme=%s): %s",
-            owner_guid, tgt_guid, exc,
-            exc_info=True,
+            owner_guid, tgt_guid, _detail,
         )
-        _report_nc_segments_drop(
-            dropped,
-            DroppedItemRecord(
-                owner_kind="PhNCSegments",
-                owner_guid=owner_guid,
-                owner_label="guid=%s" % _short_guid(owner_guid),
-                field_name="SegmentsRC",
-                item_name="guid=%s" % _short_guid(tgt_guid),
-                item_guid=tgt_guid,
-                reason=f"SegmentsRC.Add failed: {type(exc).__name__}: {exc}",
-            ),
-            context,
-        )
-        return False
-    if not _collection_already_has(tgt_segs, tgt_phon):
-        return False
-    return True
+    _report_nc_segments_drop(
+        dropped,
+        DroppedItemRecord(
+            owner_kind="PhNCSegments",
+            owner_guid=owner_guid,
+            owner_label="guid=%s" % _short_guid(owner_guid),
+            field_name="SegmentsRC",
+            item_name="guid=%s" % _short_guid(tgt_guid),
+            item_guid=tgt_guid,
+            reason=reason,
+        ),
+        context,
+    )
+    return False
 
 
 def _wire_matched_nc_segments(context, target, plan):
@@ -21126,12 +21285,15 @@ def _reuse_or_create_with_guid(factory_iface, owner_collection, guid_str, target
         raise RuntimeError(f"GUID collision (issue #47): {problem}")
     existing = _cast_reused(existing, factory_iface)
     if not any(_guid_str_from(i) == guid_str for i in owner_collection):
-        try:
-            owner_collection.Add(existing)  # LCM: Add to an owning prop MOVES it
-        except Exception as e:  # noqa: BLE001
+        # LCM: Add to an owning prop MOVES it
+        _ok, _detail = _verified_add(
+            owner_collection, existing, item_guid=guid_str,
+            label="owner collection", catch=Exception)
+        if not _ok:
             raise RuntimeError(
                 f"GUID collision (issue #47): reparenting existing object "
-                f"{guid_str} into its source owner failed: {e!r}") from e
+                f"{guid_str} into its source owner failed: "
+                f"WRITE_FAILED: {_detail}")
     return existing, True
 
 
@@ -21171,7 +21333,10 @@ def _rebuild_sequence_members(seq_new, src_members, copy_member, reused):
         for member in src_members:
             cell = copy_member(member)
             if cell is not None:
-                members.Add(cell)
+                _ok, _detail = _verified_add(
+                    members, cell, label="MembersRS", catch=Exception)
+                if not _ok:
+                    raise RuntimeError(f"WRITE_FAILED: {_detail}")
         return
     old_count = members.Count
     added = 0
@@ -21179,7 +21344,14 @@ def _rebuild_sequence_members(seq_new, src_members, copy_member, reused):
         for member in src_members:
             cell = copy_member(member)
             if cell is not None:
-                members.Add(cell)
+                _ok, _detail = _verified_add(
+                    members, cell, label="MembersRS", catch=Exception)
+                if not _ok:
+                    # Raising here routes through the rollback below:
+                    # `added` counts only verified appends, so the
+                    # RemoveAt arithmetic can never trim old members
+                    # to make room for one that never landed.
+                    raise RuntimeError(f"WRITE_FAILED: {_detail}")
                 added += 1
     except Exception:
         # Roll back to the OLD members rather than trimming to a partial (or
@@ -21635,9 +21807,10 @@ def _report_dropped_nc_constraint_rs(
 
     When ``dropped`` is unwired, append a run-report ``Skip`` on
     ``context._exec_skips`` instead (issue #390 / #138)."""
+    detail = exc if isinstance(exc, str) else f"{type(exc).__name__}: {exc}"
     reason = (
         f"{rs_attr} constraint could not be wired "
-        f"({type(exc).__name__}: {exc})"
+        f"({detail})"
     )
     record = DroppedItemRecord(
         owner_kind="PhSimpleContextNC",
@@ -22369,12 +22542,15 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                                 f"PhSimpleContextNC guid={cell_guid} references "
                                 f"constraint guid={cg} absent from target after pre-pass"
                             )
-                        try:
-                            new_rs.Add(tgt_c)
-                        except (AttributeError, TypeError) as add_exc:
+                        _ok, _detail = _verified_add(
+                            new_rs, tgt_c, item_guid=cg, label=rs_attr,
+                            catch=(AttributeError, TypeError))
+                        if not _ok:
                             _report_dropped_nc_constraint_rs(
                                 _dropped_list, src_guid, cell_guid,
-                                rs_attr, cg, add_exc, context=context,
+                                rs_attr, cg,
+                                f"WRITE_FAILED: {_detail}",
+                                context=context,
                             )
                 except RuntimeError:
                     raise
@@ -22871,7 +23047,16 @@ def _detach_phon_rule_owned_tree(rule, target, keep_guids):
     def _detach(ctx, rhs, field, index):
         if ctx is None:
             return
-        pool.Add(ctx)  # reparent into the pool
+        # Reparent into the pool; an unverified detach must abort the
+        # rebuild before placements/obsolete bookkeeping claims it moved.
+        _ok, _detail = _verified_add(
+            pool, ctx, item_guid=_guid_str_from(ctx), label="ContextsOS",
+            catch=Exception)
+        if not _ok:
+            raise RuntimeError(
+                f"WRITE_FAILED: detaching context "
+                f"{_guid_str_from(ctx)} into PhPhonData.ContextsOS "
+                f"failed: {_detail}")
         if _guid_str_from(ctx) not in keep_guids:
             obsolete.append(ctx)
         else:
@@ -22923,8 +23108,16 @@ def _restore_detached_leftovers(rule, placements, pooled_guids, keep_guids):
                 restored += 1
             continue
         coll = rr.StrucDescOS if rhs is None else rhs.StrucChangeOS
-        coll.Insert(min(index, coll.Count), ctx)
-        restored += 1
+        _ok, _detail = _verified_insert(
+            coll, min(index, coll.Count), ctx, item_guid=g,
+            label=field, catch=Exception)
+        if _ok:
+            restored += 1
+        else:
+            import logging as _logging
+            _logging.getLogger("gramtrans.Lib.categories").warning(
+                "_restore_detached_leftovers: context %s not restored "
+                "to %s: WRITE_FAILED: %s", g, field, _detail)
     return restored
 
 

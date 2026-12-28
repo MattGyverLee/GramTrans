@@ -44,7 +44,8 @@ def test_try_add_lex_rel_targets_rs_member_records_drop():
     assert rec.field_name == "TargetsRS"
     assert rec.owner_guid == "rel-1"
     assert rec.item_guid == "mem-1"
-    assert "TargetsRS.Add failed" in rec.reason
+    assert "WRITE_FAILED" in rec.reason
+    assert "TypeError" in rec.reason
 
 
 def test_rebuild_targets_rs_in_source_order_records_per_member_add_failure():
@@ -87,5 +88,5 @@ def test_reproduce_lexical_relation_surfaces_targets_rs_add_failure(monkeypatch)
         src_rel, ctx, "gt", reproduced, dropped)
     assert out is not None
     assert any(
-        r.field_name == "TargetsRS" and "Add failed" in r.reason for r in dropped
+        r.field_name == "TargetsRS" and "WRITE_FAILED" in r.reason for r in dropped
     )

@@ -54,6 +54,7 @@ if __package__:
         _phoneme_env_field_diff_enabled,
     )
     from .ws_mapping import to_ws_map_dict
+    from .verified_write import verified_add
     from .lcm_unwrap import unwrap as _shared_unwrap
     from . import report as _report_module  # registers RunReport.build_from_plan
 else:
@@ -90,6 +91,7 @@ else:
         _phoneme_env_field_diff_enabled,
     )
     from ws_mapping import to_ws_map_dict  # type: ignore
+    from verified_write import verified_add  # type: ignore
     from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
     import report as _report_module  # registers RunReport.build_from_plan
 
@@ -1395,7 +1397,16 @@ def _execute_verb_vertical(
 
         wire = target_slots_by_guid.get(slot_guid)
         if wire is not None and not _ref_seq_contains(ref_seqs[kind], wire):
-            ref_seqs[kind].Add(wire)
+            # R6: catch=() preserves this path's raise-and-roll-back
+            # posture for a raising Add; only the silent no-op (member
+            # absent on read-back) is new -- warned, never counted wired.
+            ok, detail = verified_add(
+                ref_seqs[kind], wire, item_guid=slot_guid,
+                label=f"{kind}SlotsRS", catch=(), log=_log)
+            if not ok:
+                report_sink.Warning(
+                    f"  WRITE_FAILED: {kind} slot {slot_guid[:8]} not wired "
+                    f"into template reference sequence -- {detail}")
 
 
 # ============================================================================
@@ -2032,7 +2043,18 @@ def _create_template_with_guid(target, owner_pos, src_guid: str, src_props,
 
     factory = IMoInflAffixTemplateFactory(target.GetFactory(IMoInflAffixTemplateFactory))
     new_template = factory.Create(DotNetGuid.Parse(src_guid))
-    owner_pos.AffixTemplatesOS.Add(new_template)
+    # R6: a raising Add still bubbles (UOW roll-back, as before); a silent
+    # no-op returns None like the wrong-class skip above, so the caller
+    # falls back to lookup / skips the slot layer instead of wiring slots
+    # into an unowned template reported as created.
+    ok, detail = verified_add(
+        owner_pos.AffixTemplatesOS, new_template, item_guid=src_guid,
+        label="AffixTemplatesOS", catch=(), log=_log)
+    if not ok:
+        report_sink.Warning(
+            f"  WRITE_FAILED: Template not owned by POS -- {detail}  "
+            f"guid={src_guid}")
+        return None
     target.MorphRules.ApplySyncableProperties(new_template, src_props)
     cache = target.Cache
     apply_carrier_b(new_template, cache.DefaultAnalWs, tag)
@@ -2069,7 +2091,16 @@ def _create_slot_with_guid(target, owner_pos, src_guid: str, slot_name: str,
 
     factory = IMoInflAffixSlotFactory(target.GetFactory(IMoInflAffixSlotFactory))
     new_slot = factory.Create(DotNetGuid.Parse(src_guid))
-    owner_pos.AffixSlotsOC.Add(new_slot)
+    # R6: raising Add bubbles as before; silent no-op -> None (caller
+    # stores None and wires nothing) instead of a "created" unowned slot.
+    ok, detail = verified_add(
+        owner_pos.AffixSlotsOC, new_slot, item_guid=src_guid,
+        label="AffixSlotsOC", catch=(), log=_log)
+    if not ok:
+        report_sink.Warning(
+            f"  WRITE_FAILED: Slot {slot_name!r} not owned by POS -- "
+            f"{detail}  guid={src_guid}")
+        return None
     cache = target.Cache
     ws = cache.DefaultAnalWs
     IMoInflAffixSlot(new_slot).Name.set_String(ws, TsStringUtils.MakeString(slot_name, ws))
@@ -2611,7 +2642,16 @@ def _create_environment_with_guid(target, src_guid: str, report_sink,
     factory = IPhEnvironmentFactory(target.GetFactory(IPhEnvironmentFactory))
     new_env = factory.Create(DotNetGuid.Parse(src_guid))
     cache = target.Cache
-    cache.LangProject.PhonologicalDataOA.EnvironmentsOS.Add(new_env)
+    # R6: raising Add bubbles as before; silent no-op -> None (caller
+    # maps the GUID to None and allomorph wiring warns + skips it).
+    ok, detail = verified_add(
+        cache.LangProject.PhonologicalDataOA.EnvironmentsOS, new_env,
+        item_guid=src_guid, label="EnvironmentsOS", catch=(), log=_log)
+    if not ok:
+        report_sink.Warning(
+            f"  WRITE_FAILED: PhEnvironment not owned by PhonologicalData "
+            f"-- {detail}  guid={src_guid}")
+        return None
     # Carrier B residue (PhEnvironment has Description).
     ws = cache.DefaultAnalWs
     apply_carrier_b(new_env, ws, tag)
@@ -2724,13 +2764,19 @@ def _create_inflaff_msa_null_tolerant(target, new_sense, target_verb, slot_objs,
         IMoInflAffMsa(new_msa).PartOfSpeechRA = None
     except Exception:
         pass  # LCM may refuse — leave whatever default it set.
-    # Wire slots.
+    # Wire slots. R6: the old except-pass swallowed a raising Add and a
+    # silent no-op alike; both now warn (the MSA itself still returns --
+    # null-tolerant posture -- but no slot is claimed landed: the caller
+    # reports the live SlotsRC.Count, which excludes the absent slot).
     new_ia = IMoInflAffMsa(new_msa)
     for slot_obj in slot_objs:
-        try:
-            new_ia.SlotsRC.Add(slot_obj)
-        except Exception:
-            pass
+        ok, detail = verified_add(
+            new_ia.SlotsRC, slot_obj, label="SlotsRC",
+            catch=Exception, log=_log)
+        if not ok:
+            report_sink.Warning(
+                f"  [EXCL-LOSSY] WRITE_FAILED: slot not wired into "
+                f"null-POS MSA SlotsRC -- {detail}")
     return new_msa
 
 
@@ -2827,7 +2873,19 @@ def _create_allomorph_with_guid(target, new_entry, src_guid: str, src_allo, sour
     if entry_ie.LexemeFormOA is None:
         entry_ie.LexemeFormOA = new_allo
     else:
-        entry_ie.AlternateFormsOS.Add(new_allo)
+        # R6: raising Add bubbles as before; silent no-op -> None (like
+        # the factory-unavailable skip above) before identity_remap /
+        # props / the "created" Info claim an unowned allomorph. No
+        # item_guid: a GUID-fallback mint would not match src_guid, so
+        # read-back matches the created object's own identity/GUID.
+        ok, detail = verified_add(
+            entry_ie.AlternateFormsOS, new_allo,
+            label="AlternateFormsOS", catch=(), log=_log)
+        if not ok:
+            report_sink.Warning(
+                f"  WRITE_FAILED: IMoAffixAllomorph not owned by entry "
+                f"-- {detail}  guid={src_guid[:8]}")
+            return None
 
     new_guid = str(ICmObject(new_allo).Guid).lower()
     if new_guid != src_guid:
@@ -2868,7 +2926,16 @@ def _create_allomorph_with_guid(target, new_entry, src_guid: str, src_allo, sour
         if tgt_env is None:
             report_sink.Warning(f"  [L3] Allomorph references env {env_guid[:8]} not in target")
             continue
-        new_ia.PhoneEnvRC.Add(tgt_env)
+        # R6: raising Add bubbles as before; silent no-op warns + moves
+        # on (the allomorph itself landed, so its "created" Info stands;
+        # only this env wiring is reported lost).
+        ok, detail = verified_add(
+            new_ia.PhoneEnvRC, tgt_env, item_guid=env_guid,
+            label="PhoneEnvRC", catch=(), log=_log)
+        if not ok:
+            report_sink.Warning(
+                f"  [L3] WRITE_FAILED: env {env_guid[:8]} not wired into "
+                f"allomorph PhoneEnvRC -- {detail}")
     cache = target.Cache
     apply_residue(new_allo, cache.DefaultAnalWs, tag)
     report_sink.Info(f"  IMoAffixAllomorph created  src={src_guid[:8]}  new={new_guid[:8]}")
@@ -3275,14 +3342,23 @@ def _wire_enriched_template_slots(src_tpl, new_tpl, tgt_pos, target,
                 except Exception:  # noqa: BLE001 -- reported as unresolved below
                     pass
             slot = slot_index.get(sg)
-            try:
-                if slot is None:
-                    raise LookupError("slot not (yet) present in the destination")
-                tgt_seq.Add(slot)
-                have.add(sg)
-            except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
-                reason = (f"template slot reference not wired: "
-                          f"{type(exc).__name__}: {exc}")
+            # R6: a silent Add no-op produces the same drop + Warning as
+            # a raising one, and `have` is only marked on verified
+            # read-back.
+            reason = None
+            if slot is None:
+                reason = ("template slot reference not wired: LookupError: "
+                          "slot not (yet) present in the destination")
+            else:
+                ok, detail = verified_add(
+                    tgt_seq, slot, item_guid=sg, label=seq_name,
+                    catch=Exception, log=_log)
+                if ok:
+                    have.add(sg)
+                else:
+                    reason = (f"template slot reference not wired: "
+                              f"WRITE_FAILED: {detail}")
+            if reason is not None:
                 drops.append(DroppedItemRecord(
                     owner_kind=_ENRICH_OWNER_KIND, owner_guid=src_guid,
                     owner_label=src_guid,
@@ -3299,7 +3375,7 @@ def _create_collection_child(spec, child, receiver, live, target):
     """Create one owned child, GUID preserved, and attach it.
 
     UNOWNED_THEN_ADD -> `categories.create_with_guid(factory, guid, kind)` then
-    `live.Add(new)`. OWNER_TAKING -> `factory.Create(guid, owner)`, the shape
+    a verified add to `live`. OWNER_TAKING -> `factory.Create(guid, owner)`, the shape
     `categories.gram_categories_execute_action` already uses live for a
     sub-POS, with the SAME GUID-fallback logging `create_with_guid` performs
     (`owned._log_guid_fallback`) so an unpreserved identity is never silent.
@@ -3338,13 +3414,23 @@ def _create_collection_child(spec, child, receiver, live, target):
                 new_child = factory.Create()
             except Exception as exc:  # noqa: BLE001
                 return None, f"create failed: {type(exc).__name__}: {exc}"
-            live.Add(new_child)
+            # R6 (#867): absent on read-back -> (None, reason), so the
+            # caller drops + warns instead of counting `added`.
+            ok, detail = verified_add(
+                live, new_child, item_guid=child_guid or "",
+                label=spec.owning_field, catch=Exception, log=_log)
+            if not ok:
+                return None, f"WRITE_FAILED: {detail}"
         return new_child, ""
 
     new_child = cats.create_with_guid(factory, child_guid, spec.owning_field)
     if new_child is None:
         return None, f"create failed for {spec.owning_field} via {factory_name}"
-    live.Add(new_child)
+    ok, detail = verified_add(
+        live, new_child, item_guid=child_guid or "",
+        label=spec.owning_field, catch=Exception, log=_log)
+    if not ok:
+        return None, f"WRITE_FAILED: {detail}"
     return new_child, ""
 
 

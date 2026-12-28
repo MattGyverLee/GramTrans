@@ -20,12 +20,18 @@ class _Refusing(list):
     Add = staticmethod(_boom)
 
 
+class _Coll(list):
+    # Real membership: R6 verified_add read-backs the owning collection.
+    def Add(self, item):
+        self.append(item)
+
+
 def _ctx(**kw):
     env = _obj("item")
     lang = SimpleNamespace(
         PhonologicalDataOA=SimpleNamespace(EnvironmentsOS=[env]),
-        MorphologicalDataOA=SimpleNamespace(AdhocCoProhibitionsOC=SimpleNamespace(
-            Add=lambda _o: None)))
+        MorphologicalDataOA=SimpleNamespace(
+            AdhocCoProhibitionsOC=_Coll()))
     return SimpleNamespace(
         target_handle=SimpleNamespace(Cache=SimpleNamespace(
             LangProject=lang, DefaultAnalWs=1)), **kw)

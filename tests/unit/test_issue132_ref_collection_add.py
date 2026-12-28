@@ -73,7 +73,8 @@ def test_add_resolved_records_drop_on_add_failure():
     rec = dropped[0]
     assert rec.field_name == "DoNotPublishInRC"
     assert rec.owner_guid == "sense-1"
-    assert "reference collection Add failed" in rec.reason
+    assert "WRITE_FAILED" in rec.reason
+    assert "TypeError" in rec.reason
 
 
 def test_apply_reference_fields_records_drop_when_collection_add_raises(monkeypatch):
@@ -175,4 +176,4 @@ def test_owned_apply_child_refs_records_drop_when_collection_add_raises(monkeypa
     )
     assert len(dropped) == 1
     assert dropped[0].field_name == "DoNotPublishInRC"
-    assert "reference collection Add failed" in dropped[0].reason
+    assert "WRITE_FAILED" in dropped[0].reason

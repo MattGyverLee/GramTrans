@@ -96,7 +96,8 @@ def test_collection_add_failure_reaches_exec_skips(monkeypatch):
 
     assert len(ctx._exec_skips) == 1
     assert "DoNotPublishInRC" in ctx._exec_skips[0].detail
-    assert "reference collection Add failed" in ctx._exec_skips[0].detail
+    assert "WRITE_FAILED" in ctx._exec_skips[0].detail
+    assert "TypeError" in ctx._exec_skips[0].detail
 
 
 def test_cyclic_drop_record_routes_to_exec_skips():

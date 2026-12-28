@@ -36,6 +36,7 @@ def test_template_slot_add_failure_appends_exec_skip_when_no_drop_collector():
     assert skip.source_guid == "tpl-guid"
     assert skip.reason == SkipReason.DEPENDENCY_UNRESOLVED
     assert "PrefixSlotsRS" in skip.detail
+    assert "WRITE_FAILED" in skip.detail
     assert "TypeError" in skip.detail
 
 

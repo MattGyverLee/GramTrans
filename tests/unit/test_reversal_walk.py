@@ -321,6 +321,14 @@ class _FakeLcmShapedMultiString:
     def set_String(self, ws, value) -> None:  # noqa: N802 -- mirrors LCM
         self.calls.append((ws, value))
 
+    def get_String(self, ws):  # noqa: N802 -- read-back for #873
+        for ws_key, val in reversed(self.calls):
+            if ws_key == ws:
+                if hasattr(val, "Text"):
+                    return val
+                return _FakeTsString(val if isinstance(val, str) else str(val))
+        return _FakeTsString("")
+
 
 class _FakeEntryWithForm:
     def __init__(self, ms) -> None:
@@ -367,6 +375,12 @@ def test_lowercase_fake_setter_still_wins():
 
         def set_string(self, ws_id, text):
             self.lower.append((ws_id, text))
+
+        def get_string(self, ws_id):
+            for w, t in self.lower:
+                if w == ws_id:
+                    return t
+            return None
 
         def set_String(self, ws, value):  # noqa: N802
             self.upper.append((ws, value))

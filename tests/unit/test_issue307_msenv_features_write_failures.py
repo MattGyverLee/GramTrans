@@ -154,8 +154,9 @@ def test_every_failed_spec_is_reported_and_no_empty_structure_left(factories):
     src, ctx = _case(**factories)
     new_allo, dropped = _move(src, ctx)
     assert [r.item_guid for r in dropped] == ["val-1", "val-2"]
-    assert {r.reason for r in dropped} == {
-        owned._MSENV_FEATSPEC_WRITE_FAILED_REASON}
+    # R6/#869: Add failures append " ({detail})" to the reason.
+    assert all(r.reason.startswith(
+        owned._MSENV_FEATSPEC_WRITE_FAILED_REASON) for r in dropped)
     assert new_allo.MsEnvFeaturesOA is None
 
 

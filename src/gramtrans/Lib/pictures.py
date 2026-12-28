@@ -40,9 +40,12 @@ and reported via a ``DroppedItemRecord`` -- this module MUST never raise.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import shutil
 import tempfile
+
+_log = logging.getLogger("gramtrans.Lib.pictures")
 
 if __package__:
     from .models import (
@@ -52,6 +55,7 @@ if __package__:
     )
     from . import references as _references
     from . import owned as _owned
+    from .verified_write import verified_add
 else:  # pragma: no cover - exercised only under the FlexTools sys.path convention
     from models import (  # type: ignore
         dropped_identity as _dropped_identity,
@@ -60,6 +64,7 @@ else:  # pragma: no cover - exercised only under the FlexTools sys.path conventi
     )
     import references as _references  # type: ignore
     import owned as _owned  # type: ignore
+    from verified_write import verified_add  # type: ignore
 
 
 # The five layout scalars carried verbatim (data-model.md / research R1). Enum
@@ -421,17 +426,20 @@ def _append_owned_picture(new_sense, picture) -> None:
     coll = getattr(new_sense, "PicturesOS", None)
     if coll is None:
         return
-    add = getattr(coll, "Add", None)
-    if callable(add):
-        try:
-            add(picture)
-            return
-        except (AttributeError, TypeError):
-            pass
     try:
-        coll.append(picture)
-    except (AttributeError, TypeError):
-        pass
+        ok, detail = verified_add(
+            coll, picture, label="PicturesOS", catch=(TypeError,), log=_log)
+    except AttributeError:
+        # No LCM Add surface (plain list double): append, as before.
+        try:
+            coll.append(picture)
+        except (AttributeError, TypeError):
+            _log.warning("PicturesOS append failed for picture",
+                         exc_info=True)
+        return
+    if not ok:
+        _log.warning(
+            "PicturesOS Add did not land picture: WRITE_FAILED: %s", detail)
 
 
 def _set_cmfile_internal_path(cmfile, internal_path) -> None:
@@ -445,7 +453,7 @@ def _set_cmfile_internal_path(cmfile, internal_path) -> None:
         pass
 
 
-def _own_file_in_pictures_folder(ctx, cmfile) -> None:
+def _own_file_in_pictures_folder(ctx, cmfile) -> bool:
     """Best-effort: own a raw-created `CmFile` under the target's Local
     Pictures `CmFolder`, creating that folder if the project has none yet.
 
@@ -454,13 +462,19 @@ def _own_file_in_pictures_folder(ctx, cmfile) -> None:
     on the unowned file -- same hazard as flexicon #226). A clean target has an
     EMPTY `LangProject.PicturesOC`, so `PicturesOC[0]` is not safe; get-or-create
     the "Local Pictures" folder exactly as flexicon MediaOperations does.
-    No-op offline (fakes have no Cache)."""
+    No-op offline (fakes have no Cache).
+
+    Returns True when the caller may wire `PictureFileRA` (file verified
+    owned, or the offline no-op); False when ownership was attempted and
+    did not land (R6: a silent Add no-op is logged, and the caller must
+    not assign the still-unowned file). Never raises (G7)."""
     target = _target_handle(ctx)
     try:
         cache = target.Cache
         lp = cache.LangProject
     except Exception:
-        return
+        return True  # offline no-op: proceed exactly as before
+    owned = False
     try:
         folder = None
         for f in lp.PicturesOC:
@@ -476,13 +490,32 @@ def _own_file_in_pictures_folder(ctx, cmfile) -> None:
             # has no source counterpart whose GUID could be preserved. The
             # GUID invariant covers objects copied from the source.
             folder = ff.Create()
-            lp.PicturesOC.Add(folder)
+            ok, detail = verified_add(
+                lp.PicturesOC, folder, label="PicturesOC",
+                catch=Exception, log=_log)
+            if not ok:
+                _log.warning(
+                    "WRITE_FAILED: Local Pictures folder not owned by "
+                    "LangProject -- %s; CmFile left unwired", detail)
+                return False
             ws = cache.DefaultAnalWs
             folder.Name.set_String(
                 ws, TsStringUtils.MakeString("Local Pictures", ws))
-        folder.FilesOC.Add(cmfile)
+        ok, detail = verified_add(
+            folder.FilesOC, cmfile, label="FilesOC",
+            catch=Exception, log=_log)
+        if not ok:
+            _log.warning(
+                "WRITE_FAILED: CmFile not owned by Pictures folder -- "
+                "%s; PictureFileRA left unwired", detail)
+            return False
+        owned = True
     except Exception:
-        pass
+        if not owned:
+            _log.warning(
+                "WRITE_FAILED: CmFile ownership failed before landing; "
+                "PictureFileRA left unwired", exc_info=True)
+    return owned
 
 
 def _create_picture_raw(ctx, new_sense, internal_path, existing_file=None,
@@ -517,8 +550,13 @@ def _create_picture_raw(ctx, new_sense, internal_path, existing_file=None,
                 # InternalPath: on a live host, setting InternalPath on an
                 # unowned CmFile raises System.NullReferenceException (same
                 # ordering hazard as flexicon #226). Ownership must come first.
-                _own_file_in_pictures_folder(ctx, cmfile)
-                _set_cmfile_internal_path(cmfile, internal_path)
+                # R6: ownership that did not land (silent Add no-op, logged
+                # there) must not proceed to InternalPath / PictureFileRA
+                # assignment on the still-unowned file.
+                if not _own_file_in_pictures_folder(ctx, cmfile):
+                    cmfile = None
+                else:
+                    _set_cmfile_internal_path(cmfile, internal_path)
     if cmfile is not None:
         try:
             _cast_picture(picture).PictureFileRA = cmfile

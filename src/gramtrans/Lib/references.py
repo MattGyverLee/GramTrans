@@ -35,6 +35,7 @@ if __package__:
     )
     from . import protection
     from .residue import strip_residue_text
+    from .verified_write import verified_add
 else:
     from models import (  # type: ignore
         DroppedItemRecord,
@@ -46,6 +47,7 @@ else:
     )
     import protection  # type: ignore
     from residue import strip_residue_text  # type: ignore
+    from verified_write import verified_add  # type: ignore
 
 
 # ============================================================================
@@ -1015,15 +1017,19 @@ def _add_to_owner(new_obj, owner_collection, factory_label: str, src_guid: str) 
     """Add `new_obj` to `owner_collection`; raise RuntimeError on failure so
     an orphaned Create() is never silently swallowed.
 
-    Mirrors `categories._safe_add_to_owner`.
+    Mirrors `categories._safe_add_to_owner`. R6: a silent Add no-op
+    (member absent on read-back) raises the same orphan-risk
+    RuntimeError as a raising Add, with the read-back detail.
     """
-    try:
-        owner_collection.Add(new_obj)
-    except Exception as e:
+    ok, detail = verified_add(
+        owner_collection, new_obj, item_guid=src_guid or "",
+        label=f"{factory_label} owner collection",
+        catch=Exception, log=_log)
+    if not ok:
         raise RuntimeError(
             f"Orphan risk: Create({src_guid}) succeeded for {factory_label} but "
-            f"Add-to-owner failed: {e!r}. Investigate target LCM state before retrying."
-        ) from e
+            f"Add-to-owner failed: {detail}. Investigate target LCM state before retrying."
+        )
 
 
 def _best_text(ms) -> str:

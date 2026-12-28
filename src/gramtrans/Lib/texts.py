@@ -49,6 +49,7 @@ if __package__:
     from . import categories as _categories_mod
     from . import references as _references
     from . import owned as _owned
+    from . import verified_write as _verified_write
 else:  # pragma: no cover - executed only when run as a bare script
     from models import (  # type: ignore
         DroppedItemRecord,
@@ -65,6 +66,7 @@ else:  # pragma: no cover - executed only when run as a bare script
     import categories as _categories_mod  # type: ignore
     import references as _references  # type: ignore
     import owned as _owned  # type: ignore
+    import verified_write as _verified_write  # type: ignore
 
 _log = logging.getLogger("gramtrans.Lib.texts")
 
@@ -1457,15 +1459,27 @@ def _apply_genres(plan, target, target_text, resolver_cache, tag, source,
         try:
             if coll is None:
                 coll = _text_genres_rc(target_text)
-            genre_guid = _guid_str(genre)
-            if genre_guid and any(_guid_str(g) == genre_guid for g in coll):
-                continue  # already attached -- idempotent
-            coll.Add(genre)
         except Exception as e:
             _log.warning("texts.apply: adding genre %s to text %s failed: %s: %s",
                          _guid_str(genre), text_guid, type(e).__name__, e)
             _drop(src, "text genre could not be added to the target text's "
                        f"GenresRC: {type(e).__name__}: {e}")
+            continue
+        # R6 verified write (#857): already attached is idempotent
+        # success; a silent Add no-op (or raised Add that did not land)
+        # is a WRITE_FAILED drop, never counted as attached.
+        ok, detail = _verified_write.verified_add(
+            coll, genre, item_guid=_guid_str(genre), label="GenresRC",
+            catch=(Exception,), skip_if_present=True, log=_log)
+        if not ok:
+            if "returned normally" in detail:
+                detail = "Add returned normally but member absent on read-back"
+            else:
+                _log.warning(
+                    "texts.apply: adding genre %s to text %s failed: %s",
+                    _guid_str(genre), text_guid, detail)
+            _drop(src, "WRITE_FAILED: text genre could not be added to the "
+                       f"target text's GenresRC: {detail}")
 
 
 def _apply_segment_notes(seg_plan, tgt_seg, dropped, ctx=None):
@@ -1564,15 +1578,19 @@ def _create_text_tag(target, target_text, tgt_seg, possibility, tt_ops,
         created = _safe(lambda: tt_ops.Create(target_text, possibility, tgt_seg, tgt_seg))
         if created is not None:
             return created
+    write_failures: list = []
     created = _safe(lambda: _raw_create_text_tag(
-        target, target_text, tgt_seg, possibility, src_tag_guid=src_tag_guid))
+        target, target_text, tgt_seg, possibility, src_tag_guid=src_tag_guid,
+        _failure_out=write_failures))
     if created is None:
+        reason = (write_failures[0] if write_failures
+                  else "text-markup tag reference could not be created")
         _categories_mod._append_dropped_once_or_exec_skip(
             dropped,
             DroppedItemRecord(
                 owner_kind="TextTag", owner_guid=seg_plan.source_guid or "?",
                 owner_label="", field_name="TagRA", item_name="",
-                item_guid="", reason="text-markup tag reference could not be created",
+                item_guid="", reason=reason,
             ),
             ctx,
             category=GrammarCategory.TEXTS,
@@ -1748,7 +1766,7 @@ def _log_segment_guid_loss(tgt_segments, seg_plans, text_label) -> int:
 
 
 def _raw_create_text_tag(target, target_text, tgt_seg, possibility,
-                         src_tag_guid=""):
+                         src_tag_guid="", *, _failure_out=None):
     """Raw-LCM per-segment `ITextTag` creation (R6 [PROBE]/T039).
 
     No flexicon wrapper exists for text-markup tags, so this is the Principle II
@@ -1763,16 +1781,39 @@ def _raw_create_text_tag(target, target_text, tgt_seg, possibility,
     from SIL.LCModel import IStText, ITextTagFactory  # lazy — absent offline
     contents = target.Texts.GetContents(target_text)
     st_text = IStText(contents)
+    tags_oc = st_text.TagsOC
     tag_obj = _owned._create_owned_via_factory(
         ITextTagFactory(target.GetFactory(ITextTagFactory)),
         src_tag_guid, "TextTag")
     if tag_obj is None:
         return None
-    st_text.TagsOC.Add(tag_obj)
+    # R6 verified write (#855): already-present returns the tag as-is;
+    # otherwise Add with read-back. The wiring assignments run either
+    # way (as before), but a tag absent on read-back returns None --
+    # never counted as created -- with WRITE_FAILED via _failure_out
+    # for the caller's drop/exec-skip sink.
+    tag_guid = src_tag_guid or _guid_str(tag_obj)
+    confirmed, _ = _verified_write.collection_contains(
+        tags_oc, tag_obj, tag_guid)
+    if confirmed:
+        return tag_obj
+    ok, detail = _verified_write.verified_add(
+        tags_oc, tag_obj, item_guid=tag_guid, label="TagsOC",
+        catch=(Exception,), log=_log)
     tag_obj.TagRA = possibility
     tag_obj.BeginSegmentRA = tgt_seg
     tag_obj.EndSegmentRA = tgt_seg
-    return tag_obj
+    if ok:
+        return tag_obj
+    if "returned normally" in detail:
+        detail = ("Add returned normally but the tag is absent from "
+                  "TagsOC on read-back")
+    _log.warning(
+        "texts._raw_create_text_tag: TagsOC write failed for tag %s: %s",
+        tag_guid, detail)
+    if _failure_out is not None:
+        _failure_out.append(f"WRITE_FAILED: {detail}")
+    return None
 
 
 def _raw_create_blank_paragraph(target, target_text, ws_handle, guid=None):
@@ -1819,7 +1860,22 @@ def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None):
         except Exception:  # noqa: BLE001 -- malformed -> fall back to a new GUID
             parsed = None
     para = factory.Create(parsed) if parsed is not None else factory.Create()
-    text_obj.ContentsOA.ParagraphsOS.Add(para)
+    # R6 verified write: a silent ParagraphsOS Add no-op must not be
+    # returned/counted as a created paragraph. Return None -- the
+    # caller's `_safe`/drop posture (blank: reported drop, not created;
+    # whitespace: logged fallback to the stripping wrapper). Contents
+    # is only written once ownership is confirmed.
+    ok, detail = _verified_write.verified_add(
+        text_obj.ContentsOA.ParagraphsOS, para,
+        item_guid=str(guid) if guid else _guid_str(para),
+        label="ParagraphsOS", catch=(Exception,), log=_log)
+    if not ok:
+        if "returned normally" in detail:
+            detail = ("Add returned normally but the paragraph is absent "
+                      "from ParagraphsOS on read-back")
+        _log.warning(
+            "texts._raw_create_paragraph: WRITE_FAILED: %s", detail)
+        return None
     # VERBATIM -- no strip(). This is the whole point of the raw path.
     para.Contents = TsStringUtils.MakeString(content or "", ws_handle)
     return para
