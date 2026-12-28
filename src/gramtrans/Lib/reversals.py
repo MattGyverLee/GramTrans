@@ -894,7 +894,6 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
             factory, decision.source_entry_guid, "ReversalIndexEntry")
         if new_sub is None:
             raise RuntimeError("IReversalIndexEntryFactory create returned None")
-        parent_entry.SubentriesOS.Add(new_sub)
     except Exception as exc:
         _log.warning(
             "reversals._create_sub_entry: create failed for %s: %s",
@@ -910,6 +909,53 @@ def _create_sub_entry(target, parent_entry, primary_ws_id, primary_text, first_s
             reason=f"create failed: {exc}",
         ))
         return None
+    subentries = getattr(parent_entry, "SubentriesOS", None)
+    if subentries is None:
+        _report_reversal_drop(dropped, ctx, DroppedItemRecord(
+            owner_kind="ReversalIndexEntry",
+            owner_guid=decision.source_entry_guid,
+            owner_label="",
+            field_name="SubentriesOS",
+            item_name=primary_text,
+            item_guid=decision.source_entry_guid,
+            reason="SubentriesOS unavailable on parent entry",
+        ))
+        return None
+    if __package__:
+        from . import categories as _categories_mod
+    else:  # pragma: no cover
+        import categories as _categories_mod  # type: ignore
+    _already_has = _categories_mod._collection_already_has
+    if not _already_has(subentries, new_sub):
+        add_error = None
+        try:
+            subentries.Add(new_sub)
+        except Exception as exc:
+            add_error = f"{type(exc).__name__}: {exc}"
+            _log.warning(
+                "reversals._create_sub_entry: SubentriesOS.Add failed for %s: %s",
+                decision.source_entry_guid, exc, exc_info=True,
+            )
+        if _already_has(subentries, new_sub):
+            if add_error:
+                _log.warning(
+                    "reversals._create_sub_entry: SubentriesOS.Add raised but "
+                    "read-back shows sub-entry %s present (%s)",
+                    decision.source_entry_guid, add_error,
+                )
+        else:
+            fail_detail = add_error or (
+                "Add returned normally but member absent on read-back")
+            _report_reversal_drop(dropped, ctx, DroppedItemRecord(
+                owner_kind="ReversalIndexEntry",
+                owner_guid=decision.source_entry_guid,
+                owner_label="",
+                field_name="SubentriesOS",
+                item_name=primary_text,
+                item_guid=decision.source_entry_guid,
+                reason=f"WRITE_FAILED: {fail_detail}",
+            ))
+            return None
     _set_reversal_form_alt(
         new_sub, target, primary_ws_id, primary_text,
         dropped, decision.source_entry_guid, ctx)
