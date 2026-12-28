@@ -36,7 +36,8 @@ def test_rest_of_allos_add_failure_records_drop():
     assert isinstance(rec, DroppedItemRecord)
     assert rec.field_name == "RestOfAllosRS"
     assert rec.owner_kind == "MoAlloAdhocProhib"
-    assert "RestOfAllosRS.Add failed" in rec.reason
+    assert "WRITE_FAILED" in rec.reason
+    assert "TypeError" in rec.reason
 
 
 def test_rest_of_morphs_missing_collection_records_drop():

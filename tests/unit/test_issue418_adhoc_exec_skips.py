@@ -75,7 +75,9 @@ def test_rest_rs_add_failure_reaches_exec_skips():
     )
     assert ok is False
     assert len(ctx._exec_skips) == 1
-    assert "Add failed" in ctx._exec_skips[0].detail
+    # #837: Add failures now report WRITE_FAILED detail (parity with #835).
+    assert "WRITE_FAILED" in ctx._exec_skips[0].detail
+    assert "Add rejected" in ctx._exec_skips[0].detail
 
 
 def test_rest_rs_missing_collection_reaches_exec_skips():

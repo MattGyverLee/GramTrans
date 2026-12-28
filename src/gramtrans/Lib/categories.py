@@ -6655,25 +6655,38 @@ def _try_add_adhoc_rest_rs_member(rule, field_name, member, rule_guid, dropped,
             ),
         ), ctx)
         return False
+    import logging as _logging
+    log = _logging.getLogger("gramtrans.Lib.categories")
+    add_error = None
     try:
         coll.Add(member)
-        return True
     except (AttributeError, TypeError) as exc:
-        import logging as _logging
-        _logging.getLogger("gramtrans.Lib.categories").warning(
+        add_error = f"{type(exc).__name__}: {exc}"
+        log.warning(
             "adhoc rule %s %s.Add failed for member %s: %s",
-            rule_guid, field_name, m_guid, exc, exc_info=True,
+            rule_guid, field_name, m_guid, add_error, exc_info=True,
         )
-        _report_adhoc_drop(dropped, DroppedItemRecord(
-            owner_kind=owner_kind,
-            owner_guid=rule_guid,
-            owner_label="",
-            field_name=field_name,
-            item_name=m_guid or field_name,
-            item_guid=m_guid or "",
-            reason=f"{field_name}.Add failed: {exc}",
-        ), ctx)
-        return False
+    confirmed, readback_error = _infl_feat_in_collection(coll, member, m_guid)
+    if confirmed:
+        if add_error:
+            log.warning(
+                "adhoc rule %s: %s.Add raised but read-back shows "
+                "member %s present (%s)",
+                rule_guid, field_name, m_guid, add_error,
+            )
+        return True
+    fail_detail = add_error or readback_error or (
+        f"{field_name}.Add returned normally but member absent on read-back")
+    _report_adhoc_drop(dropped, DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=rule_guid,
+        owner_label="",
+        field_name=field_name,
+        item_name=m_guid or field_name,
+        item_guid=m_guid or "",
+        reason=f"WRITE_FAILED: {fail_detail}",
+    ), ctx)
+    return False
 
 
 
