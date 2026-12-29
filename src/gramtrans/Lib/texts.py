@@ -1219,7 +1219,10 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
         # as-is (`already`) is a no-op and must not be re-stamped: that
         # appended a fresh run-id line on every re-run (issue #87).
         if _created or _paras_created > 0:
-            _safe(lambda: apply_residue(target_text, default_vern_handle, tag, class_name="Text"))
+            _apply_residue_or_report(
+                target_text, default_vern_handle, tag, "Text",
+                dropped=dropped, ctx=ctx,
+                owner_guid=plan.source_guid or "?", owner_label=plan.title)
         if already:
             _already += 1
     if report_sink is not None and hasattr(report_sink, "Info"):
@@ -2017,7 +2020,11 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
             )
             continue
         _created_paras += 1
-        _safe(lambda: apply_residue(new_para, default_vern_handle, tag, class_name="StTxtPara"))
+        _apply_residue_or_report(
+            new_para, default_vern_handle, tag, "StTxtPara",
+            dropped=dropped, ctx=ctx,
+            owner_guid=para_plan.source_guid or "?",
+            owner_label=plan.title)
 
         # Align target segments to source segments positionally; append
         # sentences for any the parser did not produce.
@@ -2117,6 +2124,39 @@ def _set_if(ops, method, obj, value):
     if fn is None:
         return
     _safe(lambda: fn(obj, value))
+
+
+def _apply_residue_or_report(obj, ws, tag, class_name, *, dropped, ctx,
+                             owner_guid, owner_label=""):
+    """Issue #889 / #138: never let `apply_residue` failures vanish in `_safe`.
+
+    Feature 026 tags through Carrier B; **#884** raises `WRITE_FAILED` when the
+    Description write does not read back. Grammar create paths surface that;
+    these Move sites must emit `dropped` / `ctx._exec_skips` like **#486**."""
+    if __package__:
+        from .residue import apply_residue
+    else:  # pragma: no cover
+        from residue import apply_residue  # type: ignore
+    try:
+        apply_residue(obj, ws, tag, class_name=class_name)
+    except RuntimeError as exc:
+        msg = str(exc)
+        if "WRITE_FAILED" not in msg:
+            raise
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind=class_name or "ImportResidue",
+                owner_guid=owner_guid or "?",
+                owner_label=owner_label,
+                field_name="Description",
+                item_name="[GT-Tag]",
+                item_guid="",
+                reason=msg,
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
 
 
 def _safe(thunk):

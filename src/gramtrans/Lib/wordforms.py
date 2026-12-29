@@ -990,10 +990,6 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
     """
     if not plans:
         return None
-    if __package__:
-        from .residue import apply_residue
-    else:  # pragma: no cover
-        from residue import apply_residue  # type: ignore
 
     wf_ops = getattr(target, "Wordforms", None)
     wa_ops = getattr(target, "WfiAnalyses", None)
@@ -1089,10 +1085,15 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
         # Verdict write (the crux).
         _write_verdict(plan, wa_ops, analysis_obj, agent)
 
-        _texts._safe(lambda: apply_residue(
-            wordform, default_analysis_handle, tag, class_name="WfiWordform"))
-        _texts._safe(lambda: apply_residue(
-            analysis_obj, default_analysis_handle, tag, class_name="WfiAnalysis"))
+        _texts._apply_residue_or_report(
+            wordform, default_analysis_handle, tag, "WfiWordform",
+            dropped=dropped, ctx=ctx,
+            owner_guid=getattr(wordform, "guid", None) or plan.source_guid or "?",
+            owner_label="")
+        _texts._apply_residue_or_report(
+            analysis_obj, default_analysis_handle, tag, "WfiAnalysis",
+            dropped=dropped, ctx=ctx,
+            owner_guid=plan.source_guid or "?", owner_label="")
 
     _log_analysis_fp_fallback(fp_fallback_hits, guid_hits, considered)
     return None
