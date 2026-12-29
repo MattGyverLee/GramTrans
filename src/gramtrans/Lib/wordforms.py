@@ -1520,11 +1520,31 @@ def plan_alignment(segment, ctx, dropped) -> List:
     target maps built by `apply_analyses` (R7)."""
     source = getattr(ctx, "source_handle", None)
     seg_ops = getattr(source, "Segments", None) if source is not None else None
-    tokens = []
+    seg_guid = _guid_str(segment) or "?"
+    tokens: list = []
+    read_err = None
     if seg_ops is not None and hasattr(seg_ops, "GetAnalyses"):
-        tokens = _texts._safe(lambda: list(seg_ops.GetAnalyses(segment) or [])) or []
+        try:
+            tokens = list(seg_ops.GetAnalyses(segment) or [])
+        except Exception as exc:  # noqa: BLE001 -- reported when no fallback
+            read_err = exc
     if not tokens:
         tokens = list(getattr(segment, "analyses_rs", None) or [])
+    if read_err is not None and not tokens:
+        _log.warning(
+            "plan_alignment: segment %s analyses could not be read: %s: %s",
+            seg_guid, type(read_err).__name__, read_err)
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="Segment",
+            owner_guid=seg_guid,
+            owner_label="",
+            field_name="AnalysesRS",
+            item_name="",
+            item_guid="",
+            reason=("segment analyses could not be read from the source: "
+                    f"{type(read_err).__name__}: {read_err}"),
+        ), ctx)
+        return []
     out: List[AlignmentToken] = []
     for tok in tokens:
         kind = _classify_token(source, tok)
