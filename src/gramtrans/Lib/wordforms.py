@@ -336,7 +336,7 @@ def _human_evaluation(source, analysis):
     return _live_human_evaluation(analysis)
 
 
-def _iter_segment_wordforms(source, segment):
+def _iter_segment_wordforms(source, segment, *, dropped=None, ctx=None):
     """Yield the (wordform, [analyses]) pairs occurring in a segment.
 
     Uses `Segments.GetAnalyses` (tokens) and groups by owning wordform via
@@ -368,11 +368,32 @@ def _iter_segment_wordforms(source, segment):
         analysis = _normalize_token_to_analysis(tok)
         probe = analysis if analysis is not None else tok
         wf = None
+        owf_err = None
         if wa_ops is not None:
             try:
                 wf = wa_ops.GetOwningWordform(probe)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 -- reported for analysis tokens
+                owf_err = exc
                 wf = None
+        if owf_err is not None and analysis is not None:
+            seg_guid = _guid_str(segment) or "?"
+            a_guid = _guid_str(analysis) or "?"
+            _log.warning(
+                "plan_analyses: segment %s owning wordform for analysis %s "
+                "could not be read: %s: %s",
+                seg_guid, a_guid, type(owf_err).__name__, owf_err)
+            _report_texts_drop(dropped, DroppedItemRecord(
+                owner_kind="Segment",
+                owner_guid=seg_guid,
+                owner_label="",
+                field_name="OwningWordform",
+                item_name="",
+                item_guid=a_guid,
+                reason=("owning wordform could not be read for a segment "
+                        "analysis token: "
+                        f"{type(owf_err).__name__}: {owf_err}"),
+            ), ctx)
+            continue
         if wf is None:
             wf = tok  # bare wordform / punctuation token
         key = _guid_str(wf)
@@ -450,7 +471,8 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
     wf_ops = getattr(source, "Wordforms", None)
     plans: List[AnalysisPlan] = []
 
-    for wordform, tokens in _iter_segment_wordforms(source, segment):
+    for wordform, tokens in _iter_segment_wordforms(
+            source, segment, dropped=dropped, ctx=ctx):
         wf_form = {}
         if wf_ops is not None and hasattr(wf_ops, "GetForm"):
             wf_form = capture_per_ws(
