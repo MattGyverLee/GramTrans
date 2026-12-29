@@ -1539,15 +1539,36 @@ def _apply_segment_tags(seg_plan, target, target_text, tgt_seg, resolver_cache,
             spec.field_name, ctx=ctx)
         if decision is None:
             continue
-        possibility = _safe(lambda d=decision: _references.apply_reference(
-            d, target, None, spec, resolver_cache, tag,
-            ws_map=ws_map or None, source=source, dropped=dropped,
-            owner_guid=seg_plan.source_guid or "", owner_label="",
-        ))
+        src = getattr(decision, "source_item", None)
+        try:
+            possibility = _references.apply_reference(
+                decision, target, None, spec, resolver_cache, tag,
+                ws_map=ws_map or None, source=source, dropped=dropped,
+                owner_guid=seg_plan.source_guid or "", owner_label="",
+            )
+        except Exception as exc:  # noqa: BLE001 -- reported; never fall back
+            _log.warning(
+                "texts.apply: tag apply_reference failed for segment %s: %s: %s",
+                seg_plan.source_guid, type(exc).__name__, exc)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Segment",
+                    owner_guid=seg_plan.source_guid or "?",
+                    owner_label="",
+                    field_name=spec.field_name,
+                    item_name=_references._item_label(src) if src is not None else "",
+                    item_guid=_guid_str(src) if src is not None else "",
+                    reason=("text-markup tag reference apply failed on the target: "
+                            f"{type(exc).__name__}: {exc}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
+            continue
         if possibility is None:
             possibility = getattr(decision, "target_item", None)
         if possibility is None:
-            src = getattr(decision, "source_item", None)
             _categories_mod._append_dropped_once_or_exec_skip(
                 dropped,
                 DroppedItemRecord(
