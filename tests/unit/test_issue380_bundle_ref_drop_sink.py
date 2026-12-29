@@ -14,6 +14,9 @@ class _BundleOps:
     def Create(self, _analysis, guid=None):
         return SimpleNamespace()
 
+    def SetForm(self, bundle, text, handle):
+        self.wired["form"] = text
+
     def SetMorph(self, bundle, target):
         if self._fail_morph:
             raise TypeError("SetMorph refused")

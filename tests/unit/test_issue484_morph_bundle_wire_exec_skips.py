@@ -23,6 +23,9 @@ class _BundleOps:
     def Create(self, analysis_obj, guid=None):
         return object()
 
+    def SetForm(self, bundle, text, handle):
+        self.wired["form"] = text
+
     def SetMorph(self, b, x):
         self.wired["morph"] = x
 
