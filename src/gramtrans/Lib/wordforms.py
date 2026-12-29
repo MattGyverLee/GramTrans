@@ -307,7 +307,21 @@ def _live_human_evaluation(analysis):
     return None
 
 
-def _human_evaluation(source, analysis):
+def _report_human_eval_read_failure(dropped, ctx, owner_kind, owner_guid, exc) -> None:
+    """#138: GetHumanEvaluation read errors must not masquerade as parser-only."""
+    _report_texts_drop(dropped, DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=owner_guid or "?",
+        owner_label="",
+        field_name="HumanEvaluation",
+        item_name="",
+        item_guid="",
+        reason=("human evaluation could not be read from the source: "
+                f"{type(exc).__name__}: {exc}"),
+    ), ctx)
+
+
+def _human_evaluation(source, analysis, dropped=None, ctx=None):
     """Return the analysis's human evaluation object, or None (the FR-006 gate).
 
     Order: (1) the fake `WfiAnalyses.GetHumanEvaluation` ops hook; (2) a fake
@@ -316,18 +330,23 @@ def _human_evaluation(source, analysis):
     Paths (1)/(2) keep the offline fakes working; path (3) is the 2026-07-15
     live-proof fix (see `_live_human_evaluation` -- without it every live
     analysis was silently dropped)."""
+    analysis_guid = _guid_str(analysis) or "?"
     wa_ops = getattr(source, "WfiAnalyses", None)
     if wa_ops is not None and hasattr(wa_ops, "GetHumanEvaluation"):
         try:
             return wa_ops.GetHumanEvaluation(analysis)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- reported, not parser-only
+            _report_human_eval_read_failure(
+                dropped, ctx, "WfiAnalysis", analysis_guid, exc)
             return None
     # Fake object fallbacks (offline duck-typed analyses).
     fn = getattr(analysis, "GetHumanEvaluation", None)
     if callable(fn):
         try:
             return fn()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            _report_human_eval_read_failure(
+                dropped, ctx, "WfiAnalysis", analysis_guid, exc)
             return None
     fake_attr = getattr(analysis, "human_evaluation", None)
     if fake_attr is not None:
@@ -482,7 +501,7 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
                 # same analysis reached via multiple gloss tokens — plan once.
                 continue
             seen_analyses.add(akey)
-            evaluation = _human_evaluation(source, analysis)
+            evaluation = _human_evaluation(source, analysis, dropped, ctx)
             if evaluation is None:
                 # FR-006: parser-only / un-evaluated — excluded (countable via
                 # SC-001; nothing planned, no write).
@@ -610,22 +629,27 @@ def resolve_or_report_category(analysis, target, resolver_cache, dropped,
 # T030 — word-level gloss human-evaluation gate (FR-008, US4)
 # ===========================================================================
 
-def _gloss_human_evaluation(source, gloss):
+def _gloss_human_evaluation(source, gloss, dropped=None, ctx=None):
     """Return a WfiGloss's human evaluation, or None (the FR-008 gate).
 
     Prefers `WfiGlosses.GetHumanEvaluation`; tolerant of a duck-typed fake that
     exposes `GetHumanEvaluation` / `human_evaluation` on the gloss itself."""
+    gloss_guid = _guid_str(gloss) or "?"
     gl_ops = getattr(source, "WfiGlosses", None)
     if gl_ops is not None and hasattr(gl_ops, "GetHumanEvaluation"):
         try:
             return gl_ops.GetHumanEvaluation(gloss)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            _report_human_eval_read_failure(
+                dropped, ctx, "WfiGloss", gloss_guid, exc)
             return None
     fn = getattr(gloss, "GetHumanEvaluation", None)
     if callable(fn):
         try:
             return fn()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            _report_human_eval_read_failure(
+                dropped, ctx, "WfiGloss", gloss_guid, exc)
             return None
     fake_attr = getattr(gloss, "human_evaluation", None)
     if fake_attr is not None:
@@ -706,7 +730,7 @@ def plan_glosses(analysis, source, target, ctx, dropped) -> List:
 
     plans: List[GlossPlan] = []
     for gloss in glosses:
-        evaluation = _gloss_human_evaluation(source, gloss)
+        evaluation = _gloss_human_evaluation(source, gloss, dropped, ctx)
         if evaluation is None:
             # FR-008: parser-only / un-evaluated gloss — excluded, no write.
             _log.debug("plan_glosses: skip non-human-evaluated gloss %s",
