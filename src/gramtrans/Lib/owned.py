@@ -1330,7 +1330,7 @@ def walk_owned_children(src_owner, new_owner, ctx, tag, resolver_cache, dropped,
                         from . import virtual_ordering as _virtual_ordering
                     else:
                         import virtual_ordering as _virtual_ordering  # type: ignore
-                    _virtual_ordering.report_dropped_virtual_orderings(
+                    _virtual_ordering.queue_virtual_orderings(
                         "LexSense", src_child, ctx, dropped)
                 new_child = _copy_one_owned_child(
                     spec, src_child, new_owner, ctx, tag, resolver_cache, dropped)
@@ -1509,7 +1509,7 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
                         from . import virtual_ordering as _virtual_ordering
                     else:
                         import virtual_ordering as _virtual_ordering  # type: ignore
-                    _virtual_ordering.report_dropped_virtual_orderings(
+                    _virtual_ordering.queue_virtual_orderings(
                         "LexSense", src_child, ctx, dropped)
                 records.append(ReferenceDecisionRecord(
                     owner_kind=spec.owner_class,

@@ -9446,7 +9446,7 @@ def _plan_entry_reference_decisions(src_entry, context, target):
             from . import virtual_ordering as _virtual_ordering
         else:
             import virtual_ordering as _virtual_ordering  # type: ignore
-        _virtual_ordering.report_dropped_virtual_orderings(
+        _virtual_ordering.queue_virtual_orderings(
             "LexEntry", src_entry, context, dropped)
         # Issue #32 (C3 Preview twin): the entry-type decisions Move's
         # `_run_entryref_create_pass` will apply to each ref it creates --
@@ -9538,7 +9538,7 @@ def _plan_entry_reference_decisions(src_entry, context, target):
                 from . import virtual_ordering as _virtual_ordering
             else:
                 import virtual_ordering as _virtual_ordering  # type: ignore
-            _virtual_ordering.report_dropped_virtual_orderings(
+            _virtual_ordering.queue_virtual_orderings(
                 "LexSense", src_sense, context, dropped)
             # Feature 029 (T006): read-only Preview twin of the Move sense
             # loop's `pictures.reproduce_sense_pictures` call -- emits the
@@ -12415,7 +12415,7 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
         from . import virtual_ordering as _virtual_ordering
     else:
         import virtual_ordering as _virtual_ordering  # type: ignore
-    _virtual_ordering.report_dropped_virtual_orderings(
+    _virtual_ordering.queue_virtual_orderings(
         "LexEntry", src_entry, context, dropped)
 
     # Feature 024 (T031, US3, FR-008): register the entry into
@@ -12533,7 +12533,7 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
             from . import virtual_ordering as _virtual_ordering
         else:
             import virtual_ordering as _virtual_ordering  # type: ignore
-        _virtual_ordering.report_dropped_virtual_orderings(
+        _virtual_ordering.queue_virtual_orderings(
             "LexSense", src_sense, context, dropped)
         # Feature 029 (T006): reproduce this sense's pictures -- the CmPicture
         # object graph + each backing image asset into the target LinkedFiles

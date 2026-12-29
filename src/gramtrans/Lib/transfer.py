@@ -1172,6 +1172,19 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
         from categories import reproduce_reversal_entries  # type: ignore
     reproduce_reversal_entries(exec_ctx, tag, _resolver_cache, _dropped)
 
+    # Issue #310: VirtualOrdering final pass -- queued at the entry/sense
+    # closure sites, reproduced here once every owner and ItemsRS member
+    # this run transfers exists in the target (same settled-copy-set
+    # timing as the lexical-relation pass above). Unresolvable owners,
+    # items and failed writes land in `_dropped`, never silent.
+    if __package__:
+        from . import virtual_ordering as _virtual_ordering
+    else:
+        import virtual_ordering as _virtual_ordering  # type: ignore
+    _virtual_ordering.reproduce_virtual_orderings(
+        exec_ctx, _dropped,
+        identity_remap=getattr(plan, "identity_remap", None))
+
     # Feature 025 (full reversals, US3 T033): Part B `.fwdictconfig`
     # configuration-view file copy -- the sole write path for config views
     # (Preview's `Lib/preview.py.build_run_plan` only PLANS them via
