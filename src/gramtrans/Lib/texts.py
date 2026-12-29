@@ -1200,12 +1200,21 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
         else:
             _updated += 1
         # Non-string container props (FR-002).
-        _set_if(text_ops, "SetAbbreviation", target_text, plan.abbreviation)
+        _set_if(
+            text_ops, "SetAbbreviation", target_text, plan.abbreviation,
+            dropped=dropped, ctx=ctx,
+            owner_guid=plan.source_guid or "?",
+            owner_label=plan.title or UNTITLED_LABEL,
+            field_name="Abbreviation",
+        )
         if _created:
             _copy_text_source(plan, source, target, target_text, ws_map, dropped,
                               ctx)
         if plan.is_translated is not None:
-            _safe(lambda: text_ops.SetIsTranslated(target_text, plan.is_translated))
+            _apply_text_container_field(
+                lambda: text_ops.SetIsTranslated(target_text, plan.is_translated),
+                field_name="IsTranslated",
+                plan=plan, dropped=dropped, ctx=ctx)
         # Genres (FR-005) via the shared resolver.
         _apply_genres(plan, target, target_text, resolver_cache, tag, source,
                       ws_map, dropped, ctx)
@@ -2165,13 +2174,55 @@ def _first_mapped(ws_dict, ws_map, tgt_id2h) -> Optional[str]:
     return None
 
 
-def _set_if(ops, method, obj, value):
+def _apply_text_container_field(thunk, *, field_name, plan, dropped, ctx=None):
+    """Issue #902: FR-002 container writes must not vanish in `_safe`."""
+    try:
+        thunk()
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        _log.warning(
+            "apply_texts: text %s %s set failed: %s",
+            plan.source_guid, field_name, exc)
+        drop = DroppedItemRecord(
+            owner_kind="Text",
+            owner_guid=plan.source_guid or "?",
+            owner_label=plan.title or UNTITLED_LABEL,
+            field_name=field_name,
+            item_name="",
+            item_guid="",
+            reason=f"{field_name} set failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
+
+
+def _set_if(ops, method, obj, value, *, dropped=None, ctx=None,
+            owner_guid="?", owner_label="", field_name=None):
     if not value:
         return
     fn = getattr(ops, method, None)
     if fn is None:
         return
-    _safe(lambda: fn(obj, value))
+    if dropped is None and ctx is None:
+        _safe(lambda: fn(obj, value))
+        return
+    fname = field_name or (method[3:] if method.startswith("Set") else method)
+    try:
+        fn(obj, value)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning(
+            "apply_texts: text %s %s set failed: %s",
+            owner_guid, fname, exc)
+        drop = DroppedItemRecord(
+            owner_kind="Text",
+            owner_guid=owner_guid or "?",
+            owner_label=owner_label or "",
+            field_name=fname,
+            item_name=str(value),
+            item_guid="",
+            reason=f"{fname} set failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 def _apply_residue_or_report(obj, ws, tag, class_name, *, dropped, ctx,
