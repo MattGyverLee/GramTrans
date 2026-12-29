@@ -461,7 +461,7 @@ def _iter_segment_wordforms(source, segment, *, dropped=None, ctx=None):
         # wordform form and find-or-create the target wordform (2026-07-15 live
         # proof: without this, gloss-backed analyses grouped under the gloss,
         # `GetForm` returned empty, and the target wordform could not be made).
-        analysis = _normalize_token_to_analysis(tok)
+        analysis = _normalize_token_to_analysis(tok, dropped=dropped, ctx=ctx)
         probe = analysis if analysis is not None else tok
         wf = None
         if wa_ops is not None:
@@ -495,7 +495,7 @@ def _iter_segment_wordforms(source, segment, *, dropped=None, ctx=None):
         yield wf, seen[key]
 
 
-def _normalize_token_to_analysis(token):
+def _normalize_token_to_analysis(token, *, dropped=None, ctx=None):
     """Resolve a `Segment.AnalysesRS` token to the `IWfiAnalysis` to reproduce,
     or None for a non-analysis token (bare wordform / punctuation).
 
@@ -538,7 +538,17 @@ def _normalize_token_to_analysis(token):
         return None
     try:
         return IWfiAnalysis(gloss.Owner)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- gloss w/ unreadable owner
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiGloss",
+            owner_guid=_guid_str(token) or "?",
+            owner_label="",
+            field_name="Owner",
+            item_name="",
+            item_guid="",
+            reason=("segment gloss owning analysis could not be read "
+                    f"from the source: {type(exc).__name__}: {exc}"),
+        ), ctx)
         return None
 
 
@@ -585,7 +595,8 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
 
         seen_analyses = set()
         for token in tokens:
-            analysis = _normalize_token_to_analysis(token)
+            analysis = _normalize_token_to_analysis(
+                token, dropped=dropped, ctx=ctx)
             if analysis is None:
                 # bare wordform / punctuation token — no human analysis.
                 continue
@@ -1913,7 +1924,7 @@ def plan_alignment(segment, ctx, dropped) -> List:
             # `_wf_analysis_map`. The raw gloss token guid would never match.
             # (2026-07-15 live proof: without this only the 2 direct-analysis
             # tokens wired; all 204 gloss tokens dropped as "no referent".)
-            norm = _normalize_token_to_analysis(tok)
+            norm = _normalize_token_to_analysis(tok, dropped=dropped, ctx=ctx)
             source_guid = _guid_str(norm) if norm is not None else _guid_str(tok)
         else:
             source_guid = _guid_str(tok)
