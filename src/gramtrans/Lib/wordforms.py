@@ -668,12 +668,32 @@ def plan_glosses(analysis, source, target, ctx, dropped) -> List:
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
     tgt_ws_ids = target_ws_ids(target)
 
-    glosses = []
+    analysis_guid = _guid_str(analysis) or "?"
+    glosses: list = []
+    read_err = None
     if gl_ops is not None and hasattr(gl_ops, "GetAll"):
-        glosses = _texts._safe(lambda: list(gl_ops.GetAll(analysis) or [])) or []
+        try:
+            glosses = list(gl_ops.GetAll(analysis) or [])
+        except Exception as exc:  # noqa: BLE001 -- reported when no fallback
+            read_err = exc
     if not glosses:
         glosses = list(getattr(analysis, "glosses", None)
                        or getattr(analysis, "MeaningsOC", None) or [])
+    if read_err is not None and not glosses:
+        _log.warning(
+            "plan_glosses: analysis %s glosses could not be read: %s: %s",
+            analysis_guid, type(read_err).__name__, read_err)
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=analysis_guid,
+            owner_label="",
+            field_name="Glosses",
+            item_name="",
+            item_guid="",
+            reason=("analysis glosses could not be read from the source: "
+                    f"{type(read_err).__name__}: {read_err}"),
+        ), ctx)
+        return []
 
     plans: List[GlossPlan] = []
     for gloss in glosses:
