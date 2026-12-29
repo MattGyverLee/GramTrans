@@ -140,8 +140,11 @@ def build_target_guid_index(ctx, target) -> dict:
     return idx
 
 
-def _target_object_by_guid(target, guid: str):
-    """Best-effort live-target lookup by (source-preserved) GUID, or None."""
+def _target_object_by_guid(target, guid: str, *, dropped=None, ctx=None):
+    """Best-effort live-target lookup by (source-preserved) GUID, or None.
+
+    Returns ``_TARGET_GUID_READ_FAILED`` when ``Object`` raised (reported:
+    failure ≠ absent)."""
     if not guid:
         return None
     getter = getattr(target, "Object", None)
@@ -149,18 +152,32 @@ def _target_object_by_guid(target, guid: str):
         return None
     try:
         return getter(guid)
-    except Exception:
-        return None
+    except Exception as exc:  # noqa: BLE001 -- failure != missing referent
+        _report_drop(
+            dropped, ctx, "CmObject", guid, "Guid",
+            "target morph-bundle referent could not be read by GUID, "
+            "so wiring may be left unset: "
+            f"{type(exc).__name__}: {exc}",
+            item_guid=guid)
+        return _TARGET_GUID_READ_FAILED
 
 
-def _resolve_ref(ctx, target, field_name: str, referent) -> Optional[IdentityRef]:
+def _resolve_ref(ctx, target, field_name: str, referent, *,
+                 dropped=None) -> Optional[IdentityRef]:
     """Build an IdentityRef for a source morph-bundle referent, or None when the
     source did not set that reference (absent ≠ unresolved)."""
     if referent is None:
         return None
     guid = _guid_str(referent)
     idx = build_target_guid_index(ctx, target)
-    obj = idx.get(guid) or _target_object_by_guid(target, guid)
+    obj = idx.get(guid)
+    if obj is None:
+        obj = _target_object_by_guid(target, guid, dropped=dropped, ctx=ctx)
+    if obj is _TARGET_GUID_READ_FAILED:
+        return IdentityRef(
+            field_name=field_name, source_guid=guid,
+            target_obj=None, resolved=False,
+            target_lookup_read_failed=True)
     return IdentityRef(
         field_name=field_name, source_guid=guid,
         target_obj=obj, resolved=obj is not None,
@@ -1736,6 +1753,7 @@ _BUNDLE_REF_GETTERS = (
 )
 
 _BUNDLE_REF_READ_FAILED = object()
+_TARGET_GUID_READ_FAILED = object()
 
 
 def _bundle_referent(source_ops, bundle, field_name, getter_name, *,
@@ -1825,9 +1843,10 @@ def plan_morph_bundles(analysis, target, ctx, dropped, context_label="") -> List
             if referent is _BUNDLE_REF_READ_FAILED:
                 refs[field_name] = None
                 continue
-            ref = _resolve_ref(ctx, target, field_name, referent)
+            ref = _resolve_ref(ctx, target, field_name, referent, dropped=dropped)
             refs[field_name] = ref
-            if ref is not None and not ref.resolved:
+            if (ref is not None and not ref.resolved
+                    and not ref.target_lookup_read_failed):
                 # FR-016: unresolved referent — unlinked + reported, with the
                 # wordform (owner_label) + morpheme form (item_name) so the gap
                 # can be located and finished manually.

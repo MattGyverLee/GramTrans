@@ -5239,6 +5239,8 @@ class IdentityRef:
     source_guid: str           # source referent GUID
     target_obj: Any = None     # resolved target object, or None when 024 did not copy it
     resolved: bool = False     # target_obj is not None
+    # True when target.Object(guid) raised — reported at lookup, not "not copied".
+    target_lookup_read_failed: bool = False
 
 
 @dataclass(frozen=True)
