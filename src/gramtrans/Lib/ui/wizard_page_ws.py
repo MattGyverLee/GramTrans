@@ -23,6 +23,9 @@ What is deliberately absent
 """
 from __future__ import annotations
 
+import html
+import logging
+
 from PyQt6 import QtCore, QtWidgets
 
 if __package__:
@@ -35,6 +38,8 @@ else:
     )
     from wizard_page_base import _FlowPage  # type: ignore
     from ws_mapping import closest_ws_defaults, inactive_source_ws  # type: ignore
+
+_log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +101,9 @@ class _PageWritingSystems(_FlowPage):
         self._ws_map_defaults: dict = {}
         # Issue #305: inactive source WSs on a SKIP the operator never touched.
         self._default_skips: set = set()
+        # Enumeration failures from the current visit (source/target), shown
+        # as failure rows + a warning note instead of a silently short list.
+        self._ws_errors: list = []
 
         # Unnumbered: the run assigns the number on entry (FR-009a).
         self.setTitle("Writing Systems")
@@ -186,6 +194,7 @@ class _PageWritingSystems(_FlowPage):
         self._analysis_linked = set()
         self._ws_map_defaults = {}
         self._target_ws_ids = []
+        self._ws_errors = []
         self._vern_table.setRowCount(0)
         self._anal_table.setRowCount(0)
 
@@ -199,10 +208,30 @@ class _PageWritingSystems(_FlowPage):
             self._empty_note.setVisible(True)
             return
         if target is not None:
-            self._target_ws_ids = _enumerate_active_ws_ids(target)
+            target_errors: list = []
+            self._target_ws_ids = _enumerate_active_ws_ids(target, target_errors)
+            self._ws_errors.extend(
+                f"target writing systems: {e}" for e in target_errors)
         self._populate_ws_tables()
         empty = (self._vern_table.rowCount() == 0
                  and self._anal_table.rowCount() == 0)
+        if self._ws_errors:
+            # Failure-row pattern (T022, as on the sibling pages): a table
+            # left empty by a failed enumeration says so in a disabled row,
+            # and the note warns even when rows did load -- the list the
+            # operator is mapping from may be incomplete, which is not the
+            # same as the project having nothing to map.
+            for table in (self._vern_table, self._anal_table):
+                if table.rowCount() == 0:
+                    _show_ws_failure_row(table)
+            self._empty_note.setText(
+                "<i>Some writing systems could not be read, so this list "
+                "may be incomplete: "
+                + html.escape("; ".join(self._ws_errors))
+                + ". See the GramTrans log for the reason.</i>"
+            )
+            self._empty_note.setVisible(True)
+            return
         self._empty_note.setText(
             "<i>The source project reports no active writing systems, so there "
             "is nothing to map here.</i>" if empty else ""
@@ -216,7 +245,12 @@ class _PageWritingSystems(_FlowPage):
         Dual-role WS appears in both groups; the analysis row is linked to the
         vernacular choice until the user touches it independently.
         """
-        vern_ids, anal_ids = _enumerate_ws_by_kind(self._host)
+        source_errors: list = []
+        vern_ids, anal_ids = _enumerate_ws_by_kind(self._host, source_errors)
+        ws_errors = getattr(self, "_ws_errors", None)
+        if ws_errors is None:
+            ws_errors = self._ws_errors = []
+        ws_errors.extend(f"source writing systems: {e}" for e in source_errors)
         dual_ids = set(vern_ids) & set(anal_ids)
 
         # Feature 032 US4: pre-compute the best-effort correspondence defaults --
@@ -470,17 +504,54 @@ class _PageWritingSystems(_FlowPage):
         return WSMapping(entries=tuple(entries))
 
 
-def _enumerate_active_ws_ids(project) -> list:
+def _show_ws_failure_row(table) -> None:
+    """The sibling pages' failure row (T022), for this page's tables.
+
+    `_show_failure_row` itself is tree-shaped (and keyed to the FR-023
+    operation labels, which have no writing-systems row), so the pattern
+    is re-hosted here: one disabled row saying the read failed, so an
+    empty table cannot be mistaken for a project with no writing
+    systems. Only called on an empty table, so unlike the tree version
+    there is nothing to clear first."""
+    row = table.rowCount()
+    table.insertRow(row)
+    item = QtWidgets.QTableWidgetItem(
+        "(Reading writing systems failed. This list may be incomplete "
+        "-- see the GramTrans log for the reason.)"
+    )
+    item.setFlags(item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEnabled)
+    table.setItem(row, 0, item)
+    table.setSpan(row, 0, 1, 3)
+
+
+def _enumerate_active_ws_ids(project, errors: list | None = None) -> list:
     """Enumerate ACTIVE writing systems from a FLExProject.
 
     Active = analysis + vernacular writing systems currently active in the
     project (not the full installed superset). Falls back to an empty list
-    on any introspection failure.
+    on any introspection failure -- and appends the failure to ``errors``
+    (when given) whenever the returned list is degraded by it: empty
+    because attempts raised, or partial because an attempt raised
+    mid-list and no later attempt enumerated cleanly. A fallback that
+    enumerates cleanly recovers the list and reports nothing.
     """
-    ws_ids = []
+    ws_ids: list = []
+    failures: list = []
+    partial = False   # an attempt raised after contributing some ids
+    recovered = False  # a later attempt enumerated a list cleanly
+
+    def _report() -> None:
+        if failures and (not ws_ids or (partial and not recovered)):
+            _log.warning(
+                "writing-system enumeration incomplete: %s",
+                "; ".join(failures))
+            if errors is not None:
+                errors.extend(failures)
+
+    # Attempt 1: flexicon's GetSyncableProperties-compatible path.
+    # flexicon exposes WritingSystems.GetAll().
+    before = len(ws_ids)
     try:
-        # Attempt 1: flexicon's GetSyncableProperties-compatible path.
-        # flexicon exposes WritingSystems.GetAll().
         all_wss = project.WritingSystems.GetAll()
         for ws in all_wss:
             ws_id = getattr(ws, "Id", None)
@@ -488,37 +559,50 @@ def _enumerate_active_ws_ids(project) -> list:
                 ws_ids.append(str(ws_id))
         if ws_ids:
             return ws_ids
-    except (AttributeError, TypeError, Exception):  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        failures.append(f"WritingSystems.GetAll ({type(exc).__name__}: {exc})")
+        partial = partial or len(ws_ids) > before
 
     # Attempt 2: try AnalysisWritingSystems + VernacularWritingSystems (LCM 9.x).
+    before = len(ws_ids)
+    enumerated = False
     try:
         for attr in ("AnalysisWritingSystems", "VernacularWritingSystems"):
             wss = getattr(project, attr, None)
             if wss is None:
                 continue
+            enumerated = True
             for ws in wss:
                 ws_id = getattr(ws, "Id", None) or getattr(ws, "IcuLocale", None)
                 if ws_id and ws_id not in ws_ids:
                     ws_ids.append(str(ws_id))
+        if enumerated:
+            recovered = True
         if ws_ids:
+            _report()
             return ws_ids
-    except (AttributeError, TypeError, Exception):  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        failures.append(
+            f"Analysis/VernacularWritingSystems ({type(exc).__name__}: {exc})")
+        partial = partial or len(ws_ids) > before
 
     # Attempt 3: best-effort GetWritingSystems (used by old WS dialog).
+    before = len(ws_ids)
     try:
         for ws in project.GetWritingSystems():
             ws_id = getattr(ws, "Id", None)
             if ws_id and ws_id not in ws_ids:
                 ws_ids.append(str(ws_id))
-    except (AttributeError, TypeError, Exception):  # noqa: BLE001
-        pass
+        recovered = True
+    except Exception as exc:  # noqa: BLE001
+        failures.append(f"GetWritingSystems ({type(exc).__name__}: {exc})")
+        partial = partial or len(ws_ids) > before
 
+    _report()
     return ws_ids
 
 
-def _enumerate_ws_by_kind(project) -> "tuple[list, list]":
+def _enumerate_ws_by_kind(project, errors: list | None = None) -> "tuple[list, list]":
     """Enumerate ACTIVE writing systems split by kind.
 
     Returns:
@@ -539,6 +623,7 @@ def _enumerate_ws_by_kind(project) -> "tuple[list, list]":
     """
     vern_ids: list = []
     anal_ids: list = []
+    primary_error = None
     try:
         cache = getattr(project, "Cache", None)
         lang = getattr(cache, "LangProject", None)
@@ -557,9 +642,24 @@ def _enumerate_ws_by_kind(project) -> "tuple[list, list]":
                         anal_ids.append(str(ws_id))
         if vern_ids or anal_ids:
             return (vern_ids, anal_ids)
-    except (AttributeError, TypeError, Exception):  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        primary_error = f"{type(exc).__name__}: {exc}"
 
     # Fallback: treat all active WSes as both kinds (graceful degradation).
-    all_ids = _enumerate_active_ws_ids(project)
+    # Degraded is not silent: when the primary split raised, the operator
+    # is told the kind lists are invented, and a fallback enumeration
+    # failure is threaded through on the same terms.
+    fallback_errors: list = []
+    all_ids = _enumerate_active_ws_ids(project, fallback_errors)
+    if primary_error is not None:
+        _log.warning(
+            "writing-system kind split unreadable (%s); "
+            "treating every writing system as both kinds", primary_error)
+        if errors is not None:
+            errors.append(
+                f"vernacular/analysis split unreadable ({primary_error})"
+                + ("; treating every writing system as both kinds"
+                   if all_ids else ""))
+    if errors is not None:
+        errors.extend(fallback_errors)
     return (list(all_ids), list(all_ids))

@@ -496,6 +496,7 @@ class _FakeTgtProjectB1:
     def __init__(self, feature_system, service_locator, ws_list=()) -> None:
         self._cache = _FakeCacheB1(feature_system, service_locator)
         self.WritingSystems = _FakeWSOpsB1(ws_list)
+        self.InflectionFeatures = _FakeInflFeatureOpsB1()
 
     @property
     def Cache(self):
@@ -503,11 +504,20 @@ class _FakeTgtProjectB1:
 
 
 class _FakeInflFeatureOpsB1:
-    def __init__(self, feature) -> None:
+    def __init__(self, feature=None) -> None:
         self._feature = feature
 
     def FeatureGetAll(self):
-        return [self._feature]
+        return [self._feature] if self._feature is not None else []
+
+    # Live flexicon InflectionFeatures ops always carry the syncable-
+    # properties pair; without it the executor's fallback copy fires
+    # (and now reports) on a harness gap, not a syncable-scalar loss.
+    def GetSyncableProperties(self, _obj):
+        return {}
+
+    def ApplySyncableProperties(self, _obj, _props, ws_map=None):
+        return None
 
 
 class _FakeSrcProjectB1:

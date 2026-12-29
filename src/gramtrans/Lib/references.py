@@ -123,11 +123,13 @@ def _drop_record(*, owner_kind, owner_guid, owner_label, field_name,
     )
 
 
-def _resolve_owner_ids(owner_obj, owner_guid="", owner_label="") -> tuple:
-    """Prefer explicit owner identity; fall back to reading ``owner_obj``."""
+def _resolve_owner_ids(owner_obj, owner_guid="", owner_label="",
+                       errors=None) -> tuple:
+    """Prefer explicit owner identity; fall back to reading ``owner_obj``.
+    Read failures are appended to ``errors`` (see `_owner_ids`)."""
     if owner_guid or owner_label:
         return owner_guid or "", owner_label or ""
-    return _owner_ids(owner_obj)
+    return _owner_ids(owner_obj, errors=errors)
 
 
 # ============================================================================
@@ -412,10 +414,16 @@ def field_specs_for(owner_class: str) -> tuple:
 _FINGERPRINT_FIELDS = ("Name", "Abbreviation", "Description")
 
 
-def _multistring_dict(ms, handle_to_id: dict | None = None) -> dict:
+def _multistring_dict(ms, handle_to_id: dict | None = None,
+                      errors=None) -> dict:
     """Best-effort snapshot of a multistring-shaped prop.
 
-    Returns ``{}`` on any failure or when `ms` is None. Never raises.
+    Returns ``{}`` when `ms` is None. Never raises. A per-alternative read
+    failure skips only that alternative (later alts are still collected)
+    and is appended to ``errors`` when given (and always logged) -- a
+    silently missing alt would otherwise read as "source has no text in
+    that WS" and the write/compare would proceed on a partial snapshot
+    with nothing in any report.
 
     Args:
         ms: the multistring-shaped prop (real `ICmMultiString`, or a
@@ -451,28 +459,32 @@ def _multistring_dict(ms, handle_to_id: dict | None = None) -> dict:
     if ms is None:
         return {}
     out: dict = {}
-    count = getattr(ms, "StringCount", None)
+    try:
+        count = getattr(ms, "StringCount", None)
+    except Exception as exc:  # noqa: BLE001 -- recorded, not swallowed
+        _note_lookup_error(errors, "multistring StringCount read", exc)
+        count = None
     if count is not None:
-        try:
-            for i in range(count):
+        for i in range(count):
+            try:
                 res = ms.GetStringFromIndex(i)
                 tss, wh = res if isinstance(res, tuple) else (res, None)
                 text = getattr(tss, "Text", None)
-                if text:
-                    # T037 Finding 1(a): when a resolver IS supplied, an
-                    # absent handle must fall back to a STRINGIFIED handle
-                    # (never the bare int) -- see this function's own
-                    # docstring for the mixed-int/str-key TypeError this
-                    # fixes in divergence_fingerprint's resolver branch.
-                    key = (handle_to_id.get(wh) or str(wh)) if handle_to_id else wh
-                    out[key] = text
-        except Exception:
-            # QC P2 fix: a failure partway through (e.g. index i=3 of 10
-            # raises) must not discard the alt slots already collected --
-            # `out` is left as-is (whatever was gathered before the failure)
-            # rather than reset to `{}`, so a partial multistring snapshot
-            # is still better than none.
-            pass
+            except Exception as exc:  # noqa: BLE001 -- per-alt, recorded
+                # One unreadable alternative must neither discard the alts
+                # already collected nor abort the ones after it; the loss
+                # is recorded so the caller can report it.
+                _note_lookup_error(
+                    errors, f"multistring alternative {i} read", exc)
+                continue
+            if text:
+                # T037 Finding 1(a): when a resolver IS supplied, an
+                # absent handle must fall back to a STRINGIFIED handle
+                # (never the bare int) -- see this function's own
+                # docstring for the mixed-int/str-key TypeError this
+                # fixes in divergence_fingerprint's resolver branch.
+                key = (handle_to_id.get(wh) or str(wh)) if handle_to_id else wh
+                out[key] = text
         if out:
             return out
     data = getattr(ms, "_data", None)
@@ -1119,8 +1131,12 @@ def _source_vernacular_ids(source):
         return None
 
 
-def _owner_ids(owner_obj) -> tuple:
-    """Best-effort ``(owner_guid, owner_label)`` for a DroppedItemRecord."""
+def _owner_ids(owner_obj, errors=None) -> tuple:
+    """Best-effort ``(owner_guid, owner_label)`` for a DroppedItemRecord.
+
+    Read failures are appended to ``errors`` when given (and always
+    logged): a degraded owner identity stamps every drop for this owner,
+    so the caller needs to know it happened rather than the log alone."""
     if owner_obj is None:
         return "", ""
     label = ""
@@ -1134,9 +1150,14 @@ def _owner_ids(owner_obj) -> tuple:
             if isinstance(val, str):
                 label = val
             else:
-                label = next((t for t in _multistring_dict(val).values() if t), "")
+                label = next(
+                    (t for t in _multistring_dict(val, errors=errors).values()
+                     if t), "")
         except Exception as exc:
             _log.warning("_owner_ids: reading %s failed: %r", attr, exc)
+            if errors is not None:
+                errors.append(
+                    f"owner {attr} read: {type(exc).__name__}: {exc}")
             continue
         if label:
             break
@@ -1144,6 +1165,8 @@ def _owner_ids(owner_obj) -> tuple:
         guid = _guid_str(owner_obj)
     except Exception as exc:
         _log.warning("_owner_ids: guid read failed: %r", exc)
+        if errors is not None:
+            errors.append(f"owner guid read: {type(exc).__name__}: {exc}")
         guid = ""
     return guid, label
 
@@ -1222,8 +1245,23 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
         from residue import apply_residue  # type: ignore
 
     # Issue #285: resolve owner identity once; every drop below is stamped.
+    _owner_errors: list = []
     owner_guid, owner_label = _resolve_owner_ids(
-        owner_obj, owner_guid=owner_guid, owner_label=owner_label)
+        owner_obj, owner_guid=owner_guid, owner_label=owner_label,
+        errors=_owner_errors)
+    if _owner_errors and not (owner_guid and owner_label):
+        # Identity actually degraded (a recovered label/guid is no loss):
+        # report it on the same sink every other drop here uses, instead
+        # of the log line alone.
+        append_dropped_once(dropped, _drop_record(
+            owner_kind=spec.owner_class,
+            owner_guid=owner_guid,
+            owner_label=owner_label or "(unknown owner)",
+            field_name=spec.field_name,
+            item_name=_item_label(decision.source_item),
+            item_guid=_guid_str(decision.source_item),
+            reason="owner identity read failed: " + "; ".join(_owner_errors),
+        ))
 
     if source is None and decision.action in (
         ReferenceAction.UPDATE, ReferenceAction.CREATE,
@@ -1259,6 +1297,18 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                 spec.owner_class, spec.field_name,
                 getattr(decision, "planned", False), _item_label(decision.source_item),
             )
+            append_dropped_once(dropped, _drop_record(
+                owner_kind=spec.owner_class,
+                owner_guid=owner_guid,
+                owner_label=owner_label,
+                field_name=spec.field_name,
+                item_name=_item_label(decision.source_item),
+                item_guid=_guid_str(decision.source_item),
+                reason=(
+                    "LINK not written: no target_item (Preview-planned LINK "
+                    "was not rebound against Move's cache)"
+                ),
+            ))
         if owner_obj is not None and target_item is not None:
             # R6 scalar (all four arms): no read-back existed here; a
             # raising set bubbles as before (catch=() -- callers'
@@ -1321,7 +1371,9 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
         for field_name in _FINGERPRINT_FIELDS:
             src_ms = getattr(source_item, field_name, None)
             tgt_ms = getattr(target_item, field_name, None)
-            tgt_snapshot_handle = _multistring_dict(tgt_ms)  # {handle: text}
+            _ms_errors: list = []
+            tgt_snapshot_handle = _multistring_dict(
+                tgt_ms, errors=_ms_errors)  # {handle: text}
             tgt_props[field_name] = {
                 target_id_by_handle[h]: t
                 for h, t in tgt_snapshot_handle.items()
@@ -1339,7 +1391,8 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                 # the rename, and lets `tgt_props` -- also target-id-keyed
                 # (QC P2) -- do a genuine apples-to-apples identical-skip
                 # comparison in `apply_update_semantic`.
-                src_id_keyed = _multistring_dict(src_ms, source_handle_to_id)  # {src_id: text}
+                src_id_keyed = _multistring_dict(
+                    src_ms, source_handle_to_id, errors=_ms_errors)  # {src_id: text}
                 field_props = {}
                 for src_id, text in src_id_keyed.items():
                     if not text:
@@ -1366,9 +1419,27 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                     field_props[tgt_id] = text
                 src_props[field_name] = field_props
             else:
-                src_snapshot_handle = _multistring_dict(src_ms)
+                src_snapshot_handle = _multistring_dict(
+                    src_ms, errors=_ms_errors)
                 src_props[field_name] = _best_effort_id_keyed(
                     src_snapshot_handle, tgt_snapshot_handle, target_ws_by_id)
+            if _ms_errors:
+                # An unreadable alternative is absent from the snapshot
+                # above, so the compare/write proceeded without it --
+                # report the partial snapshot, never let it read as
+                # "source/target simply has no such alt".
+                append_dropped_once(dropped, _drop_record(
+                    owner_kind=spec.owner_class,
+                    owner_guid=owner_guid,
+                    owner_label=owner_label,
+                    field_name=spec.field_name,
+                    item_name=_item_label(source_item),
+                    item_guid=_guid_str(source_item),
+                    reason=(
+                        f"{field_name} multistring read incomplete: "
+                        + "; ".join(_ms_errors)
+                    ),
+                ))
         # `ws_map` was already applied above (when `source_handle_to_id` was
         # available) to build target-id-keyed `src_props` directly, so it is
         # NOT forwarded again here -- that would double-translate. The
@@ -1378,7 +1449,11 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
         # needed on this call in either branch; kept as an explicit `None`
         # rather than silently reusing the caller's `ws_map` to make that
         # invariant obvious at the call site.
-        conflict.apply_update_semantic(src_props, tgt_props, ops, target_item, ws_map=None)
+        conflict.apply_update_semantic(
+            src_props, tgt_props, ops, target_item, ws_map=None,
+            dropped=dropped, owner_kind=spec.owner_class,
+            owner_guid=owner_guid, owner_label=owner_label,
+            label=f"[{spec.owner_class}.{spec.field_name}]")
         if owner_obj is not None:
             verified_setattr_or_raise(
                 owner_obj, spec.field_name, target_item,
@@ -1560,8 +1635,10 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                     field_ms = getattr(anc, field_name, None)
                     if field_ms is None:
                         continue
+                    _ms_errors = []
                     if source_handle_to_id:
-                        src_id_keyed = _multistring_dict(field_ms, source_handle_to_id)
+                        src_id_keyed = _multistring_dict(
+                            field_ms, source_handle_to_id, errors=_ms_errors)
                         field_props = {}
                         pending_drops = []
                         for src_id, text in src_id_keyed.items():
@@ -1637,14 +1714,44 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                         # apply). Ruling 3 still does: `_wrap_plain_text` now
                         # uses only the explicitly resolved default analysis
                         # WS and yields nothing otherwise.
-                        src_snapshot = _multistring_dict(field_ms)
+                        src_snapshot = _multistring_dict(
+                            field_ms, errors=_ms_errors)
                         if not src_snapshot:
+                            if _ms_errors:
+                                item_losses.append(_drop_record(
+                                    owner_kind=spec.owner_class,
+                                    owner_guid=owner_guid,
+                                    owner_label=owner_label,
+                                    field_name=spec.field_name,
+                                    item_name=_item_label(anc),
+                                    item_guid=_guid_str(anc),
+                                    reason=(
+                                        f"{field_name} multistring read "
+                                        "incomplete: "
+                                        + "; ".join(_ms_errors)
+                                    ),
+                                ))
                             continue
                         id_keyed = _best_effort_id_keyed(src_snapshot, {}, target_ws_by_id)
                         id_keyed = id_keyed or _wrap_plain_text(
                             _best_text(field_ms), ops, target_ws_by_id)
                         if id_keyed:
                             create_props[field_name] = id_keyed
+                    if _ms_errors:
+                        # Unreadable alternative(s) never reached
+                        # create_props; the created item is missing them.
+                        item_losses.append(_drop_record(
+                            owner_kind=spec.owner_class,
+                            owner_guid=owner_guid,
+                            owner_label=owner_label,
+                            field_name=spec.field_name,
+                            item_name=_item_label(anc),
+                            item_guid=_guid_str(anc),
+                            reason=(
+                                f"{field_name} multistring read incomplete: "
+                                + "; ".join(_ms_errors)
+                            ),
+                        ))
                 apply_failure = None
                 try:
                     # `ws_map` was already applied above (source-resolver
@@ -1852,7 +1959,7 @@ def _list_name_key(lst) -> str:
     return _item_label(lst).strip().lower()
 
 
-def _iter_target_possibility_lists(target):
+def _iter_target_possibility_lists(target, errors=None):
     """Yield the target's discoverable `ICmPossibilityList`s for the Name
     fallback: a fake target's `possibility_lists` iterable when present, else
     every DISTINCT list DERIVED from `REFERENCE_FIELD_MAP` itself (cycle-2
@@ -1874,11 +1981,18 @@ def _iter_target_possibility_lists(target):
     de-duplicated by `id()` since several rows in the map legitimately share
     the same underlying list (e.g. `PublishIn`/`DoNotPublishInRC` both ->
     `PublicationTypesOA`). Never raises; skips any row whose accessor is
-    `None` or fails."""
+    `None` or fails. An UNEXPECTED accessor failure (not the expected
+    absent-optional shapes) is recorded in ``errors`` when given, so a
+    Name-match miss can say the target inventory was only partially
+    readable instead of reading as "no such list"."""
     fake = getattr(target, "possibility_lists", None)
     if fake is not None:
-        for lst in fake:
-            yield lst
+        try:
+            for lst in fake:
+                yield lst
+        except Exception as exc:  # noqa: BLE001 -- recorded, not swallowed
+            _note_lookup_error(
+                errors, "target possibility_lists iteration", exc)
         return
     seen: set = set()
     for spec in REFERENCE_FIELD_MAP:
@@ -1886,7 +2000,14 @@ def _iter_target_possibility_lists(target):
             continue
         try:
             lst = spec.target_list_path(target)
-        except Exception:
+        except _EXPECTED_LOOKUP_ERRORS:
+            continue
+        except Exception as exc:  # noqa: BLE001 -- recorded, not swallowed
+            _note_lookup_error(
+                errors,
+                f"target possibility list {spec.owner_class}."
+                f"{spec.field_name} accessor",
+                exc)
             continue
         if lst is None or not hasattr(lst, "PossibilitiesOS"):
             continue
@@ -1896,13 +2017,13 @@ def _iter_target_possibility_lists(target):
         yield lst
 
 
-def _target_list_by_name(target, src_list):
+def _target_list_by_name(target, src_list, errors=None):
     """Fallback: a target possibility list whose Name matches `src_list`'s, or
-    None. Never raises."""
+    None. Never raises; unexpected inventory-read failures go to `errors`."""
     want = _list_name_key(src_list)
     if not want:
         return None
-    for cand in _iter_target_possibility_lists(target):
+    for cand in _iter_target_possibility_lists(target, errors=errors):
         if _list_name_key(cand) == want:
             return cand
     return None
@@ -1927,7 +2048,7 @@ def mirror_possibility_list_to_target(src_list, target, errors=None):
         tgt = _target_list_by_owner_flid(target, owner, flid, errors=errors)
         if tgt is not None:
             return tgt
-    return _target_list_by_name(target, src_list)
+    return _target_list_by_name(target, src_list, errors=errors)
 
 
 def _list_is_hierarchical(lst) -> bool:

@@ -147,8 +147,10 @@ def closure_host(monkeypatch):
             LangProject=SimpleNamespace(LexDbOA=object())),
         LexEntry=SimpleNamespace(
             ApplySyncableProperties=lambda *a, **k: None))
+    # ObjectsIn: fake host claims the enumeration surface; no orderings.
     source = SimpleNamespace(LexEntry=SimpleNamespace(
-        GetSyncableProperties=lambda _e: {}))
+        GetSyncableProperties=lambda _e: {}),
+        ObjectsIn=lambda _iface: [])
     ctx = SimpleNamespace(
         target_handle=target, source_handle=source, _ws_map=None)
     return sense_factory, ctx

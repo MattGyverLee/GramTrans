@@ -6,7 +6,7 @@ from gramtrans.Lib import wordforms
 from gramtrans.Lib.models import GrammarCategory, SkipReason
 
 
-def _human_eval_approved(source, analysis):  # noqa: ARG001
+def _human_eval_approved(source, analysis, dropped=None, ctx=None):  # noqa: ARG001
     return SimpleNamespace(approved=True)
 
 

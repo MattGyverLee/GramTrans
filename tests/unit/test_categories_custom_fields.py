@@ -86,9 +86,15 @@ def test_enumerate_walks_supported_owner_classes() -> None:
 
 
 def test_enumerate_returns_empty_when_no_customfields_accessor() -> None:
+    # No accessor is "cannot enumerate", not "no custom fields": empty
+    # result, but the failure reaches the dropped sink (never silent).
     src = object()  # no CustomFields attribute
     tgt = _FakeProject()
-    assert categories.custom_fields_enumerate_source(_ctx(src, tgt), SEL) == []
+    ctx = _ctx(src, tgt)
+    object.__setattr__(ctx, "_dropped", [])
+    assert categories.custom_fields_enumerate_source(ctx, SEL) == []
+    assert len(ctx._dropped) == 1
+    assert "CustomFields" in ctx._dropped[0].reason
 
 
 def test_enumerate_handles_missing_owner_class_gracefully() -> None:

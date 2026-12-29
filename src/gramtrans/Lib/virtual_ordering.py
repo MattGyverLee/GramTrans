@@ -30,6 +30,7 @@ else:
 _log = logging.getLogger(__name__)
 
 _INDEX_KEY = "_virtual_ordering_by_owner_guid"
+_INDEX_ERROR_KEY = "_virtual_ordering_index_error"
 _DROP_REASON = "custom virtual-list order not transferred (#310)"
 
 
@@ -49,8 +50,13 @@ def _field_label(vo) -> str:
     return str(field)
 
 
-def _index_virtual_orderings(source_handle) -> dict[str, list]:
-    """Map lower-cased owner GUID -> list of source VirtualOrdering objects."""
+def _index_virtual_orderings(source_handle, errors: list | None = None) -> dict[str, list]:
+    """Map lower-cased owner GUID -> list of source VirtualOrdering objects.
+
+    An enumeration failure returns the same empty index as "no custom
+    orderings", so it is also appended to ``errors`` (when given): the
+    caller holding ``dropped``/``context`` reports it once, instead of
+    every ordering silently never being reported dropped."""
     try:
         if __package__:
             from .census import objects_in_class, CensusError
@@ -61,14 +67,42 @@ def _index_virtual_orderings(source_handle) -> dict[str, list]:
     try:
         orders = objects_in_class(source_handle, "VirtualOrdering")
     except CensusError as exc:
+        if "exposes no IVirtualOrderingRepository" in str(exc):
+            # Enumeration surface absent (partial SIL stub / no LCM host):
+            # same absent-by-design case as ModuleNotFoundError below -- a
+            # real LCM host always exposes the repository, so there is no
+            # ordering loss to report. A present repository that fails to
+            # enumerate still reports.
+            _log.debug(
+                "virtual_ordering: no IVirtualOrderingRepository; "
+                "enumeration absent by design: %s", exc)
+            return {}
         _log.warning(
             "virtual_ordering: cannot enumerate VirtualOrdering: %s", exc)
+        if errors is not None:
+            errors.append(f"{type(exc).__name__}: {exc}")
+        return {}
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".")[0] != "SIL":
+            if errors is not None:
+                errors.append(f"{type(exc).__name__}: {exc}")
+            return {}
+        # No LCM host in this process (host-free preview / offline fake):
+        # enumeration is absent by design, not a source read that failed --
+        # a real flexicon handle cannot exist without SIL loadable, so
+        # there is no ordering loss to report. A host that IS present but
+        # cannot enumerate still reports via CensusError above.
+        _log.debug(
+            "virtual_ordering: no SIL host; VirtualOrdering enumeration "
+            "absent by design: %s", exc)
         return {}
     except Exception as exc:  # noqa: BLE001 -- host enumeration is best-effort
         _log.warning(
             "virtual_ordering: VirtualOrdering enumeration failed: %s", exc,
             exc_info=True,
         )
+        if errors is not None:
+            errors.append(f"{type(exc).__name__}: {exc}")
         return {}
 
     by_owner: dict[str, list] = {}
@@ -86,11 +120,17 @@ def _virtual_order_index(context) -> dict[str, list]:
     if cached is not None:
         return cached
     source = getattr(context, "source_handle", None)
+    errors: list = []
     if source is None:
         cached = {}
     else:
-        cached = _index_virtual_orderings(source)
+        cached = _index_virtual_orderings(source, errors)
     object.__setattr__(context, _INDEX_KEY, cached)
+    if errors:
+        # Stashed beside the cached index for the reporting caller to
+        # consume exactly once: the index is built once per context, so
+        # the failure is reported once, not once per owner visited.
+        object.__setattr__(context, _INDEX_ERROR_KEY, "; ".join(errors))
     return cached
 
 
@@ -144,6 +184,23 @@ def report_dropped_virtual_orderings(
     if not owner_guid:
         return
     index = _virtual_order_index(context)
+    index_error = getattr(context, _INDEX_ERROR_KEY, None)
+    if index_error:
+        # Consume before reporting so repeat owners on this context do
+        # not re-report the one enumeration failure.
+        object.__setattr__(context, _INDEX_ERROR_KEY, None)
+        _report_virtual_ordering_drop(dropped, DroppedItemRecord(
+            owner_kind="VirtualOrdering",
+            owner_guid="",
+            owner_label="source project",
+            field_name="VirtualOrdering",
+            item_name="(virtual orderings unreadable)",
+            item_guid="",
+            reason=(
+                "custom virtual-list orderings could not be enumerated: "
+                f"{index_error} (#310)"
+            ),
+        ), context)
     for vo in index.get(owner_guid.lower(), ()):
         vo_guid = _references._guid_str(vo)
         field = _field_label(vo)

@@ -48,7 +48,12 @@ def _ctx(target_ap=(), lists=()):
     tgt._factories["ILexSenseFactory"] = _SenseFactoryX()
     tgt.appendixes = list(target_ap)
     tgt.possibility_lists = list(lists)
-    return w._FakeContext(src, tgt)
+    ctx = w._FakeContext(src, tgt)
+    # No virtual orderings in this fixture's source (see test_issue116's
+    # _Ctx): without the empty index, offline enumeration reports them
+    # unreadable on a harness gap.
+    ctx._virtual_ordering_by_owner_guid = {}
+    return ctx
 
 
 def _thes():

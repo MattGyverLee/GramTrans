@@ -139,29 +139,53 @@ def report_missing_user_styles(
         ), context)
 
 
-def collect_named_styles_from_tss(src_tss) -> Set[str]:
-    """Style names referenced by ``ktptNamedStyle`` runs on a source ITsString."""
+def collect_named_styles_from_tss(src_tss, errors: list | None = None) -> Set[str]:
+    """Style names referenced by ``ktptNamedStyle`` runs on a source ITsString.
+
+    A run that cannot be read is not a run with no style: every failure is
+    appended to ``errors`` (when given) so the caller -- the one holding
+    ``dropped``/``context`` -- can report that the named styles on this
+    field could not be checked, instead of the style silently never being
+    reported missing. Collection itself stays best-effort: readable runs
+    still contribute their names.
+    """
     names: Set[str] = set()
     if src_tss is None:
         return names
     named_style = 0
+    prop_error: Exception | None = None
     try:
         from SIL.LCModel.Core.KernelInterfaces import FwTextPropType
         named_style = int(FwTextPropType.ktptNamedStyle)
-    except Exception:  # noqa: BLE001 -- host-free tests use fakes
-        pass
+    except Exception as exc:  # noqa: BLE001 -- host-free tests use fakes
+        # Fall back to property 0 (the host-free fake contract). Whether
+        # that fallback actually read anything is judged below, once the
+        # runs have been walked: names found means it worked, no names on
+        # a non-empty string means the check cannot be trusted.
+        prop_error = exc
     try:
         run_count = int(src_tss.RunCount)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if errors is not None:
+            errors.append(
+                f"run count unreadable ({type(exc).__name__}: {exc})")
         return names
     for i in range(run_count):
         try:
             props = src_tss.get_Properties(i)
             style = props.GetStrPropValue(named_style)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            if errors is not None:
+                errors.append(
+                    f"run {i} unreadable ({type(exc).__name__}: {exc})")
             continue
         if style:
             names.add(str(style))
+    if prop_error is not None and run_count and not names and errors is not None:
+        errors.append(
+            "ktptNamedStyle unavailable "
+            f"({type(prop_error).__name__}: {prop_error}); "
+            "named styles could not be checked")
     return names
 
 
@@ -175,9 +199,14 @@ def report_missing_named_styles_in_tss(
         field_name: str,
         dropped: list,
         context: Any = None) -> None:
-    """Drop when a rich-text run names a style absent from the target sheet."""
+    """Drop when a rich-text run names a style absent from the target sheet.
+
+    Runs that could not be read at all get one aggregated drop of their
+    own: an unreadable run may name a style the target lacks, and "could
+    not check" must not read as "nothing missing"."""
     target_names = _baseline_names(target, context)
-    for name in collect_named_styles_from_tss(src_tss):
+    errors: list = []
+    for name in collect_named_styles_from_tss(src_tss, errors):
         if name in target_names:
             continue
         _report_style_drop(dropped, DroppedItemRecord(
@@ -188,4 +217,20 @@ def report_missing_named_styles_in_tss(
             item_name=name,
             item_guid=owner_guid,
             reason="rich-text run names style absent on target (#311)",
+        ), context)
+    if errors:
+        _report_style_drop(dropped, DroppedItemRecord(
+            owner_kind=owner_kind,
+            owner_guid=owner_guid,
+            owner_label=owner_label,
+            field_name=field_name,
+            # GUID-less item (#76): the unreadable style has no identity,
+            # so item_name carries it and cannot dedup-collide with a
+            # named style's record (item_guid=owner_guid) on this field.
+            item_name="(named style unreadable)",
+            item_guid="",
+            reason=(
+                "rich-text named styles could not be checked: "
+                + "; ".join(errors) + " (#311)"
+            ),
         ), context)

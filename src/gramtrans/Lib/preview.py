@@ -69,6 +69,84 @@ else:
     )
 
 
+def _report_preview_drop(dropped, context, *, owner_kind, field_name,
+                         item_name, reason, owner_guid="", owner_label="",
+                         item_guid="", category=None, severity="info",
+                         log=True):
+    """Route one Preview read failure to the never-silent sink.
+
+    The one seam for the non-``_safe`` failure class in this module: a
+    swallowed read failure that only reached the log (or nothing) left
+    Preview promising a transfer Move would not make. ``dropped`` is the
+    caller's collector when it holds one (``build_run_plan``'s ``_dropped``);
+    otherwise ``context._dropped`` / ``context._exec_skips`` are used via
+    ``categories._append_dropped_once_or_exec_skip`` (which also dedups).
+    With no sink wired at all the warning log is the last resort -- callers
+    that hold a collector must pass it. Control flow is the caller's:
+    this never raises for the reported failure and never changes a return
+    value.
+    """
+    if log:
+        _log.warning("%s.%s: %s -- %s", owner_kind, field_name, item_name,
+                     reason)
+    if __package__:
+        from .categories import _append_dropped_once_or_exec_skip
+        from .models import DroppedItemRecord
+    else:
+        from categories import _append_dropped_once_or_exec_skip  # type: ignore
+        from models import DroppedItemRecord  # type: ignore
+    _append_dropped_once_or_exec_skip(dropped, DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=owner_guid or "",
+        owner_label=owner_label or "",
+        field_name=field_name,
+        item_name=item_name,
+        item_guid=item_guid or "",
+        reason=reason,
+        severity=severity,
+    ), context=context, category=category)
+
+
+def _safe_class_name(obj, icm_object=None) -> str:
+    """LCM ``ClassName`` for ``obj``, or "" when unreadable.
+
+    The discrimination seam for cast-failure sites: an ``IMoInflAffMsa``
+    cast failing on a stem/derivational MSA is the expected "not this
+    subclass" answer, not a loss, while the same cast failing on an
+    object that IS a ``MoInflAffMsa`` (or whose class cannot be read)
+    means its slots/features were lost and must be reported.
+    """
+    if icm_object is not None:
+        try:
+            return str(icm_object(obj).ClassName or "")
+        except Exception:  # noqa: BLE001 -- unreadable class is the answer
+            return ""
+    return str(getattr(obj, "ClassName", "") or "")
+
+
+def _guid_or_report(icm_object, obj, dropped, context, *,
+                    owner_kind="CmObject", field_name="Guid") -> str:
+    """``ICmObject(obj).Guid`` lowercased, reporting a read failure.
+
+    Replaces the two identical ``_g`` closures in the MSA binding
+    producers: a GUID that cannot be read keys a binding under "" (or
+    drops the owner whole), which the consumer then skips silently, so
+    the failure itself must reach the sink. GUID-less dedup identity
+    falls back to owner label / item name, so distinct object types do
+    not collapse into one record.
+    """
+    try:
+        return str(icm_object(obj).Guid).lower()
+    except Exception as exc:  # noqa: BLE001 -- reported, "" preserved
+        _report_preview_drop(
+            dropped, context, owner_kind=owner_kind,
+            owner_label=type(obj).__name__, field_name=field_name,
+            item_name=f"Guid ({type(obj).__name__})",
+            reason=(f"could not read GUID: "
+                    f"{type(exc).__name__}: {exc}"))
+        return ""
+
+
 # ============================================================================
 # Feature 038 T031 -- the plan-time match decision (constitution Principle III)
 # ============================================================================
@@ -1265,9 +1343,12 @@ _POS_ADD_CATEGORIES = frozenset({
 })
 
 
-def _attach_created_pos_children(actions: list, context) -> None:
+def _attach_created_pos_children(actions: list, context, dropped=None) -> None:
     """Issue #126: stamp `PlannedAction.owned_children` on every POS ADD, in
-    place. Read-only on both projects; never breaks Preview (logged)."""
+    place. Read-only on both projects; never breaks Preview. A gather or
+    projection failure is reported per POS ADD to ``dropped`` (else
+    ``context._dropped``): the children Move will create must not vanish
+    from Preview without a trace."""
     if __package__:
         from . import categories as _cats126
     else:
@@ -1284,8 +1365,17 @@ def _attach_created_pos_children(actions: list, context) -> None:
             g = (_cats126._guid_str_from(pos) or "").lower()
             if g in wanted:
                 found[g] = pos
-    except Exception:  # noqa: BLE001 -- Preview must survive; logged
+    except Exception as exc:  # noqa: BLE001 -- Preview must survive
         _log.exception("build_run_plan: created-POS children gather failed")
+        for i in idx:
+            a = actions[i]
+            _report_preview_drop(
+                dropped, context, owner_kind="PartOfSpeech",
+                owner_guid=a.source_guid or "", field_name="OwnedChildren",
+                item_name=a.summary or "created POS children",
+                item_guid=a.source_guid or "", category=a.category,
+                reason=("could not gather created-POS owned children: "
+                        f"{type(exc).__name__}: {exc}"), log=False)
         return
     for i in idx:
         a = actions[i]
@@ -1294,9 +1384,16 @@ def _attach_created_pos_children(actions: list, context) -> None:
             continue
         try:
             rows = _cats126.project_created_pos_children(src, context)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             _log.exception("build_run_plan: created-POS children projection "
                            "failed guid=%s", a.source_guid)
+            _report_preview_drop(
+                dropped, context, owner_kind="PartOfSpeech",
+                owner_guid=a.source_guid or "", field_name="OwnedChildren",
+                item_name=a.summary or "created POS children",
+                item_guid=a.source_guid or "", category=a.category,
+                reason=("could not project created-POS owned children: "
+                        f"{type(exc).__name__}: {exc}"), log=False)
             continue
         if rows:
             actions[i] = dataclasses.replace(a, owned_children=rows)
@@ -1494,9 +1591,29 @@ def build_run_plan(
     else:
         import custom_values as _custom_values  # type: ignore
         from ws_mapping import ws_entries_to_create as _ws_to_create  # type: ignore
-    _value_filler = _custom_values.build(
-        source, target, selection, context._ws_map, write=False,
-        pending_ws=[e.target_ws_id for e in _ws_to_create(ws_mapping)])
+    # `build` enumerates custom fields on a sink-less context, so an
+    # enumeration failure re-raises out of it (never-silent: no sink, no
+    # swallow). That must not abort the whole plan: the leaf dispatch
+    # below enumerates CUSTOM_FIELDS again on THIS context (``_dropped``
+    # wired) and reports the enumeration failure there. What dispatch
+    # cannot report is the filler loss -- with no filler, no custom-field
+    # value is counted here or filled by Move, including fields whose
+    # definitions dispatch does plan -- so that distinct loss gets its
+    # own Skip here rather than riding silently on the dispatch record.
+    try:
+        _value_filler = _custom_values.build(
+            source, target, selection, context._ws_map, write=False,
+            pending_ws=[e.target_ws_id for e in _ws_to_create(ws_mapping)])
+    except Exception as _exc:  # noqa: BLE001 -- reported as a Skip below
+        _value_filler = None
+        skips.append(Skip(
+            category=GrammarCategory.CUSTOM_FIELDS,
+            source_guid=GrammarCategory.CUSTOM_FIELDS.value,
+            reason=SkipReason.UNSUPPORTED_LCM_TYPE,
+            detail=(f"custom-field value filler not built, values will "
+                    f"not be counted or filled: {type(_exc).__name__}: "
+                    f"{_exc}"),
+        ))
     _custom_values.attach(context, _value_filler)
 
     # Phase 3a leaf-category dispatch: iterate every Phase 3a category
@@ -1744,7 +1861,17 @@ def build_run_plan(
     try:
         _config_view_records = plan_config_views(
             source, target, ws_map=getattr(context, "_ws_map", None))
-    except Exception:  # noqa: BLE001 -- fail-soft, see docstring above
+    except Exception as exc:  # noqa: BLE001 -- fail-soft, see docstring above
+        # Fail-soft is not fail-silent: no config-view plan means the
+        # .fwdictconfig files will not be copied, and the user must see
+        # that in dropped_items rather than discover it after Move.
+        _report_preview_drop(
+            _dropped, context, owner_kind="ConfigView",
+            owner_label="config views", field_name="ConfigurationSettings",
+            item_name=".fwdictconfig", severity="warning",
+            reason=("could not plan config views; dictionary/reversal "
+                    "configuration will not be copied: "
+                    f"{type(exc).__name__}: {exc}"))
         _config_view_records = []
     for _cv_record in _config_view_records:
         if _cv_record.missing_refs:
@@ -1758,7 +1885,8 @@ def build_run_plan(
     # it works for both live LCM and duck-typed fakes. It walks the whole
     # source lexicon; the result is narrowed to this run's scope by
     # `_scope_msa_slot_bindings` after the closure pull-in below (issue #33).
-    _populate_msa_slot_bindings(source, _msa_slot_bindings)
+    _populate_msa_slot_bindings(source, _msa_slot_bindings,
+                                dropped=_dropped, context=context)
 
     # T074 (FR-019): the owner map for both binding dicts. Runs beside them,
     # over the same walk, so a binding can never arrive without the fact that
@@ -1771,11 +1899,13 @@ def build_run_plan(
     # so this needs an explicit IMoInflAffMsa cast rather than duck getattr.
     # Runs unconditionally after the leaf dispatch so every enumerated affix is
     # covered whether it was newly added or already present.
-    _populate_msa_infl_feat_bindings(source, _msa_infl_feat_bindings)
+    _populate_msa_infl_feat_bindings(source, _msa_infl_feat_bindings,
+                                     dropped=_dropped, context=context)
     # T119: same sweep, same moment, the other eight owners. Runs beside the
     # line above rather than inside it so a failure in the new owners cannot
     # take down the one owner measured working (86/86, 78/78).
-    _populate_msa_feat_struc_bindings(source, _msa_feat_struc_bindings)
+    _populate_msa_feat_struc_bindings(source, _msa_feat_struc_bindings,
+                                      dropped=_dropped, context=context)
 
     # T023: rules missing-reference detection (018-rules-page US4/FR-014/FR-015).
     # Runs AFTER the leaf dispatch so 'in-flight' actions are fully enumerated.
@@ -1858,7 +1988,7 @@ def build_run_plan(
     # Issue #126 (Principle III): project the owned children each created POS
     # will receive, so Preview lists what `_fill_created_pos_collections`
     # writes. After the pull-in: a pulled-in POS is an ADD too.
-    _attach_created_pos_children(actions, context)
+    _attach_created_pos_children(actions, context, dropped=_dropped)
 
     # Issue #33: narrow `msa_slot_bindings` from "every bound MSA in the
     # source" to "the bindings THIS RUN touches". Runs here, after the
@@ -1887,8 +2017,16 @@ def build_run_plan(
             context, selection, actions)
         _cats108.plan_struct_type_features_rs_drops(
             _struct_type_feature_refs, target, actions, _dropped)
-    except Exception:  # noqa: BLE001 -- never break Preview; logged
+    except Exception as exc:  # noqa: BLE001 -- never break Preview
         _log.exception("build_run_plan: struct-type FeaturesRS gather failed")
+        _report_preview_drop(
+            _dropped, context, owner_kind="FsFeatStrucType",
+            owner_label="struct types", field_name="FeaturesRS",
+            item_name="struct-type FeaturesRS links", severity="warning",
+            category=GrammarCategory.FEATURE_STRUCT_TYPES,
+            reason=("could not gather struct-type FeaturesRS links; they "
+                    "will not be wired: "
+                    f"{type(exc).__name__}: {exc}"), log=False)
         _struct_type_feature_refs = {}
 
     # Issue #291–#294: emit Deferred Links from scoped binding dicts +
@@ -1924,8 +2062,16 @@ def build_run_plan(
         try:
             _ref_repoint_rows = tuple(_cats108.compute_ref_repoints(
                 source, target, selection) or ())
-        except Exception:  # noqa: BLE001 -- Preview must not abort
+        except Exception as exc:  # noqa: BLE001 -- Preview must not abort
             _log.exception("build_run_plan: ref-repoint gather failed")
+            _report_preview_drop(
+                _dropped, context, owner_kind="MoAffixAllomorph",
+                owner_label="ref repoints", field_name="MsEnvPartOfSpeechRA",
+                item_name="stale-reference repoints", severity="warning",
+                category=GrammarCategory.AFFIXES,
+                reason=("could not gather stale-reference repoints; they "
+                        "will not be applied: "
+                        f"{type(exc).__name__}: {exc}"), log=False)
             _ref_repoint_rows = ()
     _deferred_link_tuple = _deferred_links.links_from_bindings(
         _msa_slot_bindings, _scoped_infl, _msa_owner_entry,
@@ -2224,11 +2370,15 @@ def _target_feature_present(target, plan, feature_guid) -> bool:
 
 
 def _target_pos_present(target, plan, pos_guid, *, src_pos=None,
-                        source_handle=None) -> bool:
+                        source_handle=None, errors=None) -> bool:
     """Issue #178 item 4: will Move be able to resolve this POS? True when this
     run plans to create it (GRAM_CATEGORIES action) or the target already holds
     it (GUID or natural key, the link pass's own resolver). Fail-soft: a probe
-    that raises answers True so Preview never over-reports a drop."""
+    that raises answers True so Preview never over-reports a drop -- but the
+    failure is appended to ``errors`` (when given) so the render can say the
+    Link rows below are assumed, not verified. Rendering must not mutate
+    ``plan.dropped_items``/``context._dropped``, so the render's own lines
+    are this site's sink."""
     pg = str(pos_guid).lower()
     for a in getattr(plan, "actions", ()) or ():
         if (getattr(a, "category", None) == GrammarCategory.GRAM_CATEGORIES
@@ -2240,7 +2390,14 @@ def _target_pos_present(target, plan, pos_guid, *, src_pos=None,
         return _target_pos_for_source_guid(
             target, pos_guid, src_pos=src_pos,
             source_handle=source_handle) is not None
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 -- fail-open, but reported
+        if errors is not None:
+            note = (f"could not verify POS {pos_guid} presence in target "
+                    f"({type(exc).__name__}: {exc}); Link rows assume it "
+                    "is present")
+            if note not in errors:
+                errors.append(note)
+        _log.warning("_target_pos_present: %s", exc)
         return True
 
 
@@ -2270,13 +2427,17 @@ def render_feature_category_links(plan: RunPlan) -> Tuple[str, ...]:
                 src_pos = None
         present = _target_pos_infl_feat_guids(
             target, pos_guid, src_pos=src_pos, source_handle=source)
+        _pos_errors: list = []
+        pos_present = _target_pos_present(
+            target, plan, pos_guid, src_pos=src_pos,
+            source_handle=source, errors=_pos_errors)
+        for _note in _pos_errors:
+            lines.append(f"    WARNING {_note}")
         for feature_guid in links[pos_guid]:
             already = present is not None and str(feature_guid).lower() in present
             if already:
                 action = "SKIP (already linked)"
-            elif not _target_pos_present(
-                    target, plan, pos_guid, src_pos=src_pos,
-                    source_handle=source):
+            elif not pos_present:
                 # Issue #178 item 4: neither in the target nor planned, so
                 # Move gives a POS-unresolved skip, not a link.
                 action = "DROP (part of speech absent from target)"
@@ -3100,7 +3261,8 @@ def _rules_missing_ref_warnings(
 # Phase 3c (FR-333): MSA slot-binding population pass
 # ============================================================================
 
-def _populate_msa_slot_bindings(source, msa_slot_bindings: dict) -> None:
+def _populate_msa_slot_bindings(source, msa_slot_bindings: dict,
+                                dropped=None, context=None) -> None:
     """Populate `msa_slot_bindings` from every inflectional affix MSA in source
     that has non-empty SlotsRC.
 
@@ -3137,19 +3299,47 @@ def _populate_msa_slot_bindings(source, msa_slot_bindings: dict) -> None:
     for raw_entry in entry_list:
         try:
             entry = _ILexEntry(raw_entry)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 -- whole entry unread
+            _report_preview_drop(
+                dropped, context, owner_kind="LexEntry",
+                owner_guid=_guid_of(raw_entry),
+                field_name="MorphoSyntaxAnalysesOC",
+                item_name="MSA slot bindings",
+                reason=("could not read entry for MSA slot bindings: "
+                        f"{type(exc).__name__}: {exc}"))
             continue
         try:
             msas = entry.MorphoSyntaxAnalysesOC
-        except (AttributeError, TypeError):
+        except (AttributeError, TypeError) as exc:
+            _report_preview_drop(
+                dropped, context, owner_kind="LexEntry",
+                owner_guid=_guid_of(raw_entry),
+                field_name="MorphoSyntaxAnalysesOC",
+                item_name="MSA slot bindings",
+                reason=("could not read MorphoSyntaxAnalysesOC for MSA "
+                        f"slot bindings: {type(exc).__name__}: {exc}"))
             continue
         for raw_msa in msas:
             try:
                 ia = _IMoInflAffMsa(raw_msa)
                 msa_guid = str(_ICmObject(raw_msa).Guid).lower()
                 slot_guids = [str(_ICmObject(sl).Guid).lower() for sl in ia.SlotsRC]
-            except Exception:  # noqa: BLE001
-                # Not an IMoInflAffMsa (stem / deriv / unclassified) — skip.
+            except Exception as exc:  # noqa: BLE001
+                # Not an IMoInflAffMsa (stem / deriv / unclassified) is the
+                # expected discrimination answer -- skip silently. A cast
+                # or SlotsRC failure on an object that IS a MoInflAffMsa
+                # (or whose class is unreadable) loses its slot links:
+                # report it, or the consumer never sees a binding to skip.
+                class_name = _safe_class_name(raw_msa, _ICmObject)
+                if class_name and class_name != "MoInflAffMsa":
+                    continue
+                _report_preview_drop(
+                    dropped, context, owner_kind="LexEntry",
+                    owner_guid=_guid_of(raw_entry), field_name="SlotsRC",
+                    item_name="MoInflAffMsa",
+                    item_guid=_guid_of(raw_msa),
+                    reason=("could not read MSA slot bindings: "
+                            f"{type(exc).__name__}: {exc}"))
                 continue
             if slot_guids:
                 msa_slot_bindings[msa_guid] = slot_guids
@@ -3374,7 +3564,10 @@ _MSA_EXTRA_FEAT_STRUC_ATTRS = (
 _ALLOMORPH_FEAT_STRUC_ATTR = "MsEnvFeaturesOA"
 
 
-def _read_feat_struc_live(struc, casts, guid_of, depth: int = 0):
+def _read_feat_struc_live(struc, casts, guid_of, depth: int = 0,
+                          dropped=None, context=None, owner_guid="",
+                          owner_kind="FsFeatStruc",
+                          field_name="FeatureSpecsOC"):
     """Read ONE live `IFsFeatStruc` into the plain-dict binding shape.
 
     Feature 038 T119. Factored out of `_populate_msa_infl_feat_bindings` so the
@@ -3414,6 +3607,13 @@ def _read_feat_struc_live(struc, casts, guid_of, depth: int = 0):
     complex VALUES do not, so every structure containing one was deferred whole
     and took its closed siblings with it.
 
+    ``dropped``/``context``/``owner_*``/``field_name`` thread the
+    never-silent sink: returning None for a structure whose specs could
+    not be READ is indistinguishable at the caller from an empty
+    structure (transfer's ReferenceForms caller reads None as "nothing
+    to copy"), so a read failure reports here, where the exception is.
+    Callers that hold a collector must pass it.
+
     The recursion is capped at `_FEAT_STRUC_MAX_DEPTH` for the reason the
     dependency-side twin (`categories._feat_struc_deps`) caps its own: LCM does
     not structurally forbid a cycle, and under-reporting beats hanging.
@@ -3423,7 +3623,13 @@ def _read_feat_struc_live(struc, casts, guid_of, depth: int = 0):
     _IFsFeatStruc, _IFsClosedValue, _IFsComplexValue = casts
     try:
         specs = list(_IFsFeatStruc(struc).FeatureSpecsOC)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 -- unreadable != empty
+        _report_preview_drop(
+            dropped, context, owner_kind=owner_kind,
+            owner_guid=owner_guid, field_name=field_name,
+            item_name="FsFeatStruc", item_guid=guid_of(struc),
+            reason=("could not read feature structure specs; structure "
+                    f"not transferred: {type(exc).__name__}: {exc}"))
         return None
     if not specs:
         return None
@@ -3435,32 +3641,49 @@ def _read_feat_struc_live(struc, casts, guid_of, depth: int = 0):
         # and the only one feature 033 ever produced.
         feat_guid = value_guid = ""
         closed_ok = False
+        closed_exc = None
         try:
             cv = _IFsClosedValue(spec)
             feat_guid = guid_of(cv.FeatureRA) if cv.FeatureRA is not None else ""
             value_guid = guid_of(cv.ValueRA) if cv.ValueRA is not None else ""
             closed_ok = bool(feat_guid and value_guid)
-        except Exception:  # noqa: BLE001 -- complex / negated / disjunctive
+        except Exception as exc:  # noqa: BLE001 -- complex / negated / disjunctive
+            # Discrimination, not yet a loss: a complex value lands below.
+            # The failure is reported at the outcome row if neither reading
+            # produces a transferable spec.
             closed_ok = False
+            closed_exc = exc
         if closed_ok:
             rows.append({"spec_guid": spec_guid, "kind": "closed",
                          "feature": feat_guid, "value": value_guid})
             continue
 
         nested_struc = None
+        complex_exc = None
         try:
             nested_struc = _IFsComplexValue(spec).ValueOA
-        except Exception:  # noqa: BLE001 -- not a complex value either
+        except Exception as exc:  # noqa: BLE001 -- not a complex value either
             nested_struc = None
+            complex_exc = exc
         if nested_struc is not None:
             nested = _read_feat_struc_live(
-                nested_struc, casts, guid_of, depth + 1)
+                nested_struc, casts, guid_of, depth + 1,
+                dropped=dropped, context=context, owner_guid=owner_guid,
+                owner_kind=owner_kind, field_name=field_name)
             if nested is not None:
                 if not feat_guid:
                     try:
                         feat_guid = guid_of(_IFsComplexValue(spec).FeatureRA)
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
                         feat_guid = ""
+                        _report_preview_drop(
+                            dropped, context, owner_kind=owner_kind,
+                            owner_guid=owner_guid, field_name=field_name,
+                            item_name="FsComplexValue FeatureRA",
+                            item_guid=spec_guid,
+                            reason=("could not read complex-value feature; "
+                                    "spec not transferred: "
+                                    f"{type(exc).__name__}: {exc}"))
                 rows.append({"spec_guid": spec_guid, "kind": "complex",
                              "feature": feat_guid, "value": "",
                              "nested": nested})
@@ -3469,7 +3692,18 @@ def _read_feat_struc_live(struc, casts, guid_of, depth: int = 0):
         # Neither closed nor a complex value we can follow (negated,
         # disjunctive, or a complex value whose ValueOA is empty). Recorded
         # with an empty "value" exactly as feature 033 recorded it, so the
-        # consumer still reports it rather than dropping it silently (FR-023).
+        # consumer still reports it rather than dropping it silently (FR-023)
+        # -- and reported HERE too, so Preview's dropped list names it
+        # before Move, with the read errors that produced the empty row.
+        _read_exc = complex_exc or closed_exc
+        _report_preview_drop(
+            dropped, context, owner_kind=owner_kind,
+            owner_guid=owner_guid, field_name=field_name,
+            item_name="feature spec", item_guid=spec_guid,
+            reason=("feature spec is not a readable closed/complex value; "
+                    "not transferred"
+                    + (f": {type(_read_exc).__name__}: {_read_exc}"
+                       if _read_exc is not None else "")))
         if not feat_guid:
             feat_guid = guid_of(getattr(spec, "FeatureRA", None) or spec)
         rows.append({"spec_guid": spec_guid, "kind": "closed",
@@ -3478,8 +3712,14 @@ def _read_feat_struc_live(struc, casts, guid_of, depth: int = 0):
     struc_type = None
     try:
         struc_type = _IFsFeatStruc(struc).TypeRA
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 -- unreadable != unset
         struc_type = None
+        _report_preview_drop(
+            dropped, context, owner_kind=owner_kind,
+            owner_guid=owner_guid, field_name="TypeRA",
+            item_name="FsFeatStrucType", item_guid=guid_of(struc),
+            reason=("could not read feature structure type; type not "
+                    f"transferred: {type(exc).__name__}: {exc}"))
     return {
         "struc_guid": guid_of(struc),
         "type_guid": guid_of(struc_type) if struc_type is not None else "",
@@ -3487,7 +3727,40 @@ def _read_feat_struc_live(struc, casts, guid_of, depth: int = 0):
     }
 
 
-def _populate_msa_infl_feat_bindings(source, bindings: dict) -> None:
+def _resolve_msa_feat_casts(entry_list):
+    """Live-LCM casts for the two feat-struc binding producers, or None
+    for the duck-typed fallback.
+
+    One seam for the import/callable/probe dance both producers used to
+    open-code identically (mirroring `_resolve_slot_binding_casts`):
+    import the six interfaces, require them callable (not None stubs),
+    probe the first entry -- a TypeError means duck-typed fakes. Returns
+    ``(ILexEntry, IMoInflAffMsa, ICmObject, IFsFeatStruc,
+    IFsClosedValue, IFsComplexValue)``.
+    """
+    try:
+        from SIL.LCModel import (  # noqa: N813
+            ILexEntry as _ILE, IMoInflAffMsa as _IMIA, ICmObject as _ICO,
+            IFsFeatStruc as _IFS, IFsClosedValue as _IFCV,
+            IFsComplexValue as _IFXV,
+        )
+    except Exception:  # noqa: BLE001 -- pythonnet can raise non-ImportError
+        return None
+    casts = (_ILE, _IMIA, _ICO, _IFS, _IFCV, _IFXV)
+    if not all(callable(x) for x in casts):
+        return None
+    if entry_list:
+        try:
+            _ILE(entry_list[0])
+        except TypeError:
+            return None
+        except Exception:  # noqa: BLE001 -- try the LCM path anyway
+            pass
+    return casts
+
+
+def _populate_msa_infl_feat_bindings(source, bindings: dict,
+                                     dropped=None, context=None) -> None:
     """Populate `bindings` from every affix MSA in source carrying a non-empty
     `InflFeatsOA` feature structure (feature 033).
 
@@ -3511,52 +3784,58 @@ def _populate_msa_infl_feat_bindings(source, bindings: dict) -> None:
     if not entry_list:
         return
 
-    _ILexEntry = _IMoInflAffMsa = _ICmObject = None
-    _IFsFeatStruc = _IFsClosedValue = _IFsComplexValue = None
-    try:
-        from SIL.LCModel import (  # noqa: N813
-            ILexEntry as _ILE, IMoInflAffMsa as _IMIA, ICmObject as _ICO,
-            IFsFeatStruc as _IFS, IFsClosedValue as _IFCV,
-            IFsComplexValue as _IFXV,
-        )
-        if all(callable(x) for x in (_ILE, _IMIA, _ICO, _IFS, _IFCV, _IFXV)):
-            _ILexEntry, _IMoInflAffMsa, _ICmObject = _ILE, _IMIA, _ICO
-            _IFsFeatStruc, _IFsClosedValue = _IFS, _IFCV
-            _IFsComplexValue = _IFXV
-    except Exception:  # noqa: BLE001 -- pythonnet can raise non-ImportError (.NET load errors)
-        pass
-
-    if _ILexEntry is None:
+    casts = _resolve_msa_feat_casts(entry_list)
+    if casts is None:
         _populate_msa_infl_feat_bindings_duck(entry_list, bindings)
         return
+    (_ILexEntry, _IMoInflAffMsa, _ICmObject,
+     _IFsFeatStruc, _IFsClosedValue, _IFsComplexValue) = casts
 
-    # Probe for duck-typed fakes exactly as the slot pass does (scenario C).
-    try:
-        _ILexEntry(entry_list[0])
-    except TypeError:
-        _populate_msa_infl_feat_bindings_duck(entry_list, bindings)
-        return
-    except Exception:  # noqa: BLE001
-        pass
-
-    def _g(obj):
-        try:
-            return str(_ICmObject(obj).Guid).lower()
-        except Exception:  # noqa: BLE001
-            return ""
+    def _g(obj, **kw):
+        return _guid_or_report(_ICmObject, obj, dropped, context, **kw)
 
     for raw_entry in entry_list:
         try:
             entry = _ILexEntry(raw_entry)
             msas = entry.MorphoSyntaxAnalysesOC
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 -- whole entry unread
+            _report_preview_drop(
+                dropped, context, owner_kind="LexEntry",
+                owner_guid=_guid_of(raw_entry),
+                field_name="MorphoSyntaxAnalysesOC",
+                item_name="InflFeatsOA bindings",
+                reason=("could not read entry for InflFeats bindings: "
+                        f"{type(exc).__name__}: {exc}"))
             continue
         for raw_msa in msas:
             try:
                 struc = _IMoInflAffMsa(raw_msa).InflFeatsOA
-            except Exception:  # noqa: BLE001 -- stem/deriv/unclassified MSA
+            except Exception as exc:  # noqa: BLE001
+                # Stem/deriv/unclassified discrimination is silent; a
+                # failure on a MoInflAffMsa loses its InflFeats whole.
+                class_name = _safe_class_name(raw_msa, _ICmObject)
+                if class_name and class_name != "MoInflAffMsa":
+                    continue
+                _report_preview_drop(
+                    dropped, context, owner_kind="LexEntry",
+                    owner_guid=_guid_of(raw_entry), field_name="InflFeatsOA",
+                    item_name="MoInflAffMsa", item_guid=_guid_of(raw_msa),
+                    reason=("could not read InflFeatsOA: "
+                            f"{type(exc).__name__}: {exc}"))
                 continue
             if struc is None:
+                continue
+            msa_guid = _g(raw_msa, owner_kind="MoInflAffMsa",
+                          field_name="InflFeatsOA")
+            if not msa_guid:
+                # Keyed under "" the binding is skipped silently by the
+                # consumer; report and drop it here instead.
+                _report_preview_drop(
+                    dropped, context, owner_kind="MoInflAffMsa",
+                    owner_guid=_guid_of(raw_entry), field_name="InflFeatsOA",
+                    item_name="FsFeatStruc",
+                    reason="could not read MSA GUID; InflFeats binding "
+                           "not transferred")
                 continue
             # T119: the per-spec walk moved to `_read_feat_struc_live` so the
             # eight owners this producer does NOT cover read identically, and
@@ -3566,10 +3845,12 @@ def _populate_msa_infl_feat_bindings(source, bindings: dict) -> None:
             # Ngoreme while measuring 86/86 and 78/78 where no complex value
             # exists; see the reader's docstring for the evidence.
             binding = _read_feat_struc_live(
-                struc, (_IFsFeatStruc, _IFsClosedValue, _IFsComplexValue), _g)
+                struc, (_IFsFeatStruc, _IFsClosedValue, _IFsComplexValue), _g,
+                dropped=dropped, context=context, owner_guid=msa_guid,
+                owner_kind="MoInflAffMsa", field_name="InflFeatsOA")
             if binding is None:
                 continue
-            bindings[_g(raw_msa)] = binding
+            bindings[msa_guid] = binding
 
 
 def _populate_msa_infl_feat_bindings_duck(entries, bindings: dict) -> None:
@@ -3660,7 +3941,8 @@ def _iter_entry_feat_struc_owners_duck(entry):
         yield form, _ALLOMORPH_FEAT_STRUC_ATTR
 
 
-def _populate_msa_feat_struc_bindings(source, bindings: dict) -> None:
+def _populate_msa_feat_struc_bindings(source, bindings: dict,
+                                      dropped=None, context=None) -> None:
     """Populate `bindings` for the feature-structure owners feature 033's
     producer does NOT cover (feature 038 T119).
 
@@ -3705,39 +3987,18 @@ def _populate_msa_feat_struc_bindings(source, bindings: dict) -> None:
     if not entry_list:
         return
 
-    _ILexEntry = _ICmObject = None
-    _IFsFeatStruc = _IFsClosedValue = _IFsComplexValue = None
-    try:
-        from SIL.LCModel import (  # noqa: N813
-            ILexEntry as _ILE, ICmObject as _ICO,
-            IFsFeatStruc as _IFS, IFsClosedValue as _IFCV,
-            IFsComplexValue as _IFXV,
-        )
-        if all(callable(x) for x in (_ILE, _ICO, _IFS, _IFCV, _IFXV)):
-            _ILexEntry, _ICmObject = _ILE, _ICO
-            _IFsFeatStruc, _IFsClosedValue = _IFS, _IFCV
-            _IFsComplexValue = _IFXV
-    except Exception:  # noqa: BLE001 -- pythonnet can raise non-ImportError (.NET load errors)
-        pass
-
-    if _ILexEntry is None:
+    resolved = _resolve_msa_feat_casts(entry_list)
+    if resolved is None:
         _populate_msa_feat_struc_bindings_duck(entry_list, bindings)
         return
-    try:
-        _ILexEntry(entry_list[0])
-    except TypeError:
-        _populate_msa_feat_struc_bindings_duck(entry_list, bindings)
-        return
-    except Exception:  # noqa: BLE001
-        pass
+    (_ILexEntry, _IMoInflAffMsa, _ICmObject,
+     _IFsFeatStruc, _IFsClosedValue, _IFsComplexValue) = resolved
+    del _IMoInflAffMsa  # InflFeatsOA has its own producer (see above)
 
     casts = (_IFsFeatStruc, _IFsClosedValue, _IFsComplexValue)
 
-    def _g(obj):
-        try:
-            return str(_ICmObject(obj).Guid).lower()
-        except Exception:  # noqa: BLE001
-            return ""
+    def _g(obj, **kw):
+        return _guid_or_report(_ICmObject, obj, dropped, context, **kw)
 
     # T088's lesson, applied rather than re-learned: every attribute below is
     # declared on a CONCRETE MSA/allomorph subclass, not on the
@@ -3749,24 +4010,49 @@ def _populate_msa_feat_struc_bindings(source, bindings: dict) -> None:
     for raw_entry in entry_list:
         try:
             entry = _ILexEntry(raw_entry)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 -- whole entry unread
+            _report_preview_drop(
+                dropped, context, owner_kind="LexEntry",
+                owner_guid=_guid_of(raw_entry),
+                field_name="MorphoSyntaxAnalysesOC",
+                item_name="feat-struc bindings",
+                reason=("could not read entry for feat-struc bindings: "
+                        f"{type(exc).__name__}: {exc}"))
             continue
         owners = []
         try:
             for raw_msa in entry.MorphoSyntaxAnalysesOC:
                 owners.extend(
                     (raw_msa, attr) for attr in _MSA_EXTRA_FEAT_STRUC_ATTRS)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _report_preview_drop(
+                dropped, context, owner_kind="LexEntry",
+                owner_guid=_guid_of(raw_entry),
+                field_name="MorphoSyntaxAnalysesOC",
+                item_name="MSA feat-struc bindings",
+                reason=("could not read MorphoSyntaxAnalysesOC for "
+                        f"feat-struc bindings: {type(exc).__name__}: {exc}"))
         try:
             forms = list(entry.AlternateFormsOS)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             forms = []
+            _report_preview_drop(
+                dropped, context, owner_kind="LexEntry",
+                owner_guid=_guid_of(raw_entry),
+                field_name="AlternateFormsOS",
+                item_name="allomorph feat-struc bindings",
+                reason=("could not read AlternateFormsOS for feat-struc "
+                        f"bindings: {type(exc).__name__}: {exc}"))
         try:
             if entry.LexemeFormOA is not None:
                 forms.append(entry.LexemeFormOA)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _report_preview_drop(
+                dropped, context, owner_kind="LexEntry",
+                owner_guid=_guid_of(raw_entry), field_name="LexemeFormOA",
+                item_name="allomorph feat-struc bindings",
+                reason=("could not read LexemeFormOA for feat-struc "
+                        f"bindings: {type(exc).__name__}: {exc}"))
         owners.extend((form, _ALLOMORPH_FEAT_STRUC_ATTR) for form in forms)
 
         for raw_owner, attr in owners:
@@ -3774,11 +4060,24 @@ def _populate_msa_feat_struc_bindings(source, bindings: dict) -> None:
             struc = getattr(owner, attr, None)
             if struc is None:
                 continue
-            binding = _read_feat_struc_live(struc, casts, _g)
-            if binding is None:
-                continue
-            owner_guid = _g(raw_owner)
+            owner_guid = _g(raw_owner, field_name=attr)
             if not owner_guid:
+                _report_preview_drop(
+                    dropped, context,
+                    owner_kind=_safe_class_name(raw_owner, _ICmObject)
+                    or "CmObject",
+                    owner_guid=_guid_of(raw_entry), field_name=attr,
+                    item_name="FsFeatStruc",
+                    reason="could not read owner GUID; feat-struc "
+                           "binding not transferred")
+                continue
+            binding = _read_feat_struc_live(
+                struc, casts, _g, dropped=dropped, context=context,
+                owner_guid=owner_guid,
+                owner_kind=_safe_class_name(raw_owner, _ICmObject)
+                or "CmObject",
+                field_name=attr)
+            if binding is None:
                 continue
             binding["attr"] = attr
             binding["owner_guid"] = owner_guid
@@ -4510,7 +4809,8 @@ def _plan_layer3_verb_affixes_inner(
             for _msa, msa_guid, _sense_guid in msa_actions:
                 _check_msa_pos_excluded_lossy(
                     _msa, entry_guid, entry_hw, target, selection, excluded_lossy,
-                    source_handle=source,
+                    source_handle=source, context=context,
+                    msa_guid=msa_guid,
                 )
 
         # Allomorphs + environments. Allomorphs.GetAll may return wrapped
@@ -4577,6 +4877,9 @@ def _check_msa_pos_excluded_lossy(
     excluded_lossy: List[ExcludedLossy],
     *,
     source_handle=None,
+    dropped=None,
+    context=None,
+    msa_guid: str = "",
 ) -> None:
     """Emit an EXCLUDED-LOSSY warning if the entry's MSA references a POS that
     the user deliberately dropped (via NONE scope or per-item exclusion) and
@@ -4603,7 +4906,41 @@ def _check_msa_pos_excluded_lossy(
         if ia.PartOfSpeechRA is None:
             return
         pos_guid = str(ICmObject(ia.PartOfSpeechRA).Guid).lower()
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        # A non-inflectional MSA has no PartOfSpeechRA to lose -- silent
+        # discrimination. Anything else (including an unreadable class)
+        # means the excluded-POS check itself could not run, so the
+        # entry may arrive POS-less with no warning: report to dropped
+        # (when wired) AND to excluded_lossy, this check's own sink,
+        # which reaches the plan even before context._dropped exists.
+        try:
+            from SIL.LCModel import ICmObject as _ICO_check
+        except Exception:  # noqa: BLE001
+            _ICO_check = None
+        class_name = _safe_class_name(_unwrap(msa), _ICO_check)
+        if class_name and class_name != "MoInflAffMsa":
+            return
+        reason = ("could not check MSA PartOfSpeechRA for excluded-POS "
+                  f"loss: {type(exc).__name__}: {exc}")
+        _report_preview_drop(
+            dropped, context, owner_kind="LexEntry",
+            owner_guid=entry_guid, owner_label=entry_label,
+            field_name="PartOfSpeechRA", item_name="MoInflAffMsa",
+            item_guid=msa_guid, category=GrammarCategory.ENTRY,
+            reason=reason)
+        message = (f"Entry {entry_label!r} may have no Part of Speech "
+                   f"({reason}).")
+        if not any(e.entry_guid == entry_guid and e.message == message
+                   for e in excluded_lossy):
+            excluded_lossy.append(ExcludedLossy(
+                category=GrammarCategory.ENTRY,
+                entry_guid=entry_guid,
+                entry_label=entry_label,
+                dep_category=GrammarCategory.POS,
+                dep_guid="",
+                dep_label="POS (unreadable)",
+                message=message,
+            ))
         return
 
     pos_scope = selection.scope_for(GrammarCategory.POS)

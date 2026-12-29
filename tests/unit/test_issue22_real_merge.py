@@ -228,10 +228,15 @@ def test_read_back_failure_reports_unverified_writes():
 
     ops = _NoRead({"Name": {"en": "old"}})
     sink = _Sink()
+    dropped = []
     n = apply_update_semantic({"Name": {"en": "new"}}, {"Name": {"en": "old"}},
-                              ops, object(), report_sink=sink)
-    assert n == 1
+                              ops, object(), report_sink=sink, dropped=dropped)
+    # An unverified write is not a confirmed one: it must not count as
+    # written (the old n == 1 encoded exactly that), and it is recorded.
+    assert n == 0
     assert "unverified" in sink.warnings()[0]
+    assert [(d.field_name, "unverified" in d.reason) for d in dropped] == [
+        ("Name", True)]
 
 
 # ---------------------------------------------------------------------------

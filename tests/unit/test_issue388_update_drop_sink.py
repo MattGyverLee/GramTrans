@@ -24,7 +24,10 @@ def test_execute_update_semantic_scalar_failure_returns_skip_without_collector(
             return [_Obj("src"), _Obj("tgt")]
 
         def GetSyncableProperties(self, obj):
-            return {"Name": {"en": "a"}}
+            # Source and target must DIVERGE, else disposition is SKIP and
+            # the raising apply below is never reached (the pre-fix fakes
+            # passed only because the sink's missing `Info` raised instead).
+            return {"Name": {"en": "b" if obj.Guid == "src" else "a"}}
 
     def _boom(*_a, **_k):
         raise RuntimeError("scalar write failed")
@@ -35,10 +38,11 @@ def test_execute_update_semantic_scalar_failure_returns_skip_without_collector(
     target = types.SimpleNamespace(
         Phonemes=_Ops(),
         Cache=types.SimpleNamespace(DefaultAnalWs=1),
-        WritingSystems=types.SimpleNamespace(GetAll=lambda: []),
+        WritingSystems=types.SimpleNamespace(
+            GetAll=lambda: [types.SimpleNamespace(Id="en")]),
     )
     sink = types.SimpleNamespace(
-        info=lambda m: None,
+        Info=lambda m: None,
         warnings=[],
         Warning=lambda m: sink.warnings.append(m),
     )

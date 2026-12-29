@@ -131,6 +131,11 @@ class _Ctx:
         self.source_handle = object()
         self.target_handle = object()
         self._dropped = []
+        # This fixture's source has no virtual orderings. Pre-seeding the
+        # (empty) index states that directly; otherwise enumeration
+        # reaches for SIL.LCModel, absent offline, and reports orderings
+        # unreadable -- a harness gap, not a loss in the fixture.
+        self._virtual_ordering_by_owner_guid = {}
 
 
 def _rows(records):

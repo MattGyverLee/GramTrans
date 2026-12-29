@@ -971,6 +971,12 @@ def _ensure_writing_systems(proj, source, plan, failures=None) -> list:
         elif state != WS_CREATE:  # WS_UNDETERMINED: still attempt, Create guards itself
             _log.warning("_ensure_writing_systems: cannot determine state of WS %r: "
                          "%s; attempting Create", tag, why)
+            # Not log-only: Preview's preflight already warns on this state
+            # (ws_mapping.preflight_ws_creates), so Move reports the same
+            # record rather than the undetermined state dying in the log
+            # while Create is attempted on a guess.
+            failures.append(_ws_create_failure(
+                tag, why or "writing-system state could not be determined"))
         # By value (issue #75): the entry may carry the other import path's WSKind.
         kind = getattr(e, "source_ws_kind", WSKind.VERNACULAR)
         is_vern = getattr(kind, "value", kind) == WSKind.VERNACULAR.value

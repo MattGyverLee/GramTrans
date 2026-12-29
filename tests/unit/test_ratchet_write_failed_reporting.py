@@ -230,3 +230,213 @@ def test_safe_allowlist_has_no_stale_entries():
     live = {(rel, fname, inner) for rel, fname, inner, _ in _SAFE_ROWS}
     stale = set(_SAFE_ALLOWLIST) - live
     assert not stale, f"stale _safe allowlist entries: {stale}"
+
+# --- Generalized seam (#915/#917): non-_safe broad handlers --------------
+# #914 fenced every _safe call; the residual was plain broad-except
+# handlers around ops calls (Get*/Set*/Create/plan_*/apply_*/...) whose
+# failure reached no sink -- human-evaluation gate reads, enumerate
+# return-empty, Warning-only transfer branches, surface-absent twins.
+# This fence enumerates every such handler per-row from source: it must
+# route to a sink (dropped/exec_skips/_report_*/on_error/errors list),
+# raise, or be allowlisted below. Allowlist = 2026-12-29 audit
+# classification (probe/fallback/reason-return/cosmetic, plus named
+# design residuals: GUID-identity-loss log-only posture, offline-vs-
+# live ambiguity, selection/ws_mapping inventory surfaces, api
+# abort-vs-warn). Stale-checked: fixing a site must remove its entry.
+_BROAD_ALLOWLIST = {
+    ('Lib/api.py', '_diagnose_backend', 'GetField'),
+    ('Lib/api.py', '_diagnose_backend', 'GetLastWriteTimeUtc'),
+    ('Lib/api.py', '_src_display_name', 'GetDisplayName'),
+    ('Lib/categories.py', '_add_closed_value', 'Create'),
+    ('Lib/categories.py', '_add_closed_value', 'verified_setattr_or_raise'),
+    ('Lib/categories.py', '_add_complex_value', 'Create'),
+    ('Lib/categories.py', '_add_complex_value', 'verified_setattr'),
+    ('Lib/categories.py', '_add_complex_value', 'verified_setattr_or_raise'),
+    ('Lib/categories.py', '_apply_msenv_struct', 'ApplySyncableProperties'),
+    ('Lib/categories.py', '_create_entryref_container', 'GetFactory'),
+    ('Lib/categories.py', '_create_msa_with_guid', 'Create'),
+    ('Lib/categories.py', '_create_msa_with_guid', 'verified_setattr_or_raise'),
+    ('Lib/categories.py', '_create_process_graph', 'verified_setattr_or_raise'),
+    ('Lib/categories.py', '_create_shared_process_context', 'verified_setattr_or_raise'),
+    ('Lib/categories.py', '_discard_partial_process_rule', 'Delete'),
+    ('Lib/categories.py', '_discard_partial_process_rule', 'verified_setattr_or_raise'),
+    ('Lib/categories.py', '_get_inflection_class_factory', 'GetFactory'),
+    ('Lib/categories.py', '_get_lcm_factory', 'GetFactory'),
+    ('Lib/categories.py', '_get_or_create_feat_struc', 'Create'),
+    ('Lib/categories.py', '_get_or_create_feat_struc', 'verified_setattr_or_raise'),
+    ('Lib/categories.py', '_get_pos_factory', 'GetFactory'),
+    ('Lib/categories.py', '_harvest_destination_class', 'GetDstClsId'),
+    ('Lib/categories.py', '_harvest_field_shape', 'GetDstClsId'),
+    ('Lib/categories.py', '_harvest_field_shape', 'GetFieldListRoot'),
+    ('Lib/categories.py', '_lcm_factory', 'GetService'),
+    ('Lib/categories.py', '_phon_rule_apply_body', 'Add'),
+    ('Lib/categories.py', '_plan_gold_reserved_edit', 'GetAll'),
+    ('Lib/categories.py', '_process_referent_by_natural_key', '_plan_match_decision'),
+    ('Lib/categories.py', '_repair_adhoc_prohib_chain', 'Insert'),
+    ('Lib/categories.py', '_repair_one_allomorph', 'Add'),
+    ('Lib/categories.py', '_repair_rule_input_poses', 'Add'),
+    ('Lib/categories.py', '_resolve_target_by_guid', 'GetObject'),
+    ('Lib/categories.py', '_resolve_target_pos_by_natural_key', '_iter_pos'),
+    ('Lib/categories.py', '_run_entryref_create_pass', '_create_entryref_container'),
+    ('Lib/categories.py', '_run_infl_feature_link_pass', 'Add'),
+    ('Lib/categories.py', '_source_pos_by_guid', '_iter_pos'),
+    ('Lib/categories.py', '_try_add_exception_features_oc_member', 'Add'),
+    ('Lib/categories.py', 'classify_custom_field', 'FindField'),
+    ('Lib/categories.py', 'classify_custom_field', 'GetFieldType'),
+    ('Lib/categories.py', 'custom_fields_plan_action', 'FindField'),
+    ('Lib/categories.py', 'feature_struct_types_plan_action', '_target_has_guid'),
+    ('Lib/categories.py', 'inflection_features_execute_action', 'GetType'),
+    ('Lib/categories.py', 'phon_feat_types_plan_action', '_target_has_guid'),
+    ('Lib/categories.py', 'resolve_or_create_inflection_class', 'Create'),
+    ('Lib/categories.py', 'resolve_or_create_target_pos', 'Create'),
+    ('Lib/categories.py', 'stash_feature_links_for_creatable_pos', '_owner_is_pos'),
+    ('Lib/census.py', '_owning_field_label', 'GetFieldName'),
+    ('Lib/census.py', 'direct_subclass_names', 'GetClassId'),
+    ('Lib/census.py', 'direct_subclass_names', 'GetDirectSubclasses'),
+    ('Lib/census.py', 'guid_sets_for', 'enumerate_objects'),
+    ('Lib/config_views.py', '_target_custom_field_names', 'GetAllFields'),
+    ('Lib/custom_values.py', '__init__', 'FindField'),
+    ('Lib/custom_values.py', '_field_type', 'GetFieldType'),
+    ('Lib/custom_values.py', '_ws_id', 'GetStrFromWs'),
+    ('Lib/merge_preview.py', '_append_custom_fields', '_read_custom_fields'),
+    ('Lib/merge_preview.py', '_cf_list_label', 'GetObject'),
+    ('Lib/merge_preview.py', '_default_vern_handle_for', 'GetDefaultVernacularWSHandle'),
+    ('Lib/merge_preview.py', '_find_gap_object', 'GetAll'),
+    ('Lib/merge_preview.py', '_find_text_by_guid', 'GetAll'),
+    ('Lib/merge_preview.py', '_ms_to_dict', '_safe_ws_id'),
+    ('Lib/merge_preview.py', '_read_custom_field', '_enumerate_custom_fields'),
+    ('Lib/merge_preview.py', '_read_custom_fields', 'GetValue'),
+    ('Lib/merge_preview.py', '_read_text', 'GetName'),
+    ('Lib/merge_preview.py', '_read_writing_system', 'GetAll'),
+    ('Lib/merge_preview.py', '_read_writing_system', 'GetVernacular'),
+    ('Lib/merge_preview.py', '_text_baseline_excerpt', 'GetAll'),
+    ('Lib/merge_preview.py', '_text_baseline_excerpt', 'GetBaselineText'),
+    ('Lib/merge_preview.py', '_text_baseline_excerpt', 'GetParagraphs'),
+    ('Lib/merge_preview.py', '_text_baseline_excerpt', 'GetText'),
+    ('Lib/merge_preview.py', '_ws_defs', '_safe_ws_id'),
+    ('Lib/merge_preview.py', 'ws_role_map', '_safe_call'),
+    ('Lib/merge_preview.py', 'ws_role_map', '_safe_ws_id'),
+    ('Lib/owned.py', '_clear_msenv_struct', 'verified_setattr_or_raise'),
+    ('Lib/owned.py', '_create_owned_via_factory', 'Create'),
+    ('Lib/owned.py', '_msenv_feature_factories', '_get_owned_factory'),
+    ('Lib/pictures.py', '_add_picture_via_seam', 'AddPicture'),
+    ('Lib/preview.py', '_target_pos_infl_feat_guids', '_target_pos_for_source_guid'),
+    ('Lib/preview.py', 'render_feature_category_links', '_find_pos_by_guid'),
+    ('Lib/progress.py', '_count_custom_fields', 'GetAllFields'),
+    ('Lib/references.py', '_default_analysis_ws_id', 'GetDefaultAnalysisWSHandle'),
+    ('Lib/references.py', '_multistring_dict', 'GetStringFromIndex'),
+    ('Lib/references.py', '_project_handle_to_id', 'GetAll'),
+    ('Lib/references.py', '_resolve_target_ws_by_id', 'GetAll'),
+    ('Lib/references.py', '_target_list_by_owner_flid', 'GetObject'),
+    ('Lib/texts.py', '_copy_text_source', 'GetObject'),
+    ('Lib/texts.py', '_default_vern_handle', 'GetDefaultVernacularWSHandle'),
+    ('Lib/texts.py', '_default_vern_id', 'GetAll'),
+    ('Lib/texts.py', '_default_vern_id', 'GetDefaultVernacularWS'),
+    ('Lib/texts.py', '_resolve_or_create_text_ex', 'GetAll'),
+    ('Lib/texts.py', '_segment_factory', 'GetFactory'),
+    ('Lib/texts.py', '_text_fingerprint', 'GetAll'),
+    ('Lib/transfer.py', '_complete_reference_form_structs', '_copy_reference_form_feat_struc'),
+    ('Lib/transfer.py', '_create_collection_child', 'Create'),
+    ('Lib/transfer.py', '_enrich_one_collection', '_create_collection_child'),
+    ('Lib/transfer.py', '_execute_gold_reserved_merge', 'GetAll'),
+    ('Lib/transfer.py', '_execute_gold_reserved_merge', 'verified_set_string_or_raise'),
+    ('Lib/transfer.py', '_fill_created_pos_collections', 'GetAll'),
+    ('Lib/transfer.py', '_iter_gram_categories', 'GetAll'),
+    ('Lib/transfer.py', '_iter_phon_features', 'GetAll'),
+    ('Lib/transfer.py', '_scan', 'GetAll'),
+    ('Lib/transfer.py', '_to_update_target_space', 'GetAll'),
+    ('Lib/transfer.py', '_wire_enriched_template_slots', '_index'),
+    ('Lib/ui/progress_indicator.py', 'begin', '_apply_top'),
+    ('Lib/ui/progress_indicator.py', 'end', '_apply_top'),
+    ('Lib/ui/progress_indicator.py', 'tick', '_apply_top'),
+    ('Lib/ui/selection_wizard.py', '_has_gram_deps', 'collect_selection'),
+    ('Lib/ui/wizard_page_base.py', '_get_affix_picks', 'collect_selection'),
+    ('Lib/ui/wizard_page_projects.py', '_on_pick_source', '_source_binder'),
+    ('Lib/ui/wizard_page_texts.py', 'initializePage', '_source_counts_of'),
+    ('Lib/ui/wizard_pages_blocks.py', '_populate_from_source', '_source_counts_of'),
+    ('Lib/ui/wizard_pages_blocks.py', 'initializePage', '_source_counts_of'),
+    ('Lib/ui/wizard_pages_pickers.py', 'initializePage', '_source_counts_of'),
+    ('Lib/ui/wizard_pages_skeleton.py', 'initializePage', '_source_counts_of'),
+    ('Lib/wordforms.py', '_default_analysis_handle', 'GetDefaultAnalysisWSHandle'),
+    ('Lib/wordforms.py', '_iter_segment_wordforms', 'GetAnalyses'),
+    ('Lib/wordforms.py', '_resolve_by_guid', 'GetObject'),
+    ('Lib/wordforms.py', 'plan_alignment', 'GetAnalyses'),
+    ('Lib/wordforms.py', 'plan_glosses', 'GetAll'),
+    ('Lib/wordforms.py', 'plan_morph_bundles', 'GetAll'),
+    ('Lib/ws_mapping.py', '_source_custom_field_labels', 'GetAllFields'),
+    ('Lib/ws_mapping.py', 'active_ws_ids', 'GetAll'),
+    ('Lib/ws_mapping.py', 'source_ws_usage', '_source_custom_field_labels'),
+    ('gramtrans.py', '_headless_phase0', '_safe_project_path'),
+    ('standalone/gate.py', 'confirm', 'MoveConfirmationDialog'),
+}
+
+_OPS_CALL = re.compile(
+    r"^(Get|Set|Create|Add|Insert|Delete|Remove|Apply|Move|Find|plan_|"
+    r"apply_|execute|_execute|enumerate|collect_|capture_|_capture|_read|"
+    r"_collect|_enumerate|_plan|_apply|_wire|_create|_find|_get|_set|"
+    r"_index|_rebuild|_complete|_enrich|_populate|_attach|_check|_derive|"
+    r"_thesaurus|_multistring|_human|_gloss|_live|_analyses|_target|"
+    r"_default|_source|_decide|_normalize|_owner|_iter|_bundle|_wordform|"
+    r"_segment|_text|_paragraph|_copy|_discard|_clear|_restore|verified_|"
+    r"_safe)")
+_BROAD_SINK = re.compile(
+    r"exec_skip|_append_dropped|dropped|record_failure|_record_\w+\(|"
+    r"problems\.append|_failure_out|outcome|_drop\w*\(|skips\.append|"
+    r"_skip\(|extra_skips|_report_\w+\(|Skip\(|notes_out|meta_out|"
+    r"errors\.append|failures\.append|on_error")
+
+
+def _broad_rows():
+    rows = []
+    for path in sorted(_SRC.rglob("*.py")):
+        rel = path.relative_to(_SRC).as_posix()
+        if rel == "Lib/verified_write.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        parents = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Try):
+                continue
+            calls = [_call_name(c) for s in node.body
+                     for c in ast.walk(s) if isinstance(c, ast.Call)]
+            ops = [c for c in calls if _OPS_CALL.match(c)]
+            if not ops:
+                continue
+            cur, fname = node, "<module>"
+            while cur in parents:
+                cur = parents[cur]
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fname = cur.name
+                    break
+            for handler in node.handlers:
+                t = ast.unparse(handler.type) if handler.type else "bare"
+                if "Exception" not in t and t != "bare":
+                    continue
+                body = "\n".join(ast.unparse(s) for s in handler.body)
+                if _BROAD_SINK.search(body) or "raise" in body:
+                    continue
+                rows.append((rel, fname, ops[-1], handler.lineno))
+    return rows
+
+
+_BROAD_ROWS = _broad_rows()
+
+
+@pytest.mark.parametrize(
+    "rel,fname,inner,lineno", _BROAD_ROWS,
+    ids=[f"{r[0]}:{r[3]}:{r[2]}" for r in _BROAD_ROWS] or ["none"])
+def test_broad_handler_reaches_a_sink(rel, fname, inner, lineno):
+    assert (rel, fname, inner) in _BROAD_ALLOWLIST, (
+        f"{rel}:{lineno} in {fname}: broad handler around {inner} "
+        f"swallows the failure -- route it to dropped/exec_skips "
+        f"(or on_error/errors), raise, or allowlist with an audit "
+        f"reason (probe/fallback/design residual)")
+
+
+def test_broad_allowlist_has_no_stale_entries():
+    live = {(rel, fname, inner) for rel, fname, inner, _ in _BROAD_ROWS}
+    stale = _BROAD_ALLOWLIST - live
+    assert not stale, f"stale broad-handler allowlist entries: {stale}"

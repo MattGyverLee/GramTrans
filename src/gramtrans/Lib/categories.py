@@ -180,6 +180,44 @@ def _report_scalar_write_failed(dropped, context, *, owner_kind, owner_guid,
     ), context, category=category)
 
 
+def _report_silent_failure(context, *, category, owner_kind, owner_guid,
+                           field_name, reason, item_name=None, item_guid=None,
+                           owner_label="", dropped=None) -> bool:
+    """Route a formerly log-only / pass / continue failure to a report sink.
+
+    Principle: a failure that never reaches ``dropped``/``exec_skips`` is a
+    bug -- the Move report claims success while data was lost. Returns True
+    iff a sink was wired (``context._dropped``, ``context._exec_skips``, or
+    the caller's local ``dropped`` list). Plan/enumerate callers use the
+    ``_or_raise`` twin so an unwired failure still reaches the planner,
+    which converts it to a ``Skip``; execute-path partial-loss sites keep
+    their continue/demote/fallback control flow (the Move context always
+    wires both sinks)."""
+    if dropped is None and (
+            context is None
+            or (getattr(context, "_dropped", None) is None
+                and getattr(context, "_exec_skips", None) is None)):
+        return False
+    _append_dropped_once_or_exec_skip(dropped, DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=owner_guid or "",
+        owner_label=owner_label,
+        field_name=field_name,
+        item_name=item_name or owner_guid or owner_kind,
+        item_guid=item_guid or owner_guid or "",
+        reason=reason,
+    ), context, category=category)
+    return True
+
+
+def _report_silent_failure_or_raise(context, *, exc=None, **kwargs) -> None:
+    """``_report_silent_failure``, re-raising when no sink is wired."""
+    if not _report_silent_failure(context, **kwargs):
+        if exc is not None:
+            raise exc
+        raise RuntimeError(kwargs["reason"])
+
+
 def _report_write_failed_to(on_failure, guid, label, detail) -> None:
     """Log + callback sink for helpers whose caller owns the report list.
 
@@ -595,12 +633,17 @@ def _feat_struc_type_member_deps(piece, defn_category):
 
 
 
-def _compare_multistring_per_ws(src_ms, tgt_ms, ws_list):
+def _compare_multistring_per_ws(src_ms, tgt_ms, ws_list, on_error=None):
     """Compare source vs target multistring per writing system.
 
     Returns (gaps, conflicts) where:
       gaps      = list of (ws_handle, src_text) — target slot empty, source non-empty
       conflicts = list of (ws_handle, src_text, tgt_text) — both non-empty but differ
+
+    An unreadable alternative is NOT an empty one: ``on_error(ws_id, side,
+    exc)`` reports it (the slot then compares as empty, as before); with no
+    ``on_error`` the read failure re-raises instead of masquerading as
+    "already equal / nothing to copy".
     """
     gaps = []
     conflicts = []
@@ -610,12 +653,18 @@ def _compare_multistring_per_ws(src_ms, tgt_ms, ws_list):
         try:
             src_ts = src_ms.get_String(ws_handle)
             src_text = getattr(src_ts, "Text", None) or None
-        except Exception:
+        except Exception as exc:
+            if on_error is None:
+                raise
+            on_error(_ws_id, "source", exc)
             src_text = None
         try:
             tgt_ts = tgt_ms.get_String(ws_handle)
             tgt_text = getattr(tgt_ts, "Text", None) or None
-        except Exception:
+        except Exception as exc:
+            if on_error is None:
+                raise
+            on_error(_ws_id, "target", exc)
             tgt_text = None
         # Issue #87: our own `[GT-Tag]` residue line is not user content.
         # Compare the target without it, or a re-run plans an UPDATE for an
@@ -1107,7 +1156,17 @@ def _plan_gold_reserved_edit(piece, category, context, target_iter_fn):
             tgt_ms = getattr(tgt_obj, field_name, None)
             if src_ms is None or tgt_ms is None:
                 continue
-            gaps, conflicts = _compare_multistring_per_ws(src_ms, tgt_ms, ws_list)
+            gaps, conflicts = _compare_multistring_per_ws(
+                src_ms, tgt_ms, ws_list,
+                on_error=lambda ws_id, side, exc, _f=field_name:
+                    _report_silent_failure_or_raise(
+                        context, category=category,
+                        owner_kind=category.value, owner_guid=src_guid,
+                        field_name=_f, item_name=f"{_f}@{ws_id}",
+                        reason=(f"{side} {_f} alternative {ws_id!r} "
+                                f"unreadable ({type(exc).__name__}: {exc}); "
+                                f"compared as empty"),
+                        exc=exc))
             for ws_handle, src_text in gaps:
                 all_gaps.append((field_name, ws_handle, src_text))
             for ws_handle, src_text, tgt_text in conflicts:
@@ -1816,7 +1875,9 @@ def _plain_make_string(text, handle):
 
 def _copy_multistrings_ws_mapped(src_typed, new_typed, prop_names, *,
                                  source, target, ws_map,
-                                 read_text=None, make_string=None):
+                                 read_text=None, make_string=None,
+                                 context=None, category=None, owner_guid="",
+                                 owner_kind="Multistring", dropped=None):
     """Copy each multistring property from `src_typed` to `new_typed`, writing
     every value to the TARGET writing-system handle for its (mapped) WS Id --
     never the raw source handle (031 US2, contract C3).
@@ -1827,6 +1888,10 @@ def _copy_multistrings_ws_mapped(src_typed, new_typed, prop_names, *,
     WS with no target counterpart (after mapping) is skipped, so a string is
     never written to a wrong/absent handle -- the WS-FIDELITY guarantee that
     stops the bare-GUID-feature defect (research.md T004-B).
+
+    A non-empty alternative whose (mapped) WS has no target counterpart is
+    reported via ``context``/``dropped`` when the caller threads them (every
+    in-module caller does); unthreaded external callers keep the old skip.
 
     `read_text`/`make_string` isolate the SIL ITsString / TsStringUtils calls so
     this stays import-safe and unit-testable offline; the live executor passes
@@ -1862,7 +1927,17 @@ def _copy_multistrings_ws_mapped(src_typed, new_typed, prop_names, *,
             tgt_id = ws_map.get(src_id, src_id)  # identity when unmapped
             tgt_handle = tgt_handle_by_id.get(tgt_id)
             if tgt_handle is None:
-                continue  # no counterpart target WS -> skip (never wrong handle)
+                # No counterpart target WS -> skip (never wrong handle),
+                # but the lost alternative must reach the report.
+                _report_silent_failure(
+                    context, category=category, owner_kind=owner_kind,
+                    owner_guid=owner_guid, field_name=prop_name,
+                    item_name=f"{prop_name}@{tgt_id}",
+                    reason=(f"no target writing system for {prop_name} "
+                            f"alternative {tgt_id!r} (mapped from source "
+                            f"{src_id!r}); alternative not copied"),
+                    dropped=dropped)
+                continue
             # catch=(): a setter exception propagates exactly as before
             # (each caller owns its sink); a setter that returns normally
             # but stores nothing raises WRITE_FAILED into that same sink
@@ -2104,10 +2179,26 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
             src_props = source.InflectionFeatures.GetSyncableProperties(src_feat_typed)
             target.InflectionFeatures.ApplySyncableProperties(
                 new_feat, src_props, ws_map=ws_map)
-        except Exception:
+        except Exception as exc:
+            # Fallback copies only the three multistrings; any other syncable
+            # scalar ApplySyncableProperties would have carried is lost, so
+            # the failure itself must reach the report.
+            _report_silent_failure(
+                context, category=GrammarCategory.INFLECTION_FEATURES,
+                owner_kind=src_class or "FsFeatDefn", owner_guid=src_guid,
+                field_name="SyncableProperties",
+                reason=(f"ApplySyncableProperties failed "
+                        f"({type(exc).__name__}: {exc}); fell back to "
+                        f"Name/Abbreviation/Description copy only -- any "
+                        f"other syncable scalar was not copied"),
+                dropped=dropped)
             _copy_multistrings_ws_mapped(
                 src_feat_typed, new_feat, ("Name", "Abbreviation", "Description"),
-                source=source, target=target, ws_map=ws_map)
+                source=source, target=target, ws_map=ws_map,
+                context=context,
+                category=GrammarCategory.INFLECTION_FEATURES,
+                owner_guid=src_guid,
+                owner_kind=src_class or "FsFeatDefn", dropped=dropped)
 
         # TypeRA is NOT written here (issue #110). The post-loop tail
         # (`transfer._ensure_complex_feature_type_ra`, issue #37) is its
@@ -2181,10 +2272,26 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
             src_props = source.InflectionFeatures.GetSyncableProperties(src_feat_typed)
             target.InflectionFeatures.ApplySyncableProperties(
                 new_feat, src_props, ws_map=ws_map)
-        except Exception:
+        except Exception as exc:
+            # Fallback copies only the three multistrings; any other syncable
+            # scalar ApplySyncableProperties would have carried is lost, so
+            # the failure itself must reach the report.
+            _report_silent_failure(
+                context, category=GrammarCategory.INFLECTION_FEATURES,
+                owner_kind=src_class or "FsFeatDefn", owner_guid=src_guid,
+                field_name="SyncableProperties",
+                reason=(f"ApplySyncableProperties failed "
+                        f"({type(exc).__name__}: {exc}); fell back to "
+                        f"Name/Abbreviation/Description copy only -- any "
+                        f"other syncable scalar was not copied"),
+                dropped=dropped)
             _copy_multistrings_ws_mapped(
                 src_feat_typed, new_feat, ("Name", "Abbreviation", "Description"),
-                source=source, target=target, ws_map=ws_map)
+                source=source, target=target, ws_map=ws_map,
+                context=context,
+                category=GrammarCategory.INFLECTION_FEATURES,
+                owner_guid=src_guid,
+                owner_kind=src_class or "FsFeatDefn", dropped=dropped)
 
         # Open-feature-specific scalars. WritingSystem is a WS id string:
         # translate it through the WS mapping when one exists.
@@ -2279,10 +2386,26 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
         src_props = source.InflectionFeatures.GetSyncableProperties(src_feat_typed)
         target.InflectionFeatures.ApplySyncableProperties(
             new_feat, src_props, ws_map=ws_map)
-    except Exception:
+    except Exception as exc:
+        # Fallback copies only the three multistrings; any other syncable
+        # scalar ApplySyncableProperties would have carried is lost, so
+        # the failure itself must reach the report.
+        _report_silent_failure(
+            context, category=GrammarCategory.INFLECTION_FEATURES,
+            owner_kind=src_class or "FsFeatDefn", owner_guid=src_guid,
+            field_name="SyncableProperties",
+            reason=(f"ApplySyncableProperties failed "
+                    f"({type(exc).__name__}: {exc}); fell back to "
+                    f"Name/Abbreviation/Description copy only -- any "
+                    f"other syncable scalar was not copied"),
+            dropped=dropped)
         _copy_multistrings_ws_mapped(
             src_feat_typed, new_feat, ("Name", "Abbreviation", "Description"),
-            source=source, target=target, ws_map=ws_map)
+            source=source, target=target, ws_map=ws_map,
+            context=context,
+            category=GrammarCategory.INFLECTION_FEATURES,
+            owner_guid=src_guid,
+            owner_kind=src_class or "FsFeatDefn", dropped=dropped)
 
     # Co-create values (IFsSymFeatVal) with their canonical GUIDs.
     # Feature 038 (T035): 1-arg Create(Guid) THEN ValuesOC.Add(), guarded
@@ -2322,7 +2445,11 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
             # (Operations GetSyncableProperties is unconfirmed for values).
             _copy_multistrings_ws_mapped(
                 src_val_typed, new_val, ("Name", "Abbreviation", "Description"),
-                source=source, target=target, ws_map=ws_map)
+                source=source, target=target, ws_map=ws_map,
+                context=context,
+                category=GrammarCategory.INFLECTION_FEATURES,
+                owner_guid=val_guid, owner_kind="FsSymFeatVal",
+                dropped=dropped)
             _copy_fs_gloss_fields("FsSymFeatVal", src_val_typed, new_val,
                                   context, ws_map, val_guid)
 
@@ -2542,7 +2669,16 @@ def _derive_complex_feature_type_refs(context):
             holder = type("_Scratch", (), {"_complex_feature_type_refs": scratch})()
             _stash_complex_feature_type_ref(piece, holder)
             out.update(scratch)
-    except Exception:  # noqa: BLE001 -- fallback must never break Move
+    except Exception as exc:  # noqa: BLE001 -- fallback must never break Move
+        # ...but never silently: derived TypeRA edges are lost wholesale.
+        _report_silent_failure_or_raise(
+            context, category=GrammarCategory.INFLECTION_FEATURES,
+            owner_kind="FsComplexFeature", owner_guid="",
+            field_name="TypeRA", item_name="complex-feature TypeRA refs",
+            reason=(f"deriving complex-feature TypeRA refs from source "
+                    f"failed ({type(exc).__name__}: {exc}); TypeRA left "
+                    f"unwired for the derived refs"),
+            exc=exc)
         return {}
     return out
 
@@ -2613,6 +2749,13 @@ def _run_complex_feature_type_ra_pass(context, target, tag=None):
         log.warning(
             "complex-feature TypeRA: Preview promised %d Wire row(s) but Move "
             "wrote %d", expected, writes)
+        skips.append(Skip(
+            category=GrammarCategory.INFLECTION_FEATURES,
+            source_guid=GrammarCategory.INFLECTION_FEATURES.value,
+            reason=SkipReason.NOT_REPRODUCIBLE,
+            detail=(f"complex-feature TypeRA: Preview promised {expected} "
+                    f"Wire row(s) but Move wrote {writes}"),
+        ))
     return skips
 
 
@@ -2793,7 +2936,7 @@ def _harvest_destination_class(project, flid):
         return 0
 
 
-def _enumerate_custom_fields(project):
+def _enumerate_custom_fields(project, on_error=None):
     """Yield _CustomFieldRecord for every custom field on the supported
     owner classes.  Read-only -- safe inside the Phase-1 UoW envelope
     (no _EnsureWriteEnabled guard on CustomFieldOperations.GetAllFields).
@@ -2807,6 +2950,14 @@ def _enumerate_custom_fields(project):
     """
     cf_ops = getattr(project, "CustomFields", None)
     if cf_ops is None:
+        # No accessor == cannot enumerate, not "no custom fields": report
+        # via on_error, else raise so the planner records a Skip.
+        exc = AttributeError(
+            "source project exposes no CustomFields accessor; custom "
+            "fields cannot be enumerated")
+        if on_error is None:
+            raise exc
+        on_error(None, exc)
         return
     for cls in _CUSTOM_FIELD_OWNER_CLASSES:
         try:
@@ -2838,8 +2989,12 @@ def _enumerate_custom_fields(project):
                     ws_selector=ws_selector,
                     destination_class=destination_class,
                 )
-        except Exception:
-            # Class missing or read error -- continue with other classes.
+        except Exception as exc:
+            # Read error for this owner class -- continue with the other
+            # classes, but the lost class must reach the report.
+            if on_error is None:
+                raise
+            on_error(cls, exc)
             continue
 
 
@@ -2851,7 +3006,20 @@ def custom_fields_enumerate_source(context, selection):
     (``"cf:<owner>:<name>"``) is in that frozenset are returned.  An absent key
     means transfer-all (back-compat); an empty frozenset means transfer-none.
     """
-    records = list(_enumerate_custom_fields(context.source_handle))
+    def _on_error(cls, exc):
+        _report_silent_failure_or_raise(
+            context, category=GrammarCategory.CUSTOM_FIELDS,
+            owner_kind="CustomField", owner_guid="",
+            field_name=cls or "CustomFields",
+            item_name=f"custom fields on {cls}" if cls else "custom fields",
+            reason=(f"custom-field enumeration failed "
+                    f"({type(exc).__name__}: {exc}); "
+                    + (f"{cls} custom fields not enumerated" if cls
+                       else "no custom fields enumerated")),
+            exc=exc)
+
+    records = list(_enumerate_custom_fields(
+        context.source_handle, on_error=_on_error))
     picks = selection.leaf_item_picks.get(GrammarCategory.CUSTOM_FIELDS)
     if picks is not None:
         records = [r for r in records if r.guid in picks]
@@ -3329,19 +3497,44 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
 # type's transfer (partial wiring tolerated, matching the sibling
 # TypeRA tail's report-and-continue posture for a missing struct-type).
 
-def feature_struct_types_enumerate_source(context: RunContext, selection: Selection):
-    """Yield each IFsFeatStrucType from source MsFeatureSystemOA.TypesOC."""
+def _feat_struc_types_enumerate_source(context, system_attr, category):
+    """TypesOC of ``system_attr``; a read failure is reported via
+    ``context._dropped``/``_exec_skips`` or re-raised for the planner's
+    enumerate-failure Skip -- never an empty category masquerading as
+    "nothing to transfer"."""
     source = context.source_handle
     if source is None:
+        _report_silent_failure_or_raise(
+            context, category=category, owner_kind="FsFeatStrucType",
+            owner_guid="", field_name=f"{system_attr}.TypesOC",
+            item_name=f"{system_attr}.TypesOC",
+            reason=(f"source handle is None; {system_attr}.TypesOC "
+                    f"cannot be enumerated"))
         return ()
     try:
         cache = getattr(source, "Cache", None)
         if cache is None:
-            return ()
-        types_oc = cache.LangProject.MsFeatureSystemOA.TypesOC
+            raise AttributeError(
+                f"source project exposes no Cache; {system_attr}.TypesOC "
+                f"cannot be enumerated")
+        types_oc = getattr(cache.LangProject, system_attr).TypesOC
         return list(types_oc)
-    except Exception:
+    except Exception as exc:
+        _report_silent_failure_or_raise(
+            context, category=category, owner_kind="FsFeatStrucType",
+            owner_guid="", field_name=f"{system_attr}.TypesOC",
+            item_name=f"{system_attr}.TypesOC",
+            reason=(f"{system_attr}.TypesOC enumeration failed "
+                    f"({type(exc).__name__}: {exc}); category enumerated "
+                    f"nothing"),
+            exc=exc)
         return ()
+
+
+def feature_struct_types_enumerate_source(context: RunContext, selection: Selection):
+    """Yield each IFsFeatStrucType from source MsFeatureSystemOA.TypesOC."""
+    return _feat_struc_types_enumerate_source(
+        context, "MsFeatureSystemOA", GrammarCategory.FEATURE_STRUCT_TYPES)
 
 
 def feature_struct_types_dependencies(piece):
@@ -3556,12 +3749,21 @@ def feature_struct_types_execute_action(
         _copy_multistrings_ws_mapped(
             src_typed, new_type, ("Name", "Abbreviation", "Description"),
             source=source, target=target, ws_map=ws_map,
+            context=context, category=GrammarCategory.FEATURE_STRUCT_TYPES,
+            owner_guid=src_guid, owner_kind="FsFeatStrucType",
         )
     except Exception as e:
         log.warning(
             "feature_struct_types_execute_action: multistring copy failed for %s: %r",
             src_guid, e,
         )
+        _report_silent_failure(
+            context, category=GrammarCategory.FEATURE_STRUCT_TYPES,
+            owner_kind="FsFeatStrucType", owner_guid=src_guid,
+            field_name="Name/Abbreviation/Description",
+            reason=(f"multistring copy failed "
+                    f"({type(e).__name__}: {e}); type created "
+                    f"without its Name/Abbreviation/Description"))
 
     type_label = _references_item_label(_cast_lcm(src_type, "IFsFeatStrucType"))
 
@@ -3609,6 +3811,13 @@ def feature_struct_types_execute_action(
             "feature_struct_types_execute_action: FeaturesRS wiring failed for %s: %r",
             src_guid, e,
         )
+        _report_silent_failure(
+            context, category=GrammarCategory.FEATURE_STRUCT_TYPES,
+            owner_kind="FsFeatStrucType", owner_guid=src_guid,
+            field_name="FeaturesRS",
+            reason=(f"FeaturesRS wiring failed "
+                    f"({type(e).__name__}: {e}); member wiring may "
+                    f"be incomplete"))
 
     dropped = getattr(context, "_dropped", None)
     try:
@@ -3668,17 +3877,8 @@ def feature_struct_types_execute_action(
 
 def phon_feat_types_enumerate_source(context: RunContext, selection: Selection):
     """Yield each IFsFeatStrucType from source PhFeatureSystemOA.TypesOC."""
-    source = context.source_handle
-    if source is None:
-        return ()
-    try:
-        cache = getattr(source, "Cache", None)
-        if cache is None:
-            return ()
-        types_oc = cache.LangProject.PhFeatureSystemOA.TypesOC
-        return list(types_oc)
-    except Exception:
-        return ()
+    return _feat_struc_types_enumerate_source(
+        context, "PhFeatureSystemOA", GrammarCategory.PHON_FEAT_TYPES)
 
 
 def phon_feat_types_dependencies(piece):
@@ -3885,12 +4085,21 @@ def phon_feat_types_execute_action(
         _copy_multistrings_ws_mapped(
             src_typed, new_type, ("Name", "Abbreviation", "Description"),
             source=source, target=target, ws_map=ws_map,
+            context=context, category=GrammarCategory.PHON_FEAT_TYPES,
+            owner_guid=src_guid, owner_kind="FsFeatStrucType",
         )
     except Exception as e:
         log.warning(
             "phon_feat_types_execute_action: multistring copy failed for %s: %r",
             src_guid, e,
         )
+        _report_silent_failure(
+            context, category=GrammarCategory.PHON_FEAT_TYPES,
+            owner_kind="FsFeatStrucType", owner_guid=src_guid,
+            field_name="Name/Abbreviation/Description",
+            reason=(f"multistring copy failed "
+                    f"({type(e).__name__}: {e}); type created "
+                    f"without its Name/Abbreviation/Description"))
 
     type_label = _references_item_label(_cast_lcm(src_type, "IFsFeatStrucType"))
 
@@ -3938,6 +4147,13 @@ def phon_feat_types_execute_action(
             "phon_feat_types_execute_action: FeaturesRS wiring failed for %s: %r",
             src_guid, e,
         )
+        _report_silent_failure(
+            context, category=GrammarCategory.PHON_FEAT_TYPES,
+            owner_kind="FsFeatStrucType", owner_guid=src_guid,
+            field_name="FeaturesRS",
+            reason=(f"FeaturesRS wiring failed "
+                    f"({type(e).__name__}: {e}); member wiring may "
+                    f"be incomplete"))
 
     dropped = getattr(context, "_dropped", None)
     try:
@@ -4518,8 +4734,15 @@ def pos_inflectable_feats_enumerate_source(context: RunContext, selection: Selec
         try:
             for feat in pos_obj.InflectableFeatsRC:
                 results.append((pos_guid, feat))
-        except Exception:
-            pass
+        except Exception as exc:
+            _report_silent_failure_or_raise(
+                context, category=GrammarCategory.POS_INFLECTABLE_FEATS,
+                owner_kind="PartOfSpeech", owner_guid=pos_guid,
+                field_name="InflectableFeatsRC",
+                reason=(f"InflectableFeatsRC enumeration failed "
+                        f"({type(exc).__name__}: {exc}); this POS's "
+                        f"inflectable features not enumerated"),
+                exc=exc)
     return results
 
 
@@ -4700,8 +4923,16 @@ def stem_names_enumerate_source(context: RunContext, selection: Selection):
         try:
             for sn in pos_obj.StemNamesOC:
                 results.append(sn)
-        except Exception:
-            pass
+        except Exception as exc:
+            _report_silent_failure_or_raise(
+                context, category=GrammarCategory.STEM_NAMES,
+                owner_kind="PartOfSpeech",
+                owner_guid=_guid_str_from(_shared_unwrap(pos)),
+                field_name="StemNamesOC",
+                reason=(f"StemNamesOC enumeration failed "
+                        f"({type(exc).__name__}: {exc}); this POS's stem "
+                        f"names not enumerated"),
+                exc=exc)
     return results
 
 
@@ -4886,7 +5117,9 @@ def stem_names_execute_action(action: PlannedAction, context: RunContext, ws_map
     # CloseProject throw and roll the whole transfer back (038 T024g).
     _copy_multistrings_ws_mapped(
         src_sn_typed, new_sn, ("Name", "Abbreviation", "Description"),
-        source=source, target=target, ws_map=_ws_map_dict(ws_mapping))
+        source=source, target=target, ws_map=_ws_map_dict(ws_mapping),
+        context=context, category=GrammarCategory.STEM_NAMES,
+        owner_guid=src_guid, owner_kind="MoStemName")
 
     apply_carrier_b(new_sn, ws, tag)
     return new_sn
@@ -4920,8 +5153,16 @@ def exception_features_enumerate_source(context: RunContext, selection: Selectio
         try:
             for val in pos_obj.ExceptionFeaturesOC:
                 results.append((_guid_str_from(concrete), val))
-        except Exception:
-            pass
+        except Exception as exc:
+            _report_silent_failure_or_raise(
+                context, category=GrammarCategory.EXCEPTION_FEATURES,
+                owner_kind="PartOfSpeech",
+                owner_guid=_guid_str_from(concrete),
+                field_name="ExceptionFeaturesOC",
+                reason=(f"ExceptionFeaturesOC enumeration failed "
+                        f"({type(exc).__name__}: {exc}); this POS's "
+                        f"exception features not enumerated"),
+                exc=exc)
     return results
 
 
@@ -5512,8 +5753,16 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
         # was False for every `LexEntryInflType` because the substring is not
         # contiguous, so every nested item was demoted to top level.
         src_owner_guid = _source_possibility_parent_guid(src_obj)
-    except Exception:
-        pass
+    except Exception as exc:
+        # src_owner_guid stays None -> top-level placement below; that
+        # demotion must not be silent.
+        _report_silent_failure(
+            context, category=GrammarCategory.VARIANT_TYPES,
+            owner_kind="CmPossibility", owner_guid=src_guid,
+            field_name="Owner",
+            reason=(f"reading source parent possibility failed "
+                    f"({type(exc).__name__}: {exc}); item placed at "
+                    f"top level -- nesting not preserved"))
 
     parsed_guid = DotNetGuid.Parse(src_guid)
     # T123 acceptance line (b): factory keyed to src_obj's OWN class, not to
@@ -5599,6 +5848,9 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
             _copy_multistrings_ws_mapped(  # T127
                 src_obj, new_vt, _ENTRY_TYPE_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
+                context=context, category=GrammarCategory.VARIANT_TYPES,
+                owner_guid=src_guid, owner_kind=factory_label,
+                dropped=dropped,
             )
             _copy_infl_type_glosses(src_obj, new_vt, factory_label, context,
                                     ws_mapping, src_guid)
@@ -5624,6 +5876,8 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
     _copy_multistrings_ws_mapped(
         src_obj, new_vt, _ENTRY_TYPE_MULTISTRINGS,
         source=source, target=target, ws_map=ws_mapping,
+        context=context, category=GrammarCategory.VARIANT_TYPES,
+        owner_guid=src_guid, owner_kind=factory_label, dropped=dropped,
     )
     _copy_infl_type_glosses(src_obj, new_vt, factory_label, context,
                             ws_mapping, src_guid)
@@ -5757,8 +6011,16 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
         # was False for every `LexEntryInflType` because the substring is not
         # contiguous, so every nested item was demoted to top level.
         src_owner_guid = _source_possibility_parent_guid(src_obj)
-    except Exception:
-        pass
+    except Exception as exc:
+        # src_owner_guid stays None -> top-level placement below; that
+        # demotion must not be silent.
+        _report_silent_failure(
+            context, category=GrammarCategory.COMPLEX_FORM_TYPES,
+            owner_kind="CmPossibility", owner_guid=src_guid,
+            field_name="Owner",
+            reason=(f"reading source parent possibility failed "
+                    f"({type(exc).__name__}: {exc}); item placed at "
+                    f"top level -- nesting not preserved"))
 
     parsed_guid = DotNetGuid.Parse(src_guid)
     # T123 acceptance line (b): factory keyed to src_obj's OWN class, not to
@@ -5840,6 +6102,9 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
             _copy_multistrings_ws_mapped(  # T127 sweep
                 src_obj, new_cft, _ENTRY_TYPE_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
+                context=context, category=GrammarCategory.COMPLEX_FORM_TYPES,
+                owner_guid=src_guid, owner_kind=factory_label,
+                dropped=dropped,
             )
             _stamp_entry_type_carrier_b(
                 new_cft, ws, tag, dropped=dropped,
@@ -5866,6 +6131,8 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     _copy_multistrings_ws_mapped(
         src_obj, new_cft, _ENTRY_TYPE_MULTISTRINGS,
         source=source, target=target, ws_map=ws_mapping,
+        context=context, category=GrammarCategory.COMPLEX_FORM_TYPES,
+        owner_guid=src_guid, owner_kind=factory_label, dropped=dropped,
     )
     _copy_infl_type_glosses(src_obj, new_cft, factory_label, context,
                             ws_mapping, src_guid)
@@ -5989,8 +6256,16 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
         # that used `in`. One implementation, three call sites, one place to
         # get it wrong.
         src_owner_guid = _source_possibility_parent_guid(src_obj)
-    except Exception:
-        pass
+    except Exception as exc:
+        # src_owner_guid stays None -> top-level placement below; that
+        # demotion must not be silent.
+        _report_silent_failure(
+            context, category=GrammarCategory.SEMANTIC_DOMAINS,
+            owner_kind="CmPossibility", owner_guid=src_guid,
+            field_name="Owner",
+            reason=(f"reading source parent possibility failed "
+                    f"({type(exc).__name__}: {exc}); item placed at "
+                    f"top level -- nesting not preserved"))
 
     parsed_guid = DotNetGuid.Parse(src_guid)
     # UNCAST (issue #42): ICmSemanticDomainFactory declares its own
@@ -6077,6 +6352,9 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
             _copy_multistrings_ws_mapped(  # issue #131
                 src_obj, new_sd, _SEMANTIC_DOMAIN_MULTISTRINGS,
                 source=source, target=target, ws_map=ws_mapping,
+                context=context, category=GrammarCategory.SEMANTIC_DOMAINS,
+                owner_guid=src_guid, owner_kind=factory_label,
+                dropped=dropped,
             )
             _stamp_entry_type_carrier_b(
                 new_sd, ws, tag, dropped=dropped,
@@ -6103,6 +6381,8 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
     _copy_multistrings_ws_mapped(
         src_obj, new_sd, _SEMANTIC_DOMAIN_MULTISTRINGS,
         source=source, target=target, ws_map=ws_mapping,
+        context=context, category=GrammarCategory.SEMANTIC_DOMAINS,
+        owner_guid=src_guid, owner_kind=factory_label, dropped=dropped,
     )
     _stamp_entry_type_carrier_b(
         new_sd, ws, tag, dropped=dropped,
@@ -7588,11 +7868,32 @@ def _stash_entry_bindings(entry, context):
                 hide = getattr(ref_typed, "HideMinorEntry", None)
                 record["hide_minor_entry"] = int(hide) if hide is not None else None
                 record["summary"] = _multistring_alts_by_ws_id(
-                    getattr(ref_typed, "Summary", None), src_ws_ids)
+                    getattr(ref_typed, "Summary", None), src_ws_ids,
+                    on_error=lambda ws_id, exc:
+                        _report_silent_failure_or_raise(
+                            context, category=GrammarCategory.STEMS,
+                            owner_kind="LexEntryRef", owner_guid=ref_guid,
+                            field_name="Summary",
+                            item_name=f"Summary@{ws_id}",
+                            reason=(f"source Summary alternative {ws_id!r} "
+                                    f"unreadable ({type(exc).__name__}: "
+                                    f"{exc}); alternative not stashed"),
+                            exc=exc))
                 # Issue #128: the same alternatives as live ITsStrings (runs
                 # intact) + the source handle->id map their run WS props need.
                 record["summary_tss"] = _multistring_tss_by_ws_id(
-                    getattr(ref_typed, "Summary", None), src_ws_ids)
+                    getattr(ref_typed, "Summary", None), src_ws_ids,
+                    on_error=lambda ws_id, exc:
+                        _report_silent_failure_or_raise(
+                            context, category=GrammarCategory.STEMS,
+                            owner_kind="LexEntryRef", owner_guid=ref_guid,
+                            field_name="Summary",
+                            item_name=f"Summary@{ws_id}",
+                            reason=(f"source Summary alternative {ws_id!r} "
+                                    f"unreadable ({type(exc).__name__}: "
+                                    f"{exc}); run-bearing alternative not "
+                                    f"stashed"),
+                            exc=exc))
                 record["summary_src_ws_ids"] = src_ws_ids
                 create_map.setdefault(entry_guid, []).append(record)
 
@@ -9731,6 +10032,9 @@ def _create_target_lex_ref_type(source_type, ctx, dropped, *, record_failure=Tru
                  "ReverseName", "ReverseAbbreviation"),
                 source=source, target=target,
                 ws_map=_ws_map_dict_from_plan(getattr(ctx, "_run_plan", None)),
+                context=ctx, category=GrammarCategory.STEMS,
+                owner_guid=type_guid, owner_kind="LexRefType",
+                dropped=dropped,
             )
         except (AttributeError, TypeError):
             pass
@@ -11652,7 +11956,8 @@ def _resolve_sense_appendixes(
 # (contracts/thesaurus-dynamic-owner.md)
 # ----------------------------------------------------------------------------
 
-def _thesaurus_new_ancestors(decision, spec, target, resolver_cache) -> tuple:
+def _thesaurus_new_ancestors(decision, spec, target, resolver_cache,
+                             on_error=None) -> tuple:
     """Issue #116: the ancestors a thesaurus CREATE will create IN ADDITION to
     the item itself, as `(item_name, item_guid)` pairs, root -> leaf.
 
@@ -11660,7 +11965,9 @@ def _thesaurus_new_ancestors(decision, spec, target, resolver_cache) -> tuple:
     (not created) when it is in `resolver_cache` or already in the target
     list, so it is listed here only when neither holds. Preview and Move both
     call this BEFORE any write, so they list the same ancestors for the same
-    cache state. Never raises; `()` when it cannot tell."""
+    cache state. Never raises; `()` when it cannot tell -- and ``on_error``
+    (threaded by the sole caller) reports that failure to dropped/exec_skips
+    so the empty listing is never silent."""
     if __package__:
         from . import references as _references
     else:
@@ -11671,7 +11978,9 @@ def _thesaurus_new_ancestors(decision, spec, target, resolver_cache) -> tuple:
             return ()
         try:
             target_list = spec.target_list_path(target)
-        except Exception:  # noqa: BLE001 -- display only; never break the resolver
+        except Exception as exc:  # noqa: BLE001 -- never break the resolver
+            if on_error is not None:
+                on_error(exc)
             return ()
         # Issue #146: in Preview, `decide_reference` has already primed the
         # cache with placeholders for THIS decision's chain -- those are still
@@ -11697,6 +12006,8 @@ def _thesaurus_new_ancestors(decision, spec, target, resolver_cache) -> tuple:
         import logging as _logging
         _logging.getLogger("gramtrans.Lib.categories").warning(
             "_thesaurus_new_ancestors failed (%s); listing no ancestors", exc)
+        if on_error is not None:
+            on_error(exc)
         return ()
 
 
@@ -11745,7 +12056,19 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
         record = _reference_decision_record("LexSense", owner_guid, spec, decision)
         if decision.action == ReferenceAction.CREATE:
             ancestors = _thesaurus_new_ancestors(
-                decision, spec, target, resolver_cache)
+                decision, spec, target, resolver_cache,
+                on_error=lambda exc, _item=src_item:
+                    _report_silent_failure(
+                        context, category=GrammarCategory.STEMS,
+                        owner_kind="LexSense", owner_guid=owner_guid,
+                        owner_label=owner_label,
+                        field_name="ThesaurusItemsRC",
+                        item_name=_references._item_label(_item),
+                        item_guid=_guid_str_from(_item),
+                        reason=(f"listing new thesaurus ancestors failed "
+                                f"({type(exc).__name__}: {exc}); ancestors "
+                                f"not listed in the decision record"),
+                        dropped=dropped))
             if ancestors:
                 record = dataclasses.replace(record, new_ancestors=ancestors)
         records.append(record)
@@ -14859,6 +15182,9 @@ def _wire_prod_restrictions(context, target):
             src_item, new_item, ("Name", "Abbreviation", "Description"),
             source=source, target=target,
             ws_map=_ws_map_dict_from_plan(getattr(context, "_run_plan", None)),
+            context=context,
+            category=GrammarCategory.INFLECTION_FEATURES,
+            owner_guid=item_guid, owner_kind="CmPossibility",
         )
     return skips
 
@@ -15643,28 +15969,34 @@ def _ws_id_by_handle(project):
         return {}
 
 
-def _multistring_alts_by_ws_id(multistring, ws_id_by_handle):
+def _multistring_alts_by_ws_id(multistring, ws_id_by_handle, on_error=None):
     """`{ws_id: text}` of every NON-EMPTY alternative of `multistring` across
     the given `{handle: ws_id}` map -- the dict shape `conflict._merge_delta`
-    compares (issue #114). {} for a None multistring."""
+    compares (issue #114). {} for a None multistring. An unreadable
+    alternative is reported via ``on_error(ws_id, exc)`` or re-raised --
+    never silently absent (absent compares as "nothing to copy")."""
     alts = {}
     if multistring is None:
         return alts
     for handle, ws_id in (ws_id_by_handle or {}).items():
         try:
             text = _tss_read_text(multistring.get_String(handle))
-        except Exception:  # noqa: BLE001 -- unreadable alt == absent
+        except Exception as exc:
+            if on_error is None:
+                raise
+            on_error(ws_id, exc)
             continue
         if text:
             alts[ws_id] = str(text)
     return alts
 
 
-def _multistring_tss_by_ws_id(multistring, ws_id_by_handle):
+def _multistring_tss_by_ws_id(multistring, ws_id_by_handle, on_error=None):
     """`{ws_id: ITsString}` of every NON-EMPTY alternative of `multistring`
     -- the live, run-bearing twin of `_multistring_alts_by_ws_id` (issue #128:
     Summary must keep its run properties, which a text-only copy loses).
-    {} for a None multistring."""
+    {} for a None multistring. Unreadable alternatives follow
+    `_multistring_alts_by_ws_id`'s on_error/re-raise contract."""
     out = {}
     if multistring is None:
         return out
@@ -15673,7 +16005,10 @@ def _multistring_tss_by_ws_id(multistring, ws_id_by_handle):
             tss = multistring.get_String(handle)
             if tss is not None and _tss_read_text(tss):
                 out[ws_id] = tss
-        except Exception:  # noqa: BLE001 -- unreadable alt == absent
+        except Exception as exc:
+            if on_error is None:
+                raise
+            on_error(ws_id, exc)
             continue
     return out
 
@@ -15805,7 +16140,13 @@ def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
             return written
         tgt_ws_ids = _ws_id_by_handle(target)
         tgt_handle_by_id = {ws_id: h for h, ws_id in tgt_ws_ids.items()}
-        tgt_alts = _multistring_alts_by_ws_id(tgt_ms, tgt_ws_ids)
+        tgt_alts = _multistring_alts_by_ws_id(
+            tgt_ms, tgt_ws_ids,
+            on_error=lambda ws_id, exc: _drop(
+                "Summary", ws_id,
+                f"target Summary alternative {ws_id!r} unreadable "
+                f"({type(exc).__name__}: {exc}); treated as absent for "
+                f"the merge delta"))
         delta = _merge_delta(src_alts, tgt_alts, ws_map=ws_map) or {}
         mk = _tss_make_string if _is_dotnet(tgt_ms) else _plain_make_string
         src_tss_by_id = rec.get("summary_tss") or {}
@@ -17279,7 +17620,9 @@ def slots_execute_action(action, context, ws_mapping, tag):
     # the ENTIRE unit of work, not just this slot (feature 038 T024g).
     _copy_multistrings_ws_mapped(
         src_typed, new_slot, ("Name", "Description"),
-        source=source, target=target, ws_map=_ws_map_dict(ws_mapping))
+        source=source, target=target, ws_map=_ws_map_dict(ws_mapping),
+        context=context, category=GrammarCategory.SLOTS,
+        owner_guid=src_guid, owner_kind="MoInflAffixSlot")
     try:
         _ok, _detail = verified_setattr(
             new_slot, "Optional", bool(src_typed.Optional),
@@ -18990,6 +19333,8 @@ def _wire_phoneme_codes(context, target, tag):
                 _cast_lcm(new_code, "IPhCode"),
                 ("Representation",),
                 source=source, target=target, ws_map=ws_map,
+                context=context, category=GrammarCategory.PHONEMES,
+                owner_guid=code_guid, owner_kind="PhCode",
             )
             created += 1
     if created:

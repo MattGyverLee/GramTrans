@@ -105,13 +105,17 @@ def test_enumerate_source_returns_all_types() -> None:
 
 
 def test_enumerate_source_no_cache_returns_empty() -> None:
-    """A source object with no Cache attribute degrades to empty, not crash."""
+    """No Cache is "cannot enumerate", not "no types": empty result,
+    failure reported to the dropped sink, not a crash and not silent."""
     class _NoCacheProject:
         pass
 
     ctx = _ctx(_NoCacheProject(), _FakeProject())
+    object.__setattr__(ctx, "_dropped", [])
     sel = Selection(categories={GrammarCategory.FEATURE_STRUCT_TYPES: True})
     assert list(_BUNDLE["enumerate_source"](context=ctx, selection=sel)) == []
+    assert len(ctx._dropped) == 1
+    assert "Cache" in ctx._dropped[0].reason
 
 
 def test_dependencies_returns_empty_tuple() -> None:

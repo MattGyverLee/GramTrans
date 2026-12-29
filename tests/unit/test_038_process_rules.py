@@ -252,6 +252,11 @@ def _stub_lcm():
         Guid=getattr(obj, "guid", ""),
         ClassName=getattr(obj, "ClassName", None),
     )
+    # Live LCM exposes IVirtualOrderingRepository and the source handle
+    # answers ObjectsIn; without both, virtual-ordering enumeration fails
+    # on a harness gap and every Preview reports orderings unreadable.
+    # This fixture's source has no virtual orderings (ObjectsIn -> []).
+    fake.IVirtualOrderingRepository = object()
     sys.modules.setdefault("SIL", types.ModuleType("SIL"))
     original = sys.modules.get("SIL.LCModel")
     sys.modules["SIL.LCModel"] = fake
@@ -341,7 +346,8 @@ def _ctx_and_target(spy=None, destination=(), allomorph_ops_refuses=False,
     ctx = SimpleNamespace(
         target_handle=target,
         source_handle=SimpleNamespace(
-            Allomorphs=_AllomorphOps(allomorph_ops_refuses)),
+            Allomorphs=_AllomorphOps(allomorph_ops_refuses),
+            ObjectsIn=lambda _iface: []),
         _ws_map=None,
     )
     return ctx, target

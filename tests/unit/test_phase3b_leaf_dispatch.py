@@ -43,6 +43,9 @@ class _EmptyOps:
     def FeatureGetAll(self, *a, **k):  # InflectionFeatures enumerate (#49: errors are now visible)
         return []
 
+    def GetAllFields(self, _owner_class):  # CustomFields enumerate
+        return []
+
 
 class _EmptyProject:
     """FakeProject whose every flexicon Operations accessor returns []."""
@@ -57,6 +60,7 @@ class _EmptyProject:
     NaturalClasses = _EmptyOps()
     Environments = _EmptyOps()
     PhonRules = _EmptyOps()
+    CustomFields = _EmptyOps()
 
     def ProjectName(self):
         return "EmptyFake"

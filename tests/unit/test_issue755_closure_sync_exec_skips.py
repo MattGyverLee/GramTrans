@@ -76,7 +76,9 @@ def test_entry_sync_failure_reaches_exec_skips_without_dropped_collector(
             DefaultAnalWs=1, LangProject=SimpleNamespace(LexDbOA=None)),
         GetFactory=lambda _i: _EntryFactory(),
     )
-    source = SimpleNamespace(LexEntry=_RefusingEntryOps(), Senses=_SenseOps())
+    # ObjectsIn: fake host claims the enumeration surface; no orderings.
+    source = SimpleNamespace(LexEntry=_RefusingEntryOps(), Senses=_SenseOps(),
+                             ObjectsIn=lambda _iface: [])
     context = SimpleNamespace(
         target_handle=target,
         source_handle=source,

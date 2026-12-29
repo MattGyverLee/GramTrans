@@ -136,6 +136,37 @@ def _guid_str(obj) -> str:
     return ""
 
 
+def _report_drop(dropped, ctx, owner_kind, owner_guid, field_name, reason,
+                 item_name="", item_guid="", owner_label="") -> None:
+    """One never-silent loss record (non-safe surface: failure/absent ops
+    with work pending must reach dropped/exec_skips, never a bare return)."""
+    _categories_mod._append_dropped_once_or_exec_skip(
+        dropped, DroppedItemRecord(
+            owner_kind=owner_kind, owner_guid=owner_guid or "?",
+            owner_label=owner_label, field_name=field_name,
+            item_name=item_name, item_guid=item_guid, reason=reason),
+        ctx, category=GrammarCategory.TEXTS)
+
+
+def _report_inventory_drop_once(dropped, ctx, key, reason) -> None:
+    """WS-inventory failure, once per run: the inventory helpers are called
+    per segment/field, and the exec_skips sink does not dedup -- one record
+    per run carries the loss; per-item losses report at their own sites."""
+    if ctx is not None:
+        seen = getattr(ctx, "_ws_inventory_reported", None)
+        if seen is None:
+            seen = set()
+            try:
+                object.__setattr__(ctx, "_ws_inventory_reported", seen)
+            except Exception:
+                seen = None  # frozen ctx: report each time rather than lose it
+        if seen is not None:
+            if key in seen:
+                return
+            seen.add(key)
+    _report_drop(dropped, ctx, "WritingSystems", "?", "WritingSystems", reason)
+
+
 def source_handle_to_id(source) -> dict:
     """Best-effort ``{ws_handle: ws_id}`` for the source project.
 
@@ -146,7 +177,7 @@ def source_handle_to_id(source) -> dict:
     return _references._project_handle_to_id(source)
 
 
-def target_ws_ids(target) -> frozenset:
+def target_ws_ids(target, dropped=None, ctx=None) -> frozenset:
     """Set of writing-system Id strings registered in the target project.
 
     Empty frozenset on any failure — callers treat an empty set as "cannot
@@ -157,10 +188,17 @@ def target_ws_ids(target) -> frozenset:
     """
     ws_ops = getattr(target, "WritingSystems", None)
     if ws_ops is None:
+        # No inventory surface at all: fail-open by design (see docstring)
+        # -- not a failure. A present-but-broken inventory reports below.
         return frozenset()
     try:
         return frozenset(str(ws.Id) for ws in (ws_ops.GetAll() or []) if getattr(ws, "Id", None))
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- reported, gate fail-open
+        _report_inventory_drop_once(
+            dropped, ctx, "target_ws_ids_failed",
+            "target writing-system inventory could not be read, so the "
+            "writing-system gate cannot prove mapped strings will land: "
+            f"{type(exc).__name__}: {exc}")
         return frozenset()
 
 
@@ -214,6 +252,8 @@ def capture_per_ws(getter, obj, source, ws_map, tgt_ws_ids, *,
     out: dict = {}
     ws_ops = getattr(source, "WritingSystems", None)
     if ws_ops is None:
+        # No source inventory surface: nothing to iterate (partial/stub
+        # surface). A present-but-broken inventory reports below.
         return out
 
     def _report_read_failed(exc):
@@ -265,8 +305,17 @@ def capture_vernacular(text, source, ws_map, tgt_ws_ids, *,
     (FR-020). An unmappable vernacular WS yields one DroppedItemRecord."""
     if not text or text in ("***",):
         return {}
-    src_id = _default_vern_id(source)
+    failures: list = []
+    src_id = _default_vern_id(source, _failure_out=failures)
     if not src_id:
+        # Text present but no vernacular WS to key it under: the string is
+        # lost -- report it (with the read failure, when there was one).
+        detail = f": {failures[0]}" if failures else ""
+        _report_drop(
+            dropped, ctx, owner_kind, owner_guid, field_name,
+            f"{field_name} could not be captured: source default "
+            f"vernacular writing system is unavailable{detail}",
+            item_name=str(text)[:60], owner_label=owner_label)
         return {}
     if gate_ws_id(str(src_id), ws_map, tgt_ws_ids) is None:
         _report_ws_not_mapped(
@@ -276,16 +325,22 @@ def capture_vernacular(text, source, ws_map, tgt_ws_ids, *,
     return {str(src_id): text}
 
 
-def _default_vern_id(project) -> str:
-    """Source default vernacular WS Id ("" on failure)."""
+def _default_vern_id(project, *, _failure_out=None) -> str:
+    """Source default vernacular WS Id ("" on failure).
+
+    Read failures are appended to `_failure_out` (when supplied) so the
+    caller can carry them into its dropped/exec_skips record -- a failure
+    recovered by the inventory fallback is not reported."""
+    read_err = None
     try:
         tag_name = project.GetDefaultVernacularWS()
         # flexicon returns (language-tag, name); the tag is the Id.
         if isinstance(tag_name, (tuple, list)) and tag_name:
             return str(tag_name[0])
-        return str(tag_name)
-    except Exception:
-        pass
+        if tag_name:
+            return str(tag_name)
+    except Exception as exc:  # noqa: BLE001 -- fallback below
+        read_err = exc
     # Fallback: first vernacular WS in the inventory.
     ws_ops = getattr(project, "WritingSystems", None)
     if ws_ops is not None:
@@ -293,19 +348,26 @@ def _default_vern_id(project) -> str:
             for ws in (ws_ops.GetAll() or []):
                 if getattr(ws, "IsVernacular", True) and getattr(ws, "Id", None):
                     return str(ws.Id)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            read_err = read_err or exc
+    if _failure_out is not None and read_err is not None:
+        _failure_out.append(f"{type(read_err).__name__}: {read_err}")
     return ""
 
 
-def id_to_handle(project) -> dict:
+def id_to_handle(project, dropped=None, ctx=None) -> dict:
     """``{ws_id: ws_handle}`` for a project (apply-time WS-handle lookup)."""
     ws_ops = getattr(project, "WritingSystems", None)
     if ws_ops is None:
-        return {}
+        return {}  # no inventory surface: fail-open, as target_ws_ids
     try:
         return {str(ws.Id): ws.Handle for ws in (ws_ops.GetAll() or []) if getattr(ws, "Id", None)}
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- reported once per run
+        _report_inventory_drop_once(
+            dropped, ctx, "id_to_handle_failed",
+            "target writing-system handles could not be read, so "
+            "per-writing-system strings cannot be written to their "
+            f"writing systems: {type(exc).__name__}: {exc}")
         return {}
 
 
@@ -385,6 +447,11 @@ def _source_text_tags(source, text, *, dropped=None, ctx=None,
     get_contents = (
         getattr(text_ops, "GetContents", None) if text_ops is not None else None)
     if not callable(get_contents):
+        _report_drop(
+            dropped, ctx, "Text", text_guid, "TagsOC",
+            "text-markup tags could not be read from the source: no "
+            "Texts.GetContents operations surface",
+            item_name=text_label or "", owner_label=text_label)
         return []
     try:
         contents = get_contents(text)
@@ -408,6 +475,11 @@ def _source_text_tags(source, text, *, dropped=None, ctx=None,
         return []
     tags_oc = getattr(contents, "TagsOC", None) if contents is not None else None
     if tags_oc is None:
+        _report_drop(
+            dropped, ctx, "Text", text_guid, "TagsOC",
+            "text-markup tags could not be read from the source: text "
+            "contents carry no TagsOC collection",
+            item_name=text_label or "", owner_label=text_label)
         return []
     try:
         return list(tags_oc)
@@ -524,6 +596,13 @@ def _text_disposition(target, src_guid: str, title: str, source=None, source_tex
     """
     text_ops = getattr(target, "Texts", None)
     if text_ops is None:
+        _report_drop(
+            dropped, ctx, "Text", text_guid or src_guid, "TextsOC",
+            "target text inventory is unavailable (no Texts operations), "
+            "so an already-reproduced text cannot be recognised and may "
+            "be duplicated",
+            item_name=text_label or title or "",
+            owner_label=text_label or title or "")
         return ReferenceAction.CREATE, None
     if all_targets is None:
         try:
@@ -951,7 +1030,7 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
         return []
     picks = set(getattr(selection, "text_picks", None) or ())
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
-    tgt_ws_ids = target_ws_ids(target)
+    tgt_ws_ids = target_ws_ids(target, dropped=dropped, ctx=ctx)
 
     try:
         all_texts = list(text_ops.GetAll() or [])
@@ -1112,6 +1191,8 @@ def _plan_best_str(text_ops, text, method, *, field_name, text_guid, text_label,
     """Plan-phase best-alt getter; reports read failures (never silent)."""
     fn = getattr(text_ops, method, None)
     if fn is None:
+        # Absent getter is not a failed read (e.g. GetSource has no
+        # flexicon wrapper live; _copy_text_source compensates at apply).
         return ""
     try:
         val = fn(text)
@@ -1134,7 +1215,7 @@ def _plan_is_translated(text_ops, text, *, text_guid, text_label, dropped, ctx):
     """Plan-phase `GetIsTranslated`; reports read failures (never silent)."""
     fn = getattr(text_ops, "GetIsTranslated", None)
     if fn is None:
-        return None
+        return None  # absent getter != failed read, as _plan_best_str
     try:
         return fn(text)
     except Exception as e:
@@ -1197,16 +1278,31 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
     para_ops = getattr(target, "Paragraphs", None)
     seg_ops = getattr(target, "Segments", None)
     if text_ops is None:
+        for plan in plans:
+            _report_drop(
+                dropped, ctx, "Text", plan.source_guid, "Create",
+                "text could not be created or resolved: target has no "
+                "Texts operations surface",
+                item_name=plan.title or UNTITLED_LABEL,
+                owner_label=plan.title or UNTITLED_LABEL)
+            _empty["skips"].append(Skip(
+                category=GrammarCategory.TEXTS,
+                source_guid=plan.source_guid or "?",
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=("text %r could not be created or resolved in the "
+                        "target: no Texts operations surface"
+                        % (plan.title or UNTITLED_LABEL)),
+            ))
         return _empty
 
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
-    tgt_id2h = id_to_handle(target)
+    tgt_id2h = id_to_handle(target, dropped=dropped, ctx=ctx)
     default_vern_handle = _default_vern_handle(target)
 
     # Provision the one human agent up-front (US2, FR-009); cached on ctx so
     # every evaluation this run reuses it.
-    agent_decision = _wordforms.plan_agent(target, ctx)
-    _wordforms.apply_agent(agent_decision, target, ctx)
+    agent_decision = _wordforms.plan_agent(target, ctx, dropped=dropped)
+    _wordforms.apply_agent(agent_decision, target, ctx, dropped=dropped)
 
     _added = _updated = _already = 0
     _skips: list = []
@@ -1689,7 +1785,8 @@ def _segment_begin_offset(seg):
 
 
 def _rebuild_segments_with_source_guids(target, seg_ops, new_para, seg_plans,
-                                        tgt_segments, text_label):
+                                        tgt_segments, text_label,
+                                        dropped=None, ctx=None):
     """033 Option A — give the auto-created segments their SOURCE GUIDs.
 
     LCM auto-segments when a paragraph's `Contents` is set, minting identities
@@ -1719,9 +1816,12 @@ def _rebuild_segments_with_source_guids(target, seg_ops, new_para, seg_plans,
 
     Conservative by design — returns the rebuilt list, or None to keep the
     caller's existing segments unchanged (host-free, missing factory,
-    incomplete identity, already-preserved, or ANY failure). On a partial
-    failure the paragraph is left to the caller's fallback, and the caller
-    still logs the loss, so the never-silent contract holds either way.
+    incomplete identity, already-preserved: GUID-identity-only loss, which
+    the caller logs per the 033 design). A PARTIAL failure is different:
+    auto segments already deleted and not re-created are DATA loss, not
+    identity loss. Those slots return as None placeholders (never the
+    deleted objects spliced back), surviving/rebuilt segments keep their
+    positions, and each lost segment reaches dropped/exec_skips.
     """
     pairs = min(len(tgt_segments), len(seg_plans))
     if pairs <= 0:
@@ -1743,6 +1843,15 @@ def _rebuild_segments_with_source_guids(target, seg_ops, new_para, seg_plans,
     parsed = [_parse_dotnet_guid(g) for g in guids]
     if any(p is None for p in parsed):
         return None
+    def _report_lost(indices, exc):
+        for j in indices:
+            _report_drop(
+                dropped, ctx, "Segment", guids[j], "SegmentsOS",
+                "segment was deleted during the source-GUID rebuild and "
+                "could not be re-created, so its segmentation is lost: "
+                f"{type(exc).__name__}: {exc}",
+                owner_label=text_label or "")
+
     # Delete first: a segment cannot be repositioned, so the auto-created one
     # must go before its replacement can occupy the same offset.
     for i in range(pairs):
@@ -1751,13 +1860,19 @@ def _rebuild_segments_with_source_guids(target, seg_ops, new_para, seg_plans,
         except Exception as exc:  # noqa: BLE001
             _log.warning(
                 "texts: segment GUID rebuild aborted in %r (delete failed at "
-                "index %d: %s); keeping the auto-created segments.",
+                "index %d: %s); keeping the surviving auto-created segments.",
                 text_label or "<untitled>", i, exc)
-            return None
+            if i == 0:
+                return None  # nothing deleted: identity-only loss, logged
+            _report_lost(range(i), exc)
+            return [None] * i + list(tgt_segments[i:])
     rebuilt = []
     for i in range(pairs):
         try:
-            rebuilt.append(factory.Create(new_para, offsets[i], cache, parsed[i]))
+            created = factory.Create(new_para, offsets[i], cache, parsed[i])
+            if created is None:
+                raise RuntimeError("segment factory returned None")
+            rebuilt.append(created)
         except Exception as exc:  # noqa: BLE001
             _log.error(
                 "texts: segment GUID rebuild FAILED in %r at index %d (%s). "
@@ -1765,11 +1880,12 @@ def _rebuild_segments_with_source_guids(target, seg_ops, new_para, seg_plans,
                 "untouched, but its segmentation is now incomplete. "
                 "Re-run against a freshly restored target.",
                 text_label or "<untitled>", i, exc, len(rebuilt), pairs)
-            return rebuilt or None
+            _report_lost(range(i, pairs), exc)
+            return rebuilt + [None] * (pairs - i) + list(tgt_segments[pairs:])
     _log.info(
         "texts: re-created %d segment(s) in %r carrying their source GUIDs "
         "(033 Option A).", len(rebuilt), text_label or "<untitled>")
-    return rebuilt
+    return rebuilt + list(tgt_segments[pairs:])
 
 
 def _parse_dotnet_guid(guid_str):
@@ -1812,6 +1928,8 @@ def _log_segment_guid_loss(tgt_segments, seg_plans, text_label) -> int:
         src_guid = (getattr(seg_plan, "source_guid", "") or "").lower()
         if not src_guid:
             continue
+        if tgt_segments[idx] is None:
+            continue  # data loss, already reported as a drop -- not identity
         if _guid_str(tgt_segments[idx]) != src_guid:
             lost += 1
     if lost:
@@ -2046,6 +2164,13 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
     this run (0 when ops are unavailable or every create failed) -- the caller
     stamps a matched text only when this is positive (issue #87)."""
     if para_ops is None or seg_ops is None:
+        for para_plan in plan.paragraphs:
+            _report_drop(
+                dropped, ctx, "StTxtPara", para_plan.source_guid,
+                "Paragraphs",
+                "paragraph could not be reproduced: target has no "
+                "Paragraphs/Segments operations surface",
+                owner_label=plan.title or "")
         return False, 0
     # Idempotency (SC-005): never re-append paragraphs/segments to a text a
     # prior run already reproduced. Segment, analysis and gloss creation all
@@ -2156,8 +2281,23 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
         # sentences for any the parser did not produce.
         try:
             tgt_segments = list(seg_ops.GetAll(new_para) or [])
-        except Exception:
-            tgt_segments = []
+        except Exception as exc:  # noqa: BLE001 -- reported; no duplicates
+            # Existing auto-segments are unknown: appending sentences
+            # would DUPLICATE them. Report and leave this paragraph's
+            # segments/analyses/alignment unwired instead.
+            _log.warning(
+                "texts.apply: segments of new paragraph %s could not be "
+                "read: %s: %s", para_plan.source_guid,
+                type(exc).__name__, exc)
+            _report_drop(
+                dropped, ctx, "StTxtPara", para_plan.source_guid,
+                "Segments",
+                "target segments could not be read, so this paragraph's "
+                "segments, analyses and alignment were not reproduced "
+                f"(appending would duplicate them): "
+                f"{type(exc).__name__}: {exc}",
+                owner_label=plan.title or "")
+            continue
         # 033 Option A: LCM auto-segmented these under minted identities.
         # Re-create them at their own offsets carrying the source GUIDs. Must
         # run BEFORE the loop below, which wires fields/analyses/AnalysesRS
@@ -2165,9 +2305,12 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
         # the auto segments) host-free or on any failure.
         _rebuilt = _safe(lambda: _rebuild_segments_with_source_guids(
             target, seg_ops, new_para, para_plan.segments, tgt_segments,
-            plan.title))
-        if _rebuilt:
-            tgt_segments = list(_rebuilt) + tgt_segments[len(_rebuilt):]
+            plan.title, dropped=dropped, ctx=ctx))
+        if _rebuilt is not None:
+            # Full positional list (None = segment lost in a partial
+            # rebuild, already reported; the loop below re-creates the
+            # slot via AppendSentence or reports it).
+            tgt_segments = list(_rebuilt)
         # Option B backstop: whatever identity the segments ended up with, a
         # GUID that could NOT be preserved is logged, never silent.
         _safe(lambda: _log_segment_guid_loss(
@@ -2221,6 +2364,13 @@ def _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h, 
     for src_id, text in (seg_plan.free_translation or {}).items():
         tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
         h = tgt_id2h.get(tgt_id)
+        if text and h is None:
+            _report_drop(
+                dropped, ctx, "Segment", seg_plan.source_guid,
+                "FreeTranslation",
+                "free translation could not be written: no target "
+                "writing-system handle for its writing system",
+                item_name=str(tgt_id), owner_label=owner_label)
         if h is not None and text:
             _apply_segment_translation_write(
                 lambda t=text, hh=h: seg_ops.SetFreeTranslation(tgt_seg, t, hh),
@@ -2235,6 +2385,13 @@ def _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h, 
     for src_id, text in (seg_plan.literal_translation or {}).items():
         tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
         h = tgt_id2h.get(tgt_id)
+        if text and h is None:
+            _report_drop(
+                dropped, ctx, "Segment", seg_plan.source_guid,
+                "LiteralTranslation",
+                "literal translation could not be written: no target "
+                "writing-system handle for its writing system",
+                item_name=str(tgt_id), owner_label=owner_label)
         if h is not None and text:
             _apply_segment_translation_write(
                 lambda t=text, hh=h: seg_ops.SetLiteralTranslation(tgt_seg, t, hh),
@@ -2313,12 +2470,17 @@ def _set_if(ops, method, obj, value, *, dropped=None, ctx=None,
     if not value:
         return
     fn = getattr(ops, method, None)
+    fname = field_name or (method[3:] if method.startswith("Set") else method)
     if fn is None:
+        _report_drop(
+            dropped, ctx, "Text", owner_guid, fname,
+            f"{fname} could not be written: target has no {method} "
+            "operations surface",
+            item_name=str(value), owner_label=owner_label or "")
         return
     if dropped is None and ctx is None:
         _safe(lambda: fn(obj, value))
         return
-    fname = field_name or (method[3:] if method.startswith("Set") else method)
     try:
         fn(obj, value)
     except Exception as exc:  # noqa: BLE001
