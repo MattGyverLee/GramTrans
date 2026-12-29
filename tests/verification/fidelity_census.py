@@ -294,6 +294,17 @@ EXPECTED_MODEL_FIELDS: dict[str, tuple[FieldSpec, ...]] = {
         FieldSpec("RightGlossSep", "MU"),
         FieldSpec("ShowInGloss", "INT"),
     ),
+    # Issue #135: PhMetathesisRule has no StrucChangeOS of its own (that is
+    # PhSegRuleRHS-owned, regular rules only); its structural change is the
+    # StrucDescOS pattern plus the four switch index/limit scalars. Those
+    # five are the fields the issue's "PhMetathesisRule.StrucChange" names.
+    "PhMetathesisRule": (
+        FieldSpec("StrucDesc", "OS"),
+        FieldSpec("LeftSwitchIndex", "INT"),
+        FieldSpec("LeftSwitchLimit", "INT"),
+        FieldSpec("RightSwitchIndex", "INT"),
+        FieldSpec("RightSwitchLimit", "INT"),
+    ),
     "MoStemMsa": (
         FieldSpec("Components", "RS"),
         FieldSpec("FromPartsOfSpeech", "RC"),
@@ -980,6 +991,51 @@ CLASSIFICATION: dict[tuple[str, str], Classification] = {
         note="issue #135 slice 3: flexicon GetSyncableProperties omits it (flexicon#826); WS-mapped / written when it differs from the created default; read-back verified.",
     ),
 
+    # ---- Issue #135: PhMetathesisRule structural change -------------------
+    # The issue names "PhMetathesisRule.StrucChange"; LCM gives the
+    # metathesis rule no StrucChangeOS (that sequence is PhSegRuleRHS-owned
+    # on regular rules). Its structural change is StrucDescOS + the switch
+    # index/limit scalars, copied since 893044a2 -- but until now none of
+    # the five had a census row, so the acceptance criterion was unmet for
+    # this field even though the copy existed.
+    ("PhMetathesisRule", "StrucDescOS"): Classification(
+        Bucket.COPIED,
+        "categories._phon_rule_apply_body StrucDescOS loop "
+        "(_copy_context_cell per cell, shared with PhRegularRule; "
+        "phonological_rules_execute_action ADD path and the structural-"
+        "update rebuild path)",
+        note="issue #135: was never copied on create (metathesis create "
+             "returned after flat sync + Disabled). A cell that cannot be "
+             "built is a DroppedItemRecord "
+             "(categories._report_dropped_struc_desc_cell), never silent.",
+    ),
+    ("PhMetathesisRule", "LeftSwitchIndex"): Classification(
+        Bucket.COPIED,
+        "categories._phon_rule_apply_body metathesis switch-scalar loop "
+        "(verified_setattr, read-back checked)",
+        note="issue #135: switch index/limit scalars encode which StrucDesc "
+             "cells swap; a failed write is a DroppedItemRecord "
+             "(_report_phon_rule_flat_drop), never silent.",
+    ),
+    ("PhMetathesisRule", "LeftSwitchLimit"): Classification(
+        Bucket.COPIED,
+        "categories._phon_rule_apply_body metathesis switch-scalar loop "
+        "(verified_setattr, read-back checked)",
+        note="issue #135: same as LeftSwitchIndex.",
+    ),
+    ("PhMetathesisRule", "RightSwitchIndex"): Classification(
+        Bucket.COPIED,
+        "categories._phon_rule_apply_body metathesis switch-scalar loop "
+        "(verified_setattr, read-back checked)",
+        note="issue #135: same as LeftSwitchIndex.",
+    ),
+    ("PhMetathesisRule", "RightSwitchLimit"): Classification(
+        Bucket.COPIED,
+        "categories._phon_rule_apply_body metathesis switch-scalar loop "
+        "(verified_setattr, read-back checked)",
+        note="issue #135: same as LeftSwitchIndex.",
+    ),
+
     # ---- LexReference ------------------------------------------------------
     ("LexReference", "TargetsRS"): Classification(
         Bucket.COPIED,
@@ -1248,7 +1304,10 @@ def test_expected_model_fields_field_count() -> None:
     excluded, per the (a)/(b) decision documented on its own CLASSIFICATION
     entry above -- `Discussion` itself remains excluded, unchanged). Issue
     #114: `LexEntryRef` 5 -> 7 (`HideMinorEntry` kind "INT", `Summary` kind
-    "MU" -- the ref's two value fields, found silently lost)."""
+    "MU" -- the ref's two value fields, found silently lost). Issue #135
+    verification: added `PhMetathesisRule` (5 fields -- StrucDescOS plus the
+    four switch index/limit scalars), the one #135 field family that was
+    copied (893044a2) without ever getting census rows."""
     counts = {name: len(fields) for name, fields in EXPECTED_MODEL_FIELDS.items()}
     assert counts == {
         "LexEntry": 13,
@@ -1265,13 +1324,67 @@ def test_expected_model_fields_field_count() -> None:
         "MoMorphAdhocProhib": 2,
         "FsFeatDefn": 4,
         "FsSymFeatVal": 3,
+        "PhMetathesisRule": 5,
         "MoStemMsa": 9,
         "MoInflAffMsa": 7,
         "MoDerivAffMsa": 13,
         "MoUnclassifiedAffixMsa": 3,
         "ReversalIndexEntry": 4,
     }
-    assert sum(counts.values()) == 104
+    assert sum(counts.values()) == 109
+
+
+# Issue #135 acceptance, row by row: every field the fidelity epic named is
+# copied AND carries a COPIED census row (the alternative the acceptance
+# allows -- an explicit not-copied row -- is needed for none of them).
+# `Text.Source` lives in the 026 census below, so it is checked there via
+# TEXTS_WORDFORMS_CLASSIFICATION; the rest resolve through classify_field.
+_ISSUE_135_COPIED_FIELDS = (
+    ("LexReference", "Name"),
+    ("LexReference", "Comment"),
+    ("MoAlloAdhocProhib", "Adjacency"),
+    ("MoAlloAdhocProhib", "Disabled"),
+    ("MoMorphAdhocProhib", "Adjacency"),
+    ("MoMorphAdhocProhib", "Disabled"),
+    # "PhMetathesisRule.StrucChange" in the issue: no such LCM field on the
+    # metathesis rule -- StrucDescOS + switch scalars are its structural
+    # change (see the CLASSIFICATION rows above).
+    ("PhMetathesisRule", "StrucDescOS"),
+    ("PhMetathesisRule", "LeftSwitchIndex"),
+    ("PhMetathesisRule", "LeftSwitchLimit"),
+    ("PhMetathesisRule", "RightSwitchIndex"),
+    ("PhMetathesisRule", "RightSwitchLimit"),
+    ("LexEntryInflType", "GlossPrepend"),
+    ("LexEntryInflType", "GlossAppend"),
+    ("LexPronunciation", "CVPattern"),
+    ("LexPronunciation", "Tone"),
+    ("LexEtymology", "Note"),
+    ("LexEtymology", "PrecComment"),
+    ("LexSense", "AnthroNote"),
+    ("LexSense", "UsageNote"),
+    ("LexEntry", "SummaryDefinition"),
+    ("LexEntry", "Restrictions"),
+    ("FsFeatDefn", "GlossAbbreviation"),
+    ("FsFeatDefn", "RightGlossSep"),
+    ("FsFeatDefn", "ShowInGloss"),
+    ("FsSymFeatVal", "GlossAbbreviation"),
+    ("FsSymFeatVal", "RightGlossSep"),
+    ("FsSymFeatVal", "ShowInGloss"),
+)
+
+
+@pytest.mark.parametrize(
+    "class_name, prop",
+    _ISSUE_135_COPIED_FIELDS,
+    ids=[f"{c}.{p}" for c, p in _ISSUE_135_COPIED_FIELDS],
+)
+def test_issue_135_field_has_copied_census_row(class_name: str, prop: str) -> None:
+    """Each #135 field resolves to a COPIED row naming a concrete copy site,
+    and is present in the inventory (so the row cannot outlive the field)."""
+    assert prop in {f.prop for f in EXPECTED_MODEL_FIELDS[class_name]}
+    classification = classify_field(class_name, prop)
+    assert classification.bucket == Bucket.COPIED
+    assert classification.site.strip()
 
 
 # ============================================================================
@@ -1650,3 +1763,12 @@ def test_026_expected_model_fields_field_count() -> None:
         "WfiGloss": 0,
     }
     assert sum(counts.values()) == 26
+
+
+def test_issue_135_text_source_has_copied_census_row() -> None:
+    """Issue #135 acceptance for `Text.Source`, whose row lives in this 026
+    census rather than the 024 one (see `_ISSUE_135_COPIED_FIELDS` above)."""
+    assert "Source" in {f.prop for f in TEXTS_WORDFORMS_MODEL_FIELDS["Text"]}
+    classification = classify_026_field("Text", "Source")
+    assert classification.bucket == Bucket.COPIED
+    assert classification.site.strip()
