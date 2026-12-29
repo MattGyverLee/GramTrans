@@ -16,7 +16,7 @@ def test_variant_types_missing_source_object_sinks_to_exec_skips(monkeypatch):
     monkeypatch.setattr(
         categories,
         "_walk_possibilities_via_lexdb",
-        lambda _source, _oa: [],
+        lambda _source, _oa, **_k: [],
     )
 
     class _Proj:

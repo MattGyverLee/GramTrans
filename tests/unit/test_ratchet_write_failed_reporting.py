@@ -147,10 +147,6 @@ def test_allowlist_has_no_stale_entries():
 # a None-check that reports, or be a named probe/fallback below.
 # A new bare _safe site fails until classified here.
 _SAFE_ALLOWLIST = {
-    ("Lib/texts.py", "_text_fingerprint", "GetBaselineText"):
-        "multi-source match probe; blank text legitimately None",
-    ("Lib/texts.py", "_text_fingerprint", "GetText"):
-        "multi-source match probe fallback",
     ("Lib/texts.py", "apply_texts", "Info"):
         "summary info line only; counts returned to caller",
     ("Lib/texts.py", "_create_text_tag", "Create"):
@@ -168,8 +164,6 @@ _SAFE_ALLOWLIST = {
         "None checked -> drop record",
     ("Lib/texts.py", "_set_if", "fn"):
         "only when caller supplied no dropped/ctx sink at all",
-    ("Lib/wordforms.py", "_find_or_create_wordform", "Find"):
-        "genuine find-or-create; Create failure reports",
     ("Lib/wordforms.py", "_find_or_create_wordform", "Create"):
         "None checked -> drop record",
     ("Lib/wordforms.py", "_apply_glosses", "Create"):
@@ -178,8 +172,6 @@ _SAFE_ALLOWLIST = {
         "None checked -> drop record",
     ("Lib/wordforms.py", "apply_morph_bundles", "Create"):
         "None checked -> drop record",
-    ("Lib/wordforms.py", "_bundle_referent", "fn"):
-        "dual read path; present-but-unresolved reports downstream",
 }
 
 
@@ -328,11 +320,8 @@ _BROAD_ALLOWLIST = {
     ('Lib/references.py', '_project_handle_to_id', 'GetAll'),
     ('Lib/references.py', '_resolve_target_ws_by_id', 'GetAll'),
     ('Lib/references.py', '_target_list_by_owner_flid', 'GetObject'),
-    ('Lib/texts.py', '_copy_text_source', 'GetObject'),
-    ('Lib/texts.py', '_default_vern_handle', 'GetDefaultVernacularWSHandle'),
     ('Lib/texts.py', '_default_vern_id', 'GetAll'),
     ('Lib/texts.py', '_default_vern_id', 'GetDefaultVernacularWS'),
-    ('Lib/texts.py', '_resolve_or_create_text_ex', 'GetAll'),
     ('Lib/texts.py', '_segment_factory', 'GetFactory'),
     ('Lib/texts.py', '_text_fingerprint', 'GetAll'),
     ('Lib/transfer.py', '_complete_reference_form_structs', '_copy_reference_form_feat_struc'),
@@ -357,9 +346,7 @@ _BROAD_ALLOWLIST = {
     ('Lib/ui/wizard_pages_blocks.py', 'initializePage', '_source_counts_of'),
     ('Lib/ui/wizard_pages_pickers.py', 'initializePage', '_source_counts_of'),
     ('Lib/ui/wizard_pages_skeleton.py', 'initializePage', '_source_counts_of'),
-    ('Lib/wordforms.py', '_default_analysis_handle', 'GetDefaultAnalysisWSHandle'),
     ('Lib/wordforms.py', '_iter_segment_wordforms', 'GetAnalyses'),
-    ('Lib/wordforms.py', '_resolve_by_guid', 'GetObject'),
     ('Lib/wordforms.py', 'plan_alignment', 'GetAnalyses'),
     ('Lib/wordforms.py', 'plan_glosses', 'GetAll'),
     ('Lib/wordforms.py', 'plan_morph_bundles', 'GetAll'),
@@ -440,3 +427,220 @@ def test_broad_allowlist_has_no_stale_entries():
     live = {(rel, fname, inner) for rel, fname, inner, _ in _BROAD_ROWS}
     stale = _BROAD_ALLOWLIST - live
     assert not stale, f"stale broad-handler allowlist entries: {stale}"
+
+# --- Generalized seam (#922-#933): cast/attribute reads + on_error=None ---
+# #914 fenced _safe, #921 broad handlers around ops-named calls. These
+# slices escaped because (1) SIL interface casts I[A-Z]...(obj).Attr and
+# cast helpers (_cast_lcm/_lcm_cast/_unwrap_lcm) and *GetAll suffixes do
+# not match _OPS_CALL, (2) _safe(on_error=<param defaulting None>) was
+# skipped as "routed by construction" while callers passed None, and
+# (3) two allowlisted probes were misclassified (_text_fingerprint,
+# _find_or_create_wordform Find -- both now report). Principle: a read
+# failure on a known-type object must reach dropped/exec_skips, not
+# silently read as absent/empty. Cast-as-type-probe and raw-fallback
+# ladders are allowlisted with reasons; GUID-identity-loss and preview
+# display reads are named DESIGN residuals awaiting a ruling.
+_CAST_CALL = re.compile(
+    r"^(I[A-Z]|_cast_lcm$|_lcm_cast$|_cast_to_concrete$|_unwrap_lcm$)")
+_CAST_SINK = re.compile(
+    r"exec_skip|_append_dropped|dropped|record_failure|_report_\w+\(|"
+    r"errors|failures\.append|on_error|problems\.append|meta_out|"
+    r"notes_out|_failure_out|outcome|_drop\w*\(|skips|_note_\w+|"
+    r"_log\.warning|raise")
+_CAST_ALLOWLIST = {
+    ('Lib/categories.py', '_add_closed_value', '_cast_lcm'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_add_complex_value', '_cast_lcm'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_as_lex_ref_type', 'ILexRefType'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/categories.py', '_as_pos', 'IPartOfSpeech'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/categories.py', '_as_rule_feat', 'IPhPhonRuleFeat'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/categories.py', '_as_st_txt_para', 'IStTxtPara'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/categories.py', '_cell', 'IPhIterationContext'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_cell', 'IPhSequenceContext'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_class_name_of', 'ICmObject'): 'class-name probe with raw-attribute fallback ladder',
+    ('Lib/categories.py', '_create_entryref_container', 'ILexEntryRefFactory'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_create_process_graph', '_cast_lcm'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_create_shared_process_context', '_cast_lcm'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_delete_pooled_context', 'ICmObject'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_delete_pooled_context', 'IPhSequenceContext'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_detach_phon_rule_owned_tree', 'IPhRegularRule'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_discard_partial_process_rule', '_cast_lcm'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_guid_str_from', 'ICmObject'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/categories.py', '_harvest_destination_class', 'IFwMetaDataCacheManaged'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_harvest_field_shape', 'IFwMetaDataCacheManaged'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_owner_is_inflection_class', 'IMoInflClass'): 'cast-as-type-probe: failure means not that type',
+    ('Lib/categories.py', '_owner_is_pos', 'IPartOfSpeech'): 'cast-as-type-probe: failure means not that type',
+    ('Lib/categories.py', '_owner_of', 'ICmObject'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_pos_class_name', 'ICmObject'): 'class-name probe with raw-attribute fallback ladder',
+    ('Lib/categories.py', '_process_referent_by_natural_key', '_unwrap_lcm'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_restore_detached_leftovers', 'IPhRegularRule'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_rule_subclass_info', 'ICmObject'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_run_infl_feature_link_pass', 'IPartOfSpeech'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_source_possibility_parent_guid', 'ICmObject'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_stash_feature_category_links', 'IPartOfSpeech'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_tss_read_text', 'ITsString'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', '_walk_phon_rule_tree', 'IPhRegularRule'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', 'adhoc_compound_rules_dependencies', 'ICmObject'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', 'exception_features_execute_action', 'IFsSymFeatVal'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', 'gram_categories_execute_action', 'IPartOfSpeech'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', 'resolve_or_create_target_pos', 'ICmPossibilityList'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/categories.py', 'stem_names_execute_action', 'ICmObject'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/census.py', '_owning_field_label', 'ICmObject'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/census.py', 'metadata_cache', 'IFwMetaDataCacheManaged'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/census.py', 'owning_list_label', 'ICmObject'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/custom_values.py', '_is_st_text', 'IStText'): 'cast-as-type-probe: failure means not that type',
+    ('Lib/merge_preview.py', '_cf_list_label', 'ICmMajorObject'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/merge_preview.py', '_closed_value_label', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/merge_preview.py', '_complex_value_label', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/merge_preview.py', '_enrich_phon_feature', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/merge_preview.py', '_find_inflection_feature_or_value', 'FeatureGetAll'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/merge_preview.py', '_find_target_inflection_feature_by_guid', 'FeatureGetAll'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/merge_preview.py', '_ms_to_dict', 'ITsString'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/merge_preview.py', '_natural_class_members', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/merge_preview.py', '_obj_guid', 'ICmObject'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/merge_preview.py', '_phon_feature_system', 'ILangProject'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/merge_preview.py', '_read_inflection_feature', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/merge_preview.py', '_render_feature_struct', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/merge_preview.py', '_render_phon_ctx', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/owned.py', '_cast_ifs_closed_feature', 'IFsClosedFeature'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/owned.py', '_cast_ifs_closed_value', 'IFsClosedValue'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/owned.py', '_cast_ifs_complex_value', 'IFsComplexValue'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/owned.py', '_cast_ifs_feat_struc', 'IFsFeatStruc'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/owned.py', '_cast_moaffix_allomorph', 'IMoAffixAllomorph'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/owned.py', '_cast_moaffix_form', 'IMoAffixForm'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/owned.py', '_owner_class_name', 'ICmObject'): 'class-name probe with raw-attribute fallback ladder',
+    ('Lib/owned.py', '_owner_of', 'ICmObject'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/pictures.py', '_cast_file', 'ICmFile'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/pictures.py', '_cast_picture', 'ICmPicture'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/preview.py', '_dep_ref_kind', 'ICmObject'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/preview.py', '_target_pos_infl_feat_guids', 'IPartOfSpeech'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/references.py', '_cast_possibility_list', 'ICmPossibilityList'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/references.py', 'discover_owning_possibility_list', 'ICmObject'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/scalar_fields.py', '_typed', '_cast_lcm'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/selection.py', '_entry_types_guid', 'ICmObject'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/selection.py', '_phon_guid', 'ICmObject'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/selection.py', '_rule_class_name', 'ICmObject'): 'preview/selection/census display read; no transfer corruption',
+    ('Lib/selection.py', 'compute_orphan_nc_guids', 'ICmObject'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/texts.py', '_guid_str', 'ICmObject'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/texts.py', '_segment_begin_offset', 'ISegment'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/texts.py', '_tag_ra', 'ITextTag'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/transfer.py', '_as_template', 'IMoInflAffixTemplate'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/transfer.py', '_iter_inflection_features', 'FeatureGetAll'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/transfer.py', '_wire_enriched_template_slots', '_unwrap_lcm'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/wordforms.py', '_analyses_rs', 'ISegment'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/wordforms.py', '_as_part_of_speech', 'IPartOfSpeech'): 'cast helper: failure returns raw object, downstream verified/reported',
+    ('Lib/wordforms.py', '_normalize_token_to_analysis', 'IWfiAnalysis'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/wordforms.py', '_normalize_token_to_analysis', 'IWfiGloss'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+}
+
+
+def _cast_rows():
+    rows = []
+    for path in sorted(_SRC.rglob("*.py")):
+        rel = path.relative_to(_SRC).as_posix()
+        if rel == "Lib/verified_write.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        parents = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Try):
+                continue
+            calls = [_call_name(c) for s in node.body
+                     for c in ast.walk(s) if isinstance(c, ast.Call)]
+            casts = [c for c in calls if _CAST_CALL.match(c)
+                     or (c.endswith("GetAll") and not c.startswith("Get"))]
+            if not casts:
+                continue
+            cur, fname, fn = node, "<module>", None
+            while cur in parents:
+                cur = parents[cur]
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fname, fn = cur.name, cur
+                    break
+            fnbody = ast.unparse(fn) if fn else ""
+            for handler in node.handlers:
+                t = ast.unparse(handler.type) if handler.type else "bare"
+                if "Exception" not in t and t != "bare":
+                    continue
+                body = "\n".join(ast.unparse(s) for s in handler.body)
+                if _CAST_SINK.search(body):
+                    continue
+                # Deferred report: handler records *_err, function sinks it.
+                if re.search(r"\w*_err\w*\s*=", body) and _CAST_SINK.search(fnbody):
+                    continue
+                rows.append((rel, fname, casts[-1], handler.lineno))
+    return rows
+
+
+_CAST_ROWS = _cast_rows()
+
+
+@pytest.mark.parametrize(
+    "rel,fname,inner,lineno", _CAST_ROWS,
+    ids=[f"{r[0]}:{r[3]}:{r[2]}" for r in _CAST_ROWS] or ["none"])
+def test_cast_read_failure_reaches_a_sink(rel, fname, inner, lineno):
+    assert (rel, fname, inner) in _CAST_ALLOWLIST, (
+        f"{rel}:{lineno} in {fname}: cast read {inner} failure reads as "
+        f"absent/empty -- route it to dropped/exec_skips (or on_error), "
+        f"raise, or allowlist as probe/fallback/design with a reason")
+
+
+def test_cast_allowlist_has_no_stale_entries():
+    live = {(rel, fname, inner) for rel, fname, inner, _ in _CAST_ROWS}
+    stale = set(_CAST_ALLOWLIST) - live
+    assert not stale, f"stale cast-read allowlist entries: {stale}"
+
+
+def _safe_on_error_param_rows():
+    """_safe(on_error=<param>) where the param defaults to None: the
+    fence above skips any _safe with an on_error keyword, so a caller
+    omitting it silently reopens the swallow. Such a parameter must be
+    required (no default) or the site must sink via dropped/ctx."""
+    rows = []
+    for path in sorted(_SRC.rglob("*.py")):
+        rel = path.relative_to(_SRC).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        parents = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call)
+                    and _call_name(node) == "_safe"):
+                continue
+            for kw in node.keywords:
+                if kw.arg != "on_error" or not isinstance(kw.value, ast.Name):
+                    continue
+                cur, fn = node, None
+                while cur in parents:
+                    cur = parents[cur]
+                    if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        fn = cur
+                        break
+                if fn is None:
+                    continue
+                defaults = {}
+                args, defs = fn.args.args, fn.args.defaults
+                for a, d in zip(args[len(args) - len(defs):], defs):
+                    defaults[a.arg] = ast.unparse(d)
+                for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+                    if d is not None:
+                        defaults[a.arg] = ast.unparse(d)
+                if defaults.get(kw.value.id) == "None":
+                    rows.append((rel, fn.name, kw.value.id, node.lineno))
+    return rows
+
+
+_SAFE_PARAM_ROWS = _safe_on_error_param_rows()
+
+
+@pytest.mark.parametrize(
+    "rel,fname,param,lineno", _SAFE_PARAM_ROWS,
+    ids=[f"{r[0]}:{r[3]}:{r[2]}" for r in _SAFE_PARAM_ROWS] or ["none"])
+def test_safe_on_error_param_cannot_default_to_none(rel, fname, param, lineno):
+    raise AssertionError(
+        f"{rel}:{lineno} in {fname}: _safe(on_error={param}) with "
+        f"{param}=None default -- make on_error required or sink via "
+        f"dropped/ctx so an omitting caller cannot silently swallow")

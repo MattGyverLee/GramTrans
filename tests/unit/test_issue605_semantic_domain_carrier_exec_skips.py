@@ -28,7 +28,7 @@ def _run_carrier_failure(monkeypatch, *, dropped, exec_skips, sd_guid: str,
 
     monkeypatch.setattr(
         categories, "_walk_semantic_domain_list",
-        lambda _src: iter([src_obj]),
+        lambda _src, **_k: iter([src_obj]),
     )
     monkeypatch.setattr(
         categories, "_guid_str_from",

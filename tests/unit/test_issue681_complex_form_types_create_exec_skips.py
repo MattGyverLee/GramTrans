@@ -75,13 +75,13 @@ def test_complex_form_type_create_failure_sinks_to_exec_skips(monkeypatch):
                         lambda o: str(getattr(o, "guid", "")).lower())
     monkeypatch.setattr(
         categories, "_walk_possibilities_via_lexdb",
-        lambda _h, _attr: complex_list.PossibilitiesOS,
+        lambda _h, _attr, **_k: complex_list.PossibilitiesOS,
     )
     monkeypatch.setattr(categories, "_walk_possibilities",
                         lambda lst: list(lst.PossibilitiesOS))
     monkeypatch.setattr(
         categories, "_entry_type_factory_for_source",
-        lambda _src, _tgt: (_FailingFactory(), "ILexEntryTypeFactory"),
+        lambda _src, _tgt, **_k: (_FailingFactory(), "ILexEntryTypeFactory"),
     )
     monkeypatch.setattr(categories, "_source_possibility_parent_guid",
                         lambda _o: None)

@@ -2731,23 +2731,40 @@ def _populate_entry_children(
         _create_allomorph_with_guid(
             target, new_entry, allo_guid, allo_obj, source, env_guid_to_target,
             tag, report_sink, identity_remap,
+            dropped=dropped, context=context,
         )
 
 
-def _find_target_morph_type_by_guid(target, morph_type_guid: str):
+def _find_target_morph_type_by_guid(target, morph_type_guid: str,
+                                    on_error=None):
     """LCM morph types live under LangProject.LexDbOA.MorphTypesOA (a
     CmPossibilityList). Same GUIDs across all FW projects; just look up by
-    GUID."""
+    GUID.
+
+    Read failures are handed to ``on_error(exc)`` and never read as
+    "absent": a Cache/LangProject/LexDbOA/MorphTypesOA chain failure
+    returns None after reporting, and a single item whose Guid cannot
+    be read is skipped (reported) without aborting the search for the
+    remaining items."""
     from SIL.LCModel import ICmObject
     try:
         cache = target.Cache
         lex_db = cache.LangProject.LexDbOA
         morph_types_list = lex_db.MorphTypesOA
-        for mt in morph_types_list.PossibilitiesOS:
-            if str(ICmObject(mt).Guid).lower() == morph_type_guid:
-                return mt
-    except Exception:
+        possibilities = list(morph_types_list.PossibilitiesOS)
+    except Exception as exc:  # noqa: BLE001 -- reported via on_error
+        if on_error is not None:
+            on_error(exc)
         return None
+    for mt in possibilities:
+        try:
+            mt_guid = str(ICmObject(mt).Guid).lower()
+        except Exception as exc:  # noqa: BLE001 -- skip bad item, keep searching
+            if on_error is not None:
+                on_error(exc)
+            continue
+        if mt_guid == morph_type_guid:
+            return mt
     return None
 
 
@@ -3033,7 +3050,8 @@ def _create_inflaff_msa_with_guid(target, new_entry, new_sense, src_guid: str, s
 def _create_allomorph_with_guid(target, new_entry, src_guid: str, src_allo, source,
                                   env_guid_to_target,
                                   tag: ImportResidueTag, report_sink,
-                                  identity_remap: dict):
+                                  identity_remap: dict,
+                                  dropped=None, context=None):
     """Create IMoAffixAllomorph via flexicon's LexiconAddAllomorph wrapper
     (which handles the LibLCM Create signature internally).
 
@@ -3108,11 +3126,49 @@ def _create_allomorph_with_guid(target, new_entry, src_guid: str, src_allo, sour
     src_morph_type = IMoAffixAllomorph(src_allo).MorphTypeRA
     if src_morph_type is not None:
         morph_type_guid = str(ICmObject(src_morph_type).Guid).lower()
-        target_morph_type = _find_target_morph_type_by_guid(target, morph_type_guid)
+        _morph_read_errors = []
+        target_morph_type = _find_target_morph_type_by_guid(
+            target, morph_type_guid, on_error=_morph_read_errors.append)
         if target_morph_type is not None:
             verified_setattr_or_raise(
                 IMoAffixAllomorph(new_allo), "MorphTypeRA",
                 target_morph_type, catch=(), log=_log)
+            if _morph_read_errors:
+                # Wired despite an unreadable sibling item: warn, but no
+                # drop record -- this allomorph lost nothing.
+                _exc = _morph_read_errors[0]
+                report_sink.Warning(
+                    f"  [L3] Allomorph {src_guid[:8]} MorphType "
+                    f"{morph_type_guid[:8]} wired; "
+                    f"{len(_morph_read_errors)} target MorphTypesOA "
+                    f"item(s) unreadable and skipped "
+                    f"({type(_exc).__name__}: {_exc})"
+                )
+        elif _morph_read_errors:
+            # Unreadable is not absent: MorphTypeRA is left unset and
+            # the loss reaches the dropped/exec-skips sink, not only
+            # the report-sink Warning.
+            _exc = _morph_read_errors[0]
+            _detail = (
+                f"MorphType {morph_type_guid} could not be located: "
+                f"reading target MorphTypesOA failed "
+                f"({type(_exc).__name__}: {_exc})"
+                + (f"; {len(_morph_read_errors)} read error(s) total"
+                   if len(_morph_read_errors) > 1 else "")
+                + "; MorphTypeRA left unset")
+            report_sink.Warning(
+                f"  [L3] Allomorph {src_guid[:8]} {_detail}")
+            _record_failure_drop(
+                dropped, context,
+                category=GrammarCategory.ALLOMORPH,
+                owner_kind="MoAffixAllomorph",
+                owner_guid=src_guid,
+                owner_label=src_guid or "MoAffixAllomorph",
+                field_name="MorphTypeRA",
+                item_name="MoMorphType",
+                item_guid=morph_type_guid,
+                reason=_detail,
+            )
         else:
             report_sink.Warning(
                 f"  [L3] Allomorph {src_guid[:8]} references MorphType "

@@ -135,11 +135,13 @@ def test_variant_types_enumerate_recursive() -> None:
 
 
 def test_variant_types_enumerate_empty_no_lexdb() -> None:
-    """Missing LexDb / VariantEntryTypesOA returns [] gracefully."""
-    items = categories.variant_types_enumerate_source(
-        _ctx(object(), object()), SEL
-    )
-    assert list(items) == []
+    """Unreadable LexDb chain is not an empty list (#922 class): with no
+    sink wired it re-raises so the planner records a Skip instead of
+    enumerating nothing silently."""
+    with pytest.raises(AttributeError):
+        list(categories.variant_types_enumerate_source(
+            _ctx(object(), object()), SEL
+        ))
 
 
 def test_variant_types_dependencies_walks_inflfeats() -> None:

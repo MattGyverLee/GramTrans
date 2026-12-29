@@ -60,7 +60,6 @@ def test_plan_texts_stamps_text_guid(monkeypatch):
     src = types.SimpleNamespace(Texts=ops)
     monkeypatch.setattr(texts, "_guid_str", lambda o, **k: o.g if isinstance(o, _T) else "")
     monkeypatch.setattr(texts, "target_ws_ids", lambda t, **k: set())
-    monkeypatch.setattr(texts, "_best_str", lambda *a, **k: "")
     monkeypatch.setattr(texts, "_text_disposition", lambda *a, **k: (None, ""))
     monkeypatch.setattr(texts, "_decide_genres", lambda *a, **k: ())
     monkeypatch.setattr(texts, "_tags_by_begin_segment", lambda *a, **k: {})

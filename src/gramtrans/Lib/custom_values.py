@@ -401,10 +401,22 @@ class ValueFiller:
             try:
                 match = int(self._tgt.get_ObjFromGuid(obj.Guid))
                 reason = ""
-                if field.tgt_list and self._list_guid(match) not in (
-                        "", field.tgt_list):
-                    reason = ("list item belongs to a different list than the "
-                              "one the target's field uses")
+                if field.tgt_list:
+                    _list_errors = []
+                    _list_guid = self._list_guid(
+                        match, on_error=_list_errors.append)
+                    if _list_errors:
+                        # Unverifiable is not verified: "" used to pass
+                        # the wrong-list check below, writing a value
+                        # whose list membership was never confirmed.
+                        _exc = _list_errors[0]
+                        reason = ("could not verify list item belongs to "
+                                  "the list the target's field uses "
+                                  "(%s: %s); value not transferred"
+                                  % (type(_exc).__name__, _exc))
+                    elif _list_guid not in ("", field.tgt_list):
+                        reason = ("list item belongs to a different list "
+                                  "than the one the target's field uses")
             except Exception:  # noqa: BLE001 -- KeyNotFoundException on a miss
                 reason = "list item not present in the target"
             if not reason:
@@ -478,15 +490,22 @@ class ValueFiller:
     def _has_target_ws(self, ws_id) -> bool:
         return ws_id in self._tgt_handles or ws_id in self.pending_ws
 
-    def _list_guid(self, hvo) -> str:
-        """Root GUID of the list target item `hvo` is in; "" when unknown."""
+    def _list_guid(self, hvo, on_error=None) -> str:
+        """Root GUID of the list target item `hvo` is in; "" when unknown.
+
+        "" alone used to pass the caller's wrong-list check, so a read
+        failure was indistinguishable from a verified match. The
+        failure is now handed to ``on_error(exc)``; the caller drops
+        the value with that reason instead of writing it unverified."""
         try:
             item = self._object(self.target, hvo)
             if _cats()._is_dotnet(item):
                 from SIL.LCModel import ICmPossibility
                 item = ICmPossibility(item)
             return str(item.OwningList.Guid).lower()
-        except Exception:  # noqa: BLE001 -- not a list item: nothing to compare
+        except Exception as exc:  # noqa: BLE001 -- reported via on_error
+            if on_error is not None:
+                on_error(exc)
             return ""
 
     @staticmethod
