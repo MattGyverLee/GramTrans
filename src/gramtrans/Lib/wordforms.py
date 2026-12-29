@@ -1342,12 +1342,32 @@ def plan_morph_bundles(analysis, target, ctx, dropped, context_label="") -> List
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
     tgt_ws_ids = target_ws_ids(target)
 
-    bundles = []
+    analysis_guid = _guid_str(analysis) or "?"
+    bundles: list = []
+    read_err = None
     if mb_ops is not None and hasattr(mb_ops, "GetAll"):
-        bundles = _texts._safe(lambda: list(mb_ops.GetAll(analysis) or [])) or []
+        try:
+            bundles = list(mb_ops.GetAll(analysis) or [])
+        except Exception as exc:  # noqa: BLE001 -- reported when no fallback
+            read_err = exc
     if not bundles:
         bundles = list(getattr(analysis, "morph_bundles", None)
                        or getattr(analysis, "MorphBundlesOS", None) or [])
+    if read_err is not None and not bundles:
+        _log.warning(
+            "plan_morph_bundles: analysis %s morph bundles could not be read: %s: %s",
+            analysis_guid, type(read_err).__name__, read_err)
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=analysis_guid,
+            owner_label=context_label,
+            field_name="MorphBundlesOS",
+            item_name="",
+            item_guid="",
+            reason=("analysis morph bundles could not be read from the source: "
+                    f"{type(read_err).__name__}: {read_err}"),
+        ), ctx)
+        return []
 
     plans: List[MorphBundlePlan] = []
     for bundle in bundles:
