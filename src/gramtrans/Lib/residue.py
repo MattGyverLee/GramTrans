@@ -15,11 +15,18 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Optional
 
+if __package__:
+    from .verified_write import verified_write as _verified_write
+else:  # pragma: no cover
+    from verified_write import verified_write as _verified_write  # type: ignore
+
+_log = logging.getLogger("gramtrans.Lib.residue")
 
 _GT_TAG_LINE_MARKER = "[GT-Tag]: "
 _RUN_ID_PATTERN = re.compile(r"^GT-\d{8}-\d{6}$")
@@ -445,7 +452,46 @@ def restore_residue_history(obj, ws, saved_lines) -> None:
         text = f"{current}\n\n{block}"  # same lead-in as apply_carrier_b
     else:
         text = block
-    desc.set_String(ws, text)  # same str write apply_carrier_b uses
+    got_box: list = []
+
+    def _read_desc() -> bool:
+        got = None
+        try:
+            ts = desc.get_String(ws)
+        except Exception:  # noqa: BLE001 -- verifies nothing
+            ts = None
+        if ts is not None:
+            got = getattr(ts, "Text", None)
+            if got is None:
+                try:
+                    if __package__:
+                        from . import categories as _categories
+                    else:  # pragma: no cover
+                        import categories as _categories  # type: ignore
+                    got = _categories._tss_read_text(ts)
+                except Exception:  # noqa: BLE001 -- verifies nothing
+                    pass
+        got_box[:] = [got]
+        return got == text
+
+    def _write_desc() -> None:
+        desc.set_String(ws, text)
+
+    ok, detail = _verified_write(
+        _write_desc, _read_desc, label="Description",
+        catch=(Exception,), log=_log)
+    if not ok:
+        if "returned normally" in detail:
+            got = got_box[0] if got_box else None
+            detail = (
+                "Description absent on read-back after write"
+                if got is None
+                else f"read-back differs (got {got!r}, wanted {text!r})")
+        msg = (
+            detail if detail.startswith("WRITE_FAILED:")
+            else f"WRITE_FAILED: {detail}")
+        _log.warning("restore_residue_history: %s", msg)
+        raise RuntimeError(msg)
 
 
 # ============================================================================
