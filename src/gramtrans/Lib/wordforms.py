@@ -1083,7 +1083,7 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
         _apply_glosses(plan, target, analysis_obj, ctx, dropped)
 
         # Verdict write (the crux).
-        _write_verdict(plan, wa_ops, analysis_obj, agent)
+        _write_verdict(plan, wa_ops, analysis_obj, agent, dropped=dropped, ctx=ctx)
 
         # Issue #889: residue WRITE_FAILED reaches dropped/exec_skips,
         # not `_safe`'s debug log.
@@ -1101,18 +1101,43 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
     return None
 
 
-def _write_verdict(plan, wa_ops, analysis_obj, agent):
+def _write_verdict(plan, wa_ops, analysis_obj, agent, *, dropped, ctx=None):
     """Apply the human verdict, honoring the needs-review no-verdict path (R2)."""
     if plan.verdict == EvalVerdict.HUMAN_APPROVED and not plan.needs_review:
-        _texts._safe(lambda: wa_ops.ApproveAnalysis(analysis_obj))
+        _apply_verdict_write(
+            lambda: wa_ops.ApproveAnalysis(analysis_obj),
+            "ApproveAnalysis", plan, dropped=dropped, ctx=ctx)
     elif plan.verdict == EvalVerdict.HUMAN_DENIED:
-        _texts._safe(lambda: wa_ops.RejectAnalysis(analysis_obj))
+        _apply_verdict_write(
+            lambda: wa_ops.RejectAnalysis(analysis_obj),
+            "RejectAnalysis", plan, dropped=dropped, ctx=ctx)
     else:
         # NEEDS_REVIEW: create + write NO human evaluation (natural no-verdict
         # state). No ApproveAnalysis/RejectAnalysis, no in-FLEx marker, no
         # proxy-deny — the report entries convey needs-review (R2/FR-014).
         _log.debug("apply_analyses: analysis %s left needs-review (no verdict)",
                    plan.source_guid)
+
+
+def _apply_verdict_write(thunk, action_name, plan, *, dropped, ctx=None):
+    """Issue #892: verdict flexicon writes must not vanish in `texts._safe`."""
+    try:
+        thunk()
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        _log.warning(
+            "apply_analyses: %s failed for analysis %s: %s",
+            action_name, plan.source_guid, exc)
+        drop = DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=plan.source_guid or "?",
+            owner_label="",
+            field_name="EvaluationsRC",
+            item_name=action_name,
+            item_guid="",
+            reason=f"{action_name} failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 def _report_category_drop(dropped, record, ctx=None) -> None:
