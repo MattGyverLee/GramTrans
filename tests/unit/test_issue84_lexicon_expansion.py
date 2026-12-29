@@ -81,6 +81,15 @@ def test_pos_picks_note_and_other_fields_preserved():
 # ---------------------------------------------------------------------------
 
 class _FakeProj:
+    # Full selection includes CUSTOM_FIELDS, whose value filler is built
+    # before dispatch enumerates: a live project always exposes the
+    # CustomFields accessor (here: no fields), so the fake carries it.
+    class _CustomFieldsOps:
+        def GetAllFields(self, _owner_class):
+            return []
+
+    CustomFields = _CustomFieldsOps()
+
     def __getattr__(self, name):
         raise AttributeError(name)
 

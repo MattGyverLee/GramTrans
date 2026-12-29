@@ -56,7 +56,11 @@ def _run_closed_carrier_failure(monkeypatch, *, dropped, exec_skips, feat_guid: 
             return [src_feat]
 
         def GetSyncableProperties(self, _obj):
-            raise RuntimeError("offline")
+            # Succeeds: the Carrier B stamp below is this fixture's sole
+            # failure. (Raising here forced the multistring fallback,
+            # whose syncable-scalar loss is now reported in its own
+            # right -- a second record beside the carrier one.)
+            return {}
 
         def ApplySyncableProperties(self, *_a, **_k):
             return None

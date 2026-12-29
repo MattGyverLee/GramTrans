@@ -664,8 +664,10 @@ def _ops(objects):
 
 
 def test_update_semantic_without_a_record_is_unchanged_when_the_scan_misses(monkeypatch):
-    """Pre-038: the scoped scan misses, the item is warned about and abandoned,
-    and `_execute_update_semantic` returns an empty skip list. Unchanged."""
+    """No record: the scoped scan misses and the UPDATE is abandoned, exactly
+    as pre-038 -- except the abandon is no longer silent. The old empty skip
+    list encoded that silence (a Warning the export path discards); the
+    never-silent reporting fix returns one Skip for the unapplied merge."""
     monkeypatch.setattr(transfer, "apply_residue", lambda *a, **k: None)
     source = types.SimpleNamespace(POS=_ops([_FakeObj("PartOfSpeech", guid=SRC_GUID)]))
     target = _FakeTarget({})
@@ -676,7 +678,10 @@ def test_update_semantic_without_a_record_is_unchanged_when_the_scan_misses(monk
         _overwrite_for(GrammarCategory.GRAM_CATEGORIES, None),
         source, target, sink, _tag(),
     )
-    assert result == []
+    assert len(result) == 1
+    assert result[0].source_guid == SRC_GUID
+    assert "not found" in result[0].detail
+    assert "planned merge not applied" in result[0].detail
     assert any("not found" in w for w in sink.warnings)
 
 

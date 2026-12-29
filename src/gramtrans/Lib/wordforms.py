@@ -87,6 +87,16 @@ def _report_texts_drop(dropped, record, ctx=None) -> None:
         dropped, record, ctx, category=GrammarCategory.TEXTS)
 
 
+def _report_drop(dropped, ctx, owner_kind, owner_guid, field_name, reason,
+                 item_name="", item_guid="", owner_label="") -> None:
+    """One never-silent loss record (non-safe surface: failure/absent ops
+    with work pending must reach dropped/exec_skips, never a bare return)."""
+    _report_texts_drop(dropped, DroppedItemRecord(
+        owner_kind=owner_kind, owner_guid=owner_guid or "?",
+        owner_label=owner_label, field_name=field_name,
+        item_name=item_name, item_guid=item_guid, reason=reason), ctx)
+
+
 # Shared helpers from Lib/texts.py — one definition of the WS gate / GUID reader.
 _guid_str = _texts._guid_str
 capture_per_ws = _texts.capture_per_ws
@@ -161,7 +171,7 @@ def _resolve_ref(ctx, target, field_name: str, referent) -> Optional[IdentityRef
 # T020 — human-agent provisioning (FR-009, human-agent-provisioning.md)
 # ===========================================================================
 
-def plan_agent(target, ctx) -> ProvisionedAgent:
+def plan_agent(target, ctx, dropped=None) -> ProvisionedAgent:
     """Resolve the owning human agent once per run → `models.ProvisionedAgent`.
 
     Prefer an existing target human agent (reuse → `created=False`, Link in
@@ -172,6 +182,7 @@ def plan_agent(target, ctx) -> ProvisionedAgent:
         return cached
     agent_ops = getattr(target, "Agents", None)
     existing = None
+    read_err = None
     if agent_ops is not None:
         for accessor in ("GetHumanAgents",):
             fn = getattr(agent_ops, accessor, None)
@@ -179,7 +190,8 @@ def plan_agent(target, ctx) -> ProvisionedAgent:
                 continue
             try:
                 agents = list(fn() or [])
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 -- reported if no fallback
+                read_err = exc
                 agents = []
             if agents:
                 existing = agents[0]
@@ -191,8 +203,16 @@ def plan_agent(target, ctx) -> ProvisionedAgent:
                     agents = list(fbt(True) or [])
                     if agents:
                         existing = agents[0]
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    read_err = read_err or exc
+    if existing is None and read_err is not None:
+        # No fallback found an agent: planning a create may duplicate an
+        # existing human agent the read failure hid -- never silent.
+        _report_drop(
+            dropped, ctx, "CmAgent", "?", "Agents",
+            "existing human agents could not be read from the target, so "
+            "a new agent may be created instead of reusing one: "
+            f"{type(read_err).__name__}: {read_err}")
     decision = ProvisionedAgent(
         target_agent=existing, created=existing is None,
     )
@@ -200,7 +220,7 @@ def plan_agent(target, ctx) -> ProvisionedAgent:
     return decision
 
 
-def apply_agent(decision, target, ctx):
+def apply_agent(decision, target, ctx, dropped=None):
     """Move-mode — realize the ProvisionedAgent and cache it on `ctx._wf_agent`.
 
     When `created`, `Agents.Create(name)` then `SetHuman(agent, person=None)` to
@@ -211,16 +231,41 @@ def apply_agent(decision, target, ctx):
         return cached
     agent = decision.target_agent if decision is not None else None
     agent_ops = getattr(target, "Agents", None)
-    if agent is None and agent_ops is not None and getattr(decision, "created", False):
-        try:
-            agent = agent_ops.Create(_AGENT_NAME)
-        except Exception:
-            agent = None
-        if agent is not None:
+    if agent is None and getattr(decision, "created", False):
+        create = getattr(agent_ops, "Create", None)
+        if create is None:
+            _report_drop(
+                dropped, ctx, "CmAgent", "?", "Create",
+                "human agent could not be created: target has no "
+                "Agents.Create operations surface",
+                item_name=_AGENT_NAME)
+        else:
             try:
-                agent_ops.SetHuman(agent, None)
-            except Exception:
-                pass
+                agent = create(_AGENT_NAME)
+            except Exception as exc:  # noqa: BLE001 -- reported, not silent
+                _report_drop(
+                    dropped, ctx, "CmAgent", "?", "Create",
+                    f"human agent create failed: {type(exc).__name__}: {exc}",
+                    item_name=_AGENT_NAME)
+                agent = None
+            if agent is not None:
+                set_human = getattr(agent_ops, "SetHuman", None)
+                if set_human is None:
+                    _report_drop(
+                        dropped, ctx, "CmAgent", _guid_str(agent), "Human",
+                        "provisioned agent could not be marked human: "
+                        "target has no Agents.SetHuman operations surface",
+                        item_name=_AGENT_NAME)
+                else:
+                    try:
+                        set_human(agent, None)
+                    except Exception as exc:  # noqa: BLE001
+                        _report_drop(
+                            dropped, ctx, "CmAgent", _guid_str(agent),
+                            "Human",
+                            "provisioned agent could not be marked human: "
+                            f"{type(exc).__name__}: {exc}",
+                            item_name=_AGENT_NAME)
     _stash(ctx, "_wf_agent", agent)
     return agent
 
@@ -272,7 +317,7 @@ class _ApprovalEval:
         self.Approves = approves
 
 
-def _live_human_evaluation(analysis):
+def _live_human_evaluation(analysis, dropped=None, ctx=None):
     """Human evaluation from the LIVE LCM surface, or None (FR-006 gate).
 
     2026-07-15 live-proof fix: `WfiAnalyses.GetHumanEvaluation` and the
@@ -290,24 +335,49 @@ def _live_human_evaluation(analysis):
     live-shaped fakes). A bare wordform / gloss token that does not cast ->
     None (no analysis-level human opinion)."""
     icon = None
-    try:
-        from SIL.LCModel import IWfiAnalysis  # noqa: PLC0415
+    read_err = None
+    if _is_dotnet_object(analysis):
+        # Live object: a cast/import/read failure is a FAILURE, not a
+        # parser-only verdict -- report it if no fallback icon reads.
+        # (Duck-typed fakes skip the cast entirely, as in
+        # `_normalize_token_to_analysis`.)
         try:
+            from SIL.LCModel import IWfiAnalysis  # noqa: PLC0415
             icon = IWfiAnalysis(analysis).ApprovalStatusIcon
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            read_err = exc
             icon = None
-    except Exception:
-        icon = None
     if icon is None:
-        icon = getattr(analysis, "ApprovalStatusIcon", None)
+        try:
+            icon = getattr(analysis, "ApprovalStatusIcon", None)
+        except Exception as exc:  # noqa: BLE001
+            read_err = read_err or exc
+            icon = None
     if icon == 1:
         return _ApprovalEval(True)
     if icon == 2:
         return _ApprovalEval(False)
+    if read_err is not None:
+        _report_human_eval_read_failure(
+            dropped, ctx, "WfiAnalysis", _guid_str(analysis) or "?", read_err)
     return None
 
 
-def _human_evaluation(source, analysis):
+def _report_human_eval_read_failure(dropped, ctx, owner_kind, owner_guid, exc) -> None:
+    """#138: GetHumanEvaluation read errors must not masquerade as parser-only."""
+    _report_texts_drop(dropped, DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=owner_guid or "?",
+        owner_label="",
+        field_name="HumanEvaluation",
+        item_name="",
+        item_guid="",
+        reason=("human evaluation could not be read from the source: "
+                f"{type(exc).__name__}: {exc}"),
+    ), ctx)
+
+
+def _human_evaluation(source, analysis, dropped=None, ctx=None):
     """Return the analysis's human evaluation object, or None (the FR-006 gate).
 
     Order: (1) the fake `WfiAnalyses.GetHumanEvaluation` ops hook; (2) a fake
@@ -316,27 +386,32 @@ def _human_evaluation(source, analysis):
     Paths (1)/(2) keep the offline fakes working; path (3) is the 2026-07-15
     live-proof fix (see `_live_human_evaluation` -- without it every live
     analysis was silently dropped)."""
+    analysis_guid = _guid_str(analysis) or "?"
     wa_ops = getattr(source, "WfiAnalyses", None)
     if wa_ops is not None and hasattr(wa_ops, "GetHumanEvaluation"):
         try:
             return wa_ops.GetHumanEvaluation(analysis)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- reported, not parser-only
+            _report_human_eval_read_failure(
+                dropped, ctx, "WfiAnalysis", analysis_guid, exc)
             return None
     # Fake object fallbacks (offline duck-typed analyses).
     fn = getattr(analysis, "GetHumanEvaluation", None)
     if callable(fn):
         try:
             return fn()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            _report_human_eval_read_failure(
+                dropped, ctx, "WfiAnalysis", analysis_guid, exc)
             return None
     fake_attr = getattr(analysis, "human_evaluation", None)
     if fake_attr is not None:
         return fake_attr
     # Live LCM surface (real IWfiAnalysis has none of the above).
-    return _live_human_evaluation(analysis)
+    return _live_human_evaluation(analysis, dropped, ctx)
 
 
-def _iter_segment_wordforms(source, segment):
+def _iter_segment_wordforms(source, segment, *, dropped=None, ctx=None):
     """Yield the (wordform, [analyses]) pairs occurring in a segment.
 
     Uses `Segments.GetAnalyses` (tokens) and groups by owning wordform via
@@ -352,10 +427,31 @@ def _iter_segment_wordforms(source, segment):
         return
     if seg_ops is None:
         return
-    try:
-        tokens = list(seg_ops.GetAnalyses(segment) or [])
-    except Exception:
-        tokens = []
+    tokens: list = []
+    read_err = None
+    if hasattr(seg_ops, "GetAnalyses"):
+        try:
+            tokens = list(seg_ops.GetAnalyses(segment) or [])
+        except Exception as exc:  # noqa: BLE001 -- reported when no fallback
+            read_err = exc
+    if not tokens:
+        tokens = list(getattr(segment, "analyses_rs", None) or [])
+    if read_err is not None and not tokens:
+        seg_guid = _guid_str(segment) or "?"
+        _log.warning(
+            "plan_analyses: segment %s analyses could not be read: %s: %s",
+            seg_guid, type(read_err).__name__, read_err)
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="Segment",
+            owner_guid=seg_guid,
+            owner_label="",
+            field_name="AnalysesRS",
+            item_name="",
+            item_guid="",
+            reason=("segment analyses could not be read from the source: "
+                    f"{type(read_err).__name__}: {read_err}"),
+        ), ctx)
+        return
     seen = {}
     order = []
     for tok in tokens:
@@ -371,7 +467,22 @@ def _iter_segment_wordforms(source, segment):
         if wa_ops is not None:
             try:
                 wf = wa_ops.GetOwningWordform(probe)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 -- reported below
+                if analysis is not None:
+                    # Gloss/analysis-backed token: bucketing it under the
+                    # gloss mis-associates human-approved content. Report
+                    # and skip the token instead (#919).
+                    _report_texts_drop(dropped, DroppedItemRecord(
+                        owner_kind="WfiAnalysis",
+                        owner_guid=_guid_str(analysis) or "?",
+                        owner_label="",
+                        field_name="OwningWordform",
+                        item_name="",
+                        item_guid="",
+                        reason=("owning wordform could not be read from "
+                                f"the source: {type(exc).__name__}: {exc}"),
+                    ), ctx)
+                    continue
                 wf = None
         if wf is None:
             wf = tok  # bare wordform / punctuation token
@@ -450,7 +561,8 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
     wf_ops = getattr(source, "Wordforms", None)
     plans: List[AnalysisPlan] = []
 
-    for wordform, tokens in _iter_segment_wordforms(source, segment):
+    for wordform, tokens in _iter_segment_wordforms(
+            source, segment, dropped=dropped, ctx=ctx):
         wf_form = {}
         if wf_ops is not None and hasattr(wf_ops, "GetForm"):
             wf_form = capture_per_ws(
@@ -482,7 +594,7 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
                 # same analysis reached via multiple gloss tokens — plan once.
                 continue
             seen_analyses.add(akey)
-            evaluation = _human_evaluation(source, analysis)
+            evaluation = _human_evaluation(source, analysis, dropped, ctx)
             if evaluation is None:
                 # FR-006: parser-only / un-evaluated — excluded (countable via
                 # SC-001; nothing planned, no write).
@@ -567,7 +679,16 @@ def resolve_or_report_category(analysis, target, resolver_cache, dropped,
         decision = _references.decide_reference(
             category, target, spec, resolver_cache,
             owner_guid=owner_guid, owner_label="", dropped=dropped)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- reported; CategoryRA unset
+        _log.warning(
+            "plan_analyses: category of analysis %s could not be resolved: "
+            "%s: %s", owner_guid, type(exc).__name__, exc)
+        _report_drop(
+            dropped, ctx, "WfiAnalysis", owner_guid, "CategoryRA",
+            "category could not be resolved against the target "
+            f"part-of-speech list: {type(exc).__name__}: {exc}",
+            item_name=_references._item_label(category),
+            item_guid=_guid_str(category))
         decision = None
     finally:
         for g in absent_before:
@@ -610,31 +731,36 @@ def resolve_or_report_category(analysis, target, resolver_cache, dropped,
 # T030 — word-level gloss human-evaluation gate (FR-008, US4)
 # ===========================================================================
 
-def _gloss_human_evaluation(source, gloss):
+def _gloss_human_evaluation(source, gloss, dropped=None, ctx=None):
     """Return a WfiGloss's human evaluation, or None (the FR-008 gate).
 
     Prefers `WfiGlosses.GetHumanEvaluation`; tolerant of a duck-typed fake that
     exposes `GetHumanEvaluation` / `human_evaluation` on the gloss itself."""
+    gloss_guid = _guid_str(gloss) or "?"
     gl_ops = getattr(source, "WfiGlosses", None)
     if gl_ops is not None and hasattr(gl_ops, "GetHumanEvaluation"):
         try:
             return gl_ops.GetHumanEvaluation(gloss)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            _report_human_eval_read_failure(
+                dropped, ctx, "WfiGloss", gloss_guid, exc)
             return None
     fn = getattr(gloss, "GetHumanEvaluation", None)
     if callable(fn):
         try:
             return fn()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            _report_human_eval_read_failure(
+                dropped, ctx, "WfiGloss", gloss_guid, exc)
             return None
     fake_attr = getattr(gloss, "human_evaluation", None)
     if fake_attr is not None:
         return fake_attr
     # Live LCM surface (real IWfiGloss has none of the above).
-    return _live_gloss_human_evaluation(gloss)
+    return _live_gloss_human_evaluation(gloss, dropped, ctx)
 
 
-def _live_gloss_human_evaluation(gloss):
+def _live_gloss_human_evaluation(gloss, dropped=None, ctx=None):
     """Human evaluation for a live `IWfiGloss`, or None (FR-008 gate).
 
     2026-07-15 live-proof fix: `WfiGlosses.GetHumanEvaluation` and the
@@ -649,14 +775,16 @@ def _live_gloss_human_evaluation(gloss):
         try:
             from SIL.LCModel import IWfiGloss, IWfiAnalysis  # noqa: PLC0415
             owner = IWfiAnalysis(IWfiGloss(gloss).Owner)
-            return _live_human_evaluation(owner)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- not parser-only; report
+            _report_human_eval_read_failure(
+                dropped, ctx, "WfiGloss", _guid_str(gloss) or "?", exc)
             return None
+        return _live_human_evaluation(owner, dropped, ctx)
     # Duck-typed offline fake -- reached whether or not the LCM assemblies are
     # loadable in this process (see `_is_dotnet_object`).
     owning = getattr(gloss, "owning_analysis", None)
     if owning is not None:
-        return _live_human_evaluation(owning)
+        return _live_human_evaluation(owning, dropped, ctx)
     icon = getattr(gloss, "ApprovalStatusIcon", None)
     if icon == 1:
         return _ApprovalEval(True)
@@ -706,7 +834,7 @@ def plan_glosses(analysis, source, target, ctx, dropped) -> List:
 
     plans: List[GlossPlan] = []
     for gloss in glosses:
-        evaluation = _gloss_human_evaluation(source, gloss)
+        evaluation = _gloss_human_evaluation(source, gloss, dropped, ctx)
         if evaluation is None:
             # FR-008: parser-only / un-evaluated gloss — excluded, no write.
             _log.debug("plan_glosses: skip non-human-evaluated gloss %s",
@@ -734,6 +862,11 @@ def _apply_glosses(plan, target, analysis_obj, ctx, dropped) -> None:
         return None
     gl_ops = getattr(target, "WfiGlosses", None)
     if gl_ops is None:
+        for gplan in plan.glosses:
+            _report_drop(
+                dropped, ctx, "WfiGloss", gplan.source_guid, "Create",
+                "gloss could not be created: target has no WfiGlosses "
+                "operations surface")
         return None
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
     tgt_id2h = id_to_handle(target)
@@ -1098,6 +1231,10 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
         _apply_spelling(plan, wf_ops, wordform, dropped=dropped, ctx=ctx)
 
         if wa_ops is None:
+            _report_drop(
+                dropped, ctx, "WfiAnalysis", plan.source_guid, "Create",
+                "analysis could not be created: target has no "
+                "WfiAnalyses operations surface")
             continue
 
         # SC-005 cross-run dedup, GUID FIRST (033). Analyses now transfer under
@@ -1234,7 +1371,19 @@ def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_
         return  # already reported; leave category unset (FR-011)
     target_item = getattr(decision, "target_item", None)
     if target_item is None and decision.action == ReferenceAction.CREATE:
-        # Should not happen (resolve_or_report suppresses CREATE); defensive.
+        # Should not happen (resolve_or_report suppresses CREATE); defensive
+        # -- but never silent: the category is left unset.
+        src = getattr(decision, "source_item", None)
+        _report_category_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=plan.source_guid or "?",
+            owner_label="",
+            field_name="CategoryRA",
+            item_name=_references._item_label(src) if src is not None else "",
+            item_guid=_guid_str(src) if src is not None else "",
+            reason="category CREATE decision had no target item "
+                   "(category left unset)",
+        ), ctx)
         return
     if (target_item is None and decision.action == ReferenceAction.LINK
             and getattr(decision, "planned", False)):
@@ -1269,6 +1418,19 @@ def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_
         ), ctx)
         return
     if target_item is None:
+        # Remaining actions (e.g. UPDATE) with nothing to set: loud, like
+        # the LINK arm above -- never a silent unset category.
+        src = getattr(decision, "source_item", None)
+        _report_category_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=plan.source_guid or "?",
+            owner_label="",
+            field_name="CategoryRA",
+            item_name=_references._item_label(src) if src is not None else "",
+            item_guid=_guid_str(src) if src is not None else "",
+            reason="category decision had no target item "
+                   "(category left unset)",
+        ), ctx)
         return
     # Issue #168: the resolver hands back a `PartsOfSpeechOA.PossibilitiesOS`
     # element, statically typed `ICmPossibility`. flexicon's SetCategory guards
@@ -1348,10 +1510,16 @@ def _as_part_of_speech(item):
 
 
 def _apply_spelling(plan, wf_ops, wordform, *, dropped, ctx=None):
-    if plan.spelling_status is None or wf_ops is None:
-        return
+    if plan.spelling_status is None:
+        return  # nothing planned -- not a loss
     setter = getattr(wf_ops, "SetSpellingStatus", None)
     if setter is None:
+        wf_owner = getattr(plan, "wordform_guid", "") or plan.source_guid or "?"
+        _report_drop(
+            dropped, ctx, "WfiWordform", wf_owner, "SpellingStatus",
+            "spelling status could not be written: target has no "
+            "Wordforms.SetSpellingStatus operations surface",
+            item_name=str(plan.spelling_status))
         return
     try:
         setter(wordform, plan.spelling_status)
@@ -1376,6 +1544,14 @@ def _apply_spelling(plan, wf_ops, wordform, *, dropped, ctx=None):
 def _find_or_create_wordform(plan, wf_ops, ws_map, tgt_id2h, dropped, *, ctx=None):
     """Find-or-create the target wordform by form+WS (global identity, R7)."""
     if wf_ops is None:
+        _report_drop(
+            dropped, ctx, "WfiWordform",
+            getattr(plan, "wordform_guid", "") or plan.source_guid,
+            "Create",
+            "wordform could not be created: target has no Wordforms "
+            "operations surface",
+            item_name=_first_text(plan.wordform_form),
+            item_guid=getattr(plan, "wordform_guid", "") or "")
         return None
     form, handle = _first_form_and_handle(plan.wordform_form, ws_map, tgt_id2h)
     wf_owner = getattr(plan, "wordform_guid", "") or plan.source_guid or "?"
@@ -1536,6 +1712,12 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
         return None
     mb_ops = getattr(target, "WfiMorphBundles", None)
     if mb_ops is None:
+        for plan in plans:
+            _report_drop(
+                dropped, ctx, "WfiMorphBundle", plan.source_guid, "Create",
+                "morph bundle could not be created: target has no "
+                "WfiMorphBundles operations surface",
+                item_name=_first_text(plan.form))
         return None
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
     tgt_id2h = id_to_handle(target)
@@ -1638,6 +1820,15 @@ def _wire_ref(mb_ops, setter_name, bundle, ref, plan=None, dropped=None, ctx=Non
         return
     fn = getattr(mb_ops, setter_name, None)
     if fn is None:
+        owner_guid = getattr(plan, "source_guid", "") or "?"
+        _log.warning(
+            "apply_morph_bundles: %s unavailable for bundle %s -- %s left "
+            "unset", setter_name, owner_guid, ref.field_name)
+        _report_bundle_ref_set_failure(
+            dropped, ctx, plan, ref,
+            AttributeError(
+                f"target WfiMorphBundles has no {setter_name} operations "
+                "surface"))
         return
     try:
         fn(bundle, _unwrap(ref.target_obj))
@@ -1748,6 +1939,16 @@ def apply_alignment(target_segment, tokens, ctx, dropped) -> None:
 
     seq = _analyses_rs(target_segment)
     if seq is None:
+        # Whole alignment pending but no AnalysesRS surface (absent attr /
+        # ISegment cast failure in `_analyses_rs`): report every token
+        # rather than returning as if aligned.
+        for tok in tokens:
+            _report_drop(
+                dropped, ctx, "Segment", _guid_str(target_segment),
+                "AnalysesRS",
+                "alignment token could not be written: target segment "
+                "AnalysesRS is unavailable",
+                item_guid=tok.source_guid or "")
         return None
     # Non-destructive: skip when already populated (re-run).
     if _seq_len(seq) > 0:

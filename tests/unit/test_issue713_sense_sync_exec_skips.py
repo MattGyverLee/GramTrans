@@ -92,7 +92,9 @@ def test_sense_sync_failure_reaches_exec_skips(closure_host):
             DefaultAnalWs=1, LangProject=SimpleNamespace(LexDbOA=None)),
         GetFactory=_get_factory,
     )
-    source = SimpleNamespace(LexEntry=_Ops(), Senses=_RefusingSenseOps())
+    # ObjectsIn: fake host claims the enumeration surface; no orderings.
+    source = SimpleNamespace(LexEntry=_Ops(), Senses=_RefusingSenseOps(),
+                             ObjectsIn=lambda _iface: [])
     ctx = SimpleNamespace(
         target_handle=target,
         source_handle=source,

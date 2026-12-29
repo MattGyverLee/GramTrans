@@ -33,7 +33,7 @@ from test_issue114_entryref_value_fields import (  # noqa: F401 -- fixture + fak
     _Entry, _MultiString, _Ref, _Target, _stub_lcm,
 )
 
-KTPT_WS, KTPT_BASEWS, KTPT_BOLD = 1, 16, 3
+KTPT_WS, KTPT_BASEWS, KTPT_BOLD, KTPT_NAMED_STYLE = 1, 16, 3, 4
 
 
 # ---------------------------------------------------------------------------
@@ -46,6 +46,10 @@ class _Props:
 
     def GetIntPropValues(self, tpt, _var):
         return (self.ints[tpt], 0) if tpt in self.ints else (-1, 0)
+
+    def GetStrPropValue(self, _tpt):
+        # No run in this fixture names a style.
+        return None
 
 
 class _Tss:
@@ -102,7 +106,8 @@ class _TssMultiString(_MultiString):
 def _fw_props(monkeypatch):
     ki = types.ModuleType("SIL.LCModel.Core.KernelInterfaces")
     ki.FwTextPropType = types.SimpleNamespace(
-        ktptWs=KTPT_WS, ktptBaseWs=KTPT_BASEWS, ktptBold=KTPT_BOLD)
+        ktptWs=KTPT_WS, ktptBaseWs=KTPT_BASEWS, ktptBold=KTPT_BOLD,
+        ktptNamedStyle=KTPT_NAMED_STYLE)
     for name in ("SIL", "SIL.LCModel", "SIL.LCModel.Core"):
         monkeypatch.setitem(sys.modules, name,
                             sys.modules.get(name) or types.ModuleType(name))

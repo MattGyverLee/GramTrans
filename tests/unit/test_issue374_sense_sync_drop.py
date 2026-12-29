@@ -90,7 +90,9 @@ def test_sense_sync_failure_is_reported(fake_host, monkeypatch):
         Cache=SimpleNamespace(DefaultAnalWs=1, LangProject=SimpleNamespace(LexDbOA=None)),
         GetFactory=_get_factory,
     )
-    source = SimpleNamespace(Senses=_RefusingSenseOps(), LexEntry=_Ops())
+    # ObjectsIn: fake host claims the enumeration surface; no orderings.
+    source = SimpleNamespace(Senses=_RefusingSenseOps(), LexEntry=_Ops(),
+                             ObjectsIn=lambda _iface: [])
     context = SimpleNamespace(
         target_handle=target,
         source_handle=source,

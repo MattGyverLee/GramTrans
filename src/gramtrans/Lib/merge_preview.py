@@ -1387,6 +1387,38 @@ def _resolve_category_key(category: str) -> "str | None":
 # ============================================================================
 
 
+#: ``meta_out`` key carrying a props read failure. ``meta_out`` values are
+#: normally ``(display_name, sort_key, indent, group)`` tuples keyed by
+#: field name; this key cannot collide with a field name, and
+#: ``MergePreviewService.preview_for`` lifts it out of the meta map into
+#: ``MergePreview.notes`` (rendered by ``to_html``) instead of passing it
+#: to ``diff_props``. Without it, a failed read returned ``None`` and the
+#: diff rendered as a blind overwrite / all-added preview with the
+#: failure only in the log.
+_READ_ERROR_META_KEY = "__read_error__"
+
+
+def _report_props_read_failure(meta_out, what, category, guid, exc):
+    """Log + ``meta_out`` note for one ``props_for`` read failure.
+
+    The note is the sink: ``preview_for`` surfaces it in the preview
+    pane, so a target that could not be read is never presented as an
+    empty target about to be overwritten. Control flow is unchanged --
+    the caller still returns ``None`` (or the partial props it has).
+    """
+    logging.warning(
+        "props_for: %s failed for category=%r guid=%r: %s: %s",
+        what, category, guid, type(exc).__name__, exc,
+    )
+    if meta_out is not None:
+        meta_out[_READ_ERROR_META_KEY] = (
+            f"Could not read {what} for {category} {guid} "
+            f"({type(exc).__name__}: {exc}) -- this preview is "
+            "incomplete; missing fields must not be treated as empty "
+            "or unchanged."
+        )
+
+
 def props_for(
     handle: Any,
     category: str,
@@ -1412,7 +1444,10 @@ def props_for(
     group)}`` is written into this dict in-place — covering both the entry
     scalars (FieldWorks order, via ``_entry_scalar_meta``) and the nested
     children (via ``_gather_entry_nested``) — so the caller can pass it to
-    ``diff_props(meta=...)``.
+    ``diff_props(meta=...)``. A read failure additionally writes a
+    ``_READ_ERROR_META_KEY`` note into it (see
+    ``_report_props_read_failure``); callers must surface that note
+    rather than diffing the ``None`` return as an empty side.
 
     Guarantees (FR-007, FR-008, SC-005):
     - Covered category: returns ``GetSyncableProperties(obj)`` dict; builds the
@@ -1441,10 +1476,8 @@ def props_for(
         try:
             raw = reader(handle, guid, owner_guid)
         except Exception as _exc:
-            logging.warning(
-                "props_for: dedicated reader failed for category=%r guid=%r: %s: %s",
-                resolved, guid, type(_exc).__name__, _exc,
-            )
+            _report_props_read_failure(
+                meta_out, "dedicated reader", resolved, guid, _exc)
             return None
         if raw is None:
             return None
@@ -1474,10 +1507,8 @@ def props_for(
                 meta_out.update(_grammar_scalar_meta(list(filtered.keys())))
             return filtered
         except Exception as _exc:
-            logging.warning(
-                "props_for: inflection-feature read failed for guid=%r: %s: %s",
-                guid, type(_exc).__name__, _exc,
-            )
+            _report_props_read_failure(
+                meta_out, "inflection-feature read", resolved, guid, _exc)
             return None
 
     # -- Gap category: direct-read fallback -----------------------------------
@@ -1502,10 +1533,8 @@ def props_for(
                 meta_out.update(_grammar_scalar_meta(list(filtered.keys())))
             return filtered
         except Exception as _exc:
-            logging.warning(
-                "props_for: gap direct-read failed for category=%r guid=%r: %s: %s",
-                resolved, guid, type(_exc).__name__, _exc,
-            )
+            _report_props_read_failure(
+                meta_out, "gap direct-read", resolved, guid, _exc)
             return None
 
     # -- Covered / finder-needed categories via GetSyncableProperties ---------
@@ -1575,19 +1604,15 @@ def props_for(
                     for cn in child_notes:
                         logging.debug("_gather_entry_nested note: %s", cn)
             except Exception as _ne:
-                logging.warning(
-                    "props_for: _gather_entry_nested failed for guid=%r: %s: %s",
-                    guid, type(_ne).__name__, _ne,
-                )
+                _report_props_read_failure(
+                    meta_out, "nested entry gather", resolved, guid, _ne)
         elif meta_out is not None:
             # Non-entry grammar object: Name/Abbreviation/Description-first order.
             meta_out.update(_grammar_scalar_meta(list(filtered.keys())))
         return filtered
     except Exception as _exc:
-        logging.warning(
-            "props_for: GetSyncableProperties failed for category=%r guid=%r: %s: %s",
-            resolved, guid, type(_exc).__name__, _exc,
-        )
+        _report_props_read_failure(
+            meta_out, "GetSyncableProperties", resolved, guid, _exc)
         return None
 
 
@@ -3687,10 +3712,20 @@ class MergePreviewService:
         # their target label instead of leaking a raw machine key into the pane.
         src_meta = self._meta_cache.get(("source", category, source_guid, owner_guid)) or {}
         combined_meta: dict[str, Any] = {}
-        if tgt_props is not None:
+        # Target meta is read even when tgt_props is None: a failed
+        # target read is exactly the case whose note must surface,
+        # instead of diffing None as an empty target (blind overwrite).
+        tgt_meta: dict[str, Any] = {}
+        if mode != NEW and target_guid:
             tgt_meta = self._meta_cache.get(("target", category, target_guid, owner_guid)) or {}
             combined_meta.update(tgt_meta)
         combined_meta.update(src_meta)  # source wins on shared keys
+        combined_meta.pop(_READ_ERROR_META_KEY, None)
+        read_notes = tuple(
+            f"{side}: {meta[_READ_ERROR_META_KEY]}"
+            for side, meta in (("Source", src_meta), ("Target", tgt_meta))
+            if _READ_ERROR_META_KEY in meta
+        )
 
         preview = diff_props(
             src_props or {},
@@ -3700,6 +3735,10 @@ class MergePreviewService:
             status=status,
             meta=combined_meta if combined_meta else None,
         )
+        if read_notes:
+            preview = MergePreview(
+                status=preview.status, fields=preview.fields,
+                notes=read_notes + preview.notes)
         self._preview_cache[key] = preview
         return preview
 

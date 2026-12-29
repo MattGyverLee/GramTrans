@@ -73,7 +73,9 @@ def test_entry_sync_failure_is_reported(fake_host, monkeypatch):
         Cache=SimpleNamespace(DefaultAnalWs=1, LangProject=SimpleNamespace(LexDbOA=None)),
         GetFactory=lambda _i: _Factory(),
     )
-    source = SimpleNamespace(LexEntry=_RefusingOps(), Senses=_Ops())
+    # ObjectsIn: fake host claims the enumeration surface; no orderings.
+    source = SimpleNamespace(LexEntry=_RefusingOps(), Senses=_Ops(),
+                             ObjectsIn=lambda _iface: [])
     context = SimpleNamespace(
         target_handle=target,
         source_handle=source,

@@ -189,6 +189,10 @@ class _FakeProject:
     def GetService(self, name):
         return self._factories[name]
 
+    def ObjectsIn(self, _iface):
+        # No VirtualOrdering objects in this fixture's source.
+        return []
+
 
 class _FakeContext:
     def __init__(self, source_handle, target_handle, copy_set=None):
@@ -213,6 +217,10 @@ def _host_free(monkeypatch):
         ClassName=getattr(obj, "ClassName", None),
     )
     fake.ILexEntry = lambda obj: obj
+    # See _FakeProject.ObjectsIn: live LCM exposes this repository, and
+    # its absence would report virtual orderings unreadable on a
+    # harness gap rather than a loss.
+    fake.IVirtualOrderingRepository = object()
     sys.modules.setdefault("SIL", types.ModuleType("SIL"))
     original = sys.modules.get("SIL.LCModel")
     sys.modules["SIL.LCModel"] = fake

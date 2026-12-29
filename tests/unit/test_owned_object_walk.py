@@ -524,6 +524,12 @@ class _FakeContext:
         self.source_handle = source_handle
         self.target_handle = target_handle
         self._ws_map = ws_map or {}
+        # The fake source project has no VirtualOrderings. Pre-seed the
+        # walk's per-context index as the empty enumeration result; without
+        # it the walk enumerates via census, which needs the SIL host this
+        # offline fake has not got, and the (now reported) enumeration
+        # failure lands as a phantom drop in every exact-count assertion.
+        self._virtual_ordering_by_owner_guid = {}
 
 
 _TAG = "tag-owned-walk"

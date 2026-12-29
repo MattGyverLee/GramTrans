@@ -214,6 +214,58 @@ def _record_post_pass_failure(
     ))
 
 
+def _record_failure_drop(dropped, context, *, category, owner_kind,
+                         owner_guid="", owner_label="", field_name,
+                         item_name="", item_guid="", reason,
+                         exec_skips=None):
+    """Route one executor failure to a report sink; return a ``Skip`` iff
+    no sink is wired (the caller folds it into its own return).
+
+    Sink precedence mirrors the enrichment/overwrite paths (#782):
+    ``context._dropped`` -> ``exec_skips`` / ``context._exec_skips`` ->
+    explicit ``dropped`` -- a throwaway ``dropped=[]`` must not hide the
+    run's exec-skips. A report-sink Warning/Info line alone never counts
+    as reported. De-duplicated on the dropped-record identity / skip
+    detail, so a repeated failure for the same item reports once."""
+    record = DroppedItemRecord(
+        owner_kind=owner_kind or category.value,
+        owner_guid=owner_guid or "",
+        owner_label=owner_label or owner_guid or owner_kind or category.value,
+        field_name=field_name,
+        item_name=item_name,
+        item_guid=item_guid or "",
+        reason=reason,
+    )
+    wired = getattr(context, "_dropped", None) if context is not None else None
+    if wired is not None:
+        _categories_mod()._append_dropped_once(wired, record)
+        return None
+    skips = exec_skips
+    if skips is None and context is not None:
+        skips = getattr(context, "_exec_skips", None)
+    detail = f"{record.owner_label}: {field_name} — {reason}"
+    guid = (owner_guid or item_guid or "?").lower()
+    if skips is not None:
+        if not any(getattr(s, "source_guid", None) == guid
+                   and getattr(s, "detail", None) == detail for s in skips):
+            skips.append(Skip(
+                category=category,
+                source_guid=guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        return None
+    if dropped is not None:
+        _categories_mod()._append_dropped_once(dropped, record)
+        return None
+    return Skip(
+        category=category,
+        source_guid=guid,
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=detail,
+    )
+
+
 #: Category a RAISED Deferred Link kind is reported under (issue #304), keyed
 #: by ``DeferredLinkKind.value``.
 _DEFERRED_LINK_CATEGORY = {
@@ -487,8 +539,20 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
         from . import custom_values as _custom_values
     else:
         import custom_values as _custom_values  # type: ignore
-    _value_filler = _custom_values.build(
-        source, target, plan.selection, ws_map, write=True)
+    # Mirror preview's guard: `build` enumerates on a sink-less context
+    # and re-raises enumeration failures (never-silent); that must not
+    # abort the whole Move. The filler loss is its own dropped record.
+    try:
+        _value_filler = _custom_values.build(
+            source, target, plan.selection, ws_map, write=True)
+    except Exception as _exc:  # noqa: BLE001 -- reported below
+        _value_filler = None
+        _categories_mod()._append_dropped_once(_dropped, DroppedItemRecord(
+            owner_kind="CustomFields", owner_guid="", owner_label="",
+            field_name="CustomFields", item_name="", item_guid="",
+            reason=(f"custom-field value filler not built, values will "
+                    f"not be filled: {type(_exc).__name__}: {_exc}"),
+        ))
 
     if __package__:
         from .styles import report_missing_user_styles as _report_missing_user_styles
@@ -557,7 +621,8 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
         report_sink.Info("[Move] Verb-vertical superseded; leaf-dispatch is the sole path.")
     for pos_guid in pos_guids:
         _execute_verb_vertical(plan, source, target, report_sink, tag, pulled_in_guids, pos_guid)
-        _execute_layer3(plan, source, target, report_sink, tag, pos_guid)
+        _execute_layer3(plan, source, target, report_sink, tag, pos_guid,
+                        dropped=_dropped, context=plan.context)
 
     # Phase 1 (FR-101): apply OVERWRITE / UPDATE actions.  Each PlannedOverwrite
     # looks up the existing target object by GUID and applies the source's
@@ -1007,8 +1072,10 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     # Issue #137: ReferenceFormsOC structures are created empty during POS
     # dispatch; fill them now that features/values/types all exist.
     try:
-        _complete_reference_form_structs(plan, source, target, report_sink,
-                                         _dropped, context=exec_ctx)
+        _ref_form_skips = _complete_reference_form_structs(
+            plan, source, target, report_sink, _dropped, context=exec_ctx)
+        if _ref_form_skips:
+            extra_skips.extend(_ref_form_skips)
     except Exception as exc:  # noqa: BLE001 -- must not lose the run's writes
         _log.exception("execute: ReferenceForms completion FAILED (swallowed)")
         _record_post_pass_failure(
@@ -1171,8 +1238,6 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     if isinstance(_text_outcome, dict):
         _skipped_texts = [getattr(sk, "source_guid", "")
                           for sk in (_text_outcome.get("skips") or ())]
-    _report_dropped = merge_dropped_records(
-        _dropped, move_blind_plan_drops(plan, _skipped_texts))
     # Feature 038 T045: hand the report the MEASURED enrichment records in
     # place of the plan's PROJECTION, so a Move report says what the writes
     # achieved. Substitution, never addition: `report._build_from_plan` UNIONs
@@ -1186,7 +1251,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     # and a partial swap would silently DELETE those rows from the report. In
     # that case the projection stands, which is the pre-T045 behaviour.
     _planned_enrichments = tuple(getattr(plan, "enrichments", ()))
-    if _measured_enrichments and _planned_enrichments:
+    if _planned_enrichments:
         _planned_keys = [r.source_guid for r in _planned_enrichments]
         _measured_keys = [r.source_guid for r in _measured_enrichments]
         if sorted(_planned_keys) == sorted(_measured_keys):
@@ -1198,6 +1263,53 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                 "plan's projection in the report rather than dropping rows",
                 len(_planned_enrichments), len(_measured_enrichments),
             )
+            # The projection standing must not read as measured success:
+            # every planned enrichment with no measured counterpart (and
+            # vice versa) records a drop, before `_report_dropped` is
+            # merged below so it actually reaches the report.
+            _unmeasured = list(_measured_keys)
+            for _rec in _planned_enrichments:
+                if _rec.source_guid in _unmeasured:
+                    _unmeasured.remove(_rec.source_guid)
+                    continue
+                _record_failure_drop(
+                    _dropped, exec_ctx,
+                    category=GrammarCategory.GRAM_CATEGORIES,
+                    owner_kind=getattr(_rec, "object_class", "")
+                    or "PartOfSpeech",
+                    owner_guid=_rec.source_guid,
+                    owner_label=getattr(_rec, "label", "") or _rec.source_guid,
+                    field_name="(enrichment)",
+                    item_name=getattr(_rec, "object_class", ""),
+                    item_guid=_rec.source_guid,
+                    reason=(
+                        "planned enrichment was not measured by the "
+                        "executor; the report keeps the plan's projection "
+                        "for this object"
+                    ),
+                )
+            _unplanned = list(_planned_keys)
+            for _rec in _measured_enrichments:
+                if _rec.source_guid in _unplanned:
+                    _unplanned.remove(_rec.source_guid)
+                    continue
+                _record_failure_drop(
+                    _dropped, exec_ctx,
+                    category=GrammarCategory.GRAM_CATEGORIES,
+                    owner_kind=getattr(_rec, "object_class", "")
+                    or "PartOfSpeech",
+                    owner_guid=_rec.source_guid,
+                    owner_label=getattr(_rec, "label", "") or _rec.source_guid,
+                    field_name="(enrichment)",
+                    item_name=getattr(_rec, "object_class", ""),
+                    item_guid=_rec.source_guid,
+                    reason=(
+                        "measured enrichment has no planned counterpart; "
+                        "the report keeps the plan's projection"
+                    ),
+                )
+    _report_dropped = merge_dropped_records(
+        _dropped, move_blind_plan_drops(plan, _skipped_texts))
     return RunReport.build_from_plan(
         plan, RunMode.MOVE,
         wall_clock_seconds=elapsed,
@@ -2356,6 +2468,8 @@ def _execute_layer3(
     report_sink,
     tag: ImportResidueTag,
     src_pos_guid: str = None,
+    dropped=None,
+    context=None,
 ) -> None:
     """Apply ENTRY / SENSE / MSA / ALLOMORPH / PH_ENVIRONMENT actions for the
     verb closure. Mirrors STATUS.md Layer 3 outline:
@@ -2473,6 +2587,7 @@ def _execute_layer3(
         _populate_entry_children(
             new_entry, src_entry, identity_remap, source, target,
             target_verb, target_slot_by_guid, env_guid_to_target, tag, report_sink,
+            dropped=dropped, context=context,
         )
 
     # T-FR008: process identity-remap ENTRY overwrites here (inside _execute_layer3)
@@ -2485,6 +2600,7 @@ def _execute_layer3(
         _execute_overwrite_identity_remap(
             ow, source, target, report_sink, tag,
             identity_remap, target_verb, target_slot_by_guid, env_guid_to_target,
+            dropped=dropped, context=context,
         )
 
 
@@ -2498,6 +2614,8 @@ def _execute_overwrite_identity_remap(
     target_verb,
     target_slot_by_guid: dict,
     env_guid_to_target: dict,
+    dropped=None,
+    context=None,
 ) -> None:
     """Execute an identity-remap ENTRY overwrite: apply source fields onto the
     resolved target entry (fill-gaps or overwrite per write_mode), then
@@ -2541,6 +2659,7 @@ def _execute_overwrite_identity_remap(
     _populate_entry_children(
         tgt_entry, src_entry, identity_remap, source, target,
         target_verb, target_slot_by_guid, env_guid_to_target, tag, report_sink,
+        dropped=dropped, context=context,
     )
 
 
@@ -2555,6 +2674,8 @@ def _populate_entry_children(
     env_guid_to_target: dict,
     tag,
     report_sink,
+    dropped=None,
+    context=None,
 ) -> None:
     """Create senses + MSAs + allomorphs + environment wiring under new_entry
     from src_entry.
@@ -2582,6 +2703,7 @@ def _populate_entry_children(
         _create_inflaff_msa_with_guid(
             target, new_entry, new_sense, msa_guid, msa, target_verb, target_slot_by_guid,
             tag, report_sink, identity_remap,
+            dropped=dropped, context=context,
         )
 
     # 3. Create allomorphs + wire to environments. Allomorphs.GetAll
@@ -2735,7 +2857,8 @@ def _create_lexsense_with_guid(target, new_entry, src_guid: str, src_sense, sour
     return new_sense
 
 
-def _create_inflaff_msa_null_tolerant(target, new_sense, target_verb, slot_objs, report_sink):
+def _create_inflaff_msa_null_tolerant(target, new_sense, target_verb, slot_objs, report_sink,
+                                      dropped=None, context=None, src_guid=""):
     """Null-tolerant IMoInflAffMsa creation.
 
     flexicon's MSAOperations.CreateInflAff calls _ValidateParam(pos, "pos") and
@@ -2764,12 +2887,21 @@ def _create_inflaff_msa_null_tolerant(target, new_sense, target_verb, slot_objs,
                          else target)
     try:
         new_msa = factory.Create(entry_ie, sgm)
-    except Exception:
-        # Last-resort: create with a real pos, then clear it post-creation.
-        # This path requires a sentinel POS exists in target.  If none found,
-        # give up and return None.
+    except Exception as exc:  # noqa: BLE001 -- recorded below, MSA skipped
         report_sink.Warning(
             "  [EXCL-LOSSY] Null-POS MSA creation via raw factory failed; MSA skipped"
+        )
+        _record_failure_drop(
+            dropped, context,
+            category=GrammarCategory.MSA,
+            owner_kind="MoInflAffMsa",
+            owner_guid=src_guid,
+            owner_label=src_guid or "MoInflAffMsa",
+            field_name="MorphoSyntaxAnalysesOC",
+            item_name="MoInflAffMsa",
+            item_guid=src_guid,
+            reason=("null-POS MSA creation via raw factory failed; MSA "
+                    f"skipped ({type(exc).__name__}: {exc})"),
         )
         return None
     # Clear PartOfSpeechRA to honor the EXCLUDED-LOSSY intent (null POS).
@@ -2782,6 +2914,18 @@ def _create_inflaff_msa_null_tolerant(target, new_sense, target_verb, slot_objs,
         report_sink.Warning(
             f"  [EXCL-LOSSY] WRITE_FAILED: PartOfSpeechRA not "
             f"cleared on null-POS MSA -- {exc}")
+        _record_failure_drop(
+            dropped, context,
+            category=GrammarCategory.MSA,
+            owner_kind="MoInflAffMsa",
+            owner_guid=src_guid,
+            owner_label=src_guid or "MoInflAffMsa",
+            field_name="PartOfSpeechRA",
+            item_name="MoInflAffMsa",
+            item_guid=src_guid,
+            reason=("WRITE_FAILED: PartOfSpeechRA not cleared on "
+                    f"null-POS MSA ({type(exc).__name__}: {exc})"),
+        )
     # Wire slots. R6: the old except-pass swallowed a raising Add and a
     # silent no-op alike; both now warn (the MSA itself still returns --
     # null-tolerant posture -- but no slot is claimed landed: the caller
@@ -2795,13 +2939,30 @@ def _create_inflaff_msa_null_tolerant(target, new_sense, target_verb, slot_objs,
             report_sink.Warning(
                 f"  [EXCL-LOSSY] WRITE_FAILED: slot not wired into "
                 f"null-POS MSA SlotsRC -- {detail}")
+            try:
+                _slot_guid = _guid_str(slot_obj)
+            except Exception:  # noqa: BLE001 -- identity only, drop stands
+                _slot_guid = str(getattr(slot_obj, "guid", "") or "")
+            _record_failure_drop(
+                dropped, context,
+                category=GrammarCategory.MSA,
+                owner_kind="MoInflAffMsa",
+                owner_guid=src_guid,
+                owner_label=src_guid or "MoInflAffMsa",
+                field_name="SlotsRC",
+                item_name="MoInflAffixSlot",
+                item_guid=_slot_guid,
+                reason=("WRITE_FAILED: slot not wired into null-POS "
+                        f"MSA SlotsRC -- {detail}"),
+            )
     return new_msa
 
 
 def _create_inflaff_msa_with_guid(target, new_entry, new_sense, src_guid: str, src_msa,
                                     target_verb, target_slot_by_guid,
                                     tag: ImportResidueTag, report_sink,
-                                    identity_remap: dict):
+                                    identity_remap: dict,
+                                    dropped=None, context=None):
     """Create IMoInflAffMsa via flexicon's MSAOperations.CreateInflAff (which
     handles the LibLCM SandboxGenericMSA dance internally).
 
@@ -2829,7 +2990,8 @@ def _create_inflaff_msa_with_guid(target, new_entry, new_sense, src_guid: str, s
         # wrapper that validates pos != None.
         new_msa = _create_inflaff_msa_null_tolerant(
             target, new_sense, target_verb=None,
-            slot_objs=src_slot_objs, report_sink=report_sink
+            slot_objs=src_slot_objs, report_sink=report_sink,
+            dropped=dropped, context=context, src_guid=src_guid,
         )
         if new_msa is None:
             return None
@@ -3346,9 +3508,38 @@ def _wire_enriched_template_slots(src_tpl, new_tpl, tgt_pos, target,
         try:
             src_seq = getattr(src_t, seq_name, None)
             tgt_seq = getattr(new_t, seq_name, None)
-        except Exception:  # noqa: BLE001 -- an unreadable member is "absent"
+        except Exception as exc:  # noqa: BLE001 -- recorded, not "absent"
+            # An unreadable sequence may hold slots that never get wired;
+            # treating it as absent would leave a silent hole in the
+            # created template.
+            reason = (f"template slot sequence unreadable: "
+                      f"{type(exc).__name__}: {exc}")
+            cats._append_dropped_once(drops, DroppedItemRecord(
+                owner_kind=_ENRICH_OWNER_KIND, owner_guid=src_guid,
+                owner_label=src_guid,
+                field_name="AffixTemplatesOS." + seq_name,
+                item_name="IMoInflAffixSlot", item_guid="",
+                reason="template slot references not wired: " + reason,
+            ))
+            report_sink.Warning(
+                f"  [enrich] AffixTemplatesOS.{seq_name}: {reason}"
+                f"  guid={src_guid[:8]}")
             continue
-        if not src_seq or tgt_seq is None:
+        if not src_seq:
+            continue
+        if tgt_seq is None:
+            reason = ("template slot sequence absent on the created "
+                      "template; source slot references not wired")
+            cats._append_dropped_once(drops, DroppedItemRecord(
+                owner_kind=_ENRICH_OWNER_KIND, owner_guid=src_guid,
+                owner_label=src_guid,
+                field_name="AffixTemplatesOS." + seq_name,
+                item_name="IMoInflAffixSlot", item_guid="",
+                reason=reason,
+            ))
+            report_sink.Warning(
+                f"  [enrich] AffixTemplatesOS.{seq_name}: {reason}"
+                f"  guid={src_guid[:8]}")
             continue
         have = {(cats._guid_str_from(x) or "").lower() for x in tgt_seq}
         for src_slot in src_seq:
@@ -3556,7 +3747,7 @@ def _report_reference_form_struct_failure(dropped, context, *, pos_guid,
         return
     exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
     if exec_skips is not None:
-        exec_skips.append(Skip(
+        _skip = Skip(
             category=GrammarCategory.GRAM_CATEGORIES,
             source_guid=(pos_guid or "?").lower(),
             reason=SkipReason.DEPENDENCY_UNRESOLVED,
@@ -3564,10 +3755,24 @@ def _report_reference_form_struct_failure(dropped, context, *, pos_guid,
                 f"ReferenceFormsOC.FeatureSpecsOC: "
                 f"{pos_guid[:8] if pos_guid else '?'} — {record.reason}"
             ),
-        ))
-        return
+        )
+        if not any(getattr(x, "source_guid", None) == _skip.source_guid
+                   and getattr(x, "detail", None) == _skip.detail
+                   for x in exec_skips):
+            exec_skips.append(_skip)
+        return None
     if dropped is not None:
         cats._append_dropped_once(dropped, record)
+        return None
+    return Skip(
+        category=GrammarCategory.GRAM_CATEGORIES,
+        source_guid=(pos_guid or "?").lower(),
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=(
+            f"ReferenceFormsOC.FeatureSpecsOC: "
+            f"{pos_guid[:8] if pos_guid else '?'} — {record.reason}"
+        ),
+    )
 
 
 def _complete_reference_form_structs(plan, source, target, report_sink,
@@ -3592,10 +3797,22 @@ def _complete_reference_form_structs(plan, source, target, report_sink,
         return
     cats = _categories_mod()
     filled = failed = 0
+    report_skips: list = []
     try:
         poses = list(source.POS.GetAll(recursive=True))
-    except Exception:  # noqa: BLE001 -- unreadable source: nothing to complete
-        return
+    except Exception as exc:  # noqa: BLE001 -- recorded, not "nothing to do"
+        report_sink.Warning(
+            "  [enrich] ReferenceFormsOC: source POS enumeration failed; "
+            f"feature structures not completed -- {type(exc).__name__}: {exc}")
+        _skip = _report_reference_form_struct_failure(
+            dropped, context, pos_guid="", child_guid="",
+            reason=(f"source POS enumeration failed "
+                    f"({type(exc).__name__}: {exc}); no reference-form "
+                    "feature structure was completed"),
+        )
+        if _skip is not None:
+            report_skips.append(_skip)
+        return report_skips
     for pos in poses:
         pos_guid = cats._guid_str_from(pos) or ""
         _spelling, children = cats._pos_owned_collection(
@@ -3608,7 +3825,24 @@ def _complete_reference_form_structs(plan, source, target, report_sink,
             try:
                 if list(cats._cast_lcm(tgt, "IFsFeatStruc").FeatureSpecsOC):
                     continue            # already populated: never touched
-            except Exception:  # noqa: BLE001 -- unreadable: leave it alone
+            except Exception as exc:  # noqa: BLE001 -- recorded below
+                # Unreadable destination: left alone (never overwrite
+                # what cannot be inspected), but the unfilled shell is
+                # a loss and must reach the report.
+                failed += 1
+                reason = (f"destination FeatureSpecsOC unreadable "
+                          f"({type(exc).__name__}: {exc}); structure "
+                          "left unfilled")
+                report_sink.Warning(
+                    f"  [enrich] ReferenceFormsOC: feature structure not "
+                    f"copied -- {reason}  guid={pos_guid[:8]}")
+                _skip = _report_reference_form_struct_failure(
+                    dropped, context, pos_guid=pos_guid,
+                    child_guid=cats._guid_str_from(child) or "",
+                    reason=reason,
+                )
+                if _skip is not None:
+                    report_skips.append(_skip)
                 continue
             try:
                 reason = _copy_reference_form_feat_struc(
@@ -3625,15 +3859,18 @@ def _complete_reference_form_structs(plan, source, target, report_sink,
             report_sink.Warning(
                 f"  [enrich] ReferenceFormsOC: feature structure not copied --"
                 f" {reason}  guid={pos_guid[:8]}")
-            _report_reference_form_struct_failure(
+            _skip = _report_reference_form_struct_failure(
                 dropped, context, pos_guid=pos_guid,
                 child_guid=cats._guid_str_from(child) or "",
                 reason=reason,
             )
+            if _skip is not None:
+                report_skips.append(_skip)
     if filled or failed:
         report_sink.Info(
             f"  [enrich] ReferenceFormsOC feature structures: filled={filled}"
             f" failed={failed}")
+    return report_skips
 
 
 def _enrich_one_collection(field_name, spec, src_obj, tgt_obj, source, target,
@@ -3772,12 +4009,29 @@ def _enrich_one_collection(field_name, spec, src_obj, tgt_obj, source, target,
                 child, new_child, _ENRICH_CHILD_SCALARS,
                 source=source, target=target, ws_map=ws_map or {},
             )
-        except Exception as exc:  # noqa: BLE001 -- scalar copy is best-effort
+        except Exception as exc:  # noqa: BLE001 -- recorded in extra_drops
             report_sink.Warning(
                 f"  [enrich] {field_name}: a child was created but its"
                 f" scalars did not copy ({type(exc).__name__}: {exc})"
                 f"  guid={src_guid[:8]}"
             )
+            # The child exists (counted added below) but is a shell: its
+            # Name/Abbreviation/Description loss rides extra_drops to the
+            # same sink as every other enrichment drop.
+            cats._append_dropped_once(extra_drops, DroppedItemRecord(
+                owner_kind=_ENRICH_OWNER_KIND,
+                owner_guid=src_guid,
+                owner_label=src_guid,
+                field_name=field_name,
+                item_name=str(getattr(child, "ClassName", "") or child_class
+                              or field_name),
+                item_guid=cats._guid_str_from(child) or "",
+                reason=(
+                    "child created but its scalars "
+                    "(Name/Abbreviation/Description) did not copy: "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+            ))
         added += 1
         candidates.append(new_child)
 
@@ -4230,6 +4484,24 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
     tgt_guid = overwrite.target_guid
     report_skips: list = []
 
+    def _fail(reason):
+        # One planned UPDATE that will not run: record it on the run sink
+        # (or hand back a Skip), never leave it as a sink line alone.
+        _skip = _record_failure_drop(
+            dropped, context,
+            category=cat,
+            owner_kind=cat.value,
+            owner_guid=src_guid,
+            owner_label=(getattr(overwrite, "summary", "") or "").strip()
+            or src_guid,
+            field_name="(scalar UPDATE)",
+            item_name=cat.value,
+            item_guid=src_guid,
+            reason=reason,
+            exec_skips=exec_skips,
+        )
+        return [_skip] if _skip is not None else []
+
     # Task 7 (feature 037): a PHONOLOGICAL_RULES overwrite whose
     # `write_mode == "structural_rebuild"` came from
     # `categories.phonological_rules_plan_action` finding the target rule
@@ -4280,7 +4552,9 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
             f"  [{cat.value}] UPDATE mode not wired for this category; no-op"
             f"  guid={src_guid[:8]}"
         )
-        return []
+        return _fail(
+            "UPDATE mode not wired for this category; planned merge "
+            "not applied")
 
     # Feature 038 T036 -- same resolve half as `_execute_overwrite`. The
     # `_find_obj_by_guid(tgt_ops, tgt_guid)` below walks ONE category's
@@ -4307,7 +4581,9 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
                 f"  [{cat.value}] UPDATE: ops accessor '{ops_key}' not found on"
                 f" source/target  guid={src_guid[:8]}"
             )
-            return []
+            return _fail(
+                f"UPDATE ops accessor '{ops_key}' not found on "
+                "source/target; planned merge not applied")
 
         # Locate the source and target objects by GUID.
         src_obj = _find_obj_by_guid(src_ops, src_guid, index_cache=guid_indexes)
@@ -4319,7 +4595,11 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
                 f"  [{cat.value}] UPDATE: source or target object not found"
                 f"  src={src_guid[:8]}  tgt={tgt_guid[:8]}"
             )
-            return []
+            return _fail(
+                "UPDATE source or target object not found "
+                f"(src={'found' if src_obj is not None else 'missing'}, "
+                f"tgt={'found' if tgt_obj is not None else 'missing'}); "
+                "planned merge not applied")
 
         src_props = src_ops.GetSyncableProperties(src_obj)
         # Issue #87: a Carrier-B target's Description carries OUR OWN
@@ -4338,7 +4618,12 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
             tgt_props.pop(_key, None)
         if cat in _UPDATE_TARGET_SPACE_CATEGORIES:
             src_props, tgt_props = _to_update_target_space(
-                cat, src_props, tgt_props, ws_map, target)
+                cat, src_props, tgt_props, ws_map, target,
+                dropped=dropped, context=context, exec_skips=exec_skips,
+                owner_guid=src_guid,
+                owner_label=(getattr(overwrite, "summary", "") or "").strip()
+                or src_guid,
+                report_skips=report_skips)
             # Source keys are already target WS ids; re-mapping them in
             # ApplySyncableProperties would double-map a swapped pair.
             _write_ws_map = None
@@ -4382,6 +4667,10 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
                 src_props, tgt_props, tgt_ops, tgt_obj, ws_map=_write_ws_map,
                 report_sink=report_sink,
                 label=f"[{cat.value}] guid={src_guid[:8]}",
+                dropped=dropped, context=context, exec_skips=exec_skips,
+                category=cat, owner_kind=cat.value, owner_guid=src_guid,
+                owner_label=(getattr(overwrite, "summary", "") or "").strip()
+                or src_guid,
             )
             restore_residue_history(tgt_obj, cache.DefaultAnalWs, _prior_lines)
             apply_residue(tgt_obj, cache.DefaultAnalWs, tag.with_snapshot(_snapshot_props))
@@ -4457,7 +4746,10 @@ _UPDATE_TARGET_SPACE_CATEGORIES = frozenset((
 _PHONEME_UPDATE_DEFERRED_KEYS = ("Features", "FeaturesGuid")
 
 
-def _to_update_target_space(cat, src_props, tgt_props, ws_map, target):
+def _to_update_target_space(cat, src_props, tgt_props, ws_map, target,
+                            dropped=None, context=None, exec_skips=None,
+                            owner_guid="", owner_label="",
+                            report_skips=None):
     """Project an UPDATE's (src_props, tgt_props) into the target's WS space.
 
     Without this, every re-run of a phoneme re-UPDATEs (measured live on
@@ -4470,14 +4762,15 @@ def _to_update_target_space(cat, src_props, tgt_props, ws_map, target):
       project's own default vernacular, so it ALWAYS hits this;
     * a source alt whose WS the target lacks (``mgz-fonipa-x-emic``) is
       could never be written (flexicon skips it) yet would stay "fillable"
-      forever. It is dropped from compare and write, and logged here at INFO
-      since flexicon never sees it;
+      forever. It is dropped from compare and write; since flexicon never
+      sees it, each non-empty such alt is recorded on the caller's
+      dropped/exec-skips sink here (INFO log retained);
     * a target holding every source alt PLUS its own extras compares unequal
       as a whole dict although UPDATE has nothing to write;
     * PHONEMES ``Features``/``FeaturesGuid`` -- see
       `_PHONEME_UPDATE_DEFERRED_KEYS`.
 
-    Pure apart from reading the target's WS ids; returns new dicts.
+    Returns new dicts; apart from the sink records above it is pure.
     """
     ws_map = ws_map or {}
 
@@ -4492,7 +4785,7 @@ def _to_update_target_space(cat, src_props, tgt_props, ws_map, target):
     except Exception:  # noqa: BLE001 -- unknown target WS set: keep every alt
         target_ws_by_norm = None
 
-    dropped_ws = set()
+    dropped_ws = set()  # (field, ws_id) with non-empty text
 
     def _project(props):
         out = {}
@@ -4504,7 +4797,8 @@ def _to_update_target_space(cat, src_props, tgt_props, ws_map, target):
                     if target_ws_by_norm is not None:
                         tgt_id = target_ws_by_norm.get(_norm(tgt_id))
                         if tgt_id is None:
-                            dropped_ws.add(ws_id)
+                            if text:
+                                dropped_ws.add((key, ws_id))
                             continue
                     mapped[tgt_id] = text
                 out[key] = mapped
@@ -4514,11 +4808,30 @@ def _to_update_target_space(cat, src_props, tgt_props, ws_map, target):
 
     src = _project(src_props or {})
     if dropped_ws:
-        # These alts never reach flexicon, so its own miss-case warning cannot
-        # fire; say it here. INFO, not WARNING: it repeats on every re-run.
+        # These alts never reach flexicon, so its own miss-case warning
+        # cannot fire; record each on the run sink here. INFO log retained
+        # (it repeats on every re-run; the drop de-duplicates).
         _log.info(
             "UPDATE [%s]: source alt(s) in WS %s have no target writing system;"
-            " not compared or written", cat.value, sorted(dropped_ws))
+            " not compared or written", cat.value,
+            sorted({ws_id for _key, ws_id in dropped_ws}))
+        for _key, _ws_id in sorted(dropped_ws, key=lambda p: (str(p[0]), str(p[1]))):
+            _skip = _record_failure_drop(
+                dropped, context,
+                category=cat,
+                owner_kind=cat.value,
+                owner_guid=owner_guid,
+                owner_label=owner_label or owner_guid or cat.value,
+                field_name=str(_key),
+                item_name=str(_ws_id),
+                reason=(
+                    f"source alt in writing system {_ws_id!r} has no "
+                    "target writing system; not compared or written"
+                ),
+                exec_skips=exec_skips,
+            )
+            if _skip is not None and report_skips is not None:
+                report_skips.append(_skip)
     tgt = dict(tgt_props or {})
     # Per-alt satisfaction: UPDATE never removes a target-only alt, so a target
     # that already carries every source alt verbatim (plus extras, e.g. a
@@ -5436,9 +5749,13 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         GrammarCategory.PHONOLOGICAL_FEATURES,
     }
     if cat in _GOLD_RESERVED_CATS and getattr(overwrite, "write_mode", "overwrite") == "merge":
-        _execute_gold_reserved_merge(overwrite, source, target, report_sink,
-                                     ws_map=ws_map)
-        return
+        _dropped_before = len(dropped) if dropped is not None else 0
+        _gold_skips = _execute_gold_reserved_merge(
+            overwrite, source, target, report_sink, ws_map=ws_map,
+            dropped=dropped, context=context) or []
+        _extra_dropped = (
+            list(dropped[_dropped_before:]) if dropped is not None else [])
+        return list(_gold_skips) + _extra_dropped
 
     # For other categories, Phase 1 just logs and skips the apply — the
     # extension lands as categories.py exposes ApplySyncableProperties for
@@ -5447,7 +5764,8 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
 
 
 def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
-                                 ws_map=None):
+                                 ws_map=None, dropped=None, context=None,
+                                 exec_skips=None):
     """Fill empty-in-target WS slots on a GOLD_RESERVED item (spec 017 FR-E08).
 
     Locates both the source item and the target item by GUID using the
@@ -5459,58 +5777,99 @@ def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
     This respects write_mode="merge" (fill-gaps-only) without calling
     ApplySyncableProperties — that path overwrites non-empty target slots.
     Instead we write directly via set_String on the multistring property.
+
+    Every failure (iterator, lookup, WS enumeration/mapping, read, write)
+    records on `dropped` / `context` / `exec_skips`; returns the `Skip`s
+    that could not be recorded on a sink (empty when one is wired).
     """
     cat = overwrite.category
     src_guid = overwrite.source_guid
+    report_skips: list = []
+    _iter_failed_sides: set = set()
 
-    # Build per-category source/target iterators.
-    def _iter_gram_categories(proj):
+    def _fail(field_name, item_name, reason):
+        _skip = _record_failure_drop(
+            dropped, context,
+            category=cat,
+            owner_kind=cat.value,
+            owner_guid=src_guid,
+            owner_label=(getattr(overwrite, "summary", "") or "").strip()
+            or src_guid,
+            field_name=field_name,
+            item_name=item_name,
+            item_guid=src_guid if item_name == cat.value else "",
+            reason=reason,
+            exec_skips=exec_skips,
+        )
+        if _skip is not None:
+            report_skips.append(_skip)
+
+    # Build per-category source/target iterators. An iterator that RAISES
+    # records the failure (side-labelled) and yields [] -- the resulting
+    # not-found below then does not double-report the same root cause.
+    def _iter_failed(side, what, exc):
+        _iter_failed_sides.add(side)
+        _fail("(gold-reserved merge)", f"{side} iterator",
+              f"{side} {what} iteration failed "
+              f"({type(exc).__name__}: {exc}); merge not applied")
+
+    def _iter_gram_categories(proj, side):
         if hasattr(proj, "POS"):
             try:
                 return list(proj.POS.GetAll(recursive=True))
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 -- recorded above
+                _iter_failed(side, "POS", exc)
         return []
 
-    def _iter_inflection_features(proj):
+    def _iter_inflection_features(proj, side):
         if hasattr(proj, "InflectionFeatures"):
             try:
                 return list(proj.InflectionFeatures.FeatureGetAll())
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 -- recorded above
+                _iter_failed(side, "InflectionFeatures", exc)
         return []
 
     def _iter_via_lexdb(accessor_name):
-        def _fn(proj):
+        def _fn(proj, side):
             try:
                 lex_db = proj.Cache.LangProject.LexDbOA
                 lst = getattr(lex_db, accessor_name, None)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 -- recorded above
+                _iter_failed(side, accessor_name, exc)
                 return []
             if __package__:
                 from .categories import _walk_possibilities as _wp
             else:
                 from categories import _walk_possibilities as _wp  # type: ignore
-            return _wp(lst)
+            try:
+                return _wp(lst)
+            except Exception as exc:  # noqa: BLE001 -- recorded above
+                _iter_failed(side, accessor_name, exc)
+                return []
         return _fn
 
-    def _iter_semantic_domains(proj):
+    def _iter_semantic_domains(proj, side):
         try:
             lst = proj.Cache.LangProject.SemanticDomainListOA
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- recorded above
+            _iter_failed(side, "SemanticDomainListOA", exc)
             return []
         if __package__:
             from .categories import _walk_possibilities as _wp
         else:
             from categories import _walk_possibilities as _wp  # type: ignore
-        return _wp(lst)
+        try:
+            return _wp(lst)
+        except Exception as exc:  # noqa: BLE001 -- recorded above
+            _iter_failed(side, "SemanticDomainListOA", exc)
+            return []
 
-    def _iter_phon_features(proj):
+    def _iter_phon_features(proj, side):
         if hasattr(proj, "PhonFeatures"):
             try:
                 return list(proj.PhonFeatures.GetAll())
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 -- recorded above
+                _iter_failed(side, "PhonFeatures", exc)
         return []
 
     _iterators = {
@@ -5525,7 +5884,10 @@ def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
     iter_fn = _iterators.get(cat)
     if iter_fn is None:
         report_sink.Info(f"  [OW-MERGE] {cat.value}: no iterator registered, skipping {src_guid[:8]}")
-        return
+        _fail("(gold-reserved merge)", cat.value,
+              "no iterator registered for this category; "
+              "planned merge not applied")
+        return report_skips
 
     if __package__:
         from .categories import _guid_str_from as _gstr
@@ -5533,22 +5895,28 @@ def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
         from categories import _guid_str_from as _gstr  # type: ignore
 
     src_obj = None
-    for obj in iter_fn(source):
+    for obj in iter_fn(source, "source"):
         if _gstr(obj) == src_guid:
             src_obj = obj
             break
     if src_obj is None:
         report_sink.Warning(f"  [OW-MERGE] {cat.value} source {src_guid[:8]} not found")
-        return
+        if "source" not in _iter_failed_sides:
+            _fail("(gold-reserved merge)", cat.value,
+                  "source object not found; planned merge not applied")
+        return report_skips
 
     tgt_obj = None
-    for obj in iter_fn(target):
+    for obj in iter_fn(target, "target"):
         if _gstr(obj) == src_guid:
             tgt_obj = obj
             break
     if tgt_obj is None:
         report_sink.Warning(f"  [OW-MERGE] {cat.value} target {src_guid[:8]} not found")
-        return
+        if "target" not in _iter_failed_sides:
+            _fail("(gold-reserved merge)", cat.value,
+                  "target object not found; planned merge not applied")
+        return report_skips
 
     # Enumerate writing systems from source, PAIRED WITH THE TARGET HANDLE for
     # the same (mapped) WS Id. WS handles are per-project and NOT portable --
@@ -5558,27 +5926,69 @@ def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
     # -- which throws inside `XMLBackendProvider.Commit` at CloseProject and
     # discards the WHOLE unit of work (feature 038 T024g).
     ws_map = ws_map or {}
+    _ws_failure_recorded = False
     try:
         tgt_handle_by_id = {w.Id: w.Handle for w in target.WritingSystems.GetAll()}
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- recorded below
         tgt_handle_by_id = {}
+        _ws_failure_recorded = True
+        _fail("(gold-reserved merge)", "target writing systems",
+              "target writing-system enumeration failed "
+              f"({type(exc).__name__}: {exc}); merge slots cannot be paired")
     ws_list = []
+    unmapped_ws = []  # (src_id, src_handle) with no counterpart target WS
     try:
         for ws_obj in source.WritingSystems.GetAll():
             src_id = getattr(ws_obj, "Id", str(ws_obj))
             tgt_id = ws_map.get(src_id, src_id)  # identity when unmapped
             tgt_handle = tgt_handle_by_id.get(tgt_id)
             if tgt_handle is None:
-                continue  # no counterpart target WS -> skip, never a wrong handle
+                # No counterpart target WS -> never a wrong handle. The
+                # alt is checked for actual text below; only a non-empty
+                # one is a loss worth recording.
+                unmapped_ws.append((src_id, ws_obj.Handle))
+                continue
             ws_list.append((src_id, ws_obj.Handle, tgt_handle))
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 -- recorded below
+        _ws_failure_recorded = True
+        _fail("(gold-reserved merge)", "source writing systems",
+              "source writing-system enumeration failed "
+              f"({type(exc).__name__}: {exc}); merge may be partial")
+
+    def _record_unmapped_ws():
+        recorded = 0
+        for field_name in ("Name", "Abbreviation", "Description"):
+            src_ms = getattr(src_obj, field_name, None)
+            if src_ms is None:
+                continue
+            for _src_id, _src_handle in unmapped_ws:
+                try:
+                    _text = getattr(
+                        src_ms.get_String(_src_handle), "Text", None)
+                except Exception as exc:  # noqa: BLE001 -- recorded below
+                    recorded += 1
+                    _fail(field_name, f"ws={_src_id}",
+                          "source slot read failed "
+                          f"({type(exc).__name__}: {exc}); merge slot "
+                          "not filled")
+                    continue
+                if _text:
+                    recorded += 1
+                    _fail(field_name, f"ws={_src_id}",
+                          f"source alt in writing system {_src_id!r} has "
+                          "no counterpart target writing system; merge "
+                          "slot not filled")
+        return recorded
 
     if not ws_list:
         report_sink.Info(
             f"  [OW-MERGE] {cat.value} {src_guid[:8]}: no WS info available, skipping"
         )
-        return
+        if not _record_unmapped_ws() and not _ws_failure_recorded:
+            _fail("(gold-reserved merge)", cat.value,
+                  "no writing-system info available; planned merge "
+                  "not applied")
+        return report_skips
 
     if __package__:
         from .texts import _is_dotnet_object
@@ -5606,14 +6016,25 @@ def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
             try:
                 src_ts = src_ms.get_String(src_handle)
                 src_text = getattr(src_ts, "Text", None)
-            except Exception:
-                src_text = None
+            except Exception as exc:  # noqa: BLE001 -- recorded below
+                _fail(field_name, f"ws={_ws_id}",
+                      "source slot read failed "
+                      f"({type(exc).__name__}: {exc}); merge slot "
+                      "not filled")
+                continue
             if not src_text:
                 continue
             try:
                 tgt_ts = tgt_ms.get_String(tgt_handle)
                 tgt_text = getattr(tgt_ts, "Text", None)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 -- recorded below
+                # Treated as empty (existing posture) and the fill is
+                # still attempted, but the unreadable target slot is a
+                # failure the report must carry.
+                _fail(field_name, f"ws={_ws_id}",
+                      "target slot read failed "
+                      f"({type(exc).__name__}: {exc}); slot treated "
+                      "as empty for the merge fill")
                 tgt_text = None
             if tgt_text:
                 # Non-empty target slot: conflict (already reported at plan time).
@@ -5623,12 +6044,17 @@ def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
             if is_live and tsu is _unresolved:
                 try:
                     from SIL.LCModel.Core.Text import TsStringUtils as tsu
-                except ImportError:
+                except ImportError as exc:
                     report_sink.Warning(
                         f"  [OW-MERGE] {cat.value} {src_guid[:8]}: "
                         f"LCM text utils unavailable"
                     )
-                    return
+                    _fail("(gold-reserved merge)", cat.value,
+                          "LCM text utils unavailable "
+                          f"({type(exc).__name__}: {exc}); planned merge "
+                          "not applied")
+                    _record_unmapped_ws()
+                    return report_skips
             try:
                 value = (tsu.MakeString(src_text, tgt_handle) if is_live
                          else src_text)
@@ -5649,7 +6075,12 @@ def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
                     f"  [OW-MERGE] {cat.value} {src_guid[:8]} "
                     f"{field_name}@ws={tgt_handle}: write failed: {exc}"
                 )
+                _fail(field_name, f"ws={_ws_id}",
+                      f"merge slot write failed "
+                      f"({type(exc).__name__}: {exc})")
 
+    _record_unmapped_ws()
     report_sink.Info(
         f"  [OW-MERGE] {cat.value} guid={src_guid[:8]}: filled {filled_count} WS slot(s)"
     )
+    return report_skips

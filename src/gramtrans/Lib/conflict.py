@@ -28,18 +28,85 @@ if __package__:
     from .lcm_unwrap import unwrap as _shared_unwrap
     from .models import (
         ConflictPrompt,
+        DroppedItemRecord,
         MergeDecision,
         MergeDecisionLog,
         MergeResolution,
+        Skip,
+        SkipReason,
+        dropped_dedup_key,
     )
 else:
     from residue import strip_residue_props  # type: ignore
     from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
-    from models import (
+    from models import (  # type: ignore
         ConflictPrompt,
+        DroppedItemRecord,
         MergeDecision,
         MergeDecisionLog,
         MergeResolution,
+        Skip,
+        SkipReason,
+        dropped_dedup_key,
+    )
+
+
+def _record_conflict_failure(dropped, context, exec_skips, *, category=None,
+                             owner_kind, owner_guid="", owner_label="",
+                             field_name, item_name="", item_guid="",
+                             reason):
+    """Route one failure to a report sink; return a ``Skip`` iff no sink.
+
+    Precedence mirrors the transfer executor's (#782): ``context._dropped``
+    -> ``exec_skips`` / ``context._exec_skips`` -> explicit ``dropped``.
+    A log/report-sink line alone never counts as reported: when no sink is
+    wired the caller gets the ``Skip`` back to fold into its own return.
+    De-duplicated on the dropped-record identity / skip detail."""
+    record = DroppedItemRecord(
+        owner_kind=owner_kind or "Conflict",
+        owner_guid=owner_guid or "",
+        owner_label=owner_label or owner_guid or owner_kind or "Conflict",
+        field_name=field_name,
+        item_name=item_name,
+        item_guid=item_guid or "",
+        reason=reason,
+    )
+
+    def _append_once(collector):
+        key = dropped_dedup_key(record)
+        if not any(dropped_dedup_key(existing) == key
+                   for existing in collector):
+            collector.append(record)
+
+    wired = getattr(context, "_dropped", None) if context is not None else None
+    if wired is not None:
+        _append_once(wired)
+        return None
+    skips = exec_skips
+    if skips is None and context is not None:
+        skips = getattr(context, "_exec_skips", None)
+    if skips is not None and category is not None:
+        detail = f"{record.owner_label}: {field_name} — {reason}"
+        guid = (owner_guid or item_guid or "?").lower()
+        if not any(getattr(s, "source_guid", None) == guid
+                   and getattr(s, "detail", None) == detail for s in skips):
+            skips.append(Skip(
+                category=category,
+                source_guid=guid,
+                reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                detail=detail,
+            ))
+        return None
+    if dropped is not None:
+        _append_once(dropped)
+        return None
+    if category is None:
+        return None
+    return Skip(
+        category=category,
+        source_guid=(owner_guid or item_guid or "?").lower(),
+        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+        detail=f"{record.owner_label}: {field_name} — {reason}",
     )
 
 
@@ -323,7 +390,8 @@ def _is_live_project(project) -> bool:
     return _texts._is_dotnet_object(lp)
 
 
-def collect_overwrite_conflicts(plan, source, target, prior_logs_by_guid=None):
+def collect_overwrite_conflicts(plan, source, target, prior_logs_by_guid=None,
+                                dropped=None, context=None, exec_skips=None):
     """Walk plan.overwrites; for every category whose ops surface supports
     GetSyncableProperties, capture src_props + tgt_pre_props and call
     detect_conflicts.  Returns a flat tuple of ConflictPrompt across all
@@ -331,6 +399,14 @@ def collect_overwrite_conflicts(plan, source, target, prior_logs_by_guid=None):
 
     `prior_logs_by_guid` (US3 recall): optional dict[str -> MergeDecisionLog]
     threaded into detect_conflicts per object.
+
+    `dropped` / `context` / `exec_skips`: report sink for an overwrite whose
+    conflict prompt could NOT be collected (no ops wiring, accessor or
+    finder absent, source/target object not found, props unreadable).
+    Skipping it silently would let the overwrite proceed unprompted with
+    nothing in the report saying so; each such overwrite records one
+    de-duplicated drop/skip instead. Callers that pass no sink still get
+    the log warning.
 
     NOTE: this helper is for caller-side MVP collection BEFORE execute()
     runs.  It performs LCM reads but no writes; safe to call during
@@ -355,18 +431,40 @@ def collect_overwrite_conflicts(plan, source, target, prior_logs_by_guid=None):
     for se in source.LexEntry.GetAll():
         concrete = _unwrap(se)
         src_entry_by_guid[str(ICmObject(concrete).Guid).lower()] = concrete
+    def _absent(ow, reason):
+        _log.warning(
+            "collect_overwrite_conflicts: %s guid=%s -- %s; "
+            "no conflict prompt collected",
+            ow.category.value, ow.source_guid, reason)
+        _record_conflict_failure(
+            dropped, context, exec_skips,
+            category=ow.category,
+            owner_kind=ow.category.value,
+            owner_guid=ow.source_guid,
+            owner_label=(getattr(ow, "summary", "") or "").strip()
+            or ow.source_guid,
+            field_name="(conflict collection)",
+            item_name=ow.category.value,
+            item_guid=ow.source_guid,
+            reason=f"conflict prompt not collected: {reason}",
+        )
+
     for ow in getattr(plan, "overwrites", ()):
         cat = ow.category.value
         ops_info = _OW_OPS.get(cat)
         if ops_info is None:
+            _absent(ow, "category has no conflict-collection ops wiring")
             continue
         src_ops_name, tgt_ops_name, finder_name = ops_info
         src_ops = getattr(source, src_ops_name, None)
         tgt_ops = getattr(target, tgt_ops_name, None)
         if src_ops is None or tgt_ops is None:
+            _absent(ow, f"ops accessor {src_ops_name!r}/{tgt_ops_name!r} "
+                        "absent on source/target")
             continue
         finder = globals().get(finder_name)
         if finder is None:
+            _absent(ow, f"target finder {finder_name!r} absent")
             continue
         # Look up source object.
         if cat == "pos":
@@ -411,8 +509,12 @@ def collect_overwrite_conflicts(plan, source, target, prior_logs_by_guid=None):
                         src_obj = concrete
                         break
         else:
+            _absent(ow, "category has no conflict-collection lookup")
             continue
         if src_obj is None or tgt_obj is None:
+            _absent(ow, "source or target object not found "
+                        f"(src={'found' if src_obj is not None else 'missing'}, "
+                        f"tgt={'found' if tgt_obj is not None else 'missing'})")
             continue
         try:
             src_props = src_ops.GetSyncableProperties(src_obj)
@@ -420,7 +522,9 @@ def collect_overwrite_conflicts(plan, source, target, prior_logs_by_guid=None):
             tgt_pre_props = strip_residue_props(
                 tgt_ops.GetSyncableProperties(tgt_obj)
             )
-        except (AttributeError, TypeError):
+        except (AttributeError, TypeError) as exc:
+            _absent(ow, f"syncable properties unreadable "
+                        f"({type(exc).__name__}: {exc})")
             continue
         prior_log = prior_logs_by_guid.get(ow.target_guid)
         for p in detect_conflicts(
@@ -815,7 +919,10 @@ def _unapplied_parts(key, written, readback, ws_map=None):
 
 
 def apply_update_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
-                          ws_map=None, report_sink=None, label: str = "") -> int:
+                          ws_map=None, report_sink=None, label: str = "",
+                          dropped=None, context=None, exec_skips=None,
+                          category=None, owner_kind="", owner_guid="",
+                          owner_label="") -> int:
     """Apply the real Merge (UPDATE) write semantic (022 FR-003, issue #22).
 
     Writes exactly :func:`compute_merge_fillable`'s delta, field by field:
@@ -825,17 +932,21 @@ def apply_update_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
     so a target-only writing-system alternative is never touched.
 
     Partial applies are auditable (audit blind spot 5). Two failure kinds are
-    surfaced on `report_sink.Warning` (and the module log), and neither is
-    counted as written:
+    surfaced on `report_sink.Warning` (and the module log), recorded on the
+    `dropped` / `context` / `exec_skips` sink, and neither is counted as
+    written:
 
     - a per-field ``ApplySyncableProperties`` raising AttributeError/TypeError;
     - a write flexicon accepted but silently skipped (its ``_apply_props_loop``
       drops object-reference values, unresolvable writing systems and other
       shapes it does not handle without raising). These are detected by
       reading the target back with ``ops.GetSyncableProperties`` after the
-      writes and checking that every requested value is present. When `ops`
-      has no getter, or the read-back raises, the writes are reported as
-      unverified rather than assumed good.
+      writes and checking that every requested value is present. When the
+      read-back raises (or returns a non-dict), every attempted field is
+      recorded unverified and NONE is counted as written -- an unverified
+      write must not read as a confirmed one. (An `ops` with no getter at
+      all is a test double with no verification surface; its writes keep
+      the legacy count.)
 
     Args:
         src_props: dict returned by GetSyncableProperties on the source object.
@@ -848,16 +959,33 @@ def apply_update_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
         report_sink: optional sink with ``Warning(str)``; when None the
             warnings go to the module log only.
         label: prefix for the warning lines (e.g. ``"[pos] guid=1234abcd"``).
+        dropped / context / exec_skips: report sink for per-field failures
+            (see `_record_conflict_failure` precedence). Production callers
+            must thread one; a warning line alone is not a report.
+        category / owner_kind / owner_guid / owner_label: identity stamped
+            on the failure records.
 
     Returns:
-        int: number of fields written AND confirmed on read-back (or written
-        and unverifiable). 0 if nothing needed writing.
+        int: number of fields written AND confirmed on read-back. 0 if
+        nothing needed writing, or if the read-back failed (unverified).
     """
     def _warn(msg):
         line = ("  %s %s" % (label, msg)) if label else ("  " + msg)
         _log.warning("apply_update_semantic: %s", line.strip())
         if report_sink is not None:
             report_sink.Warning(line)
+
+    def _record(key, reason):
+        _record_conflict_failure(
+            dropped, context, exec_skips,
+            category=category,
+            owner_kind=owner_kind or "UpdateSemantic",
+            owner_guid=owner_guid,
+            owner_label=owner_label or label or owner_guid,
+            field_name=str(key),
+            item_name=str(key),
+            reason=reason,
+        )
 
     attempted = {}
     for key, (value, _tgt_val) in compute_merge_fillable(
@@ -868,6 +996,8 @@ def apply_update_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
         except (AttributeError, TypeError) as exc:
             _warn("MERGE partial apply: field %r NOT written (%s: %s)"
                   % (key, type(exc).__name__, exc))
+            _record(key, "MERGE partial apply: field not written "
+                         f"({type(exc).__name__}: {exc})")
             continue
         attempted[key] = value
     if not attempted:
@@ -881,9 +1011,18 @@ def apply_update_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
     except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
         _warn("MERGE read-back failed (%s: %s); %d field write(s) unverified"
               % (type(exc).__name__, exc, len(attempted)))
-        return len(attempted)
+        for key in attempted:
+            _record(key, "MERGE write unverified: read-back failed "
+                         f"({type(exc).__name__}: {exc})")
+        return 0
     if not isinstance(readback, dict):
-        return len(attempted)
+        _warn("MERGE read-back returned %s, not a props dict; "
+              "%d field write(s) unverified"
+              % (type(readback).__name__, len(attempted)))
+        for key in attempted:
+            _record(key, "MERGE write unverified: read-back returned "
+                         f"{type(readback).__name__}, not a props dict")
+        return 0
 
     written = 0
     for key, value in attempted.items():
@@ -892,6 +1031,8 @@ def apply_update_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
             _warn("MERGE partial apply: field %r not applied -- requested "
                   "value not present on read-back after ApplySyncableProperties"
                   " (%s)" % (key, problem))
+            _record(key, "MERGE partial apply: field not applied -- "
+                         f"requested value not present on read-back ({problem})")
         else:
             written += 1
     return written
