@@ -156,6 +156,42 @@ def _log_scalar_write_failed(label, detail) -> None:
         "%s scalar write failed: WRITE_FAILED: %s", label, detail)
 
 
+def _report_scalar_write_failed(dropped, context, *, owner_kind, owner_guid,
+                                field_name, label, detail, category=None,
+                                owner_label="", item_name=None,
+                                item_guid=None) -> None:
+    """Log + sink for a best-effort scalar write that failed read-back.
+
+    ``_log_scalar_write_failed`` alone lets the loss die in the log while
+    the Move report claims success; this also routes a
+    ``DroppedItemRecord`` through ``_append_dropped_once_or_exec_skip``
+    (``context._dropped``, then ``context._exec_skips``, then the local
+    ``dropped`` list). Control flow is the caller's: still skip/continue,
+    never raise, never count the write as landed."""
+    _log_scalar_write_failed(label, detail)
+    _append_dropped_once_or_exec_skip(dropped, DroppedItemRecord(
+        owner_kind=owner_kind,
+        owner_guid=owner_guid or "",
+        owner_label=owner_label,
+        field_name=field_name,
+        item_name=item_name or label,
+        item_guid=item_guid or owner_guid or "",
+        reason=f"{label} scalar write failed: WRITE_FAILED: {detail}",
+    ), context, category=category)
+
+
+def _report_write_failed_to(on_failure, guid, label, detail) -> None:
+    """Log + callback sink for helpers whose caller owns the report list.
+
+    The feat-struc wiring passes build a local ``skips`` list via an
+    ``on_unresolved(guid, detail)`` callback; a WRITE_FAILED inside the
+    helper must reach that same list, not only the log."""
+    _log_scalar_write_failed(label, detail)
+    if on_failure is not None:
+        on_failure(guid, f"{label} scalar write failed: "
+                         f"WRITE_FAILED: {detail}")
+
+
 # ============================================================================
 # GUID helper
 # ============================================================================
@@ -9674,7 +9710,19 @@ def _create_target_lex_ref_type(source_type, ctx, dropped, *, record_failure=Tru
             typed, "MappingType", mapping_type,
             catch=(AttributeError, TypeError))
         if not _ok:
-            _log_scalar_write_failed("LexRefType.MappingType", _detail)
+            # Reported even when record_failure=False: that flag only
+            # suppresses the duplicate create-failure record (the caller
+            # reports type-not-found when this returns None); here the
+            # type EXISTS with a wrong MappingType and the relation
+            # proceeds, so nothing else would ever mention the loss.
+            _report_scalar_write_failed(
+                dropped, ctx, owner_kind="LexRefType",
+                owner_guid=type_guid, field_name="MappingType",
+                label="LexRefType.MappingType", detail=_detail,
+                category=GrammarCategory.STEMS,
+                owner_label=_lex_ref_type_label(source_type),
+                item_name=_lex_ref_type_label(source_type),
+                item_guid=type_guid)
     if source is not None:
         try:
             _copy_multistrings_ws_mapped(
@@ -14965,7 +15013,7 @@ def _wire_msa_infl_feats(context, target, plan):
 
         struc = _get_or_create_feat_struc(
             target, target_msa, binding.get("struc_guid", ""),
-            binding.get("type_guid", ""))
+            binding.get("type_guid", ""), on_write_failed=_on_unresolved)
         if struc is None:
             skips.append(_skip(
                 src_msa_guid,
@@ -15118,7 +15166,8 @@ def _wire_owner_feat_strucs(context, target, plan):
 
         struc = _get_or_create_feat_struc(
             target, target_owner, binding.get("struc_guid", ""),
-            binding.get("type_guid", ""), attr)
+            binding.get("type_guid", ""), attr,
+            on_write_failed=_on_unresolved)
         if struc is None:
             skips.append(_skip(
                 owner_guid,
@@ -15220,7 +15269,7 @@ def _existing_infl_feat_pairs(target_msa, attr="InflFeatsOA"):
 
 
 def _get_or_create_feat_struc(target, target_msa, struc_guid, type_guid,
-                              attr="InflFeatsOA"):
+                              attr="InflFeatsOA", *, on_write_failed=None):
     """Return the owner's feature structure, creating it GUID-preserved if absent.
 
     Uses `IFsFeatStrucFactory.Create(Guid)` -- probed live on LCM 11.0.0 -- then
@@ -15272,10 +15321,16 @@ def _get_or_create_feat_struc(target, target_msa, struc_guid, type_guid,
                 verified_setattr_or_raise(
                     struc, "TypeRA", _cast_lcm(tgt_type, "IFsFeatStrucType"))
             except Exception as exc:  # noqa: BLE001
-                import logging as _logging
-                _logging.getLogger("gramtrans.Lib.categories").warning(
-                    "IFsFeatStruc TypeRA wiring failed for type %s: %r",
-                    type_guid, exc)
+                # The structure is still returned (its specs land), so a
+                # log-only TypeRA failure would die here: route it to the
+                # caller's skips via on_write_failed. (The assign-attr
+                # failure above returns None and the caller reports
+                # "could not create ... structure" -- not double-reported.)
+                _report_write_failed_to(
+                    on_write_failed, struc_guid or type_guid,
+                    "IFsFeatStruc.TypeRA",
+                    f"TypeRA wiring failed for type {type_guid}: "
+                    f"{type(exc).__name__}: {exc}")
     return struc
 
 
@@ -15315,7 +15370,7 @@ def _add_closed_value(target, struc, spec_guid, tgt_feat, tgt_val):
 
 
 def _add_complex_value(target, struc, spec_guid, tgt_feat, nested_guid,
-                       nested_type_guid):
+                       nested_type_guid, *, on_write_failed=None):
     """Create one GUID-preserved `IFsComplexValue` on `struc` and return the
     nested `IFsFeatStruc` it owns (or None on failure).
 
@@ -15386,8 +15441,10 @@ def _add_complex_value(target, struc, spec_guid, tgt_feat, nested_guid,
                     _cast_lcm(nested, "IFsFeatStruc"), "TypeRA",
                     _cast_lcm(tgt_type, "IFsFeatStrucType"), catch=Exception)
                 if not _ok:
-                    _log_scalar_write_failed(
-                        "IFsFeatStruc.TypeRA (nested)", _detail)
+                    _report_write_failed_to(
+                        on_write_failed, nested_guid or spec_guid,
+                        "IFsFeatStruc.TypeRA (nested)",
+                        f"type_guid={nested_type_guid}: {_detail}")
             except Exception:  # noqa: BLE001 -- cast failure; type is optional
                 pass
     return _cast_lcm(nested, "IFsFeatStruc")
@@ -15481,7 +15538,8 @@ def _apply_feat_struc_rows(target, struc, rows, existing, on_failure, label):
             if (_guid_str_from(tgt_feat), f"complex:{nested_guid}") in existing:
                 continue
             nested_struc = _add_complex_value(
-                target, struc, spec_guid, tgt_feat, nested_guid, nested_type)
+                target, struc, spec_guid, tgt_feat, nested_guid, nested_type,
+                on_write_failed=on_failure)
             if nested_struc is None:
                 on_failure(spec_guid,
                            f"could not create IFsComplexValue {spec_guid} on "
@@ -16056,7 +16114,14 @@ def _run_entryref_create_pass(context, target, tag=None):
                     new_ref_typed, "RefType", ref_type,
                     catch=(AttributeError, TypeError))
                 if not _ok:
-                    _log_scalar_write_failed("LexEntryRef.RefType", _detail)
+                    _report_scalar_write_failed(
+                        dropped, context, owner_kind="LexEntryRef",
+                        owner_guid=ref_guid, field_name="RefType",
+                        label="LexEntryRef.RefType", detail=_detail,
+                        category=GrammarCategory.STEMS,
+                        item_name=_LEX_ENTRY_REF_KIND_BY_TYPE.get(
+                            ref_type, f"RefType={ref_type!r}"),
+                        item_guid=ref_guid)
             # Issue #114: HideMinorEntry / Summary (a merge against a fresh,
             # empty ref -- the same function the INV-1 arm above uses).
             _merge_entryref_value_fields(
@@ -17220,7 +17285,12 @@ def slots_execute_action(action, context, ws_mapping, tag):
             new_slot, "Optional", bool(src_typed.Optional),
             catch=(AttributeError, TypeError))
         if not _ok:
-            _log_scalar_write_failed("MoInflAffixSlot.Optional", _detail)
+            _report_scalar_write_failed(
+                None, context, owner_kind="MoInflAffixSlot",
+                owner_guid=src_guid, field_name="Optional",
+                label="MoInflAffixSlot.Optional", detail=_detail,
+                category=GrammarCategory.SLOTS,
+                item_name=src_guid or "AffixSlot", item_guid=src_guid)
     except (AttributeError, TypeError):
         pass
     dropped = getattr(context, "_dropped", None)
@@ -17609,8 +17679,15 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
                             bool(getattr(src_tpl, bool_prop)),
                             catch=(AttributeError, TypeError))
                         if not _ok:
-                            _log_scalar_write_failed(
-                                f"MoInflAffixTemplate.{bool_prop}", _detail)
+                            _report_scalar_write_failed(
+                                dropped, context,
+                                owner_kind="MoInflAffixTemplate",
+                                owner_guid=src_guid, field_name=bool_prop,
+                                label=f"MoInflAffixTemplate.{bool_prop}",
+                                detail=_detail,
+                                category=GrammarCategory.AFFIX_TEMPLATES,
+                                item_name=src_guid or "AffixTemplate",
+                                item_guid=src_guid)
                     except (AttributeError, TypeError):
                         pass
                 # StratumRA (FR-336).
@@ -22250,6 +22327,13 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                     if not _ok:
                         _log_scalar_write_failed(
                             f"PhMetathesisRule.{_sw}", _detail)
+                        _report_phon_rule_flat_drop(
+                            _dropped_list, class_name=class_name,
+                            rule_guid=src_guid, field_name=_sw,
+                            item_name=src_guid or class_name,
+                            reason=(f"PhMetathesisRule.{_sw} scalar write "
+                                    f"failed: WRITE_FAILED: {_detail}"),
+                            ctx=context)
                 except (AttributeError, TypeError):
                     pass
         else:
@@ -22281,6 +22365,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             catch=(AttributeError, TypeError))
         if not _ok:
             _log_scalar_write_failed("PhRegularRule.Direction", _detail)
+            _report_phon_rule_flat_drop(
+                _dropped_list, class_name=class_name, rule_guid=src_guid,
+                field_name="Direction", item_name=src_guid or class_name,
+                reason=("PhRegularRule.Direction scalar write failed: "
+                        f"WRITE_FAILED: {_detail}"),
+                ctx=context)
     except (AttributeError, TypeError):
         pass
 
@@ -22451,6 +22541,18 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                                     _log_scalar_write_failed(
                                         "PhFeatureConstraint.FeatureRA",
                                         _detail)
+                                    _report_phon_constraint_prepass_drop(
+                                        _dropped_list,
+                                        rule_guid=src_guid,
+                                        constraint_guid=cg,
+                                        field_name="FeatureRA",
+                                        reason=(
+                                            "PhFeatureConstraint.FeatureRA "
+                                            "scalar write failed: "
+                                            f"WRITE_FAILED: {_detail}; "
+                                            "constraint created without "
+                                            "FeatureRA"),
+                                        ctx=context)
                             else:
                                 _report_phon_constraint_prepass_drop(
                                     _dropped_list,
@@ -22522,6 +22624,31 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     # recursion: an iteration context's member may itself be a sequence or
     # another iteration context).
     # -----------------------------------------------------------------------
+    def _report_context_write_failed(owner_kind, owner_guid, field_name,
+                                     label, detail, item_guid=None):
+        """Log + sink for a context-cell scalar/reference write failure.
+
+        Mirrors the sibling NC-constraint / bdry reporters: owner is the
+        cell, the Skip is filed under the rule (``src_guid``)."""
+        _log_scalar_write_failed(label, detail)
+        _report_phon_rule_drop_sink(
+            _dropped_list,
+            DroppedItemRecord(
+                owner_kind=owner_kind,
+                owner_guid=owner_guid or "",
+                owner_label=f"rule={_short_guid(src_guid)}",
+                field_name=field_name,
+                item_name=label,
+                item_guid=item_guid or owner_guid or "",
+                reason=f"{label} scalar write failed: "
+                       f"WRITE_FAILED: {detail}",
+            ),
+            context,
+            skip_source_guid=(src_guid or owner_guid or "").lower() or "?",
+            skip_detail=(f"{label} {owner_guid or '?'}: "
+                         f"WRITE_FAILED: {detail}"),
+        )
+
     def _wire_iteration_context(it_src, it_new):
         for bound_attr in ("Minimum", "Maximum"):
             try:
@@ -22529,8 +22656,10 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                     it_new, bound_attr, getattr(it_src, bound_attr),
                     catch=(AttributeError, TypeError))
                 if not _ok:
-                    _log_scalar_write_failed(
-                        f"PhIterationContext.{bound_attr}", _detail)
+                    _report_context_write_failed(
+                        "PhIterationContext", _guid_str_from(it_src),
+                        bound_attr, f"PhIterationContext.{bound_attr}",
+                        _detail)
             except (AttributeError, TypeError):
                 pass
         try:
@@ -22542,8 +22671,11 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                         it_new, "MemberRA", member_new,
                         catch=(AttributeError, TypeError))
                     if not _ok:
-                        _log_scalar_write_failed(
-                            "PhIterationContext.MemberRA", _detail)
+                        _report_context_write_failed(
+                            "PhIterationContext", _guid_str_from(it_src),
+                            "MemberRA", "PhIterationContext.MemberRA",
+                            _detail,
+                            item_guid=_guid_str_from(src_member))
         except (AttributeError, TypeError):
             pass
 
@@ -22589,8 +22721,11 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                         IPhSimpleContextSeg(new_cell), "FeatureStructureRA",
                         tgt_phon, catch=(AttributeError, TypeError))
                     if not _ok:
-                        _log_scalar_write_failed(
-                            "PhSimpleContextSeg.FeatureStructureRA", _detail)
+                        _report_context_write_failed(
+                            "PhSimpleContextSeg", cell_guid,
+                            "FeatureStructureRA",
+                            "PhSimpleContextSeg.FeatureStructureRA",
+                            _detail, item_guid=fg)
             except RuntimeError:
                 raise
             except (AttributeError, TypeError):
@@ -22626,8 +22761,11 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                         nc_new, "FeatureStructureRA", tgt_nc,
                         catch=(AttributeError, TypeError))
                     if not _ok:
-                        _log_scalar_write_failed(
-                            "PhSimpleContextNC.FeatureStructureRA", _detail)
+                        _report_context_write_failed(
+                            "PhSimpleContextNC", cell_guid,
+                            "FeatureStructureRA",
+                            "PhSimpleContextNC.FeatureStructureRA",
+                            _detail, item_guid=ng)
             except RuntimeError:
                 raise
             except (AttributeError, TypeError):
@@ -22682,9 +22820,11 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                             "FeatureStructureRA", tgt_bm,
                             catch=(AttributeError, TypeError))
                         if not _ok:
-                            _log_scalar_write_failed(
+                            _report_context_write_failed(
+                                "PhSimpleContextBdry", cell_guid,
+                                "FeatureStructureRA",
                                 "PhSimpleContextBdry.FeatureStructureRA",
-                                _detail)
+                                _detail, item_guid=bg)
             except (AttributeError, TypeError):
                 pass
 
@@ -22789,8 +22929,10 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                 new_rhs, attr_name, new_seq,
                 catch=(AttributeError, TypeError))
             if not _ok:
-                _log_scalar_write_failed(
-                    f"PhSegRuleRHS.{attr_name} (sequence)", _detail)
+                _report_context_write_failed(
+                    "PhSegRuleRHS", _guid_str_from(new_rhs), attr_name,
+                    f"PhSegRuleRHS.{attr_name} (sequence)", _detail,
+                    item_guid=ctx_guid)
             seq_src = IPhSequenceContext(src_ctx_oa)
             seq_new = IPhSequenceContext(new_seq)
             contexts_os = tgt_phon_data.ContextsOS
@@ -22810,8 +22952,10 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                 new_rhs, attr_name, new_it,
                 catch=(AttributeError, TypeError))
             if not _ok:
-                _log_scalar_write_failed(
-                    f"PhSegRuleRHS.{attr_name} (iteration)", _detail)
+                _report_context_write_failed(
+                    "PhSegRuleRHS", _guid_str_from(new_rhs), attr_name,
+                    f"PhSegRuleRHS.{attr_name} (iteration)", _detail,
+                    item_guid=ctx_guid)
             _wire_iteration_context(
                 IPhIterationContext(src_ctx_oa), IPhIterationContext(new_it),
             )
@@ -22827,8 +22971,10 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                     new_rhs, attr_name, new_cell,
                     catch=(AttributeError, TypeError))
                 if not _ok:
-                    _log_scalar_write_failed(
-                        f"PhSegRuleRHS.{attr_name} (simple)", _detail)
+                    _report_context_write_failed(
+                        "PhSegRuleRHS", _guid_str_from(new_rhs), attr_name,
+                        f"PhSegRuleRHS.{attr_name} (simple)", _detail,
+                        item_guid=ctx_guid)
 
     # T120(b): THE ITERATOR ACQUISITION IS GUARDED; THE LOOP BODY IS NOT.
     #

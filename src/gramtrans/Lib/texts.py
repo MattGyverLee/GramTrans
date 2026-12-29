@@ -1219,7 +1219,11 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
         # as-is (`already`) is a no-op and must not be re-stamped: that
         # appended a fresh run-id line on every re-run (issue #87).
         if _created or _paras_created > 0:
-            _safe(lambda: apply_residue(target_text, default_vern_handle, tag, class_name="Text"))
+            _apply_residue_or_report(
+                target_text, default_vern_handle, tag, "Text",
+                dropped=dropped, ctx=ctx,
+                owner_guid=plan.source_guid or "?", owner_label=plan.title,
+                apply_residue_fn=apply_residue)
         if already:
             _already += 1
     if report_sink is not None and hasattr(report_sink, "Info"):
@@ -1830,12 +1834,15 @@ def _raw_create_text_tag(target, target_text, tgt_seg, possibility,
     return None
 
 
-def _raw_create_blank_paragraph(target, target_text, ws_handle, guid=None):
+def _raw_create_blank_paragraph(target, target_text, ws_handle, guid=None,
+                                *, _failure_out=None):
     """Back-compat alias: a blank paragraph is just verbatim empty content."""
-    return _raw_create_paragraph(target, target_text, "", ws_handle, guid)
+    return _raw_create_paragraph(target, target_text, "", ws_handle, guid,
+                                 _failure_out=_failure_out)
 
 
-def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None):
+def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None,
+                          *, _failure_out=None):
     """Raw-LCM paragraph create that writes `content` VERBATIM.
 
     Reproduces `ParagraphOperations.Create`'s OWN internal raw path
@@ -1877,8 +1884,11 @@ def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None):
     # R6 verified write: a silent ParagraphsOS Add no-op must not be
     # returned/counted as a created paragraph. Return None -- the
     # caller's `_safe`/drop posture (blank: reported drop, not created;
-    # whitespace: logged fallback to the stripping wrapper). Contents
-    # is only written once ownership is confirmed.
+    # whitespace: fallback to the stripping wrapper). Either way the
+    # WRITE_FAILED detail goes to `_failure_out` (mirroring
+    # `_raw_create_text_tag`) so it reaches dropped/exec_skips instead
+    # of dying in this log. Contents is only written once ownership
+    # is confirmed.
     ok, detail = _verified_write.verified_add(
         text_obj.ContentsOA.ParagraphsOS, para,
         item_guid=str(guid) if guid else _guid_str(para),
@@ -1889,6 +1899,8 @@ def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None):
                       "from ParagraphsOS on read-back")
         _log.warning(
             "texts._raw_create_paragraph: WRITE_FAILED: %s", detail)
+        if _failure_out is not None:
+            _failure_out.append(f"WRITE_FAILED: {detail}")
         return None
     # VERBATIM -- no strip(). This is the whole point of the raw path.
     # R6 verified write (#878): ownership alone does not prove the
@@ -1901,11 +1913,14 @@ def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None):
     if not ok:
         _log.warning(
             "texts._raw_create_paragraph: WRITE_FAILED: %s", detail)
+        if _failure_out is not None:
+            _failure_out.append(f"WRITE_FAILED: {detail}")
         return None
     return para
 
 
-def _create_paragraph(para_ops, target, target_text, content, ws_handle, guid=None):
+def _create_paragraph(para_ops, target, target_text, content, ws_handle, guid=None,
+                      *, _failure_out=None):
     """Create one target paragraph, faithfully reproducing a blank source
     paragraph instead of letting `ParagraphOperations.Create`'s empty-content
     guard cascade into a generic "paragraph create failed" drop (and, in turn,
@@ -1927,26 +1942,34 @@ def _create_paragraph(para_ops, target, target_text, content, ws_handle, guid=No
 
     Returns None (never raises) when even the raw path fails — the caller
     reports that as a distinct, non-generic drop reason (the paragraph truly
-    has no mappable content and no confirmed raw-create surface).
+    has no mappable content and no confirmed raw-create surface). A raw-path
+    WRITE_FAILED detail is appended to `_failure_out` when supplied, so the
+    caller can surface it verbatim: as the drop reason on the blank path,
+    and as a partial-loss record when the whitespace path falls back to the
+    stripping wrapper and the paragraph still lands.
     """
     if content and content.strip():
         if content != content.strip():
             # flexicon#242: the wrapper would silently drop the surrounding
             # whitespace. Write it verbatim instead.
             raw = _safe(lambda: _raw_create_paragraph(
-                target, target_text, content, ws_handle, guid))
+                target, target_text, content, ws_handle, guid,
+                _failure_out=_failure_out))
             if raw is not None:
                 return raw
             # Raw surface unavailable (host-free/older LCM): fall through to
             # the wrapper rather than lose the paragraph entirely -- a
-            # stripped paragraph beats no paragraph, and it is logged.
+            # stripped paragraph beats no paragraph, and it is logged (and,
+            # when the raw path reported WRITE_FAILED, recorded by the
+            # caller via `_failure_out`).
             _log.warning(
                 "texts: paragraph raw-create unavailable; falling back to the "
                 "stripping wrapper, so leading/trailing whitespace in %r will "
                 "be lost (flexicon#242).", content[:40])
         return para_ops.Create(target_text, content, ws_handle, guid=guid)
     return _safe(lambda: _raw_create_paragraph(
-        target, target_text, content or "", ws_handle, guid))
+        target, target_text, content or "", ws_handle, guid,
+        _failure_out=_failure_out))
 
 
 def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
@@ -1983,18 +2006,23 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
                 (_first_mapped(s.baseline, ws_map, tgt_id2h) or "")
                 for s in para_plan.segments
             ).strip()
+        para_failures: list = []
         try:
             new_para = _create_paragraph(
                 para_ops, target, target_text, content, default_vern_handle,
-                guid=para_plan.source_guid or None)
+                guid=para_plan.source_guid or None,
+                _failure_out=para_failures)
         except Exception as e:
+            reason = f"paragraph create failed: {type(e).__name__}"
+            if para_failures:
+                reason = f"{reason}; {para_failures[0]}"
             _categories_mod._append_dropped_once_or_exec_skip(
                 dropped,
                 DroppedItemRecord(
                     owner_kind="StTxtPara", owner_guid=para_plan.source_guid or "?",
                     owner_label=plan.title, field_name="Create",
                     item_name=(content or "")[:60], item_guid="",
-                    reason=f"paragraph create failed: {type(e).__name__}",
+                    reason=reason,
                 ),
                 ctx,
                 category=GrammarCategory.TEXTS,
@@ -2003,21 +2031,48 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
         if new_para is None:
             # A genuinely blank source paragraph whose raw-create fallback
             # also failed (no confirmed write surface) — a DISTINCT reason
-            # from the generic exception label above, per FIX 3.
+            # from the generic exception label above, per FIX 3. When the
+            # raw path verified a WRITE_FAILED, that detail IS the reason;
+            # the no-mappable-text label is only for the surface-absent
+            # case (raw path raised before any verified write).
             _categories_mod._append_dropped_once_or_exec_skip(
                 dropped,
                 DroppedItemRecord(
                     owner_kind="StTxtPara", owner_guid=para_plan.source_guid or "?",
                     owner_label=plan.title, field_name="Create",
                     item_name="", item_guid="",
-                    reason="paragraph has no mappable baseline text",
+                    reason=(para_failures[0] if para_failures else
+                            "paragraph has no mappable baseline text"),
                 ),
                 ctx,
                 category=GrammarCategory.TEXTS,
             )
             continue
+        if para_failures:
+            # Whitespace path: the verbatim raw create WRITE_FAILED and the
+            # stripping wrapper landed the paragraph without its leading/
+            # trailing whitespace (flexicon#242) -- a partial loss that must
+            # reach the report, not just the fallback log line.
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="StTxtPara", owner_guid=para_plan.source_guid or "?",
+                    owner_label=plan.title, field_name="Contents",
+                    item_name=(content or "")[:60], item_guid="",
+                    reason=(f"{para_failures[0]}; paragraph reproduced via "
+                            "the stripping wrapper, leading/trailing "
+                            "whitespace lost (flexicon#242)"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
         _created_paras += 1
-        _safe(lambda: apply_residue(new_para, default_vern_handle, tag, class_name="StTxtPara"))
+        _apply_residue_or_report(
+            new_para, default_vern_handle, tag, "StTxtPara",
+            dropped=dropped, ctx=ctx,
+            owner_guid=para_plan.source_guid or "?",
+            owner_label=plan.title,
+            apply_residue_fn=apply_residue)
 
         # Align target segments to source segments positionally; append
         # sentences for any the parser did not produce.
@@ -2117,6 +2172,51 @@ def _set_if(ops, method, obj, value):
     if fn is None:
         return
     _safe(lambda: fn(obj, value))
+
+
+def _apply_residue_or_report(obj, ws, tag, class_name, *, dropped, ctx,
+                             owner_guid, owner_label="",
+                             apply_residue_fn=None):
+    """Issue #889: never let `apply_residue` WRITE_FAILED vanish in `_safe`.
+
+    Feature 026 tags through Carrier B; #884 raises `WRITE_FAILED` when the
+    Description write does not read back. Grammar create paths surface that;
+    these Move sites must emit `dropped` / `ctx._exec_skips` like #486.
+    Fail-soft as `_safe` was: a WRITE_FAILED is logged + reported, any other
+    failure is logged and swallowed -- residue tagging never aborts the walk.
+    `apply_residue_fn` preserves callers' injected seam (tests); default is
+    the real `residue.apply_residue`, imported lazily so monkeypatching that
+    module attribute is honoured."""
+    if apply_residue_fn is None:
+        if __package__:
+            from .residue import apply_residue as apply_residue_fn
+        else:  # pragma: no cover
+            from residue import apply_residue as apply_residue_fn  # type: ignore
+    try:
+        apply_residue_fn(obj, ws, tag, class_name=class_name)
+    except Exception as exc:  # noqa: BLE001 -- fail-soft, as `_safe` was
+        msg = str(exc)
+        if "WRITE_FAILED" not in msg:
+            _log.debug("texts.apply_residue: swallowed %s: %s",
+                       type(exc).__name__, exc)
+            return
+        _log.warning(
+            "texts.apply_residue: %s residue tag not written: %s",
+            class_name, msg)
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind=class_name or "ImportResidue",
+                owner_guid=owner_guid or "?",
+                owner_label=owner_label,
+                field_name="Description",
+                item_name="[GT-Tag]",
+                item_guid="",
+                reason=msg,
+            ),
+            ctx,
+            category=GrammarCategory.TEXTS,
+        )
 
 
 def _safe(thunk):

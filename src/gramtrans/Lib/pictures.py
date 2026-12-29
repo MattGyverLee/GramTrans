@@ -221,6 +221,49 @@ def _report_picture_dropped(dropped, src_sense, src_pic, reason, ctx=None) -> No
     ), ctx)
 
 
+def _report_picture_write_failed(dropped, ctx, src_sense, src_pic,
+                                 field_name, reason) -> None:
+    """Route one verified-write WRITE_FAILED to dropped/exec_skips.
+
+    Same owner/item identity as `_report_picture_dropped`, but a DISTINCT
+    `field_name` per failed sub-write (`PicturesOS.LayoutPos`,
+    `PicturesOS.InternalPath`, ...): the dedup identity is
+    `(owner_guid, field_name, item_guid)`, so reusing plain `PicturesOS`
+    would let a missing-binary/rename record for the same picture swallow
+    the WRITE_FAILED (or vice versa). Category follows this module's
+    convention via `_append_dropped`: `ctx._closure_category` or STEMS."""
+    _append_dropped(dropped, DroppedItemRecord(
+        owner_kind=_OWNER_KIND,
+        owner_guid=_guid_str(src_sense),
+        owner_label=_picture_owner_label(src_sense),
+        field_name=field_name,
+        item_name=_picture_label(src_pic, ctx),
+        item_guid=_guid_str(src_pic),
+        reason=reason,
+    ), ctx)
+
+
+# Per-picture report sink stashed on ctx by `_reproduce_one_picture`:
+# (dropped, src_sense, src_pic). The raw-create helpers below take the sink
+# as optional kwargs; when a caller does not pass them (the historical
+# `_create_picture_raw(ctx, new_sense, path, ...)` shape), they fall back
+# to this stash so the WRITE_FAILED still reaches the right owner/item.
+_SINK_KEY = "_picture_write_sink"
+
+
+def _resolve_picture_sink(ctx, dropped, src_sense, src_pic):
+    stash = getattr(ctx, _SINK_KEY, None) if ctx is not None else None
+    if stash is not None:
+        s_dropped, s_sense, s_pic = stash
+        if dropped is None:
+            dropped = s_dropped
+        if src_sense is None:
+            src_sense = s_sense
+        if src_pic is None:
+            src_pic = s_pic
+    return dropped, src_sense, src_pic
+
+
 # ============================================================================
 # Object-graph copy (US1): caption/description ws-mapped + layout scalars.
 # ============================================================================
@@ -246,9 +289,12 @@ def _copy_picture_multistrings(src_pic, new_pic, ctx) -> None:
         pass
 
 
-def _copy_layout_scalars(src_pic, new_pic) -> None:
+def _copy_layout_scalars(src_pic, new_pic, dropped=None, ctx=None,
+                         src_sense=None) -> None:
     """Copy the five layout scalars (enum/Int32) verbatim -- cast both sides to
     `ICmPicture` on the live host (pass-through offline)."""
+    dropped, src_sense, src_pic = _resolve_picture_sink(
+        ctx, dropped, src_sense, src_pic)
     src = _cast_picture(src_pic)
     dst = _cast_picture(new_pic)
     for name in _LAYOUT_SCALARS:
@@ -257,13 +303,17 @@ def _copy_layout_scalars(src_pic, new_pic) -> None:
         except (AttributeError, TypeError):
             continue
         # R6 scalar: same skip-this-scalar posture; a refused or
-        # silently-unlanded set is logged, not counted as copied.
+        # silently-unlanded set is logged + reported, not counted as copied.
         ok, detail = verified_setattr(
             dst, name, value, catch=(AttributeError, TypeError), log=_log)
         if not ok:
             _log.warning(
                 "WRITE_FAILED: layout scalar %s not copied -- %s",
                 name, detail)
+            _report_picture_write_failed(
+                dropped, ctx, src_sense, src_pic,
+                f"{_FIELD_NAME}.{name}",
+                f"WRITE_FAILED: layout scalar {name} not copied -- {detail}")
 
 
 # ============================================================================
@@ -432,10 +482,22 @@ def _get_service(ctx, iface_name):
         return None
 
 
-def _append_owned_picture(new_sense, picture) -> None:
+def _append_owned_picture(new_sense, picture, dropped=None, ctx=None,
+                          src_sense=None, src_pic=None) -> bool:
+    """Own `picture` under `new_sense.PicturesOS`. Returns True iff the Add
+    landed (or the plain-list append did); a WRITE_FAILED is logged +
+    reported to dropped/exec_skips, never counted as landed. Never raises."""
+    dropped, src_sense, src_pic = _resolve_picture_sink(
+        ctx, dropped, src_sense, src_pic)
     coll = getattr(new_sense, "PicturesOS", None)
     if coll is None:
-        return
+        _log.warning(
+            "WRITE_FAILED: target sense has no PicturesOS; picture not owned")
+        _report_picture_write_failed(
+            dropped, ctx, src_sense, src_pic, f"{_FIELD_NAME}.Add",
+            "WRITE_FAILED: target sense has no PicturesOS collection; "
+            "picture not owned")
+        return False
     try:
         ok, detail = verified_add(
             coll, picture, label="PicturesOS", catch=(TypeError,), log=_log)
@@ -443,18 +505,30 @@ def _append_owned_picture(new_sense, picture) -> None:
         # No LCM Add surface (plain list double): append, as before.
         try:
             coll.append(picture)
-        except (AttributeError, TypeError):
+        except (AttributeError, TypeError) as exc:
             _log.warning("PicturesOS append failed for picture",
                          exc_info=True)
-        return
+            _report_picture_write_failed(
+                dropped, ctx, src_sense, src_pic, f"{_FIELD_NAME}.Add",
+                f"WRITE_FAILED: PicturesOS append failed -- "
+                f"{type(exc).__name__}: {exc}")
+            return False
+        return True
     if not ok:
         _log.warning(
             "PicturesOS Add did not land picture: WRITE_FAILED: %s", detail)
+        _report_picture_write_failed(
+            dropped, ctx, src_sense, src_pic, f"{_FIELD_NAME}.Add",
+            f"WRITE_FAILED: PicturesOS Add did not land picture -- {detail}")
+    return ok
 
 
-def _set_cmfile_internal_path(cmfile, internal_path) -> None:
+def _set_cmfile_internal_path(cmfile, internal_path, dropped=None, ctx=None,
+                              src_sense=None, src_pic=None) -> None:
     if not internal_path:
         return
+    dropped, src_sense, src_pic = _resolve_picture_sink(
+        ctx, dropped, src_sense, src_pic)
     try:
         verified_setattr_or_raise(
             _cast_file(cmfile), "InternalPath", internal_path, log=_log)
@@ -463,9 +537,14 @@ def _set_cmfile_internal_path(cmfile, internal_path) -> None:
         # _create_picture_raw) so this should not fire, but stay defensive.
         _log.warning(
             "WRITE_FAILED: CmFile InternalPath not set -- %s", exc)
+        _report_picture_write_failed(
+            dropped, ctx, src_sense, src_pic,
+            f"{_FIELD_NAME}.InternalPath",
+            f"WRITE_FAILED: CmFile InternalPath not set -- {exc}")
 
 
-def _own_file_in_pictures_folder(ctx, cmfile) -> bool:
+def _own_file_in_pictures_folder(ctx, cmfile, dropped=None,
+                                src_sense=None, src_pic=None) -> bool:
     """Best-effort: own a raw-created `CmFile` under the target's Local
     Pictures `CmFolder`, creating that folder if the project has none yet.
 
@@ -478,8 +557,11 @@ def _own_file_in_pictures_folder(ctx, cmfile) -> bool:
 
     Returns True when the caller may wire `PictureFileRA` (file verified
     owned, or the offline no-op); False when ownership was attempted and
-    did not land (R6: a silent Add no-op is logged, and the caller must
-    not assign the still-unowned file). Never raises (G7)."""
+    did not land (R6: a silent Add no-op is logged + reported to
+    dropped/exec_skips, and the caller must not assign the still-unowned
+    file). Never raises (G7)."""
+    dropped, src_sense, src_pic = _resolve_picture_sink(
+        ctx, dropped, src_sense, src_pic)
     target = _target_handle(ctx)
     try:
         cache = target.Cache
@@ -509,6 +591,11 @@ def _own_file_in_pictures_folder(ctx, cmfile) -> bool:
                 _log.warning(
                     "WRITE_FAILED: Local Pictures folder not owned by "
                     "LangProject -- %s; CmFile left unwired", detail)
+                _report_picture_write_failed(
+                    dropped, ctx, src_sense, src_pic,
+                    f"{_FIELD_NAME}.PicturesOC",
+                    "WRITE_FAILED: Local Pictures folder not owned by "
+                    f"LangProject -- {detail}; CmFile left unwired")
                 return False
             ws = cache.DefaultAnalWs
             verified_set_string_or_raise(
@@ -522,18 +609,29 @@ def _own_file_in_pictures_folder(ctx, cmfile) -> bool:
             _log.warning(
                 "WRITE_FAILED: CmFile not owned by Pictures folder -- "
                 "%s; PictureFileRA left unwired", detail)
+            _report_picture_write_failed(
+                dropped, ctx, src_sense, src_pic,
+                f"{_FIELD_NAME}.FilesOC",
+                "WRITE_FAILED: CmFile not owned by Pictures folder -- "
+                f"{detail}; PictureFileRA left unwired")
             return False
         owned = True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- G7 never-raise
         if not owned:
             _log.warning(
                 "WRITE_FAILED: CmFile ownership failed before landing; "
                 "PictureFileRA left unwired", exc_info=True)
+            _report_picture_write_failed(
+                dropped, ctx, src_sense, src_pic,
+                f"{_FIELD_NAME}.FilesOC",
+                "WRITE_FAILED: CmFile ownership failed before landing -- "
+                f"{type(exc).__name__}: {exc}; PictureFileRA left unwired")
     return owned
 
 
 def _create_picture_raw(ctx, new_sense, internal_path, existing_file=None,
-                        src_pic_guid=None, src_file_guid=None):
+                        src_pic_guid=None, src_file_guid=None,
+                        dropped=None, src_sense=None, src_pic=None):
     """Raw `ICmPictureFactory` create -- wire the new `CmPicture` to
     `existing_file` (dedup reuse, no bytes) or to a fresh `CmFile` whose
     `InternalPath` is `internal_path` (missing-binary fallback, R5). Returns
@@ -544,7 +642,15 @@ def _create_picture_raw(ctx, new_sense, internal_path, existing_file=None,
     `owned._create_owned_via_factory` -- a target object wearing the source
     GUID is recognisably the same object on a later run. Any fallback to a
     minted identity is logged there; it is never silent.
+
+    Every sub-write failure (PicturesOS Add, folder/FilesOC ownership,
+    InternalPath, PictureFileRA) is reported to dropped/exec_skips via the
+    sink (`dropped`/`src_sense`/`src_pic`, or the ctx stash set by
+    `_reproduce_one_picture`); control flow is otherwise unchanged -- the
+    picture is still returned so the caller copies caption/layout onto it.
     """
+    dropped, src_sense, src_pic = _resolve_picture_sink(
+        ctx, dropped, src_sense, src_pic)
     pic_factory = _picture_factory(ctx)
     if pic_factory is None:
         return None
@@ -552,7 +658,8 @@ def _create_picture_raw(ctx, new_sense, internal_path, existing_file=None,
         pic_factory, src_pic_guid, "CmPicture")
     if picture is None:
         return None
-    _append_owned_picture(new_sense, picture)
+    _append_owned_picture(new_sense, picture, dropped=dropped, ctx=ctx,
+                          src_sense=src_sense, src_pic=src_pic)
     cmfile = existing_file
     if cmfile is None:
         file_factory = _file_factory(ctx)
@@ -567,19 +674,27 @@ def _create_picture_raw(ctx, new_sense, internal_path, existing_file=None,
                 # R6: ownership that did not land (silent Add no-op, logged
                 # there) must not proceed to InternalPath / PictureFileRA
                 # assignment on the still-unowned file.
-                if not _own_file_in_pictures_folder(ctx, cmfile):
+                if not _own_file_in_pictures_folder(
+                        ctx, cmfile, dropped=dropped,
+                        src_sense=src_sense, src_pic=src_pic):
                     cmfile = None
                 else:
-                    _set_cmfile_internal_path(cmfile, internal_path)
+                    _set_cmfile_internal_path(
+                        cmfile, internal_path, dropped=dropped, ctx=ctx,
+                        src_sense=src_sense, src_pic=src_pic)
     if cmfile is not None:
         # R6 scalar: same never-raise posture; an unlanded wire is
-        # logged instead of the picture counting as file-backed.
+        # logged + reported instead of the picture counting as file-backed.
         ok, detail = verified_setattr(
             _cast_picture(picture), "PictureFileRA", cmfile,
             catch=(AttributeError, TypeError), log=_log)
         if not ok:
             _log.warning(
                 "WRITE_FAILED: PictureFileRA not wired -- %s", detail)
+            _report_picture_write_failed(
+                dropped, ctx, src_sense, src_pic,
+                f"{_FIELD_NAME}.PictureFileRA",
+                f"WRITE_FAILED: PictureFileRA not wired -- {detail}")
     return picture
 
 
@@ -760,7 +875,32 @@ def _reproduce_one_picture(src_pic, src_sense, new_sense, ctx, tag,
     """Reproduce a single `CmPicture` onto `new_sense`: create it (+ copy the
     backing asset via the seam), then copy caption/description ws-mapped and
     the layout scalars. US1 covers the object graph; the asset copy / reuse /
-    rename / missing-binary legs layer in via US2-US5."""
+    rename / missing-binary legs layer in via US2-US5.
+
+    Stashes the per-picture report sink on ctx (restored after) so the
+    raw-create helpers can route WRITE_FAILED to dropped/exec_skips under
+    this picture's owner/item identity without changing their call shape."""
+    prev_sink = getattr(ctx, _SINK_KEY, None) if ctx is not None else None
+    stashed = False
+    if ctx is not None:
+        try:
+            object.__setattr__(ctx, _SINK_KEY, (dropped, src_sense, src_pic))
+            stashed = True
+        except (AttributeError, TypeError):
+            pass
+    try:
+        _reproduce_one_picture_inner(
+            src_pic, src_sense, new_sense, ctx, tag, resolver_cache, dropped)
+    finally:
+        if stashed:
+            try:
+                object.__setattr__(ctx, _SINK_KEY, prev_sink)
+            except (AttributeError, TypeError):
+                pass
+
+
+def _reproduce_one_picture_inner(src_pic, src_sense, new_sense, ctx, tag,
+                                 resolver_cache, dropped) -> None:
     src_file = getattr(src_pic, "PictureFileRA", None)
     source_path = _source_image_path(src_file, _source_handle(ctx))
     # 033: the source identities the raw-factory legs must preserve.
@@ -788,7 +928,8 @@ def _reproduce_one_picture(src_pic, src_sense, new_sense, ctx, tag,
         if new_pic is None:
             return
         _copy_picture_multistrings(src_pic, new_pic, ctx)
-        _copy_layout_scalars(src_pic, new_pic)
+        _copy_layout_scalars(src_pic, new_pic, dropped=dropped, ctx=ctx,
+                             src_sense=src_sense)
         return
 
     if status in ("unreadable", "unresolved"):
@@ -840,7 +981,8 @@ def _reproduce_one_picture(src_pic, src_sense, new_sense, ctx, tag,
             dropped, src_sense, src_pic, _unreadable_reason(source_path), ctx)
         return
     _copy_picture_multistrings(src_pic, new_pic, ctx)
-    _copy_layout_scalars(src_pic, new_pic)
+    _copy_layout_scalars(src_pic, new_pic, dropped=dropped, ctx=ctx,
+                         src_sense=src_sense)
 
 
 # ============================================================================
