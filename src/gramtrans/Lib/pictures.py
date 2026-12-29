@@ -55,7 +55,10 @@ if __package__:
     )
     from . import references as _references
     from . import owned as _owned
-    from .verified_write import verified_add
+    from .verified_write import (
+        verified_add, verified_setattr, verified_setattr_or_raise,
+        verified_set_string_or_raise,
+    )
 else:  # pragma: no cover - exercised only under the FlexTools sys.path convention
     from models import (  # type: ignore
         dropped_identity as _dropped_identity,
@@ -64,7 +67,10 @@ else:  # pragma: no cover - exercised only under the FlexTools sys.path conventi
     )
     import references as _references  # type: ignore
     import owned as _owned  # type: ignore
-    from verified_write import verified_add  # type: ignore
+    from verified_write import (  # type: ignore
+        verified_add, verified_setattr, verified_setattr_or_raise,
+        verified_set_string_or_raise,
+    )
 
 
 # The five layout scalars carried verbatim (data-model.md / research R1). Enum
@@ -250,10 +256,14 @@ def _copy_layout_scalars(src_pic, new_pic) -> None:
             value = getattr(src, name)
         except (AttributeError, TypeError):
             continue
-        try:
-            setattr(dst, name, value)
-        except (AttributeError, TypeError):
-            pass
+        # R6 scalar: same skip-this-scalar posture; a refused or
+        # silently-unlanded set is logged, not counted as copied.
+        ok, detail = verified_setattr(
+            dst, name, value, catch=(AttributeError, TypeError), log=_log)
+        if not ok:
+            _log.warning(
+                "WRITE_FAILED: layout scalar %s not copied -- %s",
+                name, detail)
 
 
 # ============================================================================
@@ -446,11 +456,13 @@ def _set_cmfile_internal_path(cmfile, internal_path) -> None:
     if not internal_path:
         return
     try:
-        _cast_file(cmfile).InternalPath = internal_path
-    except Exception:  # noqa: BLE001 -- G7 never-raise; a .NET NRE here is not
+        verified_setattr_or_raise(
+            _cast_file(cmfile), "InternalPath", internal_path, log=_log)
+    except Exception as exc:  # noqa: BLE001 -- G7 never-raise; a .NET NRE here is not
         # AttributeError/TypeError. The caller owns the file first (see
         # _create_picture_raw) so this should not fire, but stay defensive.
-        pass
+        _log.warning(
+            "WRITE_FAILED: CmFile InternalPath not set -- %s", exc)
 
 
 def _own_file_in_pictures_folder(ctx, cmfile) -> bool:
@@ -499,8 +511,10 @@ def _own_file_in_pictures_folder(ctx, cmfile) -> bool:
                     "LangProject -- %s; CmFile left unwired", detail)
                 return False
             ws = cache.DefaultAnalWs
-            folder.Name.set_String(
-                ws, TsStringUtils.MakeString("Local Pictures", ws))
+            verified_set_string_or_raise(
+                folder.Name, ws,
+                TsStringUtils.MakeString("Local Pictures", ws),
+                text="Local Pictures", label="CmFolder.Name", log=_log)
         ok, detail = verified_add(
             folder.FilesOC, cmfile, label="FilesOC",
             catch=Exception, log=_log)
@@ -558,10 +572,14 @@ def _create_picture_raw(ctx, new_sense, internal_path, existing_file=None,
                 else:
                     _set_cmfile_internal_path(cmfile, internal_path)
     if cmfile is not None:
-        try:
-            _cast_picture(picture).PictureFileRA = cmfile
-        except (AttributeError, TypeError):
-            pass
+        # R6 scalar: same never-raise posture; an unlanded wire is
+        # logged instead of the picture counting as file-backed.
+        ok, detail = verified_setattr(
+            _cast_picture(picture), "PictureFileRA", cmfile,
+            catch=(AttributeError, TypeError), log=_log)
+        if not ok:
+            _log.warning(
+                "WRITE_FAILED: PictureFileRA not wired -- %s", detail)
     return picture
 
 

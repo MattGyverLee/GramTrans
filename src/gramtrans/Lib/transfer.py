@@ -54,7 +54,10 @@ if __package__:
         _phoneme_env_field_diff_enabled,
     )
     from .ws_mapping import to_ws_map_dict
-    from .verified_write import verified_add
+    from .verified_write import (
+        verified_add, verified_setattr_or_raise,
+        verified_set_string_or_raise,
+    )
     from .lcm_unwrap import unwrap as _shared_unwrap
     from . import report as _report_module  # registers RunReport.build_from_plan
 else:
@@ -91,7 +94,10 @@ else:
         _phoneme_env_field_diff_enabled,
     )
     from ws_mapping import to_ws_map_dict  # type: ignore
-    from verified_write import verified_add  # type: ignore
+    from verified_write import (  # type: ignore
+        verified_add, verified_setattr_or_raise,
+        verified_set_string_or_raise,
+    )
     from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
     import report as _report_module  # registers RunReport.build_from_plan
 
@@ -2103,7 +2109,13 @@ def _create_slot_with_guid(target, owner_pos, src_guid: str, slot_name: str,
         return None
     cache = target.Cache
     ws = cache.DefaultAnalWs
-    IMoInflAffixSlot(new_slot).Name.set_String(ws, TsStringUtils.MakeString(slot_name, ws))
+    # R6 scalar: a raising set_String bubbles as before (catch=()); a
+    # silent no-op raises WRITE_FAILED instead of an unnamed slot being
+    # reported created.
+    verified_set_string_or_raise(
+        IMoInflAffixSlot(new_slot).Name, ws,
+        TsStringUtils.MakeString(slot_name, ws), text=slot_name,
+        label="MoInflAffixSlot.Name", catch=(), log=_log)
     apply_carrier_b(new_slot, ws, tag)
     report_sink.Info(f"  Slot {slot_name!r} created  guid={src_guid}")
     return new_slot
@@ -2742,7 +2754,8 @@ def _create_inflaff_msa_null_tolerant(target, new_sense, target_verb, slot_objs,
 
     factory = IMoInflAffMsaFactory(target.GetFactory(IMoInflAffMsaFactory))
     sgm = SandboxGenericMSA()
-    sgm.MsaType = MsaType.kInfl
+    verified_setattr_or_raise(sgm, "MsaType", MsaType.kInfl,
+                              catch=(), log=_log)
     # Leave sgm.MainPOS unset (None) — CreateInflAff won't be called (it
     # validates pos != None); instead call the raw factory directly.
     # ILexEntry.MorphoSyntaxAnalysesOC is the owning OC.
@@ -2761,9 +2774,14 @@ def _create_inflaff_msa_null_tolerant(target, new_sense, target_verb, slot_objs,
         return None
     # Clear PartOfSpeechRA to honor the EXCLUDED-LOSSY intent (null POS).
     try:
-        IMoInflAffMsa(new_msa).PartOfSpeechRA = None
-    except Exception:
-        pass  # LCM may refuse — leave whatever default it set.
+        verified_setattr_or_raise(
+            IMoInflAffMsa(new_msa), "PartOfSpeechRA", None, log=_log)
+    except Exception as exc:  # noqa: BLE001 -- refused or unlanded clear
+        # Leave whatever default LCM set (null-tolerant posture),
+        # but report the refused/unlanded clear, never swallow it.
+        report_sink.Warning(
+            f"  [EXCL-LOSSY] WRITE_FAILED: PartOfSpeechRA not "
+            f"cleared on null-POS MSA -- {exc}")
     # Wire slots. R6: the old except-pass swallowed a raising Add and a
     # silent no-op alike; both now warn (the MSA itself still returns --
     # null-tolerant posture -- but no slot is claimed landed: the caller
@@ -2871,7 +2889,10 @@ def _create_allomorph_with_guid(target, new_entry, src_guid: str, src_allo, sour
         return None
     entry_ie = ILexEntry(new_entry)
     if entry_ie.LexemeFormOA is None:
-        entry_ie.LexemeFormOA = new_allo
+        # R6 scalar: raising set bubbles as before; silent no-op raises
+        # WRITE_FAILED instead of proceeding with an unowned allomorph.
+        verified_setattr_or_raise(entry_ie, "LexemeFormOA", new_allo,
+                                  catch=(), log=_log)
     else:
         # R6: raising Add bubbles as before; silent no-op -> None (like
         # the factory-unavailable skip above) before identity_remap /
@@ -2910,7 +2931,9 @@ def _create_allomorph_with_guid(target, new_entry, src_guid: str, src_allo, sour
         morph_type_guid = str(ICmObject(src_morph_type).Guid).lower()
         target_morph_type = _find_target_morph_type_by_guid(target, morph_type_guid)
         if target_morph_type is not None:
-            IMoAffixAllomorph(new_allo).MorphTypeRA = target_morph_type
+            verified_setattr_or_raise(
+                IMoAffixAllomorph(new_allo), "MorphTypeRA",
+                target_morph_type, catch=(), log=_log)
         else:
             report_sink.Warning(
                 f"  [L3] Allomorph {src_guid[:8]} references MorphType "
@@ -3494,7 +3517,9 @@ def _copy_reference_form_feat_struc(src_child, new_child, target, report_sink,
             problems.append(f"type_guid={type_guid} not in target")
         else:
             try:
-                tgt_struc.TypeRA = cats._cast_lcm(tgt_type, "IFsFeatStrucType")
+                verified_setattr_or_raise(
+                    tgt_struc, "TypeRA",
+                    cats._cast_lcm(tgt_type, "IFsFeatStrucType"), log=_log)
             except Exception as exc:  # noqa: BLE001
                 problems.append(f"TypeRA not set: {type(exc).__name__}: {exc}")
     from types import SimpleNamespace
@@ -5607,7 +5632,13 @@ def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
             try:
                 value = (tsu.MakeString(src_text, tgt_handle) if is_live
                          else src_text)
-                tgt_ms.set_String(tgt_handle, value)
+                # R6 scalar: catch=() keeps a raising set_String's exact
+                # sink shape below ("write failed: {exc}"); a silent
+                # no-op raises WRITE_FAILED into that same sink, and
+                # filled_count only increments on a confirmed fill.
+                verified_set_string_or_raise(
+                    tgt_ms, tgt_handle, value, text=src_text,
+                    label=field_name, catch=(), log=_log)
                 filled_count += 1
             except Exception as exc:
                 _log.exception(

@@ -15,10 +15,18 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Optional
+
+if __package__:
+    from .verified_write import verified_setattr, verified_set_string
+else:  # pragma: no cover - script-mode import shim
+    from verified_write import verified_setattr, verified_set_string  # type: ignore
+
+_log = logging.getLogger("gramtrans.Lib.residue")
 
 
 _GT_TAG_LINE_MARKER = "[GT-Tag]: "
@@ -256,16 +264,15 @@ def apply_carrier_a(obj, ws, tag: ImportResidueTag) -> bool:
     as `reversals._set_reversal_form_alt`; `apply_carrier_b` already writes
     plain text to duck-typed multistrings.
 
-    Returns True if the write succeeded, False if LiftResidue was absent
-    or None (uninitialized) -- callers can fall through to Carrier B in that
-    case.
+    Returns True only if the write read back as landed; False if
+    LiftResidue was absent or the write raised / silently did not land
+    (WRITE_FAILED logged) -- callers fall through to Carrier B then.
     """
     _MISSING = object()
     lift = getattr(obj, "LiftResidue", _MISSING)
     if lift is _MISSING:
         return False  # attribute absent entirely
-    setter = getattr(lift, "set_String", None)
-    if callable(setter):
+    if hasattr(lift, "set_String"):
         if __package__:
             from .texts import _is_dotnet_object
         else:
@@ -273,20 +280,31 @@ def apply_carrier_a(obj, ws, tag: ImportResidueTag) -> bool:
         text = tag.serialize()
         if _is_dotnet_object(lift):
             from SIL.LCModel.Core.Text import TsStringUtils  # lazy -- host-only
-            setter(ws, TsStringUtils.MakeString(text, ws))
+            value = TsStringUtils.MakeString(text, ws)
         else:
-            setter(ws, text)  # duck-typed multistring: plain text
+            value = text  # duck-typed multistring: plain text
+        # R6 verified write (#882): a set_String that returns normally
+        # but stores nothing must not block the Carrier-B fallback.
+        ok, detail = verified_set_string(
+            lift, ws, value, text=text, label="LiftResidue",
+            catch=(Exception,), log=_log)
+        if not ok:
+            _log.warning("apply_carrier_a: WRITE_FAILED: %s", detail)
+            return False
         return True
     # lift is None, str (empty or populated), or some other non-multistring
     # value.  For Unicode single-string properties (ILexEntry /
     # IMoAffixAllomorph / IMoInflAffMsa expose LiftResidue this way in LCM
-    # 9.x), None means "not yet set" -- setattr is the correct write.  Try
-    # setattr; bail to Carrier B only if it raises (e.g. truly read-only).
-    try:
-        setattr(obj, "LiftResidue", tag.serialize())
-        return True
-    except Exception:
+    # 9.x), None means "not yet set" -- setattr is the correct write.
+    # Verified (#882 sibling): a raising or silently-unlanded set bails
+    # to Carrier B (return False), never counted as tagged.
+    ok, detail = verified_setattr(
+        obj, "LiftResidue", tag.serialize(), label="LiftResidue",
+        catch=(Exception,), log=_log)
+    if not ok:
+        _log.warning("apply_carrier_a: WRITE_FAILED: %s", detail)
         return False
+    return True
 
 
 def apply_carrier_b(obj, ws, tag: ImportResidueTag, strict: bool = True) -> bool:
@@ -310,10 +328,16 @@ def apply_carrier_b(obj, ws, tag: ImportResidueTag, strict: bool = True) -> bool
     # existing tail) so strip_residue_text removes exactly that and no more.
     # An empty Description keeps the historical single-newline lead-in.
     sep = "\n\n" if existing else "\n"
-    desc.set_String(
-        ws,
-        f"{existing}{sep}{_GT_TAG_LINE_MARKER}{tag.serialize()}",
-    )
+    expected = f"{existing}{sep}{_GT_TAG_LINE_MARKER}{tag.serialize()}"
+    # R6 verified write (#884): a set_String that returns normally but
+    # stores nothing must not pass as tagged -- raise WRITE_FAILED so
+    # the caller's drop/exec-skip sink records the lost residue.
+    ok, detail = verified_set_string(
+        desc, ws, expected, text=expected, label="Description",
+        catch=(Exception,), log=_log)
+    if not ok:
+        _log.warning("apply_carrier_b: WRITE_FAILED: %s", detail)
+        raise RuntimeError(f"WRITE_FAILED: {detail}")
     return True
 
 
@@ -445,7 +469,16 @@ def restore_residue_history(obj, ws, saved_lines) -> None:
         text = f"{current}\n\n{block}"  # same lead-in as apply_carrier_b
     else:
         text = block
-    desc.set_String(ws, text)  # same str write apply_carrier_b uses
+    # Same verified str write + raise posture as apply_carrier_b: the
+    # sole caller (transfer._execute_update_semantic) already routes a
+    # raising set_String to its warning/drop sink, so a silent no-op
+    # raising WRITE_FAILED there is never-silent, not a new abort.
+    ok, detail = verified_set_string(
+        desc, ws, text, text=text, label="Description",
+        catch=(Exception,), log=_log)
+    if not ok:
+        _log.warning("restore_residue_history: WRITE_FAILED: %s", detail)
+        raise RuntimeError(f"WRITE_FAILED: {detail}")
 
 
 # ============================================================================

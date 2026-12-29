@@ -18,7 +18,9 @@ site. This module is the one seam every such write goes through:
 ``.Add(``/``.Insert(`` call may exist in ``src/gramtrans`` outside this
 module except allowlisted bespoke-verified sites, so a new unverified
 write breaks CI in the PR that introduces it instead of becoming the
-next slice.
+next slice. The scalar extension below (``verified_setattr`` /
+``verified_set_string``, issues #878-#884) is fenced the same way by
+``tests/unit/test_ratchet_verified_scalar_write.py``.
 """
 
 from __future__ import annotations
@@ -36,8 +38,8 @@ def guid_of(obj) -> str:
     Returns ``""`` when no GUID is extractable (identity matching in
     :func:`collection_contains` still applies).
     """
-    if obj is None:
-        return ""
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes)):
+        return ""  # primitives have no GUID; never cast them
     try:
         from SIL.LCModel import ICmObject  # lazy -- absent in unit tests
     except Exception:
@@ -211,3 +213,155 @@ def verified_write(write, readback, *, label="write",
     detail = write_error or readback_error or (
         f"{label} returned normally but value absent on read-back")
     return False, detail
+
+
+# ---------------------------------------------------------------------------
+# Scalar writes (R6 extension, issues #878-#884 family): the automation
+# moved from collection Add to scalar seams -- multistring ``set_String``,
+# ``IStTxtPara.Contents`` assignment, RA/OA/bool/enum property sets -- where
+# a setter returning normally but storing nothing was likewise counted as
+# landed. Same contract: success only when read-back confirms.
+# ---------------------------------------------------------------------------
+
+def _text_of(value):
+    """Plain text of a str / ITsString / duck fake, else None."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    for attr in ("Text", "text"):
+        got = getattr(value, attr, None)
+        if isinstance(got, str):
+            return got
+    return None
+
+
+def _scalar_matches(want, got) -> bool:
+    """Does read-back `got` confirm scalar write of `want`?
+
+    Identity, None-ness, GUID (LCM wrappers differ per accessor call),
+    ITsString text, then equality. Bool/int are not conflated
+    (``True == 1`` would confirm a wrong-typed store).
+    """
+    if want is got:
+        return True
+    if want is None or got is None:
+        return want is None and got is None
+    want_guid, got_guid = guid_of(want), guid_of(got)
+    if want_guid and got_guid:
+        return want_guid == got_guid
+    want_text, got_text = _text_of(want), _text_of(got)
+    if want_text is not None and got_text is not None:
+        return want_text == got_text
+    if isinstance(want, bool) != isinstance(got, bool):
+        return False
+    try:
+        return bool(want == got)
+    except Exception:  # noqa: BLE001 -- uncomparable confirms nothing
+        return False
+
+
+def verified_setattr(obj, name, value, *, label=None,
+                     catch=(AttributeError, TypeError), log=None):
+    """``setattr(obj, name, value)`` with read-back. ``(ok, detail)``.
+
+    For RA/OA/Contents/bool/enum/str property sets. Read-back compares
+    via :func:`_scalar_matches` (identity/GUID/text/equality).
+    """
+    label = label or name
+    write_error = None
+    try:
+        setattr(obj, name, value)
+    except catch as exc:
+        write_error = f"{type(exc).__name__}: {exc}"
+    readback_error = None
+    try:
+        got = getattr(obj, name)
+    except Exception as exc:  # noqa: BLE001 -- verifies nothing
+        got = None
+        readback_error = f"read-back raised {type(exc).__name__}: {exc}"
+    else:
+        if _scalar_matches(value, got):
+            if write_error is not None:
+                (log or _log).warning(
+                    "%s set raised but read-back shows value present (%s)",
+                    label, write_error)
+                return True, f"set raised but value present: {write_error}"
+            return True, ""
+    detail = write_error or readback_error or (
+        f"{label} set returned normally but value absent or differs "
+        f"on read-back (got {got!r}, wanted {value!r})")
+    return False, detail
+
+
+def verified_setattr_or_raise(obj, name, value, *, label=None,
+                              catch=(Exception,), log=None):
+    """verified_setattr, raising ``RuntimeError(WRITE_FAILED: ...)``.
+
+    For sites whose existing failure posture is an enclosing
+    try/except drop/skip sink: the raise routes there exactly as a
+    setter exception would, instead of passing silently.
+    """
+    ok, detail = verified_setattr(obj, name, value, label=label,
+                                  catch=catch, log=log)
+    if not ok:
+        raise RuntimeError(f"WRITE_FAILED: {detail}")
+    return True
+
+
+def _multistring_text(ms, ws):
+    """Current text at `ws` via get_String, else a duck fake's calls log."""
+    getter = getattr(ms, "get_String", None)
+    if callable(getter):
+        got = _text_of(getter(ws))
+        if got is not None:
+            return got
+    calls = getattr(ms, "calls", None)
+    if calls:
+        for ws_arg, val_arg in reversed(list(calls)):
+            if ws_arg == ws:
+                return _text_of(val_arg)
+    return None
+
+
+def verified_set_string(ms, ws, value, *, text=None, label="multistring",
+                        catch=(AttributeError, TypeError), log=None):
+    """``ms.set_String(ws, value)`` with read-back. ``(ok, detail)``.
+
+    Expected text is `text` when given (value may be an ITsString
+    built from it), else the text of `value` itself.
+    """
+    want = text if text is not None else _text_of(value)
+    write_error = None
+    try:
+        ms.set_String(ws, value)
+    except catch as exc:
+        write_error = f"{type(exc).__name__}: {exc}"
+    readback_error = None
+    try:
+        got = _multistring_text(ms, ws)
+    except Exception as exc:  # noqa: BLE001 -- verifies nothing
+        got = None
+        readback_error = f"read-back raised {type(exc).__name__}: {exc}"
+    if want is not None and got == want:
+        if write_error is not None:
+            (log or _log).warning(
+                "%s.set_String raised but read-back shows text present (%s)",
+                label, write_error)
+            return True, f"set_String raised but text present: {write_error}"
+        return True, ""
+    detail = write_error or readback_error or (
+        f"{label}.set_String returned normally but text absent or "
+        f"differs on read-back (got {got!r}, wanted {want!r})")
+    return False, detail
+
+
+def verified_set_string_or_raise(ms, ws, value, *, text=None,
+                                 label="multistring", catch=(Exception,),
+                                 log=None):
+    """verified_set_string, raising ``RuntimeError(WRITE_FAILED: ...)``."""
+    ok, detail = verified_set_string(ms, ws, value, text=text, label=label,
+                                     catch=catch, log=log)
+    if not ok:
+        raise RuntimeError(f"WRITE_FAILED: {detail}")
+    return True

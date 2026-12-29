@@ -1800,16 +1800,30 @@ def _raw_create_text_tag(target, target_text, tgt_seg, possibility,
     ok, detail = _verified_write.verified_add(
         tags_oc, tag_obj, item_guid=tag_guid, label="TagsOC",
         catch=(Exception,), log=_log)
-    tag_obj.TagRA = possibility
-    tag_obj.BeginSegmentRA = tgt_seg
-    tag_obj.EndSegmentRA = tgt_seg
-    if ok:
+    # R6 verified scalar writes: the RA wiring must read back too -- an
+    # owned but unwired tag is not a created tag. Attempt all three
+    # (as before, even when the Add failed) and route any failure to
+    # this function's existing WRITE_FAILED sink below.
+    wiring_failures = []
+    for _name, _value in (("TagRA", possibility),
+                          ("BeginSegmentRA", tgt_seg),
+                          ("EndSegmentRA", tgt_seg)):
+        _ok, _detail = _verified_write.verified_setattr(
+            tag_obj, _name, _value, label=f"ITextTag.{_name}",
+            catch=(Exception,), log=_log)
+        if not _ok:
+            wiring_failures.append(_detail)
+    if ok and not wiring_failures:
         return tag_obj
-    if "returned normally" in detail:
+    if not ok and "returned normally" in detail:
         detail = ("Add returned normally but the tag is absent from "
                   "TagsOC on read-back")
+    if wiring_failures:
+        wiring_detail = "; ".join(wiring_failures)
+        detail = (f"{detail}; {wiring_detail}" if not ok
+                  else wiring_detail)
     _log.warning(
-        "texts._raw_create_text_tag: TagsOC write failed for tag %s: %s",
+        "texts._raw_create_text_tag: WRITE_FAILED for tag %s: %s",
         tag_guid, detail)
     if _failure_out is not None:
         _failure_out.append(f"WRITE_FAILED: {detail}")
@@ -1877,7 +1891,17 @@ def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None):
             "texts._raw_create_paragraph: WRITE_FAILED: %s", detail)
         return None
     # VERBATIM -- no strip(). This is the whole point of the raw path.
-    para.Contents = TsStringUtils.MakeString(content or "", ws_handle)
+    # R6 verified write (#878): ownership alone does not prove the
+    # paragraph landed -- Contents must read back (text compare via
+    # the helper) or the paragraph is not reported as created.
+    ok, detail = _verified_write.verified_setattr(
+        para, "Contents",
+        TsStringUtils.MakeString(content or "", ws_handle),
+        label="IStTxtPara.Contents", catch=(Exception,), log=_log)
+    if not ok:
+        _log.warning(
+            "texts._raw_create_paragraph: WRITE_FAILED: %s", detail)
+        return None
     return para
 
 

@@ -35,7 +35,7 @@ if __package__:
     )
     from . import protection
     from .residue import strip_residue_text
-    from .verified_write import verified_add
+    from .verified_write import verified_add, verified_setattr_or_raise
 else:
     from models import (  # type: ignore
         DroppedItemRecord,
@@ -47,7 +47,8 @@ else:
     )
     import protection  # type: ignore
     from residue import strip_residue_text  # type: ignore
-    from verified_write import verified_add  # type: ignore
+    from verified_write import (  # type: ignore
+        verified_add, verified_setattr_or_raise)
 
 
 # ============================================================================
@@ -1259,7 +1260,14 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                 getattr(decision, "planned", False), _item_label(decision.source_item),
             )
         if owner_obj is not None and target_item is not None:
-            setattr(owner_obj, spec.field_name, target_item)
+            # R6 scalar (all four arms): no read-back existed here; a
+            # raising set bubbles as before (catch=() -- callers'
+            # fail-soft sinks record it), a silent no-op now raises
+            # WRITE_FAILED into that same sink instead of returning the
+            # item as if wired.
+            verified_setattr_or_raise(
+                owner_obj, spec.field_name, target_item,
+                label=spec.field_name, catch=(), log=_log)
         return target_item
 
     if decision.action == ReferenceAction.REPORT_DROPPED:
@@ -1269,7 +1277,9 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
         # leave owner_obj's field unchanged.
         target_item = decision.target_item
         if owner_obj is not None and target_item is not None:
-            setattr(owner_obj, spec.field_name, target_item)
+            verified_setattr_or_raise(
+                owner_obj, spec.field_name, target_item,
+                label=spec.field_name, catch=(), log=_log)
         return target_item
 
     if decision.action == ReferenceAction.UPDATE:
@@ -1370,7 +1380,9 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
         # invariant obvious at the call site.
         conflict.apply_update_semantic(src_props, tgt_props, ops, target_item, ws_map=None)
         if owner_obj is not None:
-            setattr(owner_obj, spec.field_name, target_item)
+            verified_setattr_or_raise(
+                owner_obj, spec.field_name, target_item,
+                label=spec.field_name, catch=(), log=_log)
         return target_item
 
     if decision.action == ReferenceAction.CREATE:
@@ -1681,7 +1693,9 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
             parent_target_item = created_item
 
         if owner_obj is not None and created_item is not None:
-            setattr(owner_obj, spec.field_name, created_item)
+            verified_setattr_or_raise(
+                owner_obj, spec.field_name, created_item,
+                label=spec.field_name, catch=(), log=_log)
         return created_item
 
     return None

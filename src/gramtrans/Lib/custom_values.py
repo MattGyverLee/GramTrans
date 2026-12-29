@@ -35,12 +35,14 @@ if __package__:
     from .models import (
         CustomFieldFill, DroppedItemRecord, GrammarCategory, Skip, SkipReason,
     )
-    from .verified_write import verified_add
+    from .verified_write import verified_add, verified_setattr, verified_write
 else:  # pragma: no cover - script-mode import shim
     from models import (  # type: ignore
         CustomFieldFill, DroppedItemRecord, GrammarCategory, Skip, SkipReason,
     )
-    from verified_write import verified_add  # type: ignore
+    from verified_write import (  # type: ignore
+        verified_add, verified_setattr, verified_write,
+    )
 
 _log = logging.getLogger("gramtrans.Lib.custom_values")
 
@@ -570,14 +572,33 @@ class ValueFiller:
             import owned as _owned  # type: ignore
         factory = _owned._get_owned_factory(self.target, "IStTextFactory")
         new_st = factory.Create()
-        self._tgt.SetObjProp(tgt_hvo, tgt_flid, int(new_st.Hvo))
+        # R6 verified write: SetObjProp must read back as the new
+        # StText's hvo -- a silent no-op would copy paragraphs into an
+        # unowned StText and count the value landed. Failure raises
+        # WRITE_FAILED into _owning_st_text's existing drop path (a
+        # raising SetObjProp still propagates as itself, catch=()).
+        want_hvo = int(new_st.Hvo)
+        ok, detail = verified_write(
+            lambda: self._tgt.SetObjProp(tgt_hvo, tgt_flid, want_hvo),
+            lambda: int(self._tgt.get_ObjectProp(tgt_hvo, tgt_flid) or 0)
+            == want_hvo,
+            label="StText SetObjProp", catch=(), log=_log)
+        if not ok:
+            raise RuntimeError(f"WRITE_FAILED: {detail}")
         return new_st
 
     def _copy_st_text_paragraphs(self, src_st, tgt_st, drop) -> bool:
         c = _cats()
         if hasattr(src_st, "paragraphs"):
             texts = [str(t) for t in src_st.paragraphs if str(t).strip()]
-            tgt_st.paragraphs = list(texts)
+            # R6 verified write (duck seam): an unlanded assignment
+            # drops + reports not-landed, never counted as copied.
+            ok, detail = verified_setattr(
+                tgt_st, "paragraphs", list(texts),
+                label="StText.paragraphs", catch=(Exception,), log=_log)
+            if not ok:
+                drop("value", f"WRITE_FAILED: {detail}")
+                return False
             return bool(texts)
         try:
             from SIL.LCModel import IStText  # lazy -- host-only
@@ -622,9 +643,39 @@ class ValueFiller:
                 drop("value", f"WRITE_FAILED: {detail}")
                 continue
             if tss is not None and c._is_dotnet(tss):
-                new_para.Contents = self._localize(tss, default_ws)
+                contents_value = self._localize(tss, default_ws)
             else:
-                new_para.Contents = TsStringUtils.MakeString(text, default_ws)
+                contents_value = TsStringUtils.MakeString(text, default_ws)
+            # R6 verified write (#880): `landed` only when Contents
+            # reads back as the source text -- expected text is
+            # str(text or ""), not merely whatever _localize returned,
+            # so a silent setter no-op (or a wrong localized string)
+            # drops this paragraph instead of counting it copied.
+            want = str(text or "")
+
+            def _contents_text(new_para=new_para) -> str:
+                tss_out = getattr(new_para, "Contents", None)
+                if tss_out is None:
+                    return ""
+                got = c._tss_read_text(tss_out)
+                if got is tss_out:  # no .Text -- duck fake's .text
+                    low = getattr(tss_out, "text", None)
+                    return str(low) if low is not None else ""
+                return "" if got is None else str(got)
+
+            ok, detail = verified_write(
+                lambda new_para=new_para, v=contents_value:
+                setattr(new_para, "Contents", v),
+                lambda want=want: _contents_text() == want,
+                label="IStTxtPara.Contents", catch=(Exception,), log=_log)
+            if not ok:
+                if "returned normally" in detail:
+                    detail = (
+                        "Contents write returned normally but paragraph "
+                        "text is absent or differs on read-back "
+                        f"(got {_contents_text()!r}, wanted {want!r})")
+                drop("value", f"WRITE_FAILED: {detail}")
+                continue
             landed = True
         return landed
 
