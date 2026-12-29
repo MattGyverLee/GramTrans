@@ -960,7 +960,7 @@ def _effective_verdict(plan) -> str:
 _MISSING = object()
 
 
-def _target_verdict(analysis) -> str:
+def _target_verdict(analysis, *, dropped=None, ctx=None, on_error=None) -> str:
     """The verdict already stamped on a target analysis — "A"/"D"/"N".
 
     A duck-typed / fake target carries `.approved` (True/False/None); a live
@@ -974,15 +974,40 @@ def _target_verdict(analysis) -> str:
             return "D"
         return "N"
     icon = None
-    try:
-        from SIL.LCModel import IWfiAnalysis  # noqa: PLC0415
-        icon = IWfiAnalysis(analysis).ApprovalStatusIcon
-    except Exception:
-        icon = getattr(analysis, "ApprovalStatusIcon", None)
+    read_err = None
+    if _is_dotnet_object(analysis):
+        try:
+            from SIL.LCModel import IWfiAnalysis  # noqa: PLC0415
+            icon = IWfiAnalysis(analysis).ApprovalStatusIcon
+        except Exception as exc:  # noqa: BLE001 -- reported when not parser-only
+            read_err = exc
+            icon = None
+    if icon is None:
+        try:
+            icon = getattr(analysis, "ApprovalStatusIcon", None)
+        except Exception as exc:  # noqa: BLE001
+            read_err = read_err or exc
+            icon = None
     if icon == 1:
         return "A"
     if icon == 2:
         return "D"
+    if read_err is not None:
+        owner_guid = _guid_str(analysis) or "?"
+        if on_error is not None:
+            on_error(read_err)
+        else:
+            _report_texts_drop(dropped, DroppedItemRecord(
+                owner_kind="WfiAnalysis",
+                owner_guid=owner_guid,
+                owner_label="",
+                field_name="HumanEvaluation",
+                item_name="",
+                item_guid="",
+                reason=("existing target analysis verdict could not be read "
+                        "for the dedup check, so this analysis may be "
+                        f"duplicated: {type(read_err).__name__}: {read_err}"),
+            ), ctx)
     return "N"
 
 
@@ -1016,7 +1041,7 @@ def _obj_form_texts(obj, ops, handles, on_error=None) -> frozenset:
 
 
 def _target_analysis_fingerprint(analysis, wa_ops, mb_ops, gl_ops, handles,
-                                 on_error=None):
+                                 on_error=None, *, dropped=None, ctx=None):
     """The same structural fingerprint as `_plan_analysis_fingerprint`, read off
     an EXISTING target analysis (its reproduced morph bundles + glosses)."""
     mbs = _texts._safe(lambda: list(wa_ops.GetMorphBundles(analysis) or []),
@@ -1027,7 +1052,9 @@ def _target_analysis_fingerprint(analysis, wa_ops, mb_ops, gl_ops, handles,
         gls = _texts._safe(lambda: list(wa_ops.GetGlosses(analysis) or []),
                            on_error=on_error) or []
     gl_fp = tuple(_obj_form_texts(g, gl_ops, handles, on_error) for g in gls)
-    return (_target_verdict(analysis), mb_fp, gl_fp)
+    verdict = _target_verdict(
+        analysis, dropped=dropped, ctx=ctx, on_error=on_error)
+    return (verdict, mb_fp, gl_fp)
 
 
 def _analysis_fp_index(ctx, cache, wordform, wa_ops, mb_ops, gl_ops, handles,
@@ -1060,8 +1087,9 @@ def _analysis_fp_index(ctx, cache, wordform, wa_ops, mb_ops, gl_ops, handles,
                         "be read for the dedup check, so analyses may be "
                         f"duplicated: {type(exc).__name__}: {exc}")), ctx)
     for a in existing:
-        fp = _target_analysis_fingerprint(a, wa_ops, mb_ops, gl_ops, handles,
-                                          on_error)
+        fp = _target_analysis_fingerprint(
+            a, wa_ops, mb_ops, gl_ops, handles, on_error,
+            dropped=dropped, ctx=ctx)
         idx.setdefault(fp, a)
     cache[key] = idx
     return idx
