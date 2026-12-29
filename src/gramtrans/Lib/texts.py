@@ -2114,7 +2114,9 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
                         category=GrammarCategory.TEXTS,
                     )
                     continue
-            _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h)
+            _write_segment_fields(
+                seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h,
+                dropped=dropped, ctx=ctx, owner_label=plan.title)
             _apply_segment_notes(seg_plan, tgt_seg, dropped, ctx)
             # US2: analyses + AnalysesRS alignment.
             _wordforms.apply_analyses(
@@ -2132,7 +2134,8 @@ def source_of(ctx):
     return getattr(ctx, "source_handle", None)
 
 
-def _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h):
+def _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h, *,
+                          dropped, ctx=None, owner_label=""):
     """Non-destructive per-WS write of free/literal translation (FR-021).
 
     Never blanks a populated target alt from an empty source alt — only source
@@ -2141,12 +2144,53 @@ def _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h):
         tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
         h = tgt_id2h.get(tgt_id)
         if h is not None and text:
-            _safe(lambda t=text, hh=h: seg_ops.SetFreeTranslation(tgt_seg, t, hh))
+            _apply_segment_translation_write(
+                lambda t=text, hh=h: seg_ops.SetFreeTranslation(tgt_seg, t, hh),
+                field_name="FreeTranslation",
+                seg_plan=seg_plan,
+                tgt_id=tgt_id,
+                text=text,
+                dropped=dropped,
+                ctx=ctx,
+                owner_label=owner_label,
+                action_label="free translation set")
     for src_id, text in (seg_plan.literal_translation or {}).items():
         tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
         h = tgt_id2h.get(tgt_id)
         if h is not None and text:
-            _safe(lambda t=text, hh=h: seg_ops.SetLiteralTranslation(tgt_seg, t, hh))
+            _apply_segment_translation_write(
+                lambda t=text, hh=h: seg_ops.SetLiteralTranslation(tgt_seg, t, hh),
+                field_name="LiteralTranslation",
+                seg_plan=seg_plan,
+                tgt_id=tgt_id,
+                text=text,
+                dropped=dropped,
+                ctx=ctx,
+                owner_label=owner_label,
+                action_label="literal translation set")
+
+
+def _apply_segment_translation_write(thunk, *, field_name, seg_plan, tgt_id, text,
+                                     dropped, ctx=None, owner_label="",
+                                     action_label):
+    """Issue #900: segment translation multistring writes must not vanish in `_safe`."""
+    try:
+        thunk()
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        _log.warning(
+            "apply_texts: segment %s %s failed for ws %s: %s",
+            seg_plan.source_guid, action_label, tgt_id, exc)
+        drop = DroppedItemRecord(
+            owner_kind="Segment",
+            owner_guid=seg_plan.source_guid or "?",
+            owner_label=owner_label or "",
+            field_name=field_name,
+            item_name=str(tgt_id),
+            item_guid="",
+            reason=f"{action_label} failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 def _first_mapped(ws_dict, ws_map, tgt_id2h) -> Optional[str]:
