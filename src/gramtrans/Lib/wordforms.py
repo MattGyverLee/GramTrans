@@ -1616,13 +1616,31 @@ _BUNDLE_REF_GETTERS = (
     ("InflTypeRA", "GetInflType"),
 )
 
+_BUNDLE_REF_READ_FAILED = object()
 
-def _bundle_referent(source_ops, bundle, field_name, getter_name):
+
+def _bundle_referent(source_ops, bundle, field_name, getter_name, *,
+                     dropped=None, ctx=None, bundle_guid="?", context_label="",
+                     form=None):
     """Read a bundle's referent object (ops getter, else raw RA attribute)."""
     if source_ops is not None:
         fn = getattr(source_ops, getter_name, None)
         if fn is not None:
-            val = _texts._safe(lambda: fn(bundle))
+            read_err: list = []
+            val = _texts._safe(lambda: fn(bundle), on_error=read_err.append)
+            if read_err:
+                exc = read_err[0]
+                _report_texts_drop(dropped, DroppedItemRecord(
+                    owner_kind="WfiMorphBundle",
+                    owner_guid=bundle_guid or "?",
+                    owner_label=context_label,
+                    field_name=field_name,
+                    item_name=_first_text(form or {}),
+                    item_guid="",
+                    reason=("bundle referent could not be read from the source: "
+                            f"{type(exc).__name__}: {exc}"),
+                ), ctx)
+                return _BUNDLE_REF_READ_FAILED
             if val is not None:
                 return val
     return getattr(bundle, field_name, None)
@@ -1681,7 +1699,13 @@ def plan_morph_bundles(analysis, target, ctx, dropped, context_label="") -> List
             )
         refs = {}
         for field_name, getter_name in _BUNDLE_REF_GETTERS:
-            referent = _bundle_referent(mb_ops, bundle, field_name, getter_name)
+            referent = _bundle_referent(
+                mb_ops, bundle, field_name, getter_name,
+                dropped=dropped, ctx=ctx, bundle_guid=bundle_guid,
+                context_label=context_label, form=form)
+            if referent is _BUNDLE_REF_READ_FAILED:
+                refs[field_name] = None
+                continue
             ref = _resolve_ref(ctx, target, field_name, referent)
             refs[field_name] = ref
             if ref is not None and not ref.resolved:

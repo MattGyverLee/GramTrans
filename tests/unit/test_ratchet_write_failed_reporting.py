@@ -178,8 +178,6 @@ _SAFE_ALLOWLIST = {
         "None checked -> drop record",
     ("Lib/wordforms.py", "apply_morph_bundles", "Create"):
         "None checked -> drop record",
-    ("Lib/wordforms.py", "_bundle_referent", "fn"):
-        "dual read path; present-but-unresolved reports downstream",
 }
 
 
