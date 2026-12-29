@@ -646,7 +646,8 @@ def assert_substitution_admissible(class_name: str, roster: NaturalKeyRoster) ->
 
 #: The roster classes whose key this module knows how to build. A roster class
 #: not listed keeps the FR-085 refusal (``IdentityRemapRecord.covers``).
-REMAP_KEYED_CLASSES: tuple = ("ReversalIndex", "ReversalIndexEntry", "LexEntryInflType")
+REMAP_KEYED_CLASSES: tuple = (
+    "ReversalIndex", "ReversalIndexEntry", "LexEntryInflType", "StStyle")
 
 #: LexEntryInflType's key is scoped to this owning field of the LexDb (the
 #: variant-entry-types list) and, below the list, to possibilities nested
@@ -705,7 +706,8 @@ class _KeyBuilder:
         if mk not in self._memo:
             self._memo[mk] = None          # cycle guard
             fn = {"ReversalIndex": self._ri, "ReversalIndexEntry": self._rie,
-                  "LexEntryInflType": self._leit}.get(cls)
+                  "LexEntryInflType": self._leit,
+                  "StStyle": self._ststyle}.get(cls)
             self._memo[mk] = fn(guid) if fn else None
         return self._memo[mk]
 
@@ -765,6 +767,15 @@ class _KeyBuilder:
         tag = self.side.default_analysis
         name = self.side.alt(obj.get("Name"), tag)
         return ("LexEntryInflType", tag, name) if name else None
+
+    def _ststyle(self, guid):
+        """(exact Name) -- #311: StStyle.Name is a plain Unicode string, not
+        a multistring, so the field-plane value is the key itself. A
+        non-string value (a reader shape this key does not understand) has
+        no key and is never matched, rather than stringified into one."""
+        obj = self._obj("StStyle", guid)
+        name = (obj or {}).get("Name")
+        return ("StStyle", name) if isinstance(name, str) and name else None
 
 
 def build_identity_remap_record(

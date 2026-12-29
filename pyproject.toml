@@ -53,8 +53,12 @@ dependencies = [
     # >=4.14.0 (current floor, flexicon issues #985/#986): the example sync
     # keeps each CmTranslation's GUID and keeps untyped translations. Below it
     # they get new GUIDs / are dropped with only a log line (GramTrans #313,
-    # #318). Not on PyPI until flexicon's next release: install flexicon from
-    # its main branch first (regression.yml does).
+    # #318). Also carries StStyleOperations (flexicon #1045:
+    # FLExProject.StStyles.CopyFromStyle), which GramTrans #311 phase 2
+    # creates user styles through; below it the transfer reports each style
+    # untransferred instead of creating it. Not on PyPI until flexicon's
+    # next release: install flexicon from its main branch first
+    # (regression.yml does).
     "pyflexicon>=4.14.0",
     "PyQt6>=6.4",
 ]

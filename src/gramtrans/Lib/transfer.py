@@ -554,11 +554,15 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                     f"not be filled: {type(_exc).__name__}: {_exc}"),
         ))
 
+    # Issue #311 phase 2: transfer user-created styles BEFORE the dispatch
+    # loops copy rich text naming them; stock styles link, divergent
+    # same-name definitions follow the conflict-mode rules (LINK default --
+    # styles have no category; see Lib/styles.py).
     if __package__:
-        from .styles import report_missing_user_styles as _report_missing_user_styles
+        from .styles import transfer_user_styles as _transfer_user_styles
     else:
-        from styles import report_missing_user_styles as _report_missing_user_styles  # type: ignore
-    _report_missing_user_styles(
+        from styles import transfer_user_styles as _transfer_user_styles  # type: ignore
+    _transfer_user_styles(
         source, target, _dropped, context=plan.context)
 
     if _log.isEnabledFor(logging.DEBUG):

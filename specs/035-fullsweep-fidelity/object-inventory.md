@@ -133,8 +133,9 @@ Sorted by GrammarCategory, then class. "GUID preserved?" cites the create call.
 | FsComplexValue | Complex feature value | AFFIXES, STEMS | `Lib/categories.py:13345` `_add_complex_value` (`IFsComplexValueFactory`) <- `_apply_feat_struc_rows` (`:13483`) <- `_wire_msa_infl_feats` (`:12900`) / `_wire_owner_feat_strucs` (`:13009`) | not probed by T045h (create site only) | Added by T045h. Post-pass; category = FsFeatStruc's (`_FEAT_STRUC_OWNER_CATEGORIES`). |
 | PhIterationContext | Rule iteration context | PHONOLOGICAL_RULES | `Lib/categories.py:19399`, `:19485` (`_phon_rule_apply_body`) | not probed by T045h (create site only) | Added by T045h. |
 | PhPhonRuleFeat | Rule feature (phonological) | PHONOLOGICAL_RULES | `Lib/categories.py:17835-17837` `_create_rule_feat` (`IPhPhonRuleFeatFactory`) | not probed by T045h (create site only) | Added by T045h. |
+| StStyle | Paragraph/character style | (pre-pass, no category) | `Lib/styles.py` `transfer_user_styles` -> flexicon `StStyles.CopyFromStyle` (`IStStyleFactory`) | yes -- source GUID preserved; failure -> DroppedItemRecord | #311 phase 2: user-created styles (`IsBuiltIn` false) only, matched by NAME; stock styles link to the same-name target style, never duplicated; BasedOn/Next rewired by name. |
 
-**Distinct LCM classes in TABLE 1: 76** (65 plus the nine T045h/T069 additions plus FsOpenFeature #309 plus VirtualOrdering #310; 81 rows; `FsFeatStrucType`, `FsClosedFeature`,
+**Distinct LCM classes in TABLE 1: 77** (65 plus the nine T045h/T069 additions plus FsOpenFeature #309 plus VirtualOrdering #310 plus StStyle #311; 82 rows; `FsFeatStrucType`, `FsClosedFeature`,
 `LexEntryType`, `CmSemanticDomain`, `PartOfSpeech`, `MoStemMsa`, `LexExampleSentence`,
 `ReversalIndexEntry` each appear more than once because they are created at more than one
 site or under more than one category.)

@@ -233,7 +233,7 @@ def test_virtual_ordering_in_scope_only():
     floor = C.load_coverage_floor()
     assert "VirtualOrdering" in floor.in_scope_classes
     assert "VirtualOrdering" not in floor.excluded_present_unmeasured
-    assert census.REQUIRED_CLASS_COUNT == 80
+    assert census.REQUIRED_CLASS_COUNT == 81  # 80 here + StStyle (#311)
     cl = census.derive_class_list()
     assert "VirtualOrdering" in cl.required_classes
     cmap = C.load_class_category_map()

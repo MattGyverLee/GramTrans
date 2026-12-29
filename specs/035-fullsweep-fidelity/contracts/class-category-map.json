@@ -1068,6 +1068,17 @@
       "qualifier": "LCM auto-segments when Contents is set; the code deletes and re-creates each segment at its existing offset. Segment NotesOS is NOT reproduced -- one drop record per note."
     },
     {
+      "class": "StStyle",
+      "owning_feature_system": null,
+      "categories": [],
+      "also_created_via": [],
+      "unmapped_reason": "post-pass-no-category",
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Issue #311 phase 2: user-created styles (IsBuiltIn false) are created in the Move pre-pass (Lib/styles.py transfer_user_styles -> flexicon StStyles.CopyFromStyle, GUID preserved), matched by NAME; stock styles link to the same-name target style and are never duplicated. No GrammarCategory dispatches it, so no category may claim coverage of it; measured by the name-keyed comparator (Lib/styles.compare_styles_by_name) and the natural-key identity roster (exact Name)."
+    },
+    {
       "class": "StText",
       "owning_feature_system": null,
       "categories": [

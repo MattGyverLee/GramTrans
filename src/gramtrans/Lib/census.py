@@ -317,14 +317,17 @@ NOT_EVALUATED_CLASS_REASONS: dict = {
     "CmAnthroItem": "OUT_OF_SCOPE_CLASS",
 }
 
-#: CP-1's arithmetic: `in_scope_classes` (80) + `census_additions` (0). Held as
+#: CP-1's arithmetic: `in_scope_classes` (81) + `census_additions` (0). Held as
 #: a constant so a change in either truth source has to be a deliberate edit
 #: here as well as there.
 #:
 #: NOTE ON THE TWO COUNTS. This is the REQUIRED class count of
 #: fidelity-census.md 3.2 (72 when written; 80 since T045h/T069, which put 11
 #: classes in the floor and emptied the 3-entry additions ledger:
-#: 69 + 11 + 0; 80 since #310 (`VirtualOrdering` promoted); 79 since #309 (`FsOpenFeature` promoted); 78 since T073 moved `CmPerson` and `CmDomainQ`
+#: 69 + 11 + 0; 79 since #309 (`FsOpenFeature` promoted); 80 since #310
+#: (`VirtualOrdering` promoted); 81 since #311 phase 2 (`StStyle` promoted,
+#: name-keyed comparator in `Lib/styles.py`); 78 since T073 moved
+#: `CmPerson` and `CmDomainQ`
 #: to the floor's `excluded_template_furniture_natural_key` list -- stock template
 #: furniture the engine has no create site for, measured by a natural key by the
 #: 035 harness rather than by GUID accounting; see
@@ -335,7 +338,7 @@ NOT_EVALUATED_CLASS_REASONS: dict = {
 #: they got in. The artifact's `required_class_count` is therefore emitted as
 #: the ROW count (invariant 1 is `len(classes) == required_class_count` and is
 #: what the validator enforces); `REQUIRED_CLASS_COUNT` stays the CP-1 figure.
-REQUIRED_CLASS_COUNT: int = 80
+REQUIRED_CLASS_COUNT: int = 81
 
 
 # ---------------------------------------------------------------------------
@@ -1660,6 +1663,10 @@ def unmeasurable_errors(*readings) -> tuple:
 #: assumed once for all of them.
 WS_SCOPE_VERNACULAR = "default_vernacular"
 WS_SCOPE_ANALYSIS = "default_analysis"
+#: #311: `StStyle.Name` is a plain Unicode string, not a multistring -- the
+#: key needs no writing system at all. A distinct scope token (not a silent
+#: analysis-WS fallback) so no reader mistakes it for a multistring alt.
+WS_SCOPE_PLAIN = "plain_unicode_name"
 
 
 @dataclass(frozen=True)
@@ -1703,7 +1710,8 @@ class NaturalKeyDefinition:
     roster_source: str
 
     def __post_init__(self) -> None:
-        if self.ws_scope not in (WS_SCOPE_VERNACULAR, WS_SCOPE_ANALYSIS):
+        if self.ws_scope not in (WS_SCOPE_VERNACULAR, WS_SCOPE_ANALYSIS,
+                                 WS_SCOPE_PLAIN):
             raise CensusError(
                 "NaturalKeyDefinition.ws_scope for "
                 + repr(self.object_class) + " is " + repr(self.ws_scope)
@@ -1772,6 +1780,16 @@ NATURAL_KEY_DEFINITIONS: dict = {
     "WfiWordform": NaturalKeyDefinition(
         "WfiWordform", "Form", WS_SCOPE_VERNACULAR,
         "Form (default vernacular alt), exact and case-sensitive",
+        roster_source=ROSTER_SOURCE_035,
+    ),
+    # #311 phase 2: style identity across projects is the NAME (stock styles
+    # carry per-project GUIDs; rich-text runs reference styles by name).
+    # Admitted on 035's roster in the same change; the definition comparator
+    # (type, based-on, next, Rules/props) is Lib/styles.compare_styles_by_name.
+    "StStyle": NaturalKeyDefinition(
+        "StStyle", "Name", WS_SCOPE_PLAIN,
+        "Name (plain Unicode string, no writing system), exact and "
+        "case-sensitive, within LangProject.StylesOC",
         roster_source=ROSTER_SOURCE_035,
     ),
 }
@@ -1893,6 +1911,10 @@ def _ws_handle_for(handle, ws_scope: str):
     secondary vernacular would have fabricated 16 matches on `Yi Sichuan`
     alone (the roster's measured counterexample).
     """
+    if ws_scope == WS_SCOPE_PLAIN:
+        # No writing system is involved (#311 StStyle.Name); a non-None
+        # marker keeps "key not computable" distinct from "no WS needed".
+        return WS_SCOPE_PLAIN
     getter = (
         "GetDefaultVernacularWSHandle" if ws_scope == WS_SCOPE_VERNACULAR
         else "GetDefaultAnalysisWSHandle"
@@ -1931,6 +1953,11 @@ def natural_key_of(obj, definition: NaturalKeyDefinition, ws_handle) -> Optional
     `test_auto_generated_natural_class_names_are_ineligible` red by reporting
     the wrong reason.
     """
+    if definition.ws_scope == WS_SCOPE_PLAIN:
+        # Plain Unicode property (#311 StStyle.Name): the string IS the key,
+        # exact and unchanged, no writing-system alt involved.
+        prop = getattr(obj, definition.property_name, None)
+        return prop if isinstance(prop, str) and prop else None
     if ws_handle is None:
         return None
     prop = getattr(obj, definition.property_name, None)
