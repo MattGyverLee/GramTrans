@@ -21493,9 +21493,31 @@ def _build_rule_rc_index(target, phon_data, on_error=None):
     }
 
 
-def _target_object_by_guid(target, guid_str):
+_TARGET_GUID_READ_FAILED = object()
+
+
+def _report_target_object_read_failure(context, guid_str, exc) -> None:
+    """Issue #938: ``target.Object`` failures are reported, not 'absent'."""
+    record = DroppedItemRecord(
+        owner_kind="CmObject",
+        owner_guid=(guid_str or "?").lower(),
+        owner_label="",
+        field_name="Guid",
+        item_name=f"guid={_short_guid(guid_str)}",
+        item_guid=(guid_str or "").lower(),
+        reason=(
+            "target phon-rule referent could not be read by GUID, so wiring "
+            f"may be left unset: {type(exc).__name__}: {exc}"),
+    )
+    _report_phon_rule_drop_sink(None, record, context=context)
+
+
+def _target_object_by_guid(target, guid_str, *, context=None):
     """The target object with GUID ``guid_str`` (flexicon ``Object()``), or
-    None when the target has no such object."""
+    None when the target has no such object.
+
+    Returns ``_TARGET_GUID_READ_FAILED`` when ``Object`` raised (reported:
+    failure ≠ absent)."""
     if not guid_str or target is None:
         return None
     lookup = getattr(target, "Object", None)
@@ -21503,11 +21525,12 @@ def _target_object_by_guid(target, guid_str):
         return None
     try:
         return lookup(guid_str)
-    except Exception:  # noqa: BLE001 -- FP_ParameterError: no such object
-        return None
+    except Exception as exc:  # noqa: BLE001 -- failure != missing referent
+        _report_target_object_read_failure(context, guid_str, exc)
+        return _TARGET_GUID_READ_FAILED
 
 
-def _rule_feat_resolution(src_prf, index):
+def _rule_feat_resolution(src_prf, index, *, context=None):
     """``(existing_target_prf, target_item)`` for a source `PhPhonRuleFeat`.
 
     ``existing_target_prf`` is the target rule feature found by the source
@@ -21526,7 +21549,8 @@ def _rule_feat_resolution(src_prf, index):
     hit = index["prf_by_item"].get(ig)
     if hit is not None:
         return hit, None
-    return None, _target_object_by_guid(index.get("target"), ig)
+    return None, _target_object_by_guid(
+        index.get("target"), ig, context=context)
 
 
 def _create_rule_feat(src_prf, target_item, index):
@@ -21589,9 +21613,12 @@ def _resolve_rule_rc_item(context, rc_attr, src_item, index):
         found, _basis = _resolve_scoped_referent(
             context, src_item, index["pos_by_guid"], "PartOfSpeech")
         return found
-    existing, target_item = _rule_feat_resolution(src_item, index)
+    existing, target_item = _rule_feat_resolution(
+        src_item, index, context=context)
     if existing is not None:
         return existing
+    if target_item is _TARGET_GUID_READ_FAILED:
+        return None
     if target_item is None:
         return None
     return _create_rule_feat(src_item, target_item, index)
@@ -21620,9 +21647,12 @@ def _rule_rc_target_key(context, rc_attr, src_item, index):
         found, _basis = _resolve_scoped_referent(
             context, src_item, index["pos_by_guid"], "PartOfSpeech")
         return (_guid_str_from(found) or None) if found is not None else None
-    existing, _target_item = _rule_feat_resolution(src_item, index)
+    existing, target_item = _rule_feat_resolution(
+        src_item, index, context=context)
     if existing is not None:
         return _guid_str_from(existing) or None
+    if target_item is _TARGET_GUID_READ_FAILED:
+        return None
     return None
 
 
