@@ -85,6 +85,7 @@ Sorted by GrammarCategory, then class. "GUID preserved?" cites the create call.
 | LexEntryRef | Complex-form / variant reference | AFFIXES, STEMS (created only in the STEMS tail) | `Lib/categories.py:6822` (`_create_entryref_container`), driven by `_run_entryref_create_pass` (`:6825`) | yes -- `ILexEntryRefFactory.Create(Guid)`; on failure returns `None` and the ref is DROP_REPORTED, never minted | The create pass is invoked ONLY from `stems_execute_action` (`:7714`) -- see G3. |
 | LexReference | Lexical relation | (post-pass, no category) | `Lib/categories.py:5219` | yes -- `ILexReferenceFactory.Create(guid, targetLexRefType)`; failure -> logged + DroppedItemRecord | The factory itself adds it to `lexRefType.MembersOC`. |
 | CmPicture | Sense picture | AFFIXES, STEMS (per sense) | `Lib/pictures.py:448` (raw path); `Lib/pictures.py:490` (`Senses.AddPicture` seam) | raw path: yes (`_create_owned_via_factory`). Seam path: NO -- `AddPicture` has no guid parameter | The seam is the happy path when the binary is present; the raw path is the dedup-reuse / missing-binary fallback. |
+| VirtualOrdering | Custom virtual-list order (entry/sense) | AFFIXES, STEMS (final pass) | `Lib/virtual_ordering.py` `reproduce_virtual_orderings` (flexicon `VirtualOrdering.Create` + `ApplySyncableProperties`) | yes -- `Create(owner, field, guid=source guid)`; an existing target row for the same owner+field is updated in place | Queued at the entry/sense closure sites, written once owners and `ItemsRS` members exist in the target; members remapped via `identity_remap`, unresolvable members reported per item (#310). |
 | CmFile | Picture file record | AFFIXES, STEMS (per sense) | `Lib/pictures.py:457` (raw path); implicitly by `AddPicture` | raw path: yes. Seam path: NO | Owned under the "Local Pictures" `CmFolder`; `InternalPath` must be set AFTER ownership. |
 | CmFolder | Picture folder ("Local Pictures") | AFFIXES, STEMS (once per target) | `Lib/pictures.py:422` | NO -- deliberately EXEMPT, documented in-code at `:417-423` | Target-side container with no source counterpart. |
 | MoInflAffixSlot | Affix slot | SLOTS | `Lib/categories.py:7414`; also `Lib/transfer.py:855` | yes -- `IMoInflAffixSlotFactory.Create(Guid)` + `_safe_add_to_owner` | Owner `POS.AffixSlotsOC`. |
@@ -133,7 +134,7 @@ Sorted by GrammarCategory, then class. "GUID preserved?" cites the create call.
 | PhIterationContext | Rule iteration context | PHONOLOGICAL_RULES | `Lib/categories.py:19399`, `:19485` (`_phon_rule_apply_body`) | not probed by T045h (create site only) | Added by T045h. |
 | PhPhonRuleFeat | Rule feature (phonological) | PHONOLOGICAL_RULES | `Lib/categories.py:17835-17837` `_create_rule_feat` (`IPhPhonRuleFeatFactory`) | not probed by T045h (create site only) | Added by T045h. |
 
-**Distinct LCM classes in TABLE 1: 75** (65 plus the nine T045h/T069 additions plus FsOpenFeature #309; 80 rows; `FsFeatStrucType`, `FsClosedFeature`,
+**Distinct LCM classes in TABLE 1: 76** (65 plus the nine T045h/T069 additions plus FsOpenFeature #309 plus VirtualOrdering #310; 81 rows; `FsFeatStrucType`, `FsClosedFeature`,
 `LexEntryType`, `CmSemanticDomain`, `PartOfSpeech`, `MoStemMsa`, `LexExampleSentence`,
 `ReversalIndexEntry` each appear more than once because they are created at more than one
 site or under more than one category.)

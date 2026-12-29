@@ -46,9 +46,8 @@ CYCLE20_UNLISTED = frozenset({
     "ScrBookAnnotations", "ScrBookRef", "ScrCheckRun", "ScrDraft",
     "ScrImportP6Project", "ScrImportSFFiles", "ScrImportSet", "ScrMarkerMapping",
     "ScrRefSystem", "ScrScriptureNote", "ScrSection", "Scripture", "StStyle",
-    "VirtualOrdering",
 })
-assert len(CYCLE20_UNLISTED) == 44
+assert len(CYCLE20_UNLISTED) == 43
 
 CORPUS_JSON = FLOOR_JSON.parent / "class-presence-corpus.json"
 
@@ -67,17 +66,18 @@ def _write(tmp_path, doc) -> Path:
 # ---- derive_class_list: CP-1, CP-4 and the count -------------------------
 
 
-def test_derive_class_list_measures_exactly_79_required_classes():
-    """T073: 80 -> 78 (CmPerson/CmDomainQ out); #309: 78 -> 79 (FsOpenFeature in)."""
+def test_derive_class_list_measures_exactly_80_required_classes():
+    """T073: 80 -> 78 (CmPerson/CmDomainQ out); #309: 78 -> 79 (FsOpenFeature
+    in); #310: 79 -> 80 (VirtualOrdering in)."""
     cl = census.derive_class_list()
     assert cl.derivation_check["result"] == "match"       # CP-1
-    assert len(cl.required_classes) == 79
-    assert census.REQUIRED_CLASS_COUNT == 79
+    assert len(cl.required_classes) == 80
+    assert census.REQUIRED_CLASS_COUNT == 80
     # 69 original floor classes + 9 T045h classes still in scope + 0 additions
-    # + FsOpenFeature (#309).
-    assert len(cl.required_classes) == 69 + len(IN_SET) + len(census.CENSUS_ADDITIONS) + 1
+    # + FsOpenFeature (#309) + VirtualOrdering (#310).
+    assert len(cl.required_classes) == 69 + len(IN_SET) + len(census.CENSUS_ADDITIONS) + 2
     # Row count = required + the two abstract excluded_not_measurable rows.
-    assert cl.required_class_count == 81
+    assert cl.required_class_count == 82
     # The two moved classes get no census row at all (advisory inventory only).
     assert not ({"CmPerson", "CmDomainQ"} & set(cl.classes))
 
@@ -121,11 +121,12 @@ def test_shipped_floor_in_set_and_out_set():
     floor = C.load_coverage_floor()
     assert IN_SET <= set(floor.in_scope_classes)
     # T073: 80 -> 78. CmDomainQ/CmPerson are now on the fourth list instead.
-    assert len(floor.in_scope_classes) == 79
+    # #309/#310 promoted FsOpenFeature/VirtualOrdering back to 80.
+    assert len(floor.in_scope_classes) == 80
     assert "CmDomainQ" not in floor.in_scope_classes
     assert set(floor.template_furniture) == {"CmDomainQ", "CmPerson"}
     out = floor.excluded_present_unmeasured
-    assert len(out) == 34 + len(CYCLE20_UNLISTED) == 78
+    assert len(out) == 34 + len(CYCLE20_UNLISTED) == 77
     assert CYCLE20_UNLISTED <= set(out)                 # pinned to the class set
     assert not (CYCLE20_UNLISTED & set(floor.in_scope_classes))
     assert all(reason.strip() for reason in out.values())
@@ -289,7 +290,7 @@ def test_every_present_class_in_the_committed_corpus_is_on_exactly_one_floor_lis
 
 def test_unmeasured_candidates_are_never_worded_as_furniture():
     floor = C.load_coverage_floor()
-    for name in ("VirtualOrdering", "StStyle", "CmBaseAnnotation"):
+    for name in ("StStyle", "CmBaseAnnotation"):
         reason = floor.excluded_present_unmeasured[name]
         assert reason.startswith("UNMEASURED CANDIDATE"), name
         assert "never reported clean" in reason

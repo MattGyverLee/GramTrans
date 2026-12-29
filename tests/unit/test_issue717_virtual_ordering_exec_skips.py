@@ -1,5 +1,6 @@
 """Issue #717: VirtualOrdering drops reach exec_skips with throwaway closure-local
-``dropped=[]`` (entry/sense closure Move + Preview paths)."""
+``dropped=[]`` (entry/sense closure Move + Preview paths). Since #310 the
+ordering queues at the closure site and the final pass emits the drop."""
 from __future__ import annotations
 
 import types
@@ -27,8 +28,10 @@ def test_virtual_ordering_drop_reaches_exec_skips_with_throwaway_dropped(monkeyp
         _exec_skips=[],
         _closure_category=GrammarCategory.AFFIXES,
     )
-    virtual_ordering.report_dropped_virtual_orderings(
+    virtual_ordering.queue_virtual_orderings(
         "LexEntry", entry, ctx, throwaway)
+    # No ItemsRS on this fake: the final pass reports it unreadable.
+    virtual_ordering.reproduce_virtual_orderings(ctx, throwaway)
 
     assert throwaway == []
     assert len(ctx._exec_skips) == 1
@@ -52,7 +55,9 @@ def test_virtual_ordering_still_appends_explicit_local_dropped(monkeypatch):
         virtual_ordering, "_virtual_order_index", lambda _ctx: {entry_guid.lower(): [vo]})
 
     dropped: list = []
-    virtual_ordering.report_dropped_virtual_orderings(
+    # A context that cannot carry the queue falls back to an immediate
+    # drop report -- never silent.
+    virtual_ordering.queue_virtual_orderings(
         "LexSense", entry, object(), dropped)
     assert len(dropped) == 1
     assert dropped[0].field_name == "SensesOS"

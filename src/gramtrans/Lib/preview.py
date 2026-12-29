@@ -1785,6 +1785,19 @@ def build_run_plan(
     _lexical_relation_records = plan_all_lexical_relations(
         context, _resolver_cache, _dropped)
 
+    # Issue #310: VirtualOrdering final pass (Preview twin) -- SAME
+    # settled-copy-set timing as the lexical relations above, because an
+    # ordering's ItemsRS members are other entries/senses that must all
+    # be planned before resolution can be judged. Reports each queued
+    # ordering item that will not resolve in the target; Move's
+    # `reproduce_virtual_orderings` writes the rest.
+    if __package__:
+        from . import virtual_ordering as _virtual_ordering
+    else:
+        import virtual_ordering as _virtual_ordering  # type: ignore
+    _virtual_ordering.plan_virtual_orderings(
+        context, _dropped, identity_remap=identity_remap)
+
     # Feature 025 (full reversals, US1 T018/T019): the reversal closure
     # walk -- SAME single-final-pass timing as `plan_all_lexical_relations`
     # immediately above, run once now that `context._copy_set` is fully

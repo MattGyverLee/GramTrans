@@ -1120,6 +1120,20 @@
       "qualifier": "The raw path preserves the GUID from SegmentPlan.tag_source_guids; the TextTags.Create seam does not. T045d: no ITextTag reference anywhere in installed flexicon, so this class is currently unreachable by the field census (T070)."
     },
     {
+      "class": "VirtualOrdering",
+      "owning_feature_system": null,
+      "categories": [
+        "affixes",
+        "stems"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Issue #310: custom virtual-list order for a transferred entry/sense owner, reproduced in the final pass (Lib/virtual_ordering.py) once owners and ItemsRS members exist in the target."
+    },
+    {
       "class": "WfiAnalysis",
       "owning_feature_system": null,
       "categories": [
