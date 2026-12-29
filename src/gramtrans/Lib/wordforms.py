@@ -1413,7 +1413,9 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
             tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
             h = tgt_id2h.get(tgt_id)
             if text and (h is not None or not tgt_id2h):
-                _texts._safe(lambda t=text, hh=h: mb_ops.SetForm(bundle, t, hh))
+                _apply_morph_bundle_set_form(
+                    mb_ops, bundle, text, h, plan, tgt_id=tgt_id,
+                    dropped=dropped, ctx=ctx)
         # Wire each RESOLVED reference; unresolved stay unset (reported at plan).
         # Issue #168 sweep: MorphRA is the bundle's ALLOMORPH (IMoForm) and is
         # wired by `SetMorph`. It used to go through `SetMorphType`, which
@@ -1424,6 +1426,28 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
         _wire_ref(mb_ops, "SetMorph", bundle, plan.morph_ref, plan, dropped, ctx)
         _wire_ref(mb_ops, "SetInflType", bundle, plan.infl_type_ref, plan, dropped, ctx)
     return None
+
+
+def _apply_morph_bundle_set_form(mb_ops, bundle, text, handle, plan, *, tgt_id,
+                                 dropped, ctx=None):
+    """Issue #898: morph-bundle multistring SetForm must not vanish in `texts._safe`."""
+    try:
+        mb_ops.SetForm(bundle, text, handle)
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        _log.warning(
+            "apply_morph_bundles: WfiMorphBundle SetForm failed for %s ws %s: %s",
+            plan.source_guid, tgt_id, exc)
+        drop = DroppedItemRecord(
+            owner_kind="WfiMorphBundle",
+            owner_guid=plan.source_guid or "?",
+            owner_label="",
+            field_name="Form",
+            item_name=str(tgt_id),
+            item_guid="",
+            reason=f"morph-bundle SetForm failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 # Issue #168: fixed reason for a Move-time morph-bundle reference set failure.
