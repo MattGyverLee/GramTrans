@@ -1978,7 +1978,9 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
     first = getattr(src_apr, "FirstAllomorphRA", None)
     if first is not None:
         try:
-            new_apr.FirstAllomorphRA = copy_set.get(_references._guid_str(first))
+            _verified_write.verified_setattr_or_raise(
+                new_apr, "FirstAllomorphRA",
+                copy_set.get(_references._guid_str(first)), log=_log)
         except Exception as exc:  # noqa: BLE001 -- reported, never silent
             _drop_failed_write(
                 dropped, exc, first, owner_kind="MoAlloAdhocProhib",
@@ -2170,7 +2172,9 @@ def _reproduce_msenv_pos_ra(src_allo, new_allo, ctx, tag, resolver_cache,
     target_pos = _resolve_or_create_msenv_pos(src_pos, ctx, tag, resolver_cache)
     if target_pos is not None:
         try:
-            _cast_moaffix_allomorph(new_allo).MsEnvPartOfSpeechRA = target_pos
+            _verified_write.verified_setattr_or_raise(
+                _cast_moaffix_allomorph(new_allo), "MsEnvPartOfSpeechRA",
+                target_pos, log=_log)
         except Exception as exc:  # noqa: BLE001 -- reported, never silent
             _drop_failed_write(
                 dropped, exc, src_pos, owner_kind="MoAffixAllomorph",
@@ -2660,7 +2664,9 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
         try:
             if new_fs is None:
                 raise ValueError("feature-structure factory created nothing")
-            _cast_moaffix_allomorph(new_allo).MsEnvFeaturesOA = new_fs
+            _verified_write.verified_setattr_or_raise(
+                _cast_moaffix_allomorph(new_allo), "MsEnvFeaturesOA",
+                new_fs, log=_log)
         except Exception as exc:  # noqa: BLE001 -- reported, never silent
             _log.warning(
                 "owned._reproduce_msenv_features_oa: structure create/assign failed "
@@ -2675,8 +2681,10 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
         try:
             if new_cv is None:
                 raise ValueError("closed-value factory created nothing")
-            new_cv.FeatureRA = target_feat
-            new_cv.ValueRA = target_val
+            _verified_write.verified_setattr_or_raise(
+                new_cv, "FeatureRA", target_feat, log=_log)
+            _verified_write.verified_setattr_or_raise(
+                new_cv, "ValueRA", target_val, log=_log)
             specs_coll = new_fs.FeatureSpecsOC
         except Exception as exc:  # noqa: BLE001 -- reported, never silent
             _log.warning(
@@ -2715,7 +2723,9 @@ def _clear_msenv_struct(new_allo) -> None:
     """Never leave an empty structure behind (INV-2). Best-effort: the caller
     has already reported the loss."""
     try:
-        _cast_moaffix_allomorph(new_allo).MsEnvFeaturesOA = None
+        _verified_write.verified_setattr_or_raise(
+            _cast_moaffix_allomorph(new_allo), "MsEnvFeaturesOA", None,
+            log=_log)
     except Exception:  # noqa: BLE001
         _log.debug("owned._clear_msenv_struct: clear failed", exc_info=True)
 

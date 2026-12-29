@@ -93,6 +93,11 @@ if __package__:
     from .verified_write import (
         verified_add as _verified_add,
         verified_insert as _verified_insert,
+        verified_setattr,
+        verified_setattr_or_raise,
+        verified_set_string,
+        verified_set_string_or_raise,
+        verified_write,
     )
 else:
     from models import (  # type: ignore
@@ -132,7 +137,23 @@ else:
     from verified_write import (  # type: ignore
         verified_add as _verified_add,
         verified_insert as _verified_insert,
+        verified_setattr,
+        verified_setattr_or_raise,
+        verified_set_string,
+        verified_set_string_or_raise,
+        verified_write,
     )
+
+
+def _log_scalar_write_failed(label, detail) -> None:
+    """Sink for best-effort scalar writes whose site previously swallowed
+    ``(AttributeError, TypeError)`` with ``pass``: the write is now read
+    back, and a failure is logged instead of vanishing -- but control
+    flow is unchanged (the site still skips, never counts it as landed,
+    and never raises into a flow that was built to continue)."""
+    import logging as _logging
+    _logging.getLogger("gramtrans.Lib.categories").warning(
+        "%s scalar write failed: WRITE_FAILED: %s", label, detail)
 
 
 # ============================================================================
@@ -1806,7 +1827,13 @@ def _copy_multistrings_ws_mapped(src_typed, new_typed, prop_names, *,
             tgt_handle = tgt_handle_by_id.get(tgt_id)
             if tgt_handle is None:
                 continue  # no counterpart target WS -> skip (never wrong handle)
-            tgt_prop.set_String(tgt_handle, mk(text, tgt_handle))
+            # catch=(): a setter exception propagates exactly as before
+            # (each caller owns its sink); a setter that returns normally
+            # but stores nothing raises WRITE_FAILED into that same sink
+            # instead of passing as copied.
+            verified_set_string_or_raise(
+                tgt_prop, tgt_handle, mk(text, tgt_handle),
+                text=text, label=prop_name, catch=())
 
 
 def _report_infl_feature_drop(dropped, *, feat_guid, owner_kind, field_name,
@@ -2127,10 +2154,13 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
         # translate it through the WS mapping when one exists.
         src_ws = getattr(src_feat_typed, "WritingSystem", None)
         if src_ws:
-            new_feat.WritingSystem = ws_map.get(src_ws, src_ws) if ws_map else src_ws
+            verified_setattr_or_raise(
+                new_feat, "WritingSystem",
+                ws_map.get(src_ws, src_ws) if ws_map else src_ws, catch=())
         src_sel = getattr(src_feat_typed, "WsSelector", None)
         if src_sel is not None:
-            new_feat.WsSelector = src_sel
+            verified_setattr_or_raise(
+                new_feat, "WsSelector", src_sel, catch=())
 
         _copy_fs_gloss_fields("FsFeatDefn", src_feat_typed, new_feat, context,
                               ws_map, src_guid)
@@ -2422,24 +2452,19 @@ def _try_wire_complex_feature_type_ra(tgt_feat, tgt_type, *, feat_guid, type_gui
     Returns `(True, "")` when the target feature's `TypeRA` read-back confirms
     `type_guid`. On failure, logs, optionally appends a `DroppedItemRecord`,
     and returns `(False, detail)` (caller emits the matching Skip)."""
-    wire_error = None
-    try:
-        _cast_lcm(tgt_feat, "IFsComplexFeature").TypeRA = _cast_lcm(
-            tgt_type, "IFsFeatStrucType")
-    except (AttributeError, TypeError) as exc:
-        wire_error = f"{type(exc).__name__}: {exc}"
-        log.warning(
-            "complex feature %s: TypeRA assignment raised: %s",
-            feat_guid, wire_error, exc_info=True,
-        )
-    if wire_error is None and _complex_type_ra_readback_matches(tgt_feat, type_guid):
+    # Casts stay inside the write lambda so a cast failure is caught
+    # exactly as the assignment failure was; read-back is the existing
+    # GUID predicate (the cast wrappers are not identity-stable).
+    _ok, _detail = verified_write(
+        lambda: setattr(_cast_lcm(tgt_feat, "IFsComplexFeature"), "TypeRA",
+                        _cast_lcm(tgt_type, "IFsFeatStrucType")),
+        lambda: _complex_type_ra_readback_matches(tgt_feat, type_guid),
+        label="TypeRA assignment", catch=(AttributeError, TypeError),
+        log=log)
+    if _ok:
         return True, ""
-    if wire_error is None:
-        wire_error = (
-            "TypeRA assignment returned normally but read-back does not "
-            f"confirm type_guid={type_guid}"
-        )
-        log.warning("complex feature %s: %s", feat_guid, wire_error)
+    wire_error = _detail
+    log.warning("complex feature %s: %s", feat_guid, wire_error)
     detail = f"WRITE_FAILED: TypeRA -> {type_guid}: {wire_error}"
     if dropped is not None:
         _append_dropped_once(
@@ -6611,26 +6636,15 @@ def _try_wire_adhoc_first_ra(new_rule, field_name, tgt_member, rule_guid, droppe
     import logging as _logging
     log = _logging.getLogger("gramtrans.Lib.categories")
     m_guid = _guid_str_from(tgt_member)
-    write_error = None
-    try:
-        setattr(new_rule, field_name, tgt_member)
-    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
-        write_error = f"{type(exc).__name__}: {exc}"
-        log.warning(
-            "adhoc rule %s: %s assignment failed for member %s: %s",
-            rule_guid, field_name, m_guid, write_error, exc_info=True,
-        )
-    wired = getattr(new_rule, field_name, None)
-    if wired is not None and _guid_str_from(wired) == m_guid:
-        if write_error:
-            log.warning(
-                "adhoc rule %s: %s assignment raised but read-back shows "
-                "member %s present (%s)",
-                rule_guid, field_name, m_guid, write_error,
-            )
+    _ok, _detail = verified_setattr(
+        new_rule, field_name, tgt_member, catch=Exception, log=log)
+    if _ok:
         return True
-    fail_detail = write_error or (
-        f"{field_name} absent on read-back after assignment")
+    log.warning(
+        "adhoc rule %s: %s assignment failed for member %s: %s",
+        rule_guid, field_name, m_guid, _detail,
+    )
+    fail_detail = _detail
     _report_adhoc_drop(dropped, DroppedItemRecord(
         owner_kind=owner_kind,
         owner_guid=rule_guid,
@@ -7215,11 +7229,12 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
             parsed_guid = DotNetGuid.Parse(msa_guid)
             new_msa = factory.Create(parsed_guid)
             # For OA slots the MSA is owned by the rule; set the slot attribute
-            setattr(new_rule, slot_name, new_msa)
+            verified_setattr_or_raise(new_rule, slot_name, new_msa)
             # Wire POS
             tgt_pos = _resolve_pos(src_msa)
             if tgt_pos is not None:
-                new_msa.PartOfSpeechRA = tgt_pos
+                verified_setattr_or_raise(
+                    new_msa, "PartOfSpeechRA", tgt_pos)
             elif src_pos_guid:
                 _report_unresolved_owned_msa_pos(slot_name, msa_guid, src_pos_guid)
         except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
@@ -7256,8 +7271,10 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
             ), ctx=ctx)
         else:
             try:
-                new_rule.HeadLast = head_last
-            except (AttributeError, TypeError) as exc:
+                verified_setattr_or_raise(
+                    new_rule, "HeadLast", head_last,
+                    catch=(AttributeError, TypeError))
+            except (AttributeError, TypeError, RuntimeError) as exc:
                 # Issue #550: HeadLast copy must reach dropped or exec_skips.
                 _report_adhoc_drop(dropped, DroppedItemRecord(
                     owner_kind=class_name,
@@ -7302,7 +7319,8 @@ def _wire_compound_msas(src_rule, new_rule, class_name, target, cache,
                 _iter_all_allomorphs(target), linker_guid)
             if tgt_linker is not None:
                 try:
-                    new_rule.LinkerOA = tgt_linker
+                    verified_setattr_or_raise(
+                        new_rule, "LinkerOA", tgt_linker)
                 except Exception as exc:  # noqa: BLE001 -- LCM/COM assign
                     _report_adhoc_drop(dropped, DroppedItemRecord(
                         owner_kind=class_name,
@@ -9652,10 +9670,11 @@ def _create_target_lex_ref_type(source_type, ctx, dropped, *, record_failure=Tru
     typed = _as_lex_ref_type(new_type) or new_type
     mapping_type = _lex_ref_type_mapping_type(source_type)
     if mapping_type is not None:
-        try:
-            typed.MappingType = mapping_type
-        except (AttributeError, TypeError):
-            pass
+        _ok, _detail = verified_setattr(
+            typed, "MappingType", mapping_type,
+            catch=(AttributeError, TypeError))
+        if not _ok:
+            _log_scalar_write_failed("LexRefType.MappingType", _detail)
     if source is not None:
         try:
             _copy_multistrings_ws_mapped(
@@ -10185,7 +10204,24 @@ def _rebuild_targets_rs_in_source_order(existing, copied_members, *,
                 # NOT assigned; the old sequence stays and the loss is
                 # reported, never counted as a rebuilt order.
                 raise RuntimeError(f"WRITE_FAILED: {_detail}")
-        existing.TargetsRS = fresh
+        # A fresh sequence wrapper cannot read back by identity/GUID/
+        # equality, so confirm by member sequence (identity or GUID,
+        # in order) -- the order is the whole point of the rebuild.
+        def _targets_rs_landed():
+            got = list(getattr(existing, "TargetsRS", None) or [])
+            if len(got) != len(copied_members):
+                return False
+            return all(
+                g is want or (_guid_str_from(want)
+                              and _guid_str_from(g) == _guid_str_from(want))
+                for g, want in zip(got, copied_members))
+
+        _ok, _detail = verified_write(
+            lambda: setattr(existing, "TargetsRS", fresh),
+            _targets_rs_landed, label="TargetsRS",
+            catch=(AttributeError, TypeError))
+        if not _ok:
+            raise RuntimeError(f"WRITE_FAILED: {_detail}")
     except (AttributeError, TypeError, RuntimeError) as exc:
         import logging as _logging
         _logging.getLogger("gramtrans.Lib.categories").warning(
@@ -11777,7 +11813,8 @@ def _create_and_wire_sense_msa(src_sense, new_sense, src_entry, new_entry, conte
         # exactly the never-silent invariant this task exists to restore,
         # so a failure here is now a reported drop, not a pass.
         try:
-            new_sense.MorphoSyntaxAnalysisRA = new_msa
+            verified_setattr_or_raise(
+                new_sense, "MorphoSyntaxAnalysisRA", new_msa)
         except Exception as exc:  # noqa: BLE001 -- never swallow
             kind = _dispatch_msa_subclass(_class_name_of(src_msa))
             _report_dropped_msa(
@@ -13004,7 +13041,11 @@ def _discard_partial_process_rule(rule_obj, entry_ie, was_lexeme_form):
     try:
         if was_lexeme_form:
             if entry_ie.LexemeFormOA is rule_obj:
-                entry_ie.LexemeFormOA = None
+                # Verified, but the fail-soft posture above is preserved:
+                # a WRITE_FAILED lands in the same pass sink as a setter
+                # exception -- a discard must not replace the reported
+                # skip with a crash.
+                verified_setattr_or_raise(entry_ie, "LexemeFormOA", None)
         else:
             entry_ie.AlternateFormsOS.Remove(rule_obj)
     except Exception:  # noqa: BLE001 -- fake surfaces / already detached
@@ -13066,7 +13107,8 @@ def _create_shared_process_context(spec, target):
             "adding it to PhPhonData.ContextsOS failed: "
             "WRITE_FAILED: %s" % _detail)
     try:
-        _cast_lcm(obj, "I" + spec["class"]).FeatureStructureRA = (
+        verified_setattr_or_raise(
+            _cast_lcm(obj, "I" + spec["class"]), "FeatureStructureRA",
             spec["referent"])
     except Exception as exc:  # noqa: BLE001
         return None, "wiring its FeatureStructureRA failed: %s" % exc
@@ -13124,7 +13166,8 @@ def _create_process_graph(new_rule, script, target):
         co_created: list = []
         if row["referent"] is not None:
             try:
-                _cast_lcm(obj, "I" + row["class"]).FeatureStructureRA = (
+                verified_setattr_or_raise(
+                    _cast_lcm(obj, "I" + row["class"]), "FeatureStructureRA",
                     row["referent"])
             except Exception as exc:  # noqa: BLE001
                 return None, None, (
@@ -13219,7 +13262,9 @@ def _create_process_graph(new_rule, script, target):
                         % row["index"]
                     )
                 try:
-                    _cast_lcm(obj, "IMoCopyFromInput").ContentRA = content
+                    verified_setattr_or_raise(
+                        _cast_lcm(obj, "IMoCopyFromInput"), "ContentRA",
+                        content)
                 except Exception as exc:  # noqa: BLE001
                     return None, None, (
                         "wiring output step %d (MoCopyFromInput) ContentRA "
@@ -13329,7 +13374,8 @@ def _reproduce_affix_process(src_rule, src_entry, entry_ie, is_lexeme_form,
         )
 
     if is_lexeme_form and entry_ie.LexemeFormOA is None:
-        entry_ie.LexemeFormOA = new_rule
+        verified_setattr_or_raise(
+            entry_ie, "LexemeFormOA", new_rule, catch=())
         attached_as_lexeme_form = True
     else:
         _ok, _detail = _verified_add(
@@ -13587,7 +13633,8 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
                 context)
             return
         if is_lexeme_form and entry_ie.LexemeFormOA is None:
-            entry_ie.LexemeFormOA = new_allo
+            verified_setattr_or_raise(
+                entry_ie, "LexemeFormOA", new_allo, catch=())
         else:
             _ok, _detail = _verified_add(
                 entry_ie.AlternateFormsOS, new_allo,
@@ -13783,9 +13830,10 @@ def _create_msa_with_guid(target, new_entry, new_sense, subclass, src_guid, pos_
     try:
         # MSAs are owned by the ENTRY; the sense only references one.
         for attr, value in pos_fields.items():
-            setattr(new_msa, attr, value)
+            verified_setattr_or_raise(new_msa, attr, value)
         if new_sense is not None:
-            new_sense.MorphoSyntaxAnalysisRA = new_msa
+            verified_setattr_or_raise(
+                new_sense, "MorphoSyntaxAnalysisRA", new_msa)
     except Exception as exc:  # noqa: BLE001
         _log_guid_fallback(subclass, src_guid, exc)
         return None
@@ -13966,7 +14014,8 @@ def _create_via_wrapper_or_reuse(create_fn, new_entry, subclass, pos_fields,
 
     if new_sense is not None:
         try:
-            new_sense.MorphoSyntaxAnalysisRA = new_msa
+            verified_setattr_or_raise(
+                new_sense, "MorphoSyntaxAnalysisRA", new_msa)
         except Exception as wire_exc:  # noqa: BLE001 -- never let this be silent
             _report_dropped_msa(
                 dropped, src_entry, src_msa, subclass,
@@ -14369,6 +14418,7 @@ def _wire_stratum(src_piece, new_piece, target, context=None, *,
     (issue #132 never-silent batch) instead of leaving the reference dangling
     with no report line."""
     from SIL.LCModel import ICmObject
+    write_detail = None
     try:
         src_stratum = getattr(src_piece, "StratumRA", None)
         if src_stratum is None:
@@ -14376,8 +14426,17 @@ def _wire_stratum(src_piece, new_piece, target, context=None, *,
         sg = str(ICmObject(src_stratum).Guid).lower()
         for tgt_stratum in target.Strata.GetAll():
             if str(ICmObject(tgt_stratum).Guid).lower() == sg:
-                new_piece.StratumRA = tgt_stratum
-                return
+                _ok, _detail = verified_setattr(
+                    new_piece, "StratumRA", tgt_stratum,
+                    catch=(AttributeError, TypeError))
+                if _ok:
+                    return
+                # Resolved but not landed (raised or silently stored
+                # nothing): fall through to the same exec_skips sink as
+                # the not-in-target case below, with a WRITE_FAILED
+                # detail instead of returning as if wired.
+                write_detail = _detail
+                break
     except (AttributeError, TypeError):
         return
     cat = category
@@ -14399,6 +14458,8 @@ def _wire_stratum(src_piece, new_piece, target, context=None, *,
         source_guid=str(guid).lower(),
         reason=SkipReason.DEPENDENCY_UNRESOLVED,
         detail=(
+            f"WRITE_FAILED: StratumRA -> {sg}: {write_detail}"
+            if write_detail else
             f"StratumRA references stratum {sg} but that stratum is not in the "
             "target; reference left unwired (FR-336)"),
     ))
@@ -15197,7 +15258,7 @@ def _get_or_create_feat_struc(target, target_msa, struc_guid, type_guid,
             except Exception:  # noqa: BLE001
                 return None
     try:
-        setattr(target_msa, attr, struc)
+        verified_setattr_or_raise(target_msa, attr, struc)
     except Exception as exc:  # noqa: BLE001 -- issue #132: never orphan Create()
         import logging as _logging
         _logging.getLogger("gramtrans.Lib.categories").warning(
@@ -15208,7 +15269,8 @@ def _get_or_create_feat_struc(target, target_msa, struc_guid, type_guid,
         tgt_type = _resolve_target_by_guid(target, type_guid)
         if tgt_type is not None:
             try:
-                struc.TypeRA = _cast_lcm(tgt_type, "IFsFeatStrucType")
+                verified_setattr_or_raise(
+                    struc, "TypeRA", _cast_lcm(tgt_type, "IFsFeatStrucType"))
             except Exception as exc:  # noqa: BLE001
                 import logging as _logging
                 _logging.getLogger("gramtrans.Lib.categories").warning(
@@ -15238,8 +15300,8 @@ def _add_closed_value(target, struc, spec_guid, tgt_feat, tgt_val):
                 return False
     try:
         cv = _cast_lcm(cv, "IFsClosedValue")
-        cv.FeatureRA = tgt_feat
-        cv.ValueRA = tgt_val
+        verified_setattr_or_raise(cv, "FeatureRA", tgt_feat)
+        verified_setattr_or_raise(cv, "ValueRA", tgt_val)
     except Exception:  # noqa: BLE001
         return False
     try:
@@ -15303,8 +15365,8 @@ def _add_complex_value(target, struc, spec_guid, tgt_feat, nested_guid,
                 return None
     try:
         cv = _cast_lcm(cv, "IFsComplexValue")
-        cv.FeatureRA = tgt_feat
-        cv.ValueOA = nested
+        verified_setattr_or_raise(cv, "FeatureRA", tgt_feat)
+        verified_setattr_or_raise(cv, "ValueOA", nested)
     except Exception:  # noqa: BLE001
         return None
     try:
@@ -15320,9 +15382,13 @@ def _add_complex_value(target, struc, spec_guid, tgt_feat, nested_guid,
         tgt_type = _resolve_target_by_guid(target, nested_type_guid)
         if tgt_type is not None:
             try:
-                _cast_lcm(nested, "IFsFeatStruc").TypeRA = _cast_lcm(
-                    tgt_type, "IFsFeatStrucType")
-            except Exception:  # noqa: BLE001 -- type is optional
+                _ok, _detail = verified_setattr(
+                    _cast_lcm(nested, "IFsFeatStruc"), "TypeRA",
+                    _cast_lcm(tgt_type, "IFsFeatStrucType"), catch=Exception)
+                if not _ok:
+                    _log_scalar_write_failed(
+                        "IFsFeatStruc.TypeRA (nested)", _detail)
+            except Exception:  # noqa: BLE001 -- cast failure; type is optional
                 pass
     return _cast_lcm(nested, "IFsFeatStruc")
 
@@ -15654,21 +15720,23 @@ def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
         if do_write and plan is not None:
             plan.append(("HideMinorEntry", str(tgt_hide), str(src_hide)))
         elif do_write:
-            try:
-                target_ref.HideMinorEntry = src_hide
+            # Bespoke read-back: the stored value is an enum whose
+            # int() is the comparable form (src_hide is a plain int),
+            # so verified_setattr's equality could false-fail a landed
+            # write. Same _drop sink; `written` only on confirmation.
+            def _hide_landed():
                 back = getattr(target_ref, "HideMinorEntry", None)
-                back = int(back) if back is not None else None
-            except Exception as exc:  # noqa: BLE001 -- recorded, never silent
-                _drop("HideMinorEntry", str(src_hide),
-                      "HideMinorEntry not written (%s: %s)"
-                      % (type(exc).__name__, exc))
+                return back is not None and int(back) == src_hide
+
+            _ok, _detail = verified_write(
+                lambda: setattr(target_ref, "HideMinorEntry", src_hide),
+                _hide_landed, label="HideMinorEntry", catch=Exception)
+            if _ok:
+                written.append("HideMinorEntry")
             else:
-                if back is None or back != src_hide:
-                    _drop("HideMinorEntry", str(src_hide),
-                          "HideMinorEntry not present on read-back "
-                          "(wanted %r, got %r)" % (src_hide, back))
-                else:
-                    written.append("HideMinorEntry")
+                _drop("HideMinorEntry", str(src_hide),
+                      "HideMinorEntry not written (WRITE_FAILED: %s)"
+                      % _detail)
 
     src_alts = rec.get("summary") or {}
     if src_alts:
@@ -15721,16 +15789,18 @@ def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
                     new_tss = _tss_remap_ws_runs(
                         src_tss, handle, src_id_by_handle, tgt_handle_by_id,
                         ws_map)
-                tgt_ms.set_String(
-                    handle, new_tss if new_tss is not None else mk(text, handle))
-                back = _tss_read_text(tgt_ms.get_String(handle))
+                _value = new_tss if new_tss is not None else mk(text, handle)
             except Exception as exc:  # noqa: BLE001 -- recorded, never silent
                 _drop("Summary", tgt_ws, "Summary alternative not written "
                       "(%s: %s)" % (type(exc).__name__, exc))
                 continue
-            if back is None or str(back) != text:
+            _ok, _detail = verified_set_string(
+                tgt_ms, handle, _value, text=text, label="Summary",
+                catch=Exception)
+            if not _ok:
                 _drop("Summary", tgt_ws,
-                      "Summary alternative not present on read-back")
+                      "Summary alternative not written (WRITE_FAILED: %s)"
+                      % _detail)
             else:
                 written.append("Summary@%s" % tgt_ws)
     return written
@@ -15981,10 +16051,12 @@ def _run_entryref_create_pass(context, target, tag=None):
             _safe_add_to_owner(new_ref, entry_refs, "ILexEntryRefFactory", ref_guid)
             new_ref_typed = _cast_lcm(new_ref, "ILexEntryRef")
             ref_type = rec.get("ref_type")
-            try:
-                new_ref_typed.RefType = ref_type
-            except (AttributeError, TypeError):
-                pass
+            if ref_type is not None:
+                _ok, _detail = verified_setattr(
+                    new_ref_typed, "RefType", ref_type,
+                    catch=(AttributeError, TypeError))
+                if not _ok:
+                    _log_scalar_write_failed("LexEntryRef.RefType", _detail)
             # Issue #114: HideMinorEntry / Summary (a merge against a fresh,
             # empty ref -- the same function the INV-1 arm above uses).
             _merge_entryref_value_fields(
@@ -17144,7 +17216,11 @@ def slots_execute_action(action, context, ws_mapping, tag):
         src_typed, new_slot, ("Name", "Description"),
         source=source, target=target, ws_map=_ws_map_dict(ws_mapping))
     try:
-        new_slot.Optional = bool(src_typed.Optional)
+        _ok, _detail = verified_setattr(
+            new_slot, "Optional", bool(src_typed.Optional),
+            catch=(AttributeError, TypeError))
+        if not _ok:
+            _log_scalar_write_failed("MoInflAffixSlot.Optional", _detail)
     except (AttributeError, TypeError):
         pass
     dropped = getattr(context, "_dropped", None)
@@ -17528,8 +17604,13 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
                 # Final / Disabled scalars.
                 for bool_prop in ("Final", "Disabled"):
                     try:
-                        setattr(new_typed, bool_prop,
-                                bool(getattr(src_tpl, bool_prop)))
+                        _ok, _detail = verified_setattr(
+                            new_typed, bool_prop,
+                            bool(getattr(src_tpl, bool_prop)),
+                            catch=(AttributeError, TypeError))
+                        if not _ok:
+                            _log_scalar_write_failed(
+                                f"MoInflAffixTemplate.{bool_prop}", _detail)
                     except (AttributeError, TypeError):
                         pass
                 # StratumRA (FR-336).
@@ -20175,42 +20256,24 @@ def _try_wire_phon_rule_stratum_ra(tgt_rr, strat_attr, tgt_strat, *, rule_guid,
     if tgt_strat is None:
         return True
     strat_guid = _guid_str_from(tgt_strat)
-    try:
-        setattr(tgt_rr, strat_attr, tgt_strat)
-    except (AttributeError, TypeError) as exc:
-        import logging as _logging
-        _logging.getLogger("gramtrans.Lib.categories").warning(
-            "phon rule %s: %s assignment failed (stratum=%s): %s",
-            rule_guid, strat_attr, strat_guid, exc, exc_info=True,
-        )
-        _report_phon_rule_stratum_wire_drop(
-            dropped,
-            rule_guid=rule_guid,
-            strat_attr=strat_attr,
-            strat_guid=strat_guid,
-            reason=f"{strat_attr} assignment failed: {exc}",
-            context=context,
-        )
-        return False
-    wired = getattr(tgt_rr, strat_attr, None)
-    if wired is None or _guid_str_from(wired) != strat_guid:
-        import logging as _logging
-        _logging.getLogger("gramtrans.Lib.categories").warning(
-            "phon rule %s: %s read-back did not confirm stratum %s",
-            rule_guid, strat_attr, strat_guid,
-        )
-        _report_phon_rule_stratum_wire_drop(
-            dropped,
-            rule_guid=rule_guid,
-            strat_attr=strat_attr,
-            strat_guid=strat_guid,
-            reason=(
-                f"{strat_attr} assignment did not stick on read-back "
-                f"(expected stratum {strat_guid})"),
-            context=context,
-        )
-        return False
-    return True
+    _ok, _detail = verified_setattr(
+        tgt_rr, strat_attr, tgt_strat, catch=(AttributeError, TypeError))
+    if _ok:
+        return True
+    import logging as _logging
+    _logging.getLogger("gramtrans.Lib.categories").warning(
+        "phon rule %s: %s assignment failed (stratum=%s): %s",
+        rule_guid, strat_attr, strat_guid, _detail,
+    )
+    _report_phon_rule_stratum_wire_drop(
+        dropped,
+        rule_guid=rule_guid,
+        strat_attr=strat_attr,
+        strat_guid=strat_guid,
+        reason=f"{strat_attr} assignment failed: WRITE_FAILED: {_detail}",
+        context=context,
+    )
+    return False
 
 
 def _drain_phon_rule_stratum_wiring(context, target, tag):
@@ -20688,7 +20751,7 @@ def _create_rule_feat(src_prf, target_item, index):
         index["target"])
     new_prf = _as_rule_feat(new_prf)
     try:
-        new_prf.ItemRA = target_item
+        verified_setattr_or_raise(new_prf, "ItemRA", target_item)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(
             f"created rule feature {_guid_str_from(src_prf)} but could not "
@@ -22125,10 +22188,17 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     # Disabled: NOT part of GetSyncableProperties -- see docstring. Copy it
     # explicitly. IPhSegmentRule.Disabled is a plain bool on every concrete
     # rule subclass, so this applies regardless of class_name.
+    _disabled_failure = None
     try:
         if hasattr(src_rule, "Disabled") and hasattr(new_rule, "Disabled"):
-            new_rule.Disabled = bool(src_rule.Disabled)
+            _ok, _detail = verified_setattr(
+                new_rule, "Disabled", bool(src_rule.Disabled),
+                catch=(AttributeError, TypeError))
+            if not _ok:
+                _disabled_failure = f"WRITE_FAILED: {_detail}"
     except (AttributeError, TypeError) as e:
+        _disabled_failure = f"{type(e).__name__}: {e}"
+    if _disabled_failure is not None:
         # Issue #796: Disabled is outside GetSyncableProperties; copy failures
         # must reach dropped or exec_skips (#138), not only stderr.
         _report_phon_rule_flat_drop(
@@ -22137,7 +22207,7 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             rule_guid=src_guid,
             field_name="Disabled",
             item_name=src_guid or class_name,
-            reason=f"Disabled copy failed: {type(e).__name__}: {e}",
+            reason=f"Disabled copy failed: {_disabled_failure}",
             ctx=context,
         )
 
@@ -22174,7 +22244,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                 "RightSwitchIndex", "RightSwitchLimit",
             ):
                 try:
-                    setattr(new_rr, _sw, getattr(src_rr, _sw))
+                    _ok, _detail = verified_setattr(
+                        new_rr, _sw, getattr(src_rr, _sw),
+                        catch=(AttributeError, TypeError))
+                    if not _ok:
+                        _log_scalar_write_failed(
+                            f"PhMetathesisRule.{_sw}", _detail)
                 except (AttributeError, TypeError):
                     pass
         else:
@@ -22201,7 +22276,11 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
 
     # --- Copy Direction scalar ---
     try:
-        new_rr.Direction = src_rr.Direction
+        _ok, _detail = verified_setattr(
+            new_rr, "Direction", src_rr.Direction,
+            catch=(AttributeError, TypeError))
+        if not _ok:
+            _log_scalar_write_failed("PhRegularRule.Direction", _detail)
     except (AttributeError, TypeError):
         pass
 
@@ -22365,7 +22444,13 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                             feat_guid = _guid_str_from(src_feat_ra)
                             tgt_feat = tgt_feat_by_guid.get(feat_guid)
                             if tgt_feat is not None:
-                                new_constr.FeatureRA = tgt_feat
+                                _ok, _detail = verified_setattr(
+                                    new_constr, "FeatureRA", tgt_feat,
+                                    catch=(AttributeError, TypeError))
+                                if not _ok:
+                                    _log_scalar_write_failed(
+                                        "PhFeatureConstraint.FeatureRA",
+                                        _detail)
                             else:
                                 _report_phon_constraint_prepass_drop(
                                     _dropped_list,
@@ -22440,7 +22525,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     def _wire_iteration_context(it_src, it_new):
         for bound_attr in ("Minimum", "Maximum"):
             try:
-                setattr(it_new, bound_attr, getattr(it_src, bound_attr))
+                _ok, _detail = verified_setattr(
+                    it_new, bound_attr, getattr(it_src, bound_attr),
+                    catch=(AttributeError, TypeError))
+                if not _ok:
+                    _log_scalar_write_failed(
+                        f"PhIterationContext.{bound_attr}", _detail)
             except (AttributeError, TypeError):
                 pass
         try:
@@ -22448,7 +22538,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             if src_member is not None:
                 member_new = _copy_context_cell(src_member, tgt_phon_data.ContextsOS)
                 if member_new is not None:
-                    it_new.MemberRA = member_new
+                    _ok, _detail = verified_setattr(
+                        it_new, "MemberRA", member_new,
+                        catch=(AttributeError, TypeError))
+                    if not _ok:
+                        _log_scalar_write_failed(
+                            "PhIterationContext.MemberRA", _detail)
         except (AttributeError, TypeError):
             pass
 
@@ -22490,7 +22585,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                             f"(not found by GUID, by this run's identity "
                             f"remap, or by roster-admitted name)"
                         )
-                    IPhSimpleContextSeg(new_cell).FeatureStructureRA = tgt_phon
+                    _ok, _detail = verified_setattr(
+                        IPhSimpleContextSeg(new_cell), "FeatureStructureRA",
+                        tgt_phon, catch=(AttributeError, TypeError))
+                    if not _ok:
+                        _log_scalar_write_failed(
+                            "PhSimpleContextSeg.FeatureStructureRA", _detail)
             except RuntimeError:
                 raise
             except (AttributeError, TypeError):
@@ -22522,7 +22622,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                             f"(not found by GUID, by this run's identity "
                             f"remap, or by roster-admitted name)"
                         )
-                    nc_new.FeatureStructureRA = tgt_nc
+                    _ok, _detail = verified_setattr(
+                        nc_new, "FeatureStructureRA", tgt_nc,
+                        catch=(AttributeError, TypeError))
+                    if not _ok:
+                        _log_scalar_write_failed(
+                            "PhSimpleContextNC.FeatureStructureRA", _detail)
             except RuntimeError:
                 raise
             except (AttributeError, TypeError):
@@ -22572,7 +22677,14 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
                             context=context,
                         )
                     else:
-                        IPhSimpleContextBdry(new_cell).FeatureStructureRA = tgt_bm
+                        _ok, _detail = verified_setattr(
+                            IPhSimpleContextBdry(new_cell),
+                            "FeatureStructureRA", tgt_bm,
+                            catch=(AttributeError, TypeError))
+                        if not _ok:
+                            _log_scalar_write_failed(
+                                "PhSimpleContextBdry.FeatureStructureRA",
+                                _detail)
             except (AttributeError, TypeError):
                 pass
 
@@ -22673,7 +22785,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             # Sequence is OA; create it and assign; members go into ContextsOS.
             new_seq, reused = _reuse_or_create_with_guid_oa(
                 IPhSequenceContextFactory, ctx_guid, target)
-            setattr(new_rhs, attr_name, new_seq)  # reparents a reused object
+            _ok, _detail = verified_setattr(
+                new_rhs, attr_name, new_seq,
+                catch=(AttributeError, TypeError))
+            if not _ok:
+                _log_scalar_write_failed(
+                    f"PhSegRuleRHS.{attr_name} (sequence)", _detail)
             seq_src = IPhSequenceContext(src_ctx_oa)
             seq_new = IPhSequenceContext(new_seq)
             contexts_os = tgt_phon_data.ContextsOS
@@ -22689,7 +22806,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             # branch uses (feature 037, coordinator live-run defect A).
             new_it, _reused = _reuse_or_create_with_guid_oa(
                 IPhIterationContextFactory, ctx_guid, target)
-            setattr(new_rhs, attr_name, new_it)  # reparents a reused object
+            _ok, _detail = verified_setattr(
+                new_rhs, attr_name, new_it,
+                catch=(AttributeError, TypeError))
+            if not _ok:
+                _log_scalar_write_failed(
+                    f"PhSegRuleRHS.{attr_name} (iteration)", _detail)
             _wire_iteration_context(
                 IPhIterationContext(src_ctx_oa), IPhIterationContext(new_it),
             )
@@ -22701,7 +22823,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             contexts_os = tgt_phon_data.ContextsOS
             new_cell = _copy_context_cell(src_ctx_oa, contexts_os)
             if new_cell is not None:
-                setattr(new_rhs, attr_name, new_cell)
+                _ok, _detail = verified_setattr(
+                    new_rhs, attr_name, new_cell,
+                    catch=(AttributeError, TypeError))
+                if not _ok:
+                    _log_scalar_write_failed(
+                        f"PhSegRuleRHS.{attr_name} (simple)", _detail)
 
     # T120(b): THE ITERATOR ACQUISITION IS GUARDED; THE LOOP BODY IS NOT.
     #
@@ -23104,8 +23231,17 @@ def _restore_detached_leftovers(rule, placements, pooled_guids, keep_guids):
             continue
         if field in ("LeftContextOA", "RightContextOA"):
             if getattr(rhs, field, None) is None:
-                setattr(rhs, field, ctx)
-                restored += 1
+                _ok, _detail = verified_setattr(
+                    rhs, field, ctx, catch=Exception)
+                if _ok:
+                    restored += 1
+                else:
+                    import logging as _logging
+                    _logging.getLogger(
+                        "gramtrans.Lib.categories").warning(
+                        "_restore_detached_leftovers: context %s not "
+                        "restored to %s: WRITE_FAILED: %s",
+                        g, field, _detail)
             continue
         coll = rr.StrucDescOS if rhs is None else rhs.StrucChangeOS
         _ok, _detail = _verified_insert(
@@ -24589,28 +24725,15 @@ def _set_ref_if_null(src_o, tgt_o, attr, pool, *, dropped=None, context=None,
                 ctx=context,
             )
         return 0
-    write_error = None
-    try:
-        setattr(tgt_o, attr, found)
-    except Exception as exc:  # noqa: BLE001 -- never silent (#132/#831)
-        write_error = f"{type(exc).__name__}: {exc}"
-        import logging as _logging
-        _logging.getLogger("gramtrans.Lib.categories").warning(
-            "late set_ref_if_null: %s assignment failed for %s: %s",
-            attr, sg, write_error, exc_info=True,
-        )
-    wired_g = _guid_str_from(getattr(tgt_o, attr, None))
-    if wired_g == sg:
-        if write_error:
-            import logging as _logging
-            _logging.getLogger("gramtrans.Lib.categories").warning(
-                "late set_ref_if_null: %s assignment raised but read-back "
-                "shows %s present (%s)",
-                attr, sg, write_error,
-            )
+    _ok, _detail = verified_setattr(tgt_o, attr, found, catch=Exception)
+    if _ok:
         return 1
-    fail_detail = write_error or (
-        f"{attr} absent on read-back after assignment")
+    import logging as _logging
+    _logging.getLogger("gramtrans.Lib.categories").warning(
+        "late set_ref_if_null: %s assignment failed for %s: %s",
+        attr, sg, _detail,
+    )
+    fail_detail = _detail
     if category is not None:
         _report_late_set_ref_miss(
             dropped,
@@ -24895,26 +25018,15 @@ def _try_wire_allomorph_stem_name_ra(tgt_allo, target_sn, sn_guid, *,
     Used by create-time hung-data reproduce and #134 late allomorph repair."""
     import logging as _logging
     log = _logging.getLogger("gramtrans.Lib.categories")
-    write_error = None
-    try:
-        tgt_allo.StemNameRA = target_sn
-    except Exception as exc:  # noqa: BLE001 -- reported, not swallowed
-        write_error = f"{type(exc).__name__}: {exc}"
-        log.warning(
-            "allomorph %s StemNameRA assignment failed for stem %s: %s",
-            owner_guid, sn_guid, write_error, exc_info=True,
-        )
-    wired = getattr(tgt_allo, "StemNameRA", None)
-    if wired is not None and _guid_str_from(wired) == sn_guid:
-        if write_error:
-            log.warning(
-                "allomorph %s StemNameRA assignment raised but read-back "
-                "shows stem %s present (%s)",
-                owner_guid, sn_guid, write_error,
-            )
+    _ok, _detail = verified_setattr(
+        tgt_allo, "StemNameRA", target_sn, catch=Exception, log=log)
+    if _ok:
         return True
-    detail = write_error or (
-        "StemNameRA absent on read-back after assignment")
+    log.warning(
+        "allomorph %s StemNameRA assignment failed for stem %s: %s",
+        owner_guid, sn_guid, _detail,
+    )
+    detail = _detail
     src_sn = getattr(src_allo, "StemNameRA", None)
     _report_moform_late_drop(dropped, DroppedItemRecord(
         owner_kind="MoForm",
@@ -25241,26 +25353,15 @@ def _try_wire_ref_repoint_msenv(tgt_form, referent, ref_guid, *, owner_guid,
     import logging as _logging
     log = _logging.getLogger("gramtrans.Lib.categories")
     allo = _cast_moaffix_allomorph(tgt_form)
-    write_error = None
-    try:
-        setattr(allo, _REPOINT_FIELD, referent)
-    except Exception as exc:  # noqa: BLE001 -- never silent (#132/#833)
-        write_error = f"{type(exc).__name__}: {exc}"
-        log.warning(
-            "ref repoint: allomorph %s %s assignment failed for POS %s: %s",
-            owner_guid, _REPOINT_FIELD, ref_guid, write_error, exc_info=True,
-        )
-    wired_g = _guid_str_from(getattr(allo, _REPOINT_FIELD, None))
-    if wired_g == ref_guid:
-        if write_error:
-            log.warning(
-                "ref repoint: allomorph %s %s assignment raised but read-back "
-                "shows POS %s present (%s)",
-                owner_guid, _REPOINT_FIELD, ref_guid, write_error,
-            )
+    _ok, _detail = verified_setattr(
+        allo, _REPOINT_FIELD, referent, catch=Exception, log=log)
+    if _ok:
         return True
-    fail_detail = write_error or (
-        f"{_REPOINT_FIELD} absent on read-back after assignment")
+    log.warning(
+        "ref repoint: allomorph %s %s assignment failed for POS %s: %s",
+        owner_guid, _REPOINT_FIELD, ref_guid, _detail,
+    )
+    fail_detail = _detail
     _report_ref_repoint_write_fail(
         skips,
         owner_guid=owner_guid,
