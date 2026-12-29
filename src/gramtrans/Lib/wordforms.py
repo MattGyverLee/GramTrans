@@ -1024,7 +1024,7 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
             continue
         wordform_map[plan.source_guid] = wordform  # keyed by SOURCE analysis guid's wordform
         # Spelling status (FR-013), non-destructive.
-        _apply_spelling(plan, wf_ops, wordform)
+        _apply_spelling(plan, wf_ops, wordform, dropped=dropped, ctx=ctx)
 
         if wa_ops is None:
             continue
@@ -1241,12 +1241,30 @@ def _as_part_of_speech(item):
         return raw
 
 
-def _apply_spelling(plan, wf_ops, wordform):
+def _apply_spelling(plan, wf_ops, wordform, *, dropped, ctx=None):
     if plan.spelling_status is None or wf_ops is None:
         return
     setter = getattr(wf_ops, "SetSpellingStatus", None)
-    if setter is not None:
-        _texts._safe(lambda: setter(wordform, plan.spelling_status))
+    if setter is None:
+        return
+    try:
+        setter(wordform, plan.spelling_status)
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        wf_owner = getattr(plan, "wordform_guid", "") or plan.source_guid or "?"
+        _log.warning(
+            "apply_analyses: SetSpellingStatus failed for wordform %s: %s",
+            wf_owner, exc)
+        drop = DroppedItemRecord(
+            owner_kind="WfiWordform",
+            owner_guid=wf_owner,
+            owner_label="",
+            field_name="SpellingStatus",
+            item_name=str(plan.spelling_status),
+            item_guid="",
+            reason=f"SetSpellingStatus failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 def _find_or_create_wordform(plan, wf_ops, ws_map, tgt_id2h, dropped, *, ctx=None):
