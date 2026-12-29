@@ -461,7 +461,7 @@ def _iter_segment_wordforms(source, segment, *, dropped=None, ctx=None):
         # wordform form and find-or-create the target wordform (2026-07-15 live
         # proof: without this, gloss-backed analyses grouped under the gloss,
         # `GetForm` returned empty, and the target wordform could not be made).
-        analysis = _normalize_token_to_analysis(tok)
+        analysis = _normalize_token_to_analysis(tok, dropped=dropped, ctx=ctx)
         probe = analysis if analysis is not None else tok
         wf = None
         if wa_ops is not None:
@@ -495,7 +495,7 @@ def _iter_segment_wordforms(source, segment, *, dropped=None, ctx=None):
         yield wf, seen[key]
 
 
-def _normalize_token_to_analysis(token):
+def _normalize_token_to_analysis(token, *, dropped=None, ctx=None):
     """Resolve a `Segment.AnalysesRS` token to the `IWfiAnalysis` to reproduce,
     or None for a non-analysis token (bare wordform / punctuation).
 
@@ -526,7 +526,14 @@ def _normalize_token_to_analysis(token):
         return token
     try:
         from SIL.LCModel import IWfiAnalysis, IWfiGloss  # noqa: PLC0415
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- live token, host unreadable
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="Segment", owner_guid="?", owner_label="",
+            field_name="AnalysesRS", item_name="",
+            item_guid=_guid_str(token) or "",
+            reason=("segment token could not be classified because the "
+                    "LCM interface surface could not be read: "
+                    f"{type(exc).__name__}: {exc}")), ctx)
         return None
     try:
         return IWfiAnalysis(token)
@@ -538,7 +545,17 @@ def _normalize_token_to_analysis(token):
         return None
     try:
         return IWfiAnalysis(gloss.Owner)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- gloss w/ unreadable owner
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiGloss",
+            owner_guid=_guid_str(token) or "?",
+            owner_label="",
+            field_name="Owner",
+            item_name="",
+            item_guid="",
+            reason=("segment gloss owning analysis could not be read "
+                    f"from the source: {type(exc).__name__}: {exc}"),
+        ), ctx)
         return None
 
 
@@ -557,7 +574,7 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
     (per-wordform dedup by GUID).
     """
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
-    tgt_ws_ids = target_ws_ids(target)
+    tgt_ws_ids = target_ws_ids(target, dropped, ctx)
     wf_ops = getattr(source, "Wordforms", None)
     plans: List[AnalysisPlan] = []
 
@@ -585,7 +602,8 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
 
         seen_analyses = set()
         for token in tokens:
-            analysis = _normalize_token_to_analysis(token)
+            analysis = _normalize_token_to_analysis(
+                token, dropped=dropped, ctx=ctx)
             if analysis is None:
                 # bare wordform / punctuation token — no human analysis.
                 continue
@@ -656,6 +674,17 @@ def resolve_or_report_category(analysis, target, resolver_cache, dropped,
     against the POS the grammar leg has by then created. Nothing is reported.
     Returns None when the analysis has no category (nothing to write)."""
     category = getattr(analysis, "CategoryRA", None)
+    if category is None and _is_dotnet_object(analysis):
+        try:
+            from SIL.LCModel import IWfiAnalysis  # noqa: PLC0415
+            category = IWfiAnalysis(analysis).CategoryRA
+        except Exception as exc:  # noqa: BLE001 -- reported below
+            _report_drop(
+                dropped, ctx, "WfiAnalysis", _guid_str(analysis) or "?",
+                "CategoryRA",
+                "analysis category could not be read from the source: "
+                f"{type(exc).__name__}: {exc}")
+            return None
     if category is None:
         category = getattr(analysis, "category", None)
     if category is None:
@@ -672,8 +701,15 @@ def resolve_or_report_category(analysis, target, resolver_cache, dropped,
             g = _guid_str(anc)
             if g and resolver_cache.get(g) is None:
                 absent_before.append(g)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- placeholders may leak; report
         absent_before = []
+        _report_drop(
+            dropped, ctx, "WfiAnalysis", _guid_str(analysis) or "?",
+            "CategoryRA",
+            "category ancestor chain could not be read, so planned-create "
+            "placeholders may leak into the resolver cache: "
+            f"{type(exc).__name__}: {exc}",
+            item_guid=_guid_str(category))
     owner_guid = _guid_str(analysis) or "?"
     try:
         decision = _references.decide_reference(
@@ -803,7 +839,7 @@ def plan_glosses(analysis, source, target, ctx, dropped) -> List:
     """
     gl_ops = getattr(source, "WfiGlosses", None)
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
-    tgt_ws_ids = target_ws_ids(target)
+    tgt_ws_ids = target_ws_ids(target, dropped, ctx)
 
     analysis_guid = _guid_str(analysis) or "?"
     glosses: list = []
@@ -869,7 +905,7 @@ def _apply_glosses(plan, target, analysis_obj, ctx, dropped) -> None:
                 "operations surface")
         return None
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
-    tgt_id2h = id_to_handle(target)
+    tgt_id2h = id_to_handle(target, dropped, ctx)
     for gplan in plan.glosses:
         # The live `WfiGlosses.Create(analysis, form, wsHandle=None)` requires the
         # gloss form up front (2026-07-15 live proof: calling Create(analysis)
@@ -960,7 +996,7 @@ def _effective_verdict(plan) -> str:
 _MISSING = object()
 
 
-def _target_verdict(analysis) -> str:
+def _target_verdict(analysis, *, dropped=None, ctx=None, on_error=None) -> str:
     """The verdict already stamped on a target analysis — "A"/"D"/"N".
 
     A duck-typed / fake target carries `.approved` (True/False/None); a live
@@ -974,15 +1010,39 @@ def _target_verdict(analysis) -> str:
             return "D"
         return "N"
     icon = None
-    try:
-        from SIL.LCModel import IWfiAnalysis  # noqa: PLC0415
-        icon = IWfiAnalysis(analysis).ApprovalStatusIcon
-    except Exception:
-        icon = getattr(analysis, "ApprovalStatusIcon", None)
+    read_err = None
+    if _is_dotnet_object(analysis):
+        try:
+            from SIL.LCModel import IWfiAnalysis  # noqa: PLC0415
+            icon = IWfiAnalysis(analysis).ApprovalStatusIcon
+        except Exception as exc:  # noqa: BLE001 -- reported below
+            read_err = exc
+            icon = None
+    if icon is None:
+        try:
+            icon = getattr(analysis, "ApprovalStatusIcon", None)
+        except Exception as exc:  # noqa: BLE001
+            read_err = read_err or exc
+            icon = None
     if icon == 1:
         return "A"
     if icon == 2:
         return "D"
+    if read_err is not None:
+        if on_error is not None:
+            on_error(read_err)
+        else:
+            _report_texts_drop(dropped, DroppedItemRecord(
+                owner_kind="WfiAnalysis",
+                owner_guid=_guid_str(analysis) or "?",
+                owner_label="",
+                field_name="HumanEvaluation",
+                item_name="",
+                item_guid="",
+                reason=("existing target analysis verdict could not be read "
+                        "for the dedup check, so this analysis may be "
+                        f"duplicated: {type(read_err).__name__}: {read_err}"),
+            ), ctx)
     return "N"
 
 
@@ -999,7 +1059,7 @@ def _plan_analysis_fingerprint(plan):
     return (_effective_verdict(plan), mb_fp, gl_fp)
 
 
-def _obj_form_texts(obj, ops, handles, on_error=None) -> frozenset:
+def _obj_form_texts(obj, ops, handles, on_error) -> frozenset:
     """The set of non-empty per-WS forms of a target morph bundle / gloss, read
     through its ops `GetForm` across the target WS handles (mirrors how the plan
     forms were written)."""
@@ -1016,18 +1076,48 @@ def _obj_form_texts(obj, ops, handles, on_error=None) -> frozenset:
 
 
 def _target_analysis_fingerprint(analysis, wa_ops, mb_ops, gl_ops, handles,
-                                 on_error=None):
+                                 on_error=None, *, dropped=None, ctx=None):
     """The same structural fingerprint as `_plan_analysis_fingerprint`, read off
     an EXISTING target analysis (its reproduced morph bundles + glosses)."""
-    mbs = _texts._safe(lambda: list(wa_ops.GetMorphBundles(analysis) or []),
-                       on_error=on_error) or []
-    mb_fp = tuple(_obj_form_texts(mb, mb_ops, handles, on_error) for mb in mbs)
+    owner_guid = _guid_str(analysis) or "?"
+
+    def _report_part_read(exc, field_name):
+        if on_error is not None:
+            on_error(exc)
+            return
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=owner_guid,
+            owner_label="",
+            field_name=field_name,
+            item_name="",
+            item_guid="",
+            reason=("existing target analysis could not be read for the "
+                    "dedup check, so this analysis may be duplicated: "
+                    f"{type(exc).__name__}: {exc}"),
+        ), ctx)
+
+    mbs = _texts._safe(
+        lambda: list(wa_ops.GetMorphBundles(analysis) or []),
+        on_error=lambda exc: _report_part_read(exc, "MorphBundlesOS")) or []
+    mb_fp = tuple(
+        _obj_form_texts(
+            mb, mb_ops, handles,
+            on_error=lambda exc: _report_part_read(exc, "Form"))
+        for mb in mbs)
     gls = []
     if hasattr(wa_ops, "GetGlosses"):
-        gls = _texts._safe(lambda: list(wa_ops.GetGlosses(analysis) or []),
-                           on_error=on_error) or []
-    gl_fp = tuple(_obj_form_texts(g, gl_ops, handles, on_error) for g in gls)
-    return (_target_verdict(analysis), mb_fp, gl_fp)
+        gls = _texts._safe(
+            lambda: list(wa_ops.GetGlosses(analysis) or []),
+            on_error=lambda exc: _report_part_read(exc, "Glosses")) or []
+    gl_fp = tuple(
+        _obj_form_texts(
+            g, gl_ops, handles,
+            on_error=lambda exc: _report_part_read(exc, "Form"))
+        for g in gls)
+    verdict = _target_verdict(
+        analysis, dropped=dropped, ctx=ctx, on_error=on_error)
+    return (verdict, mb_fp, gl_fp)
 
 
 def _analysis_fp_index(ctx, cache, wordform, wa_ops, mb_ops, gl_ops, handles,
@@ -1060,14 +1150,16 @@ def _analysis_fp_index(ctx, cache, wordform, wa_ops, mb_ops, gl_ops, handles,
                         "be read for the dedup check, so analyses may be "
                         f"duplicated: {type(exc).__name__}: {exc}")), ctx)
     for a in existing:
-        fp = _target_analysis_fingerprint(a, wa_ops, mb_ops, gl_ops, handles,
-                                          on_error)
+        fp = _target_analysis_fingerprint(
+            a, wa_ops, mb_ops, gl_ops, handles, on_error,
+            dropped=dropped, ctx=ctx)
         idx.setdefault(fp, a)
     cache[key] = idx
     return idx
 
 
-def _resolve_by_guid(target, guid_str, expect_class="WfiAnalysis"):
+def _resolve_by_guid(target, guid_str, expect_class="WfiAnalysis",
+                     *, dropped=None, ctx=None):
     """Return the target object carrying `guid_str`, or None (feature 033).
 
     `expect_class` is a REQUIRED safety check, not a nicety: GUIDs are unique
@@ -1098,7 +1190,12 @@ def _resolve_by_guid(target, guid_str, expect_class="WfiAnalysis"):
     if getter is not None:
         try:
             return _typed(getter(guid_str))
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 -- failure != absent
+            _report_drop(
+                dropped, ctx, expect_class or "CmObject", guid_str, "Guid",
+                "existing target object could not be read for the dedup "
+                "check, so it may be duplicated: "
+                f"{type(exc).__name__}: {exc}")
             return None
     try:
         from SIL.LCModel import ICmObjectRepository
@@ -1111,7 +1208,12 @@ def _resolve_by_guid(target, guid_str, expect_class="WfiAnalysis"):
         if not repo.IsValidObjectId(parsed):
             return None
         return _typed(repo.GetObject(parsed))
-    except Exception:  # noqa: BLE001 -- absent / malformed -> fingerprint path
+    except Exception as exc:  # noqa: BLE001 -- failure != absent (IsValidObjectId)
+        _report_drop(
+            dropped, ctx, expect_class or "CmObject", guid_str, "Guid",
+            "existing target object could not be read for the dedup "
+            "check, so it may be duplicated: "
+            f"{type(exc).__name__}: {exc}")
         return None
 
 
@@ -1200,9 +1302,9 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
     mb_ops = getattr(target, "WfiMorphBundles", None)
     gl_ops = getattr(target, "WfiGlosses", None)
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
-    tgt_id2h = id_to_handle(target)
+    tgt_id2h = id_to_handle(target, dropped, ctx)
     tgt_handles = list(tgt_id2h.values())
-    default_analysis_handle = _default_analysis_handle(target)
+    default_analysis_handle = _default_analysis_handle(target, dropped, ctx)
     agent = getattr(ctx, "_wf_agent", None)
 
     analysis_map = _map_on_ctx(ctx, "_wf_analysis_map")
@@ -1243,7 +1345,7 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
         # stays as a fallback for LEGACY targets whose analyses were created
         # before GUID preservation and therefore carry no source identity.
         considered += 1
-        existing = _resolve_by_guid(target, plan.source_guid)
+        existing = _resolve_by_guid(target, plan.source_guid, dropped=dropped, ctx=ctx)
         if existing is not None:
             guid_hits += 1
             analysis_map[plan.source_guid] = existing
@@ -1564,7 +1666,16 @@ def _find_or_create_wordform(plan, wf_ops, ws_map, tgt_id2h, dropped, *, ctx=Non
         _categories_mod._append_dropped_once_or_exec_skip(
             dropped, drop, ctx, category=GrammarCategory.TEXTS)
         return None
-    found = _texts._safe(lambda: wf_ops.Find(form, handle))
+    find_err: list = []
+    found = _texts._safe(lambda: wf_ops.Find(form, handle),
+                         on_error=find_err.append)
+    if find_err:
+        exc = find_err[0]
+        _report_drop(
+            dropped, ctx, "WfiWordform", wf_owner, "Find",
+            "existing target wordform could not be read for the dedup "
+            "check, so it may be duplicated: "
+            f"{type(exc).__name__}: {exc}", item_name=form or "")
     if found is not None:
         return found
     # GUID-preserved (033). Find-by-form still runs first: a wordform IS its
@@ -1597,10 +1708,18 @@ def _first_form_and_handle(ws_dict, ws_map, tgt_id2h):
     return None, None
 
 
-def _default_analysis_handle(project):
+def _default_analysis_handle(project, dropped=None, ctx=None):
+    getter = getattr(project, "GetDefaultAnalysisWSHandle", None)
+    if getter is None:
+        return None  # absent surface: silent, as id_to_handle
     try:
-        return project.GetDefaultAnalysisWSHandle()
-    except Exception:
+        return getter()
+    except Exception as exc:  # noqa: BLE001 -- residue tagging lost; report
+        _report_drop(
+            dropped, ctx, "LangProject", "?", "DefaultAnalysisWS",
+            "default analysis writing system could not be read, so "
+            "residue tagging may be skipped: "
+            f"{type(exc).__name__}: {exc}")
         return None
 
 
@@ -1616,13 +1735,31 @@ _BUNDLE_REF_GETTERS = (
     ("InflTypeRA", "GetInflType"),
 )
 
+_BUNDLE_REF_READ_FAILED = object()
 
-def _bundle_referent(source_ops, bundle, field_name, getter_name):
+
+def _bundle_referent(source_ops, bundle, field_name, getter_name, *,
+                     dropped=None, ctx=None, bundle_guid="?", context_label="",
+                     form=None):
     """Read a bundle's referent object (ops getter, else raw RA attribute)."""
     if source_ops is not None:
         fn = getattr(source_ops, getter_name, None)
         if fn is not None:
-            val = _texts._safe(lambda: fn(bundle))
+            read_err: list = []
+            val = _texts._safe(lambda: fn(bundle), on_error=read_err.append)
+            if read_err:
+                exc = read_err[0]
+                _report_texts_drop(dropped, DroppedItemRecord(
+                    owner_kind="WfiMorphBundle",
+                    owner_guid=bundle_guid or "?",
+                    owner_label=context_label,
+                    field_name=field_name,
+                    item_name=_first_text(form or {}),
+                    item_guid="",
+                    reason=("bundle referent could not be read from the source: "
+                            f"{type(exc).__name__}: {exc}"),
+                ), ctx)
+                return _BUNDLE_REF_READ_FAILED
             if val is not None:
                 return val
     return getattr(bundle, field_name, None)
@@ -1640,7 +1777,7 @@ def plan_morph_bundles(analysis, target, ctx, dropped, context_label="") -> List
     source = getattr(ctx, "source_handle", None)
     mb_ops = getattr(source, "WfiMorphBundles", None) if source is not None else None
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
-    tgt_ws_ids = target_ws_ids(target)
+    tgt_ws_ids = target_ws_ids(target, dropped, ctx)
 
     analysis_guid = _guid_str(analysis) or "?"
     bundles: list = []
@@ -1681,7 +1818,13 @@ def plan_morph_bundles(analysis, target, ctx, dropped, context_label="") -> List
             )
         refs = {}
         for field_name, getter_name in _BUNDLE_REF_GETTERS:
-            referent = _bundle_referent(mb_ops, bundle, field_name, getter_name)
+            referent = _bundle_referent(
+                mb_ops, bundle, field_name, getter_name,
+                dropped=dropped, ctx=ctx, bundle_guid=bundle_guid,
+                context_label=context_label, form=form)
+            if referent is _BUNDLE_REF_READ_FAILED:
+                refs[field_name] = None
+                continue
             ref = _resolve_ref(ctx, target, field_name, referent)
             refs[field_name] = ref
             if ref is not None and not ref.resolved:
@@ -1720,7 +1863,7 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
                 item_name=_first_text(plan.form))
         return None
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
-    tgt_id2h = id_to_handle(target)
+    tgt_id2h = id_to_handle(target, dropped, ctx)
 
     for plan in plans:
         bundle = _texts._safe(
@@ -1845,29 +1988,76 @@ def _wire_ref(mb_ops, setter_name, bundle, ref, plan=None, dropped=None, ctx=Non
 # T024 — segment alignment (AnalysesRS reproduction, FR-012, SC-006)
 # ===========================================================================
 
-def _classify_token(source, token):
+def _classify_token_live_fallback(token):
+    """Best-effort kind when ``ICmObject.ClassName`` could not be read (live LCM)."""
+    if not _is_dotnet_object(token):
+        return None
+    try:
+        from SIL.LCModel import (  # noqa: PLC0415
+            IPunctuationForm,
+            IWfiAnalysis,
+            IWfiGloss,
+            IWfiWordform,
+        )
+    except ImportError:
+        return None
+    for cast, kind in (
+        (IWfiAnalysis, AlignmentTokenKind.ANALYSIS),
+        (IWfiGloss, AlignmentTokenKind.ANALYSIS),
+        (IWfiWordform, AlignmentTokenKind.WORDFORM),
+        (IPunctuationForm, AlignmentTokenKind.PUNCTUATION),
+    ):
+        try:
+            cast(token)
+        except Exception:  # noqa: BLE001 -- try next LCM interface
+            continue
+        return kind
+    return None
+
+
+def _classify_token(source, token, *, dropped=None, ctx=None,
+                   segment_guid=None):
     """Classify one AnalysesRS token → AlignmentTokenKind."""
     class_name = getattr(token, "ClassName", None)
-    if class_name is None:
+    read_err = None
+    if class_name is None and _is_dotnet_object(token):
         try:
-            from SIL.LCModel import ICmObject  # lazy
+            from SIL.LCModel import ICmObject  # noqa: PLC0415
             class_name = ICmObject(token).ClassName
-        except Exception:
-            class_name = getattr(token, "kind", "") or ""
+        except Exception as exc:  # noqa: BLE001 -- reported below
+            read_err = exc
+    if class_name is None:
+        class_name = getattr(token, "kind", "") or ""
     cn = str(class_name)
     if "Analysis" in cn:
-        return AlignmentTokenKind.ANALYSIS
-    if "Gloss" in cn:
-        return AlignmentTokenKind.ANALYSIS  # a gloss stands in for its analysis
-    if "Wordform" in cn:
-        return AlignmentTokenKind.WORDFORM
-    if cn in ("analysis", "wordform", "punctuation"):
-        return {
+        kind = AlignmentTokenKind.ANALYSIS
+    elif "Gloss" in cn:
+        kind = AlignmentTokenKind.ANALYSIS  # gloss stands in for its analysis
+    elif "Wordform" in cn:
+        kind = AlignmentTokenKind.WORDFORM
+    elif cn in ("analysis", "wordform", "punctuation"):
+        kind = {
             "analysis": AlignmentTokenKind.ANALYSIS,
             "wordform": AlignmentTokenKind.WORDFORM,
             "punctuation": AlignmentTokenKind.PUNCTUATION,
         }[cn]
-    return AlignmentTokenKind.PUNCTUATION
+    else:
+        kind = AlignmentTokenKind.PUNCTUATION
+    if read_err is not None:
+        fb = _classify_token_live_fallback(token)
+        if fb is not None:
+            kind = fb
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="Segment",
+            owner_guid=segment_guid or "?",
+            owner_label="",
+            field_name="ClassName",
+            item_name="",
+            item_guid=_guid_str(token),
+            reason=("segment alignment token class could not be read "
+                    f"from the source: {type(read_err).__name__}: {read_err}"),
+        ), ctx)
+    return kind
 
 
 def plan_alignment(segment, ctx, dropped) -> List:
@@ -1906,14 +2096,15 @@ def plan_alignment(segment, ctx, dropped) -> List:
         return []
     out: List[AlignmentToken] = []
     for tok in tokens:
-        kind = _classify_token(source, tok)
+        kind = _classify_token(
+            source, tok, dropped=dropped, ctx=ctx, segment_guid=seg_guid)
         if kind == AlignmentTokenKind.ANALYSIS:
             # A gloss/analysis token wires to the target analysis keyed by its
             # OWNING analysis guid -- the same key `apply_analyses` records in
             # `_wf_analysis_map`. The raw gloss token guid would never match.
             # (2026-07-15 live proof: without this only the 2 direct-analysis
             # tokens wired; all 204 gloss tokens dropped as "no referent".)
-            norm = _normalize_token_to_analysis(tok)
+            norm = _normalize_token_to_analysis(tok, dropped=dropped, ctx=ctx)
             source_guid = _guid_str(norm) if norm is not None else _guid_str(tok)
         else:
             source_guid = _guid_str(tok)
@@ -1951,7 +2142,7 @@ def apply_alignment(target_segment, tokens, ctx, dropped) -> None:
                 item_guid=tok.source_guid or "")
         return None
     # Non-destructive: skip when already populated (re-run).
-    if _seq_len(seq) > 0:
+    if _seq_len(seq, dropped, ctx, _guid_str(target_segment)) > 0:
         return None
 
     for tok in tokens:
@@ -2019,14 +2210,27 @@ def _analyses_rs(target_segment):
         return None
 
 
-def _seq_len(seq) -> int:
+def _seq_len(seq, dropped=None, ctx=None, segment_guid="?") -> int:
     for attr in ("Count",):
-        val = getattr(seq, attr, None)
+        try:
+            val = getattr(seq, attr, None)
+        except Exception as exc:  # noqa: BLE001 -- reported below
+            val = None
+            _report_drop(
+                dropped, ctx, "Segment", segment_guid, "AnalysesRS",
+                "existing alignment length could not be read, so "
+                "alignment may be rebuilt over populated tokens: "
+                f"{type(exc).__name__}: {exc}")
         if isinstance(val, int):
             return val
     try:
         return len(seq)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- reported, not silent-empty
+        _report_drop(
+            dropped, ctx, "Segment", segment_guid, "AnalysesRS",
+            "existing alignment length could not be read, so alignment "
+            "may be rebuilt over populated tokens: "
+            f"{type(exc).__name__}: {exc}")
         return 0
 
 

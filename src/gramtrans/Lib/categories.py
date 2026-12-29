@@ -218,6 +218,47 @@ def _report_silent_failure_or_raise(context, *, exc=None, **kwargs) -> None:
         raise RuntimeError(kwargs["reason"])
 
 
+def _report_read_failure_once(context, *, category, owner_kind, owner_guid,
+                              field_name, reason, item_name=None,
+                              item_guid=None, owner_label="",
+                              dropped=None) -> bool:
+    """``_report_silent_failure`` with exactly-once semantics on every sink.
+
+    Read failures of a shared structure (a possibility list, a feature
+    system) are re-encountered once per piece/rule that consults it; the
+    dropped-list arm already dedups on the record identity, but the
+    ``exec_skips`` arm of ``_append_dropped_once_or_exec_skip`` appends
+    unconditionally, so the same unreadable list would flood the report
+    once per plan_action. Scan the wired exec-skips for the identical
+    Skip first. Returns True iff a sink was wired."""
+    exec_skips = getattr(context, "_exec_skips", None) if context is not None else None
+    if (exec_skips is not None
+            and getattr(context, "_dropped", None) is None):
+        guid_for_skip = (owner_guid or item_guid or "").lower() or "?"
+        item_label = item_name or (str(item_guid)[:8] if item_guid else "?")
+        detail = f"{owner_kind}.{field_name}: {item_label} — {reason}"
+        if any(getattr(sk, "category", None) is category
+               and getattr(sk, "source_guid", None) == guid_for_skip
+               and getattr(sk, "detail", None) == detail
+               for sk in exec_skips):
+            return True
+    return _report_silent_failure(
+        context, category=category, owner_kind=owner_kind,
+        owner_guid=owner_guid, field_name=field_name, reason=reason,
+        item_name=item_name, item_guid=item_guid, owner_label=owner_label,
+        dropped=dropped)
+
+
+def _report_read_failure_once_or_raise(context, *, exc=None, **kwargs) -> None:
+    """``_report_read_failure_once``, re-raising when no sink is wired
+    (plan/enumerate callers: the planner converts the raise to a Skip, so
+    an unreadable structure is never planned as absent/empty)."""
+    if not _report_read_failure_once(context, **kwargs):
+        if exc is not None:
+            raise exc
+        raise RuntimeError(kwargs["reason"])
+
+
 def _report_write_failed_to(on_failure, guid, label, detail) -> None:
     """Log + callback sink for helpers whose caller owns the report list.
 
@@ -2497,6 +2538,7 @@ TYPE_RA_ALREADY_WIRED = "already_wired"
 TYPE_RA_CONFLICT = "conflict"
 TYPE_RA_TYPE_MISSING = "type_missing"
 TYPE_RA_FEATURE_MISSING = "feature_missing"
+TYPE_RA_UNREADABLE = "unreadable"
 
 
 def _stash_complex_feature_type_ref(piece, context):
@@ -2542,12 +2584,18 @@ def _stash_complex_feature_type_ref(piece, context):
         ref_map[feat_guid] = type_guid
 
 
-def _target_ms_feature_system(target):
-    """The target's `MsFeatureSystemOA`, or None when it cannot be reached
-    (no target bound, or a fake without a cache)."""
+def _target_ms_feature_system(target, on_error=None):
+    """The target's `MsFeatureSystemOA`, or None when it cannot be reached.
+
+    A read FAILURE (the Cache/LangProject chain raising) is not the same
+    as a genuinely absent system (the chain resolving to None): the
+    former is handed to ``on_error(exc)`` so the caller can report it
+    instead of classifying every endpoint as missing."""
     try:
         return target.Cache.LangProject.MsFeatureSystemOA
-    except Exception:  # noqa: BLE001 -- unbound/duck-typed target
+    except Exception as exc:  # noqa: BLE001 -- unbound/duck-typed target
+        if on_error is not None:
+            on_error(exc)
         return None
 
 
@@ -2563,7 +2611,20 @@ def _classify_complex_type_ra(target, feat_guid, type_guid, *,
     `planned_feat_guids` / `planned_type_guids` are the GUIDs this run will
     CREATE; Preview passes them (the objects do not exist yet), Move passes
     nothing (by the time the tail runs they either exist or failed)."""
-    fs = _target_ms_feature_system(target)
+    read_errors = []
+    fs = _target_ms_feature_system(target, on_error=read_errors.append)
+    if read_errors:
+        # Unreadable is NOT missing: saying "feature is not in the target"
+        # when the system could not be read at all sends the operator
+        # hunting for a selection problem that does not exist. The Move
+        # pass turns this outcome into a DEPENDENCY_UNRESOLVED Skip with
+        # this detail; Preview renders it as could-not-classify.
+        exc = read_errors[0]
+        return (TYPE_RA_UNREADABLE, None, None,
+                f"target MsFeatureSystemOA unreadable "
+                f"({type(exc).__name__}: {exc}); cannot tell whether "
+                f"complex feature {feat_guid} / struct-type {type_guid} "
+                f"is present; TypeRA not wired")
     features = list(getattr(fs, "FeaturesOC", None) or ()) if fs is not None else []
     types = list(getattr(fs, "TypesOC", None) or ()) if fs is not None else []
     tgt_feat = _find_target_obj_by_guid(features, feat_guid)
@@ -4253,11 +4314,17 @@ def features_rs_reordered_after_repair_skip_detail(type_guid: str) -> str:
             f"{FEATURES_RS_REORDERED_NOTE}")
 
 
-def _target_feature_system(target, attr):
-    """`target.Cache.LangProject.<attr>` (Ms/PhFeatureSystemOA), or None."""
+def _target_feature_system(target, attr, on_error=None):
+    """`target.Cache.LangProject.<attr>` (Ms/PhFeatureSystemOA), or None.
+
+    A chain that RAISES is a read failure, not an absent system (which
+    resolves to None): it is handed to ``on_error(exc)`` so the caller
+    reports it instead of silently treating the system as empty."""
     try:
         return getattr(target.Cache.LangProject, attr)
-    except Exception:  # noqa: BLE001 -- unbound/duck-typed target
+    except Exception as exc:  # noqa: BLE001 -- unbound/duck-typed target
+        if on_error is not None:
+            on_error(exc)
         return None
 
 
@@ -4303,10 +4370,24 @@ def gather_struct_type_feature_refs(context, selection, actions) -> dict:
                 on = False
         if not (on or planned_any):
             continue
-        src_fs = _target_feature_system(source, attr)
+        def _fs_on_error(side, _attr=attr, _cat=types_cat):
+            def _on_error(exc):
+                _report_read_failure_once_or_raise(
+                    context, category=_cat, owner_kind="LangProject",
+                    owner_guid=_cat.value, field_name=_attr,
+                    item_name=f"{side} {_attr}",
+                    reason=(f"reading {side} {_attr} failed "
+                            f"({type(exc).__name__}: {exc}); struct-type "
+                            f"FeaturesRS links for this system not "
+                            f"gathered"),
+                    exc=exc)
+            return _on_error
+        src_fs = _target_feature_system(source, attr,
+                                        on_error=_fs_on_error("source"))
         if src_fs is None:
             continue
-        tgt_fs = _target_feature_system(target, attr)
+        tgt_fs = _target_feature_system(target, attr,
+                                        on_error=_fs_on_error("target"))
         tgt_types = {_guid_str_from(t)
                      for t in (getattr(tgt_fs, "TypesOC", None) or ())}
         for src_type in getattr(src_fs, "TypesOC", None) or ():
@@ -4332,7 +4413,7 @@ def gather_struct_type_feature_refs(context, selection, actions) -> dict:
 
 def _classify_struct_type_features_rs(target, system, type_guid, members, *,
                                       planned_feat_guids=(),
-                                      planned_type_guids=()):
+                                      planned_type_guids=(), on_error=None):
     """Decide what the `FeaturesRS` pass does for one struct-type.
 
     Returns `(outcome, target_type, desired_guids, unresolved, target_only)`:
@@ -4355,7 +4436,7 @@ def _classify_struct_type_features_rs(target, system, type_guid, members, *,
     passes them (the objects do not exist yet), Move passes nothing.
     """
     attr = STRUCT_TYPE_FEATURE_SYSTEMS[system][0]
-    fs = _target_feature_system(target, attr)
+    fs = _target_feature_system(target, attr, on_error=on_error)
     feats = {_guid_str_from(f) for f in (getattr(fs, "FeaturesOC", None) or ())}
     types = list(getattr(fs, "TypesOC", None) or ()) if fs is not None else []
     tgt_type = _find_target_obj_by_guid(types, type_guid)
@@ -4536,9 +4617,19 @@ def plan_struct_type_features_rs_drops(refs, target, actions, dropped) -> None:
     planned_feats, planned_types = _planned_feature_system_guids(actions)
     for type_guid in sorted(refs):
         ref = refs[type_guid]
+        _attr, _types_cat, _feats_cat = STRUCT_TYPE_FEATURE_SYSTEMS[ref["system"]]
+        def _on_error(exc, _attr=_attr, _cat=_types_cat):
+            _report_read_failure_once(
+                None, category=_cat, owner_kind="LangProject",
+                owner_guid=_cat.value, field_name=_attr,
+                item_name=f"target {_attr}", dropped=dropped,
+                reason=(f"reading target {_attr} failed "
+                        f"({type(exc).__name__}: {exc}); struct-type "
+                        f"FeaturesRS links not classified"))
         outcome, _t, _d, unresolved, _o = _classify_struct_type_features_rs(
             target, ref["system"], type_guid, ref["members"],
-            planned_feat_guids=planned_feats, planned_type_guids=planned_types)
+            planned_feat_guids=planned_feats, planned_type_guids=planned_types,
+            on_error=_on_error)
         if outcome == FEATURES_RS_TYPE_ABSENT:
             continue
         for g, label in unresolved:
@@ -4582,9 +4673,29 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
         try:
             system = ref["system"]
             attr, types_cat, _feats_cat = STRUCT_TYPE_FEATURE_SYSTEMS[system]
+            def _fs_on_error(exc, _attr=attr, _cat=types_cat):
+                # An unreadable feature system classifies as TYPE_ABSENT
+                # below and would `continue` silently; report it once
+                # (dropped/exec_skips, else this pass's returned skips).
+                reason = (f"reading target {_attr} failed "
+                          f"({type(exc).__name__}: {exc}); struct-type "
+                          f"FeaturesRS links not classified/repaired")
+                if _report_read_failure_once(
+                        context, category=_cat, owner_kind="LangProject",
+                        owner_guid=_cat.value, field_name=_attr,
+                        item_name=f"target {_attr}", reason=reason,
+                        dropped=dropped):
+                    return
+                detail = f"LangProject.{_attr}: target {_attr} — {reason}"
+                if not any(sk.detail == detail for sk in skips):
+                    skips.append(Skip(
+                        category=_cat, source_guid=_cat.value,
+                        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                        detail=detail))
             outcome, tgt_type, missing, unresolved, target_only = (
                 _classify_struct_type_features_rs(
-                    target, system, type_guid, ref["members"]))
+                    target, system, type_guid, ref["members"],
+                    on_error=_fs_on_error))
             if outcome == FEATURES_RS_TYPE_ABSENT:
                 continue
             if outcome == FEATURES_RS_REORDERED:
@@ -4594,7 +4705,8 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
                     detail=features_rs_reordered_skip_detail(type_guid),
                 ))
             elif outcome == FEATURES_RS_REPAIR:
-                fs = _target_feature_system(target, attr)
+                fs = _target_feature_system(target, attr,
+                                            on_error=_fs_on_error)
                 defn_by_guid = {_guid_str_from(f): f
                                 for f in (getattr(fs, "FeaturesOC", None) or ())}
                 source_order = [g for g, _ in ref["members"]]
@@ -4634,7 +4746,8 @@ def _run_struct_type_features_rs_pass(context, target, tag=None):
                     # existing members, so a sequence that was both missing
                     # members and reordered can still be reordered afterward.
                     post_outcome, _, _, _, _ = _classify_struct_type_features_rs(
-                        target, system, type_guid, ref["members"])
+                        target, system, type_guid, ref["members"],
+                        on_error=_fs_on_error)
                     if post_outcome == FEATURES_RS_REORDERED:
                         skips.append(Skip(
                             category=types_cat, source_guid=type_guid,
@@ -5434,23 +5547,54 @@ def _walk_possibilities(owning_list):
     return out
 
 
-def _walk_possibilities_via_lexdb(source, accessor_name):
+def _walk_possibilities_via_lexdb(source, accessor_name, on_error=None):
     """Resolve source.Cache.LangProject.LexDbOA.<accessor> defensively and
     return the recursive walk. `accessor_name` is e.g. 'VariantEntryTypesOA'.
+
+    A Cache/LangProject/LexDbOA chain that RAISES returns [] (control
+    flow unchanged) but is handed to ``on_error(exc)`` first: an
+    unreadable list is not an empty list, and treating it as one
+    enumerates/plans nothing -- or, on the target side, plans a
+    duplicate create for everything already present. Callers with a
+    sink thread it; merge_preview's dedup walks do not (no sink there)
+    and keep the historical [].
     """
     try:
         lex_db = source.Cache.LangProject.LexDbOA
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- reported via on_error
+        if on_error is not None:
+            on_error(exc)
         return []
     list_obj = getattr(lex_db, accessor_name, None)
     return _walk_possibilities(list_obj)
 
 
-def _walk_semantic_domain_list(source):
+def _walk_semantic_domain_list(source, on_error=None):
+    """Recursive walk of LangProject.SemanticDomainListOA; [] on failure,
+    with the failure handed to ``on_error(exc)`` (see
+    `_walk_possibilities_via_lexdb`)."""
     try:
         return _walk_possibilities(source.Cache.LangProject.SemanticDomainListOA)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- reported via on_error
+        if on_error is not None:
+            on_error(exc)
         return []
+
+
+def _possibility_walk_on_error(context, category, field_name, side,
+                               owner_kind="LexDb"):
+    """Plan/enumerate ``on_error`` for a possibility-list walk: report
+    once to the context sink, re-raise when none is wired so the
+    planner records a Skip instead of planning against an empty list."""
+    def _on_error(exc):
+        _report_read_failure_once_or_raise(
+            context, category=category, owner_kind=owner_kind,
+            owner_guid=category.value, field_name=field_name,
+            item_name=f"{side} {field_name}",
+            reason=(f"reading {side} {field_name} failed "
+                    f"({type(exc).__name__}: {exc}); treated as empty"),
+            exc=exc)
+    return _on_error
 
 
 # ----- variant_types (Phase 3b memo step 12; FR-327) -----------------------
@@ -5465,8 +5609,11 @@ def variant_types_enumerate_source(context, selection):
     every pre-spec-021 caller). GUIDs on BOTH sides are normalized via
     `_guid_str_from` (spec 010 GUID-normalization invariant).
     """
-    records = _walk_possibilities_via_lexdb(context.source_handle,
-                                            "VariantEntryTypesOA")
+    records = _walk_possibilities_via_lexdb(
+        context.source_handle, "VariantEntryTypesOA",
+        on_error=_possibility_walk_on_error(
+            context, GrammarCategory.VARIANT_TYPES,
+            "VariantEntryTypesOA", "source"))
     if selection is not None:
         picks = selection.leaf_picks_for(GrammarCategory.VARIANT_TYPES)
         if picks is not None:
@@ -5534,7 +5681,11 @@ def variant_types_plan_action(piece, context, ws_mapping):
     Uses the shared _plan_gold_reserved_edit helper (spec 017 FR-E10).
     """
     def _target_iter(target):
-        return _walk_possibilities_via_lexdb(target, "VariantEntryTypesOA")
+        return _walk_possibilities_via_lexdb(
+            target, "VariantEntryTypesOA",
+            on_error=_possibility_walk_on_error(
+                context, GrammarCategory.VARIANT_TYPES,
+                "VariantEntryTypesOA", "target"))
 
     result = _plan_gold_reserved_edit(
         piece, GrammarCategory.VARIANT_TYPES, context, _target_iter
@@ -5698,25 +5849,41 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
 
     # Locate source object in the recursive walk.
     src_obj = None
-    for vt in _walk_possibilities_via_lexdb(source, "VariantEntryTypesOA"):
+    _walk_errors = []
+    for vt in _walk_possibilities_via_lexdb(
+            source, "VariantEntryTypesOA", on_error=_walk_errors.append):
         if _guid_str_from(vt) == src_guid:
             src_obj = vt
             break
     if src_obj is None:
+        # A failed walk also lands here; name it, or the report claims
+        # the object is absent when the list was merely unreadable.
+        _detail = ("source variant type %s not found in the "
+                   "source project" % src_guid)
+        if _walk_errors:
+            _exc = _walk_errors[0]
+            _detail = (f"reading source VariantEntryTypesOA failed "
+                       f"({type(_exc).__name__}: {_exc}); source variant "
+                       f"type {src_guid} not located")
         exec_skips = getattr(context, "_exec_skips", None)
         if exec_skips is not None:
             exec_skips.append(Skip(
                 category=GrammarCategory.VARIANT_TYPES,
                 source_guid=src_guid,
                 reason=SkipReason.DEPENDENCY_UNRESOLVED,
-                detail=(
-                    "source variant type %s not found in the "
-                    "source project" % src_guid
-                ),
+                detail=_detail,
             ))
+        elif _walk_errors:
+            _report_read_failure_once(
+                context, category=GrammarCategory.VARIANT_TYPES,
+                owner_kind="LexDb", owner_guid=src_guid,
+                field_name="VariantEntryTypesOA",
+                item_name=src_guid, reason=_detail)
         return ActionOutcome.skipped(
-            "source object %s not found in the source project" % src_guid,
-            recorded=exec_skips is not None,
+            _detail,
+            recorded=(exec_skips is not None
+                      or (bool(_walk_errors)
+                          and getattr(context, "_dropped", None) is not None)),
         )
     from SIL.LCModel import ICmObject, ICmPossibility, ICmPossibilityList
     from System import Guid as DotNetGuid
@@ -5768,7 +5935,17 @@ def variant_types_execute_action(action, context, ws_mapping, tag):
     # T123 acceptance line (b): factory keyed to src_obj's OWN class, not to
     # which possibility list it lives under. See
     # `_entry_type_factory_for_source` for the misclassification this fixes.
-    factory, factory_label = _entry_type_factory_for_source(src_obj, target)
+    def _factory_on_error(exc):
+        _report_read_failure_once(
+            context, category=GrammarCategory.VARIANT_TYPES,
+            owner_kind="LexEntryType", owner_guid=src_guid,
+            field_name="ClassName", item_name=src_guid,
+            reason=(f"reading source entry-type ClassName failed "
+                    f"({type(exc).__name__}: {exc}); created with the "
+                    f"default ILexEntryTypeFactory -- misclassified if "
+                    f"the source is LexEntryInflType"))
+    factory, factory_label = _entry_type_factory_for_source(
+        src_obj, target, on_error=_factory_on_error)
 
     def _outcome_variant_type_create_failed(detail: str):
         """Issue #679: Create/Add failures must reach exec_skips (#138), not raise."""
@@ -5901,8 +6078,11 @@ def complex_form_types_enumerate_source(context, selection):
     every pre-spec-021 caller). GUIDs on BOTH sides are normalized via
     `_guid_str_from` (spec 010 GUID-normalization invariant).
     """
-    records = _walk_possibilities_via_lexdb(context.source_handle,
-                                            "ComplexEntryTypesOA")
+    records = _walk_possibilities_via_lexdb(
+        context.source_handle, "ComplexEntryTypesOA",
+        on_error=_possibility_walk_on_error(
+            context, GrammarCategory.COMPLEX_FORM_TYPES,
+            "ComplexEntryTypesOA", "source"))
     if selection is not None:
         picks = selection.leaf_picks_for(GrammarCategory.COMPLEX_FORM_TYPES)
         if picks is not None:
@@ -5924,7 +6104,11 @@ def complex_form_types_plan_action(piece, context, ws_mapping):
     Uses the shared _plan_gold_reserved_edit helper (spec 017 FR-E10).
     """
     def _target_iter(target):
-        return _walk_possibilities_via_lexdb(target, "ComplexEntryTypesOA")
+        return _walk_possibilities_via_lexdb(
+            target, "ComplexEntryTypesOA",
+            on_error=_possibility_walk_on_error(
+                context, GrammarCategory.COMPLEX_FORM_TYPES,
+                "ComplexEntryTypesOA", "target"))
 
     result = _plan_gold_reserved_edit(
         piece, GrammarCategory.COMPLEX_FORM_TYPES, context, _target_iter
@@ -5958,25 +6142,39 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     src_guid = action.source_guid
 
     src_obj = None
-    for cft in _walk_possibilities_via_lexdb(source, "ComplexEntryTypesOA"):
+    _walk_errors = []
+    for cft in _walk_possibilities_via_lexdb(
+            source, "ComplexEntryTypesOA", on_error=_walk_errors.append):
         if _guid_str_from(cft) == src_guid:
             src_obj = cft
             break
     if src_obj is None:
+        _detail = ("source complex form type %s not found in the "
+                   "source project" % src_guid)
+        if _walk_errors:
+            _exc = _walk_errors[0]
+            _detail = (f"reading source ComplexEntryTypesOA failed "
+                       f"({type(_exc).__name__}: {_exc}); source complex "
+                       f"form type {src_guid} not located")
         exec_skips = getattr(context, "_exec_skips", None)
         if exec_skips is not None:
             exec_skips.append(Skip(
                 category=GrammarCategory.COMPLEX_FORM_TYPES,
                 source_guid=src_guid,
                 reason=SkipReason.DEPENDENCY_UNRESOLVED,
-                detail=(
-                    "source complex form type %s not found in the "
-                    "source project" % src_guid
-                ),
+                detail=_detail,
             ))
+        elif _walk_errors:
+            _report_read_failure_once(
+                context, category=GrammarCategory.COMPLEX_FORM_TYPES,
+                owner_kind="LexDb", owner_guid=src_guid,
+                field_name="ComplexEntryTypesOA",
+                item_name=src_guid, reason=_detail)
         return ActionOutcome.skipped(
-            "source object %s not found in the source project" % src_guid,
-            recorded=exec_skips is not None,
+            _detail,
+            recorded=(exec_skips is not None
+                      or (bool(_walk_errors)
+                          and getattr(context, "_dropped", None) is not None)),
         )
     from SIL.LCModel import ICmObject, ICmPossibility, ICmPossibilityList
     from System import Guid as DotNetGuid
@@ -6026,7 +6224,17 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
     # T123 acceptance line (b): factory keyed to src_obj's OWN class, not to
     # which possibility list it lives under (see variant_types for
     # rationale, and `_entry_type_factory_for_source` for detail).
-    factory, factory_label = _entry_type_factory_for_source(src_obj, target)
+    def _factory_on_error(exc):
+        _report_read_failure_once(
+            context, category=GrammarCategory.COMPLEX_FORM_TYPES,
+            owner_kind="LexEntryType", owner_guid=src_guid,
+            field_name="ClassName", item_name=src_guid,
+            reason=(f"reading source entry-type ClassName failed "
+                    f"({type(exc).__name__}: {exc}); created with the "
+                    f"default ILexEntryTypeFactory -- misclassified if "
+                    f"the source is LexEntryInflType"))
+    factory, factory_label = _entry_type_factory_for_source(
+        src_obj, target, on_error=_factory_on_error)
 
     def _outcome_complex_form_type_create_failed(detail: str):
         """Issue #681: Create/Add failures must reach exec_skips (#138), not raise."""
@@ -6148,7 +6356,11 @@ def complex_form_types_execute_action(action, context, ws_mapping, tag):
 
 def semantic_domains_enumerate_source(context, selection):
     """Recursive walk of LangProject.SemanticDomainListOA."""
-    return _walk_semantic_domain_list(context.source_handle)
+    return _walk_semantic_domain_list(
+        context.source_handle,
+        on_error=_possibility_walk_on_error(
+            context, GrammarCategory.SEMANTIC_DOMAINS,
+            "SemanticDomainListOA", "source", owner_kind="LangProject"))
 
 
 def semantic_domains_dependencies(piece):
@@ -6165,7 +6377,11 @@ def semantic_domains_plan_action(piece, context, ws_mapping):
     Uses the shared _plan_gold_reserved_edit helper (spec 017 FR-E10).
     """
     def _target_iter(target):
-        return _walk_semantic_domain_list(target)
+        return _walk_semantic_domain_list(
+            target,
+            on_error=_possibility_walk_on_error(
+                context, GrammarCategory.SEMANTIC_DOMAINS,
+                "SemanticDomainListOA", "target", owner_kind="LangProject"))
 
     result = _plan_gold_reserved_edit(
         piece, GrammarCategory.SEMANTIC_DOMAINS, context, _target_iter
@@ -6199,25 +6415,39 @@ def semantic_domains_execute_action(action, context, ws_mapping, tag):
     src_guid = action.source_guid
 
     src_obj = None
-    for sd in _walk_semantic_domain_list(source):
+    _walk_errors = []
+    for sd in _walk_semantic_domain_list(source,
+                                         on_error=_walk_errors.append):
         if _guid_str_from(sd) == src_guid:
             src_obj = sd
             break
     if src_obj is None:
+        _detail = ("source semantic domain %s not found in the "
+                   "source project" % src_guid)
+        if _walk_errors:
+            _exc = _walk_errors[0]
+            _detail = (f"reading source SemanticDomainListOA failed "
+                       f"({type(_exc).__name__}: {_exc}); source semantic "
+                       f"domain {src_guid} not located")
         exec_skips = getattr(context, "_exec_skips", None)
         if exec_skips is not None:
             exec_skips.append(Skip(
                 category=GrammarCategory.SEMANTIC_DOMAINS,
                 source_guid=src_guid,
                 reason=SkipReason.DEPENDENCY_UNRESOLVED,
-                detail=(
-                    "source semantic domain %s not found in the "
-                    "source project" % src_guid
-                ),
+                detail=_detail,
             ))
+        elif _walk_errors:
+            _report_read_failure_once(
+                context, category=GrammarCategory.SEMANTIC_DOMAINS,
+                owner_kind="LangProject", owner_guid=src_guid,
+                field_name="SemanticDomainListOA",
+                item_name=src_guid, reason=_detail)
         return ActionOutcome.skipped(
-            "source object %s not found in the source project" % src_guid,
-            recorded=exec_skips is not None,
+            _detail,
+            recorded=(exec_skips is not None
+                      or (bool(_walk_errors)
+                          and getattr(context, "_dropped", None) is not None)),
         )
     from SIL.LCModel import ICmSemanticDomainFactory, ICmObject, ICmPossibility, ICmPossibilityList
     from System import Guid as DotNetGuid
@@ -6706,7 +6936,7 @@ def adhoc_compound_rules_enumerate_source(context, selection):
 
 # --- T016 -------------------------------------------------------------------
 
-def adhoc_compound_rules_dependencies(piece):
+def adhoc_compound_rules_dependencies(piece, on_error=None):
     """Yield member-reference GUIDs for closure (FR-005).
 
     Per-subclass dispatch with cast/getattr guards:
@@ -6735,14 +6965,31 @@ def adhoc_compound_rules_dependencies(piece):
     # incompleteness Principle I forbids.
     concrete = _cast_to_concrete(_shared_unwrap(piece))
 
-    def _pos_guid_from_msa(msa):
-        """Return normalized POS GUID from an owned IMoStemMsa, or None."""
+    def _pos_guid_from_msa(msa, slot=""):
+        """Return normalized POS GUID from an owned IMoStemMsa, or None.
+
+        A null PartOfSpeechRA is a legitimate None; a PartOfSpeechRA
+        that RAISES is a read failure -- the POS dependency edge is
+        lost, so it goes to ``on_error(slot, exc)`` when the caller
+        wired one, else the log. (No production caller can wire one
+        today: the closure registry invokes producers as
+        ``producer(piece)`` and preview's stranded-ref walk has no
+        sink; raising instead would be swallowed log-only by the
+        closure and lose every other dependency of the rule.)"""
         try:
             pos = getattr(_cast_to_concrete(msa), "PartOfSpeechRA", None)
             if pos is None:
                 return None
             return _guid_str_from(pos)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 -- reported, not silent
+            if on_error is not None:
+                on_error(slot, exc)
+            else:
+                import logging as _logging
+                _logging.getLogger("gramtrans.Lib.categories").warning(
+                    "adhoc_compound_rules_dependencies: reading %s "
+                    "PartOfSpeechRA failed (%s: %s); POS dependency "
+                    "edge lost", slot or "MSA", type(exc).__name__, exc)
             return None
 
     # Determine subclass
@@ -6797,7 +7044,8 @@ def adhoc_compound_rules_dependencies(piece):
         # Union of children's deps (recurse)
         try:
             for child in getattr(concrete, "MembersOC", None) or []:
-                for g in adhoc_compound_rules_dependencies(child):
+                for g in adhoc_compound_rules_dependencies(
+                        child, on_error=on_error):
                     if g not in deps:
                         deps.append(g)
         except (AttributeError, TypeError):
@@ -6809,11 +7057,12 @@ def adhoc_compound_rules_dependencies(piece):
             try:
                 msa = getattr(concrete, slot, None)
                 if msa is not None:
-                    g = _pos_guid_from_msa(msa)
+                    g = _pos_guid_from_msa(msa, slot)
                     if g and g not in deps:
                         deps.append(g)
-            except (AttributeError, TypeError):
-                pass
+            except (AttributeError, TypeError) as exc:
+                if on_error is not None:
+                    on_error(slot, exc)
 
     elif class_name == "MoExoCompound":
         # LeftMsaOA, RightMsaOA, ToMsaOA -> POS GUIDs
@@ -6821,11 +7070,12 @@ def adhoc_compound_rules_dependencies(piece):
             try:
                 msa = getattr(concrete, slot, None)
                 if msa is not None:
-                    g = _pos_guid_from_msa(msa)
+                    g = _pos_guid_from_msa(msa, slot)
                     if g and g not in deps:
                         deps.append(g)
-            except (AttributeError, TypeError):
-                pass
+            except (AttributeError, TypeError) as exc:
+                if on_error is not None:
+                    on_error(slot, exc)
 
     # Unknown subclass: return empty (closure won't fail; FR-006 fires in execute)
     return tuple(deps)
@@ -18353,8 +18603,11 @@ def _plan_natural_key_match(piece, category, context, object_class,
     survived every unit test because the machinery was present and simply
     never called on this path.
 
-    Returns None -- never raises -- for every reason a key cannot decide.
-    `NaturalKeyAmbiguityError` propagates by design.
+    Returns None for every reason a key cannot decide.
+    `NaturalKeyAmbiguityError` propagates by design. So does an
+    unreadable candidate scope when no report sink is wired (see below):
+    planning a create against candidates that could not be read is how
+    duplicates are minted.
 
     ROUTED THROUGH THE SEAM (T105). The candidate scope stays the CALLER'S:
     `_phonology_simple_plan` passes the enumeration it already walked, and
@@ -18387,7 +18640,19 @@ def _plan_natural_key_match(piece, category, context, object_class,
 
     try:
         candidates = [_unwrap_lcm(c) for c in (target_iter or ())]
-    except Exception:  # noqa: BLE001 -- an unenumerable scope is "no candidates"
+    except Exception as exc:  # noqa: BLE001 -- reported, never silent-empty
+        # An unenumerable scope is NOT "no candidates": returning None
+        # here plans a create that may duplicate an existing object.
+        # Report once to the context sink; with none wired, re-raise so
+        # the planner records a Skip for this piece instead.
+        _report_read_failure_once_or_raise(
+            context, category=category, owner_kind=object_class,
+            owner_guid=_guid_str_from(piece),
+            field_name="natural_key_candidates", item_name=object_class,
+            reason=(f"reading natural-key candidate scope failed "
+                    f"({type(exc).__name__}: {exc}); no natural-key "
+                    f"match attempted"),
+            exc=exc)
         return None
 
     decision = _plan_match_decision(
@@ -18633,7 +18898,7 @@ def _source_possibility_parent_guid(src_obj):
     return _guid_str_from(owner) or None
 
 
-def _entry_type_factory_for_source(src_obj, target):
+def _entry_type_factory_for_source(src_obj, target, on_error=None):
     """Choose the LCM creation factory for a `VariantEntryTypesOA` /
     `ComplexEntryTypesOA` member by the SOURCE OBJECT'S OWN CLASS, not by
     which possibility list it lives under (feature 038 T123 acceptance
@@ -18672,13 +18937,25 @@ def _entry_type_factory_for_source(src_obj, target):
     except Exception:  # noqa: BLE001 -- no LCM present
         ICmObject = None
     class_name = ""
+    cast_error = None
     if ICmObject is not None:
         try:
             class_name = str(ICmObject(src_obj).ClassName)
-        except Exception:  # noqa: BLE001 -- not castable, fall back to raw
+        except Exception as exc:  # noqa: BLE001 -- not castable, fall back to raw
             class_name = ""
+            cast_error = exc
     if not class_name:
-        class_name = str(getattr(src_obj, "ClassName", "") or "")
+        try:
+            class_name = str(getattr(src_obj, "ClassName", "") or "")
+        except Exception:  # noqa: BLE001 -- raw read failed too
+            class_name = ""
+    if cast_error is not None and not class_name and on_error is not None:
+        # ONLY here: a live cast failed AND no raw class name answered,
+        # so the default factory below is a guess -- a LexEntryInflType
+        # source would be silently reclassified. (No LCM at all, or a
+        # raw ClassName that answered, is the dual-mode fake path and
+        # reports nothing.)
+        on_error(cast_error)
     if class_name == "LexEntryInflType":
         return (
             ILexEntryInflTypeFactory(target.GetFactory(ILexEntryInflTypeFactory)),
@@ -19320,18 +19597,34 @@ def _wire_phoneme_codes(context, target, tag):
         # measured live, 21 of 21 on `Ejagham W Mini` -> fresh target. Same
         # key as the phoneme match itself: the text in each project's default
         # vernacular. Without a handle (host-free fakes) nothing is skipped.
+        def _rep_text(code, ws, side):
+            def _on_error(exc, _code=code, _side=side):
+                code_guid = _guid_str_from(_code) or src_guid
+                detail = (f"PhCode {code_guid} on phoneme={src_guid}: "
+                          f"{_side} Representation unreadable "
+                          f"({type(exc).__name__}: {exc}); treated as "
+                          f"empty for starter-code dedup")
+                if not any(sk.source_guid == code_guid
+                           and sk.detail == detail for sk in skips):
+                    skips.append(Skip(
+                        category=GrammarCategory.PHONEMES,
+                        source_guid=code_guid,
+                        reason=SkipReason.DEPENDENCY_UNRESOLVED,
+                        detail=detail))
+            return _code_rep_text(code, ws, on_error=_on_error)
         starter_reps = set()
         if src_guid in matched and src_vern is not None \
                 and tgt_vern is not None:
             starter_reps = {
-                r for r in (_code_rep_text(c, tgt_vern) for c in tgt_codes)
+                r for r in (_rep_text(c, tgt_vern, "target")
+                            for c in tgt_codes)
                 if r}
         for src_code in src_codes:
             code_guid = _guid_str_from(src_code)
             if not code_guid or code_guid in existing:
                 continue          # idempotent: same GUID, already there
-            if starter_reps and _code_rep_text(
-                    src_code, src_vern) in starter_reps:
+            if starter_reps and _rep_text(
+                    src_code, src_vern, "source") in starter_reps:
                 continue          # the starter already has this code
             try:
                 new_code, _ = _create_with_guid(
@@ -19364,14 +19657,19 @@ def _wire_phoneme_codes(context, target, tag):
     return skips
 
 
-def _code_rep_text(code, ws_handle):
+def _code_rep_text(code, ws_handle, on_error=None):
     """A `PhCode`'s `Representation` text in ONE writing system, or "".
 
     Exact text, no normalisation -- the same rule as the phoneme natural key
-    (`matcher._natural_key_fn`). Never raises."""
+    (`matcher._natural_key_fn`). Never raises. An unreadable
+    Representation still reads as "" (no key), but the failure is handed
+    to ``on_error(exc)``: silently treating it as empty either duplicates
+    a starter code or skips the dedup the caller is performing."""
     try:
         value = _cast_lcm(code, "IPhCode").Representation.get_String(ws_handle)
-    except Exception:  # noqa: BLE001 -- unreadable code: treat as no key
+    except Exception as exc:  # noqa: BLE001 -- unreadable code: no key
+        if on_error is not None:
+            on_error(exc)
         return ""
     text = getattr(value, "Text", value)
     return text if isinstance(text, str) else ""
@@ -21008,7 +21306,7 @@ def phonological_rules_dependencies(piece):
 _RULE_RC_ATTRS = ("InputPOSesRC", "ReqRuleFeatsRC", "ExclRuleFeatsRC")
 
 
-def _phon_rule_feats_in(phon_data):
+def _phon_rule_feats_in(phon_data, on_error=None):
     """Every `PhPhonRuleFeat` in ``phon_data.PhonRuleFeatsOA``.
 
     ``PhonRuleFeatsOA`` is an OA -- ONE owned ``CmPossibilityList`` -- not a
@@ -21030,7 +21328,13 @@ def _phon_rule_feats_in(phon_data):
         try:
             from SIL.LCModel import ICmPossibilityList
             poss = ICmPossibilityList(lst).PossibilitiesOS
-        except Exception:  # noqa: BLE001 -- no list => no rule features
+        except ImportError:
+            return []  # no LCM host: duck-typed fake without the list
+        except Exception as exc:  # noqa: BLE001 -- live cast/read failure
+            # Not "no rule features": every Req/ExclRuleFeatsRC reference
+            # will now resolve as absent. Report, then keep [].
+            if on_error is not None:
+                on_error(exc)
             return []
     return list(poss)
 
@@ -21068,23 +21372,67 @@ def _named_view(obj):
         return obj
 
 
-def _phon_rule_feat_item(prf):
+def _phon_rule_feat_item(prf, on_error=None):
     """The object a `PhPhonRuleFeat` stands for (its ``ItemRA``: an
-    `MoInflClass`, an exception-feature `CmPossibility`, ...), or None."""
+    `MoInflClass`, an exception-feature `CmPossibility`, ...), or None.
+
+    A legitimately null ``ItemRA`` is None with no report. A cast/read
+    that RAISES on a live LCM object is a read failure -- the wrapper
+    then indexes by its own GUID only and item-keyed resolution misses
+    -- so it is handed to ``on_error(exc)``. No LCM host (ImportError)
+    is the duck-typed fake path and reports nothing."""
     try:
         item = getattr(prf, "ItemRA", None)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 -- cast below may still answer
         item = None
     if item is None:
         try:
             from SIL.LCModel import IPhPhonRuleFeat
             item = IPhPhonRuleFeat(prf).ItemRA
-        except Exception:  # noqa: BLE001
+        except ImportError:
             item = None
+        except Exception as exc:  # noqa: BLE001 -- live cast/read failure
+            item = None
+            if on_error is not None:
+                on_error(exc)
     return item
 
 
-def _build_rule_rc_index(target, phon_data):
+def _rule_rc_index_on_error(context, *, dropped=None, owner_guid="",
+                            raise_if_unwired=False):
+    """``on_error(field, item_guid, exc)`` for `_build_rule_rc_index`:
+    report each unreadable field/item once to the context sink (or the
+    caller's local ``dropped``). The PossibilitiesOS cast is attempted
+    twice inside the index build (member walk + owner), so dedup on
+    (field, item) here as well as in the sink."""
+    seen = set()
+    def _on_error(field_name, item_guid, exc):
+        key = (field_name, item_guid or "")
+        if key in seen:
+            return
+        seen.add(key)
+        kwargs = dict(
+            category=GrammarCategory.PHONOLOGICAL_RULES,
+            owner_kind=("PhPhonRuleFeat" if field_name == "ItemRA"
+                        else "PhPhonData"),
+            owner_guid=item_guid or owner_guid
+            or GrammarCategory.PHONOLOGICAL_RULES.value,
+            field_name=field_name,
+            item_name=item_guid or field_name,
+            item_guid=item_guid or owner_guid or "",
+            reason=(f"reading target {field_name} failed "
+                    f"({type(exc).__name__}: {exc}); rule-feature "
+                    f"index incomplete -- Req/ExclRuleFeatsRC "
+                    f"references may resolve as absent"),
+            dropped=dropped)
+        if raise_if_unwired:
+            _report_read_failure_once_or_raise(context, exc=exc, **kwargs)
+        else:
+            _report_read_failure_once(context, **kwargs)
+    return _on_error
+
+
+def _build_rule_rc_index(target, phon_data, on_error=None):
     """Target-side lookups for the three RHS reference collections.
 
     - ``prf_by_guid``: target `PhPhonRuleFeat` by its own GUID.
@@ -21098,12 +21446,19 @@ def _build_rule_rc_index(target, phon_data):
       code looked them up in the rule-feature dict, so an InputPOS could
       never be wired).
     """
+    def _index_on_error(field_name, item_guid=""):
+        if on_error is None:
+            return None
+        return lambda exc: on_error(field_name, item_guid, exc)
     prf_by_guid, prf_by_item = {}, {}
-    for prf in (_as_rule_feat(x) for x in _phon_rule_feats_in(phon_data)):
+    for prf in (_as_rule_feat(x) for x in _phon_rule_feats_in(
+            phon_data,
+            on_error=_index_on_error("PhonRuleFeatsOA.PossibilitiesOS"))):
         g = _guid_str_from(prf)
         if g:
             prf_by_guid[g] = prf
-        item = _phon_rule_feat_item(prf)
+        item = _phon_rule_feat_item(
+            prf, on_error=_index_on_error("ItemRA", g))
         ig = _guid_str_from(item) if item is not None else ""
         if ig:
             prf_by_item.setdefault(ig, prf)
@@ -21123,8 +21478,12 @@ def _build_rule_rc_index(target, phon_data):
         try:
             from SIL.LCModel import ICmPossibilityList
             prf_owner = ICmPossibilityList(prf_list).PossibilitiesOS
-        except Exception:  # noqa: BLE001
+        except ImportError:
+            prf_owner = None  # no LCM host: fake path
+        except Exception as exc:  # noqa: BLE001 -- live cast/read failure
             prf_owner = None
+            if on_error is not None:
+                on_error("PhonRuleFeatsOA.PossibilitiesOS", "", exc)
     return {
         "prf_by_guid": prf_by_guid,
         "prf_by_item": prf_by_item,
@@ -21313,7 +21672,9 @@ def _phon_rule_source_projection(context, target):
         phon_data = target.Cache.LangProject.PhonologicalDataOA
     except (AttributeError, TypeError):
         phon_data = None
-    index = _build_rule_rc_index(target, phon_data)
+    index = _build_rule_rc_index(
+        target, phon_data,
+        on_error=_rule_rc_index_on_error(context, raise_if_unwired=True))
     omitted = []
 
     def map_cell_ref(obj, kind):
@@ -22779,7 +23140,10 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     # swallowed, so the dict was always empty -- and resolved InputPOSesRC
     # (parts of speech) in that same rule-feature dict. See
     # `_build_rule_rc_index` / `_resolve_rule_rc_item`.
-    rule_rc_index = _build_rule_rc_index(target, tgt_phon_data)
+    rule_rc_index = _build_rule_rc_index(
+        target, tgt_phon_data,
+        on_error=_rule_rc_index_on_error(
+            context, dropped=_dropped_list, owner_guid=src_guid))
 
     # -----------------------------------------------------------------------
     # CONSTRAINT PRE-PASS
@@ -25034,7 +25398,9 @@ def _repair_rule_input_poses(context, target, picks, dropped, skips):
     except (AttributeError, TypeError):
         return 0
     from SIL.LCModel import IPhRegularRule
-    index = _build_rule_rc_index(target, phon_data)
+    index = _build_rule_rc_index(
+        target, phon_data,
+        on_error=_rule_rc_index_on_error(context, dropped=dropped))
     tgt_rules = {}
     for r in target.PhonRules.GetAll():
         g = _guid_str_from(r)

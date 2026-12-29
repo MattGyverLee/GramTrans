@@ -36,6 +36,9 @@ class _SeqRaises:
     def Add(self, ref):
         raise RuntimeError("Add rejected")
 
+    def __len__(self):
+        return 0
+
 
 def _analysis_token(guid="analysis-guid"):
     return AlignmentToken(

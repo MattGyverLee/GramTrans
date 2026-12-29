@@ -74,7 +74,7 @@ def test_semantic_domain_create_failure_sinks_to_exec_skips(monkeypatch):
                         lambda o: str(getattr(o, "guid", "")).lower())
     monkeypatch.setattr(
         categories, "_walk_semantic_domain_list",
-        lambda _h: sd_list.PossibilitiesOS,
+        lambda _h, **_k: sd_list.PossibilitiesOS,
     )
     monkeypatch.setattr(categories, "_walk_possibilities",
                         lambda lst: list(lst.PossibilitiesOS))

@@ -148,10 +148,15 @@ def _report_drop(dropped, ctx, owner_kind, owner_guid, field_name, reason,
         ctx, category=GrammarCategory.TEXTS)
 
 
-def _report_inventory_drop_once(dropped, ctx, key, reason) -> None:
-    """WS-inventory failure, once per run: the inventory helpers are called
-    per segment/field, and the exec_skips sink does not dedup -- one record
-    per run carries the loss; per-item losses report at their own sites."""
+def _report_inventory_drop_once(dropped, ctx, key, reason,
+                                owner_kind="WritingSystems", owner_guid="?",
+                                field_name="WritingSystems",
+                                item_name="", owner_label="") -> None:
+    """Inventory/helper failure, once per run: the helpers are called
+    per segment/field/text, and the exec_skips sink does not dedup -- one
+    record per run carries the loss; per-item losses report at their own
+    sites. Without a ctx there is no run state to dedup on, so the record
+    is reported on every call rather than lost."""
     if ctx is not None:
         seen = getattr(ctx, "_ws_inventory_reported", None)
         if seen is None:
@@ -164,7 +169,8 @@ def _report_inventory_drop_once(dropped, ctx, key, reason) -> None:
             if key in seen:
                 return
             seen.add(key)
-    _report_drop(dropped, ctx, "WritingSystems", "?", "WritingSystems", reason)
+    _report_drop(dropped, ctx, owner_kind, owner_guid, field_name, reason,
+                 item_name=item_name, owner_label=owner_label)
 
 
 def source_handle_to_id(source) -> dict:
@@ -503,20 +509,64 @@ def _source_text_tags(source, text, *, dropped=None, ctx=None,
         return []
 
 
+def _tag_ra(tag, attr):
+    """Read `ITextTag.<attr>` (`TagRA`/`BeginSegmentRA`) -> `(value, exc)`.
+
+    Both properties are defined on `ITextTag` only; a proxy typed as a base
+    interface hides them, so a None/absent read on a live .NET object falls
+    back to an explicit `ITextTag` cast (the GenresRC idiom). A genuinely
+    unset reference reads back None with `exc=None` — nothing to reproduce.
+    A read that RAISES (directly or through the cast) returns the exception
+    so the caller reports it instead of silently skipping the tag."""
+    try:
+        val = getattr(tag, attr, None)
+    except Exception as e:  # noqa: BLE001 -- cast fallback / report below
+        val, read_err = None, e
+    else:
+        if val is not None:
+            return val, None
+        read_err = None
+    if not _is_dotnet_object(tag):
+        return val, read_err
+    try:
+        from SIL.LCModel import ITextTag  # lazy -- absent offline
+        return getattr(ITextTag(tag), attr, None), None
+    except Exception as e:  # noqa: BLE001 -- reported by the caller
+        return None, read_err or e
+
+
+def _report_tag_ra_failure(dropped, ctx, tag, attr, exc, text_label=""):
+    _report_drop(
+        dropped, ctx, "TextTag", _guid_str(tag), attr,
+        f"segment text-markup tag {attr} could not be read from the "
+        f"source, so the tag was not reproduced: "
+        f"{type(exc).__name__}: {exc}",
+        item_name=text_label or "", owner_label=text_label)
+
+
 def _tags_by_begin_segment(source, text, *, dropped=None, ctx=None,
                            text_guid="?", text_label="") -> dict:
     """Group the text's tags by their begin-segment source GUID (US5).
 
-    A tag with no `TagRA` (no referenced possibility) or no begin segment is
-    skipped — nothing to reproduce."""
+    A tag with no `TagRA` (no referenced possibility) is skipped — nothing
+    to reproduce. A tag whose `TagRA`/`BeginSegmentRA` cannot be READ is
+    reported (dropped/exec_skips), never silently skipped as if unset."""
     out: dict = {}
     for tag in _source_text_tags(
             source, text, dropped=dropped, ctx=ctx,
             text_guid=text_guid, text_label=text_label):
-        if getattr(tag, "TagRA", None) is None:
+        tag_ra, exc = _tag_ra(tag, "TagRA")
+        if exc is not None:
+            _report_tag_ra_failure(dropped, ctx, tag, "TagRA", exc, text_label)
             continue
-        begin_guid = _guid_str(getattr(tag, "BeginSegmentRA", None))
-        out.setdefault(begin_guid, []).append(tag)
+        if tag_ra is None:
+            continue
+        begin, exc = _tag_ra(tag, "BeginSegmentRA")
+        if exc is not None:
+            _report_tag_ra_failure(
+                dropped, ctx, tag, "BeginSegmentRA", exc, text_label)
+            continue
+        out.setdefault(_guid_str(begin), []).append(tag)
     return out
 
 
@@ -541,7 +591,13 @@ def _decide_segment_tags(tags, source, target, resolver_cache, dropped, ctx=None
     decisions = []
     src_guids = []
     for tag in tags:
-        poss = getattr(tag, "TagRA", None)
+        # Same cast fallback as _tags_by_begin_segment: a TagRA hidden by a
+        # base-interface proxy must not read as unset here and silently
+        # drop a tag the grouping step already accepted.
+        poss, exc = _tag_ra(tag, "TagRA")
+        if exc is not None:
+            _report_tag_ra_failure(dropped, ctx, tag, "TagRA", exc)
+            continue
         if poss is None:
             continue
         tag_guid = _guid_str(tag)
@@ -660,15 +716,22 @@ def _text_disposition(target, src_guid: str, title: str, source=None, source_tex
         # Empty title: no name to match on. Fall back to a structural
         # fingerprint so an untitled source text still matches the target
         # text a prior Move already reproduced (idempotency).
-        src_fp = _text_fingerprint(source, source_text) if source is not None else None
+        src_fp = (_text_fingerprint(
+            source, source_text, dropped=dropped, ctx=ctx, side="source",
+            text_guid=text_guid or src_guid, text_label=text_label)
+            if source is not None else None)
         if src_fp is not None:
             for t in all_targets:
-                if _text_fingerprint(target, t) == src_fp:
+                if _text_fingerprint(
+                        target, t, dropped=dropped, ctx=ctx, side="target",
+                        text_guid=_guid_str(t),
+                        text_label=text_label) == src_fp:
                     return ReferenceAction.UPDATE, _guid_str(t)
     return ReferenceAction.CREATE, None
 
 
-def _text_fingerprint(project, text) -> Optional[tuple]:
+def _text_fingerprint(project, text, *, dropped=None, ctx=None, side="",
+                      text_guid="", text_label="") -> Optional[tuple]:
     """Structural fingerprint for one text: (paragraph count, sha1 of its
     first non-empty baseline string), or None when there is nothing to
     fingerprint (no baseline text found anywhere in the text).
@@ -680,15 +743,44 @@ def _text_fingerprint(project, text) -> Optional[tuple]:
     (`Segments.GetBaselineText`, the live content for interlinear texts);
     falls back to the paragraph's own `Contents` (`Paragraphs.GetText`) when
     the text has no segments yet. Never raises.
-    """
+
+    A read FAILURE is not a blank text: it is reported once per run per
+    (side, field) via dropped/exec_skips — a fingerprint that could not be
+    read cannot recognise an already-reproduced untitled text, so the
+    disposition may duplicate it. The search still continues past a failed
+    segment/paragraph, and a genuinely blank text still returns None
+    unreported. An absent Paragraphs/Segments surface is not a failed read
+    (partial/stub surface, as in `target_ws_ids`/`id_to_handle`)."""
     if project is None or text is None:
         return None
     para_ops = getattr(project, "Paragraphs", None)
     if para_ops is None:
         return None
+    owner_guid = text_guid or _guid_str(text)
+    reported: set = set()
+
+    def _report(field_name, exc):
+        if field_name in reported:
+            return
+        reported.add(field_name)
+        _log.warning(
+            "texts.plan: %s fingerprint %s of text %s could not be read: "
+            "%s: %s", side or "text", field_name, owner_guid,
+            type(exc).__name__, exc)
+        _report_inventory_drop_once(
+            dropped, ctx, f"text_fingerprint_{side}_{field_name}_failed",
+            f"{side + ' ' if side else ''}text fingerprint could not be "
+            f"read ({field_name}), so an already-reproduced untitled text "
+            f"cannot be recognised and may be duplicated: "
+            f"{type(exc).__name__}: {exc}",
+            owner_kind="Text", owner_guid=owner_guid or "?",
+            field_name=field_name,
+            item_name=text_label or "", owner_label=text_label or "")
+
     try:
         paras = list(para_ops.GetAll(text) or [])
-    except Exception:
+    except Exception as e:  # noqa: BLE001 -- reported; no fingerprint
+        _report("Paragraphs", e)
         return None
     seg_ops = getattr(project, "Segments", None)
     first_text = ""
@@ -696,16 +788,21 @@ def _text_fingerprint(project, text) -> Optional[tuple]:
         if seg_ops is not None:
             try:
                 segs = list(seg_ops.GetAll(para) or [])
-            except Exception:
+            except Exception as e:  # noqa: BLE001 -- reported; para fallback
+                _report("Segments", e)
                 segs = []
             for seg in segs:
-                baseline = _safe(lambda s=seg: seg_ops.GetBaselineText(s))
+                baseline = _safe(
+                    lambda s=seg: seg_ops.GetBaselineText(s),
+                    on_error=lambda e: _report("BaselineText", e))
                 if baseline and baseline.strip():
                     first_text = baseline.strip()
                     break
         if first_text:
             break
-        para_text = _safe(lambda p=para: para_ops.GetText(p))
+        para_text = _safe(
+            lambda p=para: para_ops.GetText(p),
+            on_error=lambda e: _report("Contents", e))
         if para_text and para_text.strip():
             first_text = para_text.strip()
             break
@@ -1230,20 +1327,6 @@ def _plan_is_translated(text_ops, text, *, text_guid, text_label, dropped, ctx):
         return None
 
 
-def _best_str(ops, obj, method: str) -> str:
-    """Call a best-alt getter (`GetName`/`GetAbbreviation`) → "" on absence."""
-    fn = getattr(ops, method, None)
-    if fn is None:
-        return ""
-    try:
-        val = fn(obj)
-    except Exception:
-        return ""
-    if not val or val in ("***",):
-        return ""
-    return str(val)
-
-
 def apply_texts(plans, source, target, ctx, tag, report_sink,
                 resolver_cache, dropped) -> dict:
     """US1 Move-mode apply — execute the TextTransferPlans.
@@ -1297,7 +1380,7 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
 
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
     tgt_id2h = id_to_handle(target, dropped=dropped, ctx=ctx)
-    default_vern_handle = _default_vern_handle(target)
+    default_vern_handle = _default_vern_handle(target, dropped=dropped, ctx=ctx)
 
     # Provision the one human agent up-front (US2, FR-009); cached on ctx so
     # every evaluation this run reuses it.
@@ -1373,14 +1456,28 @@ def _copy_text_source(plan, source, target, target_text, ws_map, dropped,
     """Issue #135: IText.Source (IMultiString) -- flexicon's TextOperations has
     no Get/SetSource, so `plan.source_text` was always empty. Copied only onto
     a text THIS run created (an existing target text is never overwritten).
-    Never raises."""
+    Never raises. A source text that cannot be resolved is reported as a
+    dropped Source field, never a debug-log-only skip; a source with no
+    `ObjectRepository` surface at all is a partial/stub surface, not a
+    failed read (as in `id_to_handle`)."""
+    if getattr(source, "ObjectRepository", None) is None:
+        _log.debug("texts: Source copy skipped, no ObjectRepository surface")
+        return
     try:
         from SIL.LCModel import ICmObjectRepository
         from System import Guid
         repo = source.ObjectRepository(ICmObjectRepository)
         src_text = repo.GetObject(Guid.Parse(plan.source_guid))
-    except Exception as exc:  # noqa: BLE001 -- offline / unresolved
-        _log.debug("texts: Source copy skipped, source text unresolved: %s", exc)
+    except Exception as exc:  # noqa: BLE001 -- reported; Source not copied
+        _log.warning(
+            "texts: Source of text %s could not be copied, source text "
+            "unresolved: %s: %s", plan.source_guid, type(exc).__name__, exc)
+        _report_drop(
+            dropped, ctx, "Text", plan.source_guid, "Source",
+            "text Source could not be copied: the source text could not "
+            f"be resolved: {type(exc).__name__}: {exc}",
+            item_name=plan.title or UNTITLED_LABEL,
+            owner_label=plan.title or UNTITLED_LABEL)
         return
     if __package__:
         from .scalar_fields import copy_supplemental_fields
@@ -1392,10 +1489,29 @@ def _copy_text_source(plan, source, target, target_text, ws_map, dropped,
         owner_label=plan.title or UNTITLED_LABEL, ctx=ctx)
 
 
-def _default_vern_handle(project):
+def _default_vern_handle(project, dropped=None, ctx=None):
+    """Target default-vernacular WS handle, or None.
+
+    A present-but-broken getter is reported once per run (the
+    `id_to_handle` inventory precedent): a None handle silently degrades
+    every vernacular write/residue stamp that keys off it. An absent
+    getter is a partial/stub surface, not a failed read."""
+    fn = getattr(project, "GetDefaultVernacularWSHandle", None)
+    if fn is None:
+        return None
     try:
-        return project.GetDefaultVernacularWSHandle()
-    except Exception:
+        return fn()
+    except Exception as exc:  # noqa: BLE001 -- reported once; handle absent
+        _log.warning(
+            "texts.apply: default vernacular WS handle could not be read: "
+            "%s: %s", type(exc).__name__, exc)
+        _report_inventory_drop_once(
+            dropped, ctx, "default_vern_handle_failed",
+            "target default vernacular writing-system handle could not be "
+            "read, so vernacular paragraph contents and residue stamps "
+            f"keyed to it may not land: {type(exc).__name__}: {exc}",
+            owner_kind="WritingSystems", owner_guid="?",
+            field_name="DefaultVernacularWSHandle")
         return None
 
 
@@ -1437,8 +1553,21 @@ def _resolve_or_create_text_ex(plan, text_ops, ws_map, tgt_id2h, dropped, ctx=No
             for t in (text_ops.GetAll() or []):
                 if _guid_str(t) == plan.target_guid:
                     return t, False
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001 -- reported; fall through
+            # The UPDATE target may already exist: falling through to
+            # Find/Create can duplicate it, so the failed inventory read
+            # must reach dropped/exec_skips, not pass as "not found".
+            _log.warning(
+                "texts.apply: target text inventory could not be read "
+                "resolving text %s: %s: %s",
+                plan.source_guid, type(e).__name__, e)
+            _report_drop(
+                dropped, ctx, "Text", plan.source_guid, "TextsOC",
+                "target text inventory could not be read, so the "
+                "already-reproduced text cannot be recognised and may "
+                f"be duplicated: {type(e).__name__}: {e}",
+                item_name=plan.title or UNTITLED_LABEL,
+                owner_label=plan.title or UNTITLED_LABEL)
     if not plan.title:
         # Untitled ADD (issue #45): identity was already decided by
         # `_text_disposition` (GUID / fingerprint). Skip the name path
@@ -1456,7 +1585,19 @@ def _resolve_or_create_text_ex(plan, text_ops, ws_map, tgt_id2h, dropped, ctx=No
         if find is not None:
             try:
                 existing = find(name)
-            except Exception:
+            except Exception as e:  # noqa: BLE001 -- reported; Create below
+                # A failed lookup is not "no such text": Create can now
+                # duplicate (or collide with) the existing same-named
+                # text, so report before falling through.
+                _log.warning(
+                    "texts.apply: target Find(%r) failed for text %s: "
+                    "%s: %s", name, plan.source_guid, type(e).__name__, e)
+                _report_drop(
+                    dropped, ctx, "Text", plan.source_guid, "Find",
+                    "target text lookup by title failed, so an existing "
+                    "same-named text cannot be recognised and may be "
+                    f"duplicated: {type(e).__name__}: {e}",
+                    item_name=name, owner_label=plan.title or name)
                 existing = None
             if existing is not None:
                 return existing, False
@@ -2054,7 +2195,20 @@ def _raw_create_paragraph(target, target_text, content, ws_handle, guid=None,
         try:
             from System import Guid as _DotNetGuid
             parsed = _DotNetGuid.Parse(str(guid))
-        except Exception:  # noqa: BLE001 -- malformed -> fall back to a new GUID
+        except Exception as exc:  # noqa: BLE001 -- new GUID, identity lost
+            # Falling back to a fresh GUID loses the paragraph's source
+            # identity (a re-run cannot recognise it): report the loss
+            # through _failure_out instead of silently regenerating.
+            _log.warning(
+                "texts._raw_create_paragraph: paragraph GUID %r could not "
+                "be parsed, creating under a new GUID: %s: %s",
+                guid, type(exc).__name__, exc)
+            if _failure_out is not None:
+                _failure_out.append(
+                    f"paragraph GUID {guid!r} could not be parsed, so "
+                    f"the paragraph was created under a new GUID and "
+                    f"its source identity was lost: "
+                    f"{type(exc).__name__}: {exc}")
             parsed = None
     para = factory.Create(parsed) if parsed is not None else factory.Create()
     # R6 verified write: a silent ParagraphsOS Add no-op must not be
@@ -2129,7 +2283,12 @@ def _create_paragraph(para_ops, target, target_text, content, ws_handle, guid=No
             # flexicon#242: the wrapper would silently drop the surrounding
             # whitespace. Write it verbatim instead.
             def _raw_failed(exc):
-                if _failure_out is not None and not _failure_out:
+                # _failure_out may already carry an identity-loss entry
+                # (unparseable GUID) from before the raw create raised;
+                # that must not suppress the create failure itself.
+                if _failure_out is not None and not any(
+                        f.startswith("raw paragraph create failed")
+                        for f in _failure_out):
                     _failure_out.append(
                         f"raw paragraph create failed: "
                         f"{type(exc).__name__}: {exc}")
@@ -2218,7 +2377,7 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
         except Exception as e:
             reason = f"paragraph create failed: {type(e).__name__}"
             if para_failures:
-                reason = f"{reason}; {para_failures[0]}"
+                reason = f"{reason}; {'; '.join(para_failures)}"
             _categories_mod._append_dropped_once_or_exec_skip(
                 dropped,
                 DroppedItemRecord(
@@ -2244,7 +2403,7 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
                     owner_kind="StTxtPara", owner_guid=para_plan.source_guid or "?",
                     owner_label=plan.title, field_name="Create",
                     item_name="", item_guid="",
-                    reason=(para_failures[0] if para_failures else
+                    reason=("; ".join(para_failures) if para_failures else
                             "paragraph has no mappable baseline text"),
                 ),
                 ctx,
@@ -2252,19 +2411,26 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
             )
             continue
         if para_failures:
-            # Whitespace path: the verbatim raw create WRITE_FAILED and the
-            # stripping wrapper landed the paragraph without its leading/
-            # trailing whitespace (flexicon#242) -- a partial loss that must
-            # reach the report, not just the fallback log line.
+            # Partial loss on a landed paragraph -- must reach the report,
+            # not just the fallback log line. Two shapes: the verbatim raw
+            # create WRITE_FAILED/raised and the stripping wrapper landed
+            # the paragraph without its leading/trailing whitespace
+            # (flexicon#242), or the raw create landed verbatim but under
+            # a regenerated GUID (unparseable source GUID, identity lost).
+            reason = "; ".join(para_failures)
+            if any(f.startswith(("WRITE_FAILED",
+                                 "raw paragraph create failed"))
+                   for f in para_failures):
+                reason = (f"{reason}; paragraph reproduced via the "
+                          "stripping wrapper, leading/trailing whitespace "
+                          "lost (flexicon#242)")
             _categories_mod._append_dropped_once_or_exec_skip(
                 dropped,
                 DroppedItemRecord(
                     owner_kind="StTxtPara", owner_guid=para_plan.source_guid or "?",
                     owner_label=plan.title, field_name="Contents",
                     item_name=(content or "")[:60], item_guid="",
-                    reason=(f"{para_failures[0]}; paragraph reproduced via "
-                            "the stripping wrapper, leading/trailing "
-                            "whitespace lost (flexicon#242)"),
+                    reason=reason,
                 ),
                 ctx,
                 category=GrammarCategory.TEXTS,

@@ -28,7 +28,7 @@ def _run_carrier_failure(monkeypatch, *, dropped, exec_skips, cft_guid: str,
 
     monkeypatch.setattr(
         categories, "_walk_possibilities_via_lexdb",
-        lambda _src, _name: iter([src_obj]),
+        lambda _src, _name, **_k: iter([src_obj]),
     )
     monkeypatch.setattr(
         categories, "_guid_str_from",
@@ -41,7 +41,7 @@ def _run_carrier_failure(monkeypatch, *, dropped, exec_skips, cft_guid: str,
     factory = SimpleNamespace(Create=lambda _g: new_cft)
     monkeypatch.setattr(
         categories, "_entry_type_factory_for_source",
-        lambda _src, _tgt: (factory, "ILexEntryTypeFactory"),
+        lambda _src, _tgt, **_k: (factory, "ILexEntryTypeFactory"),
     )
     monkeypatch.setattr(categories, "_safe_add_to_owner", lambda *a, **k: None)
     monkeypatch.setattr(

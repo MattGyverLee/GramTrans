@@ -340,7 +340,8 @@ def test_helper_is_called_by_both_sites_not_reimplemented(_stub_lcm) -> None:
     for fn in (categories.variant_types_execute_action,
                categories.complex_form_types_execute_action):
         src = inspect.getsource(fn)
-        assert "_entry_type_factory_for_source(src_obj, target)" in src, fn.__name__
+        assert "_entry_type_factory_for_source(" in src, fn.__name__
+        assert "src_obj, target" in src, fn.__name__
 
 
 def test_helper_keys_on_class_name_not_list_membership() -> None:
