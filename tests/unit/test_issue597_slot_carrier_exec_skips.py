@@ -81,7 +81,10 @@ def _run_carrier_failure(monkeypatch, *, dropped, exec_skips, slot_guid: str,
     if exec_skips is not None:
         object.__setattr__(ctx, "_exec_skips", exec_skips)
 
-    new_slot = object()
+    # Optional must exist and land: this test isolates the Carrier B
+    # failure, and a missing Optional is now itself a reported
+    # WRITE_FAILED (reporting ratchet), which would add a second drop.
+    new_slot = SimpleNamespace(Optional=False)
 
     lcm = types.ModuleType("SIL.LCModel")
     lcm.IMoInflAffixSlotFactory = lambda raw: raw
