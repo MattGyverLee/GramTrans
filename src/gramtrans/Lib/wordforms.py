@@ -1845,29 +1845,76 @@ def _wire_ref(mb_ops, setter_name, bundle, ref, plan=None, dropped=None, ctx=Non
 # T024 — segment alignment (AnalysesRS reproduction, FR-012, SC-006)
 # ===========================================================================
 
-def _classify_token(source, token):
+def _classify_token_live_fallback(token):
+    """Best-effort kind when ``ICmObject.ClassName`` could not be read (live LCM)."""
+    if not _is_dotnet_object(token):
+        return None
+    try:
+        from SIL.LCModel import (  # noqa: PLC0415
+            IPunctuationForm,
+            IWfiAnalysis,
+            IWfiGloss,
+            IWfiWordform,
+        )
+    except ImportError:
+        return None
+    for cast, kind in (
+        (IWfiAnalysis, AlignmentTokenKind.ANALYSIS),
+        (IWfiGloss, AlignmentTokenKind.ANALYSIS),
+        (IWfiWordform, AlignmentTokenKind.WORDFORM),
+        (IPunctuationForm, AlignmentTokenKind.PUNCTUATION),
+    ):
+        try:
+            cast(token)
+        except Exception:  # noqa: BLE001 -- try next LCM interface
+            continue
+        return kind
+    return None
+
+
+def _classify_token(source, token, *, dropped=None, ctx=None,
+                   segment_guid=None):
     """Classify one AnalysesRS token → AlignmentTokenKind."""
     class_name = getattr(token, "ClassName", None)
-    if class_name is None:
+    read_err = None
+    if class_name is None and _is_dotnet_object(token):
         try:
-            from SIL.LCModel import ICmObject  # lazy
+            from SIL.LCModel import ICmObject  # noqa: PLC0415
             class_name = ICmObject(token).ClassName
-        except Exception:
-            class_name = getattr(token, "kind", "") or ""
+        except Exception as exc:  # noqa: BLE001 -- reported below
+            read_err = exc
+    if class_name is None:
+        class_name = getattr(token, "kind", "") or ""
     cn = str(class_name)
     if "Analysis" in cn:
-        return AlignmentTokenKind.ANALYSIS
-    if "Gloss" in cn:
-        return AlignmentTokenKind.ANALYSIS  # a gloss stands in for its analysis
-    if "Wordform" in cn:
-        return AlignmentTokenKind.WORDFORM
-    if cn in ("analysis", "wordform", "punctuation"):
-        return {
+        kind = AlignmentTokenKind.ANALYSIS
+    elif "Gloss" in cn:
+        kind = AlignmentTokenKind.ANALYSIS  # gloss stands in for its analysis
+    elif "Wordform" in cn:
+        kind = AlignmentTokenKind.WORDFORM
+    elif cn in ("analysis", "wordform", "punctuation"):
+        kind = {
             "analysis": AlignmentTokenKind.ANALYSIS,
             "wordform": AlignmentTokenKind.WORDFORM,
             "punctuation": AlignmentTokenKind.PUNCTUATION,
         }[cn]
-    return AlignmentTokenKind.PUNCTUATION
+    else:
+        kind = AlignmentTokenKind.PUNCTUATION
+    if read_err is not None:
+        fb = _classify_token_live_fallback(token)
+        if fb is not None:
+            kind = fb
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="Segment",
+            owner_guid=segment_guid or "?",
+            owner_label="",
+            field_name="ClassName",
+            item_name="",
+            item_guid=_guid_str(token),
+            reason=("segment alignment token class could not be read "
+                    f"from the source: {type(read_err).__name__}: {read_err}"),
+        ), ctx)
+    return kind
 
 
 def plan_alignment(segment, ctx, dropped) -> List:
@@ -1906,7 +1953,8 @@ def plan_alignment(segment, ctx, dropped) -> List:
         return []
     out: List[AlignmentToken] = []
     for tok in tokens:
-        kind = _classify_token(source, tok)
+        kind = _classify_token(
+            source, tok, dropped=dropped, ctx=ctx, segment_guid=seg_guid)
         if kind == AlignmentTokenKind.ANALYSIS:
             # A gloss/analysis token wires to the target analysis keyed by its
             # OWNING analysis guid -- the same key `apply_analyses` records in
