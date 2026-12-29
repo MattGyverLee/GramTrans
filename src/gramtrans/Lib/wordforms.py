@@ -1016,17 +1016,45 @@ def _obj_form_texts(obj, ops, handles, on_error=None) -> frozenset:
 
 
 def _target_analysis_fingerprint(analysis, wa_ops, mb_ops, gl_ops, handles,
-                                 on_error=None):
+                                 on_error=None, *, dropped=None, ctx=None):
     """The same structural fingerprint as `_plan_analysis_fingerprint`, read off
     an EXISTING target analysis (its reproduced morph bundles + glosses)."""
-    mbs = _texts._safe(lambda: list(wa_ops.GetMorphBundles(analysis) or []),
-                       on_error=on_error) or []
-    mb_fp = tuple(_obj_form_texts(mb, mb_ops, handles, on_error) for mb in mbs)
+    owner_guid = _guid_str(analysis) or "?"
+
+    def _report_part_read(exc, field_name):
+        if on_error is not None:
+            on_error(exc)
+            return
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=owner_guid,
+            owner_label="",
+            field_name=field_name,
+            item_name="",
+            item_guid="",
+            reason=("existing target analysis could not be read for the "
+                    "dedup check, so this analysis may be duplicated: "
+                    f"{type(exc).__name__}: {exc}"),
+        ), ctx)
+
+    mbs = _texts._safe(
+        lambda: list(wa_ops.GetMorphBundles(analysis) or []),
+        on_error=lambda exc: _report_part_read(exc, "MorphBundlesOS")) or []
+    mb_fp = tuple(
+        _obj_form_texts(
+            mb, mb_ops, handles,
+            on_error=lambda exc: _report_part_read(exc, "Form"))
+        for mb in mbs)
     gls = []
     if hasattr(wa_ops, "GetGlosses"):
-        gls = _texts._safe(lambda: list(wa_ops.GetGlosses(analysis) or []),
-                           on_error=on_error) or []
-    gl_fp = tuple(_obj_form_texts(g, gl_ops, handles, on_error) for g in gls)
+        gls = _texts._safe(
+            lambda: list(wa_ops.GetGlosses(analysis) or []),
+            on_error=lambda exc: _report_part_read(exc, "Glosses")) or []
+    gl_fp = tuple(
+        _obj_form_texts(
+            g, gl_ops, handles,
+            on_error=lambda exc: _report_part_read(exc, "Form"))
+        for g in gls)
     return (_target_verdict(analysis), mb_fp, gl_fp)
 
 
@@ -1060,8 +1088,9 @@ def _analysis_fp_index(ctx, cache, wordform, wa_ops, mb_ops, gl_ops, handles,
                         "be read for the dedup check, so analyses may be "
                         f"duplicated: {type(exc).__name__}: {exc}")), ctx)
     for a in existing:
-        fp = _target_analysis_fingerprint(a, wa_ops, mb_ops, gl_ops, handles,
-                                          on_error)
+        fp = _target_analysis_fingerprint(
+            a, wa_ops, mb_ops, gl_ops, handles, on_error,
+            dropped=dropped, ctx=ctx)
         idx.setdefault(fp, a)
     cache[key] = idx
     return idx
