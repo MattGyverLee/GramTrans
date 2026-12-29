@@ -2629,6 +2629,20 @@
     },
     {
       "class": "StStyle",
+      "field": "ClassID",
+      "rationale": "Raw internal schema class-identifier integer; liable to differ across host builds with no semantic content. The CLASS of the object is already the key plane 2 is organised by, and plane 1 matches within a class.",
+      "fr": "FR-060",
+      "basis": "enumerated-per-class-from-live-lcm-metadata"
+    },
+    {
+      "class": "StStyle",
+      "field": "Guid",
+      "rationale": "The object's own primary identifier. For StStyle it is NOT the join key (#311: stock styles carry per-project GUIDs and are matched by exact Name on the natural-key identity roster), so comparing it would flag every stock style as diverged. Identity faithfulness is measured by plane 1's name-keyed matching, not here.",
+      "fr": "FR-058",
+      "basis": "enumerated-per-class-from-live-lcm-metadata"
+    },
+    {
+      "class": "StStyle",
       "field": "OwnOrd",
       "rationale": "Owning-sequence position bookkeeping value. Sequence faithfulness is expressed by comparing the ordered sequence itself (E.4), never by this per-item position number.",
       "fr": "FR-059",

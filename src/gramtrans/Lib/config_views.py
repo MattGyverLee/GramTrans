@@ -604,7 +604,8 @@ def _reversal_target_filename(src_path: str, filename: str,
 
 
 def plan_config_views(src_project, tgt_project,
-                      ws_map: Optional[Dict[str, str]] = None) -> List[ConfigViewRecord]:
+                      ws_map: Optional[Dict[str, str]] = None,
+                      extra_style_names=None) -> List[ConfigViewRecord]:
     """Decision pass (R8/R9, contracts/config-view-copy.md). No writes --
     and, per P0-1 (feature-025 cycle-6 remediation), NO DIRECTORY CREATION
     on either project tree. This function calls the pure `compute_config_
@@ -634,6 +635,10 @@ def plan_config_views(src_project, tgt_project,
     tgt_ws_ids = _target_ws_ids(tgt_project)
     tgt_field_names = _target_custom_field_names(tgt_project)
     tgt_style_names = _target_style_names(tgt_project)
+    if tgt_style_names is not None and extra_style_names:
+        # Issue #311: user styles this run transfers will exist on the
+        # target when the config copy lands; not missing refs.
+        tgt_style_names = tgt_style_names | set(extra_style_names)
 
     records: List[ConfigViewRecord] = []
     for kind, src_dir, tgt_dir in (

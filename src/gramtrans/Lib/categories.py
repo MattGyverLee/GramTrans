@@ -16160,6 +16160,28 @@ def _merge_entryref_value_fields(rec, target_ref, target, ws_map, dropped,
                       "(mapped from source %r)" % (tgt_ws, src_ws))
                 continue
             if plan is not None:
+                # Issue #311: Preview reports a run naming a style absent
+                # from the target (and not transferred by this run) exactly
+                # as Move does below -- never silently dangling in either.
+                _plan_src_tss = src_tss_by_id.get(src_ws)
+                if _plan_src_tss is not None:
+                    if __package__:
+                        from .styles import (
+                            report_missing_named_styles_in_tss as _style_tss_drop,
+                        )
+                    else:
+                        from styles import (  # type: ignore
+                            report_missing_named_styles_in_tss as _style_tss_drop,
+                        )
+                    _style_tss_drop(
+                        _plan_src_tss, target,
+                        owner_kind="LexEntryRef",
+                        owner_guid=ref_guid,
+                        owner_label=label,
+                        field_name="Summary",
+                        dropped=dropped,
+                        context=context,
+                    )
                 plan.append(("Summary@%s" % tgt_ws,
                              str(tgt_alts.get(tgt_ws, "")), str(text)))
                 continue

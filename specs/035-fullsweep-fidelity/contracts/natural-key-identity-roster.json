@@ -693,6 +693,18 @@
           "why_recorded": "It is the basis for treating a parent divergence as a reportable anomaly for this class rather than the routine variation it is for PartOfSpeech."
         }
       }
+    },
+    {
+      "class": "StStyle",
+      "natural_key": "(exact Name string -- a plain Unicode property, no writing system -- within LangProject.StylesOC)",
+      "key_unique_by_construction": true,
+      "on_ambiguous_key": "harness_error",
+      "reason": "Issue #311 phase 2. Style identity across projects is the NAME: every project ships the stock style sheet (~54 StStyle per project; 10,767 instances across 197 corpus projects, class-presence-corpus.json) with per-project GUIDs, and rich-text runs reference styles by name (ktptNamedStyle), never by GUID. User-created styles (IsBuiltIn false) now transfer matched by name (Lib/styles.py transfer_user_styles); stock styles link to the same-name target style and are never duplicated. Without this admission the census could only account styles by GUID, which would read the entire stock sheet as missing-plus-surplus on every pair. The definition comparator is Lib/styles.compare_styles_by_name (type, context, structure, function, user level, based-on and next by name, Rules/props fingerprint); a source name absent from the target is flagged missing, never clean.",
+      "key_scoping_note": "PLAIN UNICODE NAME: StStyle.Name is not a multistring, so no writing-system scope applies (census.WS_SCOPE_PLAIN). Exact, case-sensitive, unnormalised comparison, within LangProject.StylesOC only. FLEx maintains at most one style per name in a project (ILangProject.FindStyle resolves by name; flexicon StStyleOperations.FindByName is the operational form), so the key is unique by construction; a duplicate name is a harness error, never a pick. IsModified is bookkeeping, not definition, and is excluded from the comparator.",
+      "live_confirmation": {
+        "verdict": "NOT YET LIVE-CONFIRMED -- admitted by maintainer ruling on issue #311 (user-created styles must transfer; name+property comparator) with the transfer implementation in the same change. No live FLEx measurement was available from the implementation VM; the Ejagham Mini custom-style -> restored Target check is the owed live verification named in the PR.",
+        "measurements": []
+      }
     }
   ],
   "deliberately_excluded": [

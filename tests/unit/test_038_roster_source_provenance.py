@@ -46,17 +46,20 @@ _PRE_FIX_CLAIMS = {
     "MoMorphType": "roster_extension_038",
     "LexEntryInflType": "roster_extension_038",
     "WfiWordform": "natural_key_identity_roster_035",
+    # #311 phase 2: admitted directly on 035's roster, claim correct from
+    # the start (like WfiWordform), so the stale simulation stays at six.
+    "StStyle": "natural_key_identity_roster_035",
 }
 
 
 class TestTheDesignedTripwireDidFire:
     """Before blaming the mechanism, check whether it worked. It did."""
 
-    def test_035_has_admitted_all_nine_including_038s_six(self):
+    def test_035_has_admitted_all_ten_including_038s_six(self):
         from gramtrans.Lib import census
 
         admitted = census.roster_admitted_classes()
-        assert len(admitted) == 9
+        assert len(admitted) == 10  # nine + StStyle (#311 phase 2)
         for name in ("PhPhoneme", "PhNCSegments", "PhNCFeatures",
                      "PartOfSpeech", "MoMorphType", "LexEntryInflType"):
             assert name in admitted, name

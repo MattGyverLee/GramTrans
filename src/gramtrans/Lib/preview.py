@@ -1836,11 +1836,15 @@ def build_run_plan(
         source, target, ws_mapping,
         getattr(selection, "ws_mapping_choices", ())))
 
+    # Issue #311 phase 2: Preview twin of Move's style transfer -- same
+    # classification/divergence reporting, no writes; creatable user styles
+    # are announced on the context so named-style run checks do not call
+    # them dangling.
     if __package__:
-        from .styles import report_missing_user_styles as _report_missing_user_styles
+        from .styles import plan_user_styles as _plan_user_styles
     else:
-        from styles import report_missing_user_styles as _report_missing_user_styles  # type: ignore
-    _report_missing_user_styles(source, target, _dropped, context=context)
+        from styles import plan_user_styles as _plan_user_styles  # type: ignore
+    _plan_user_styles(source, target, _dropped, context=context)
 
     if __package__:
         from .categories import plan_reversal_decisions
@@ -1873,7 +1877,9 @@ def build_run_plan(
         from config_views import plan_config_views  # type: ignore
     try:
         _config_view_records = plan_config_views(
-            source, target, ws_map=getattr(context, "_ws_map", None))
+            source, target, ws_map=getattr(context, "_ws_map", None),
+            extra_style_names=getattr(
+                context, "_styles_transfer_names", None))
     except Exception as exc:  # noqa: BLE001 -- fail-soft, see docstring above
         # Fail-soft is not fail-silent: no config-view plan means the
         # .fwdictconfig files will not be copied, and the user must see

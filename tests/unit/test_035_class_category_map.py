@@ -149,7 +149,7 @@ def test_class_roster_is_derivable_from_the_inventory_prose(cmap):
         )
 
 
-def test_the_ten_unmapped_classes_are_exactly_the_recorded_ones(cmap):
+def test_the_eleven_unmapped_classes_are_exactly_the_recorded_ones(cmap):
     """Pinned deliberately. Moving a class into or out of the unmapped set is a
     coverage decision, so it has to be made by editing this list.
 
@@ -160,12 +160,17 @@ def test_the_ten_unmapped_classes_are_exactly_the_recorded_ones(cmap):
     Twelve -> ten at T073 (2026-12-09, cycle24-domain.md): both left
     in_scope_classes for excluded_template_furniture_natural_key, and
     ``test_shipped_map_covers_the_floor_exactly`` requires the map's classes to
-    equal in_scope_classes, so their rows left the map too."""
+    equal in_scope_classes, so their rows left the map too.
+
+    Ten -> eleven at #311 phase 2 (2026-12-29): StStyle entered in_scope
+    with no GrammarCategory (created in the Move pre-pass), so it takes
+    ``post-pass-no-category`` rather than a category."""
     assert dict(cmap.unmapped_classes) == {
         "CmAnthroItem": "reference-create-arm-only",
         "CmPossibility": "reference-create-arm-only",
         "MoMorphType": "reference-create-arm-only",
         "LexReference": "post-pass-no-category",
+        "StStyle": "post-pass-no-category",
         "ReversalIndex": "post-pass-no-category",
         "ReversalIndexEntry": "post-pass-no-category",
         "LexAppendix": "never-created-referenced-only",
