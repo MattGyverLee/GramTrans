@@ -138,3 +138,95 @@ def test_allowlist_has_no_stale_entries():
     live = {(rel, fname) for rel, fname, *_ in _ROWS}
     stale = set(_ALLOWLIST) - live
     assert not stale, f"stale allowlist entries (site gained a sink?): {stale}"
+
+
+# --- Generalized seam (#892-#910): every _safe swallow ---------------------
+# #891 enumerated only verified-write raisers, so plain flexicon
+# Set*/GetAll/apply calls wrapped in _safe escaped. Principle: a
+# swallowed failure must reach dropped/exec_skips -- via on_error, via
+# a None-check that reports, or be a named probe/fallback below.
+# A new bare _safe site fails until classified here.
+_SAFE_ALLOWLIST = {
+    ("Lib/texts.py", "_text_fingerprint", "GetBaselineText"):
+        "multi-source match probe; blank text legitimately None",
+    ("Lib/texts.py", "_text_fingerprint", "GetText"):
+        "multi-source match probe fallback",
+    ("Lib/texts.py", "apply_texts", "Info"):
+        "summary info line only; counts returned to caller",
+    ("Lib/texts.py", "_create_text_tag", "Create"):
+        "None falls through to raw create, whose None drops",
+    ("Lib/texts.py", "_create_text_tag", "_raw_create_text_tag"):
+        "None checked -> drop record",
+    ("Lib/texts.py", "_create_paragraph", "_raw_create_paragraph"):
+        "blank path: None checked by caller -> drop record",
+    ("Lib/texts.py", "_apply_paragraphs",
+     "_rebuild_segments_with_source_guids"):
+        "content lands with auto segments; GUID loss logged by design",
+    ("Lib/texts.py", "_apply_paragraphs", "_log_segment_guid_loss"):
+        "the warning itself",
+    ("Lib/texts.py", "_apply_paragraphs", "AppendSentence"):
+        "None checked -> drop record",
+    ("Lib/texts.py", "_set_if", "fn"):
+        "only when caller supplied no dropped/ctx sink at all",
+    ("Lib/wordforms.py", "_find_or_create_wordform", "Find"):
+        "genuine find-or-create; Create failure reports",
+    ("Lib/wordforms.py", "_find_or_create_wordform", "Create"):
+        "None checked -> drop record",
+    ("Lib/wordforms.py", "_apply_glosses", "Create"):
+        "None checked -> drop record",
+    ("Lib/wordforms.py", "apply_analyses", "Create"):
+        "None checked -> drop record",
+    ("Lib/wordforms.py", "apply_morph_bundles", "Create"):
+        "None checked -> drop record",
+    ("Lib/wordforms.py", "_bundle_referent", "fn"):
+        "dual read path; present-but-unresolved reports downstream",
+}
+
+
+def _safe_rows():
+    rows = []
+    for path in sorted(_SRC.rglob("*.py")):
+        rel = path.relative_to(_SRC).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        parents = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call)
+                    and _call_name(node) == "_safe"):
+                continue
+            if any(k.arg == "on_error" for k in node.keywords):
+                continue  # failure routed to a sink by construction
+            cur, fname = node, "<module>"
+            while cur in parents:
+                cur = parents[cur]
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fname = cur.name
+                    break
+            inner = [_call_name(n) for n in ast.walk(node)
+                     if isinstance(n, ast.Call) and n is not node
+                     and _call_name(n) not in ("list", "len", "getattr")]
+            rows.append((rel, fname, inner[-1] if inner else "?",
+                         node.lineno))
+    return rows
+
+
+_SAFE_ROWS = _safe_rows()
+
+
+@pytest.mark.parametrize(
+    "rel,fname,inner,lineno", _SAFE_ROWS,
+    ids=[f"{r[0]}:{r[3]}:{r[2]}" for r in _SAFE_ROWS] or ["none"])
+def test_safe_swallow_is_classified(rel, fname, inner, lineno):
+    assert (rel, fname, inner) in _SAFE_ALLOWLIST, (
+        f"{rel}:{lineno} in {fname}: bare _safe({inner}...) swallows "
+        f"failures -- pass on_error= reporting to dropped/exec_skips, "
+        f"check the None result and report, or allowlist with a "
+        f"probe/fallback reason")
+
+
+def test_safe_allowlist_has_no_stale_entries():
+    live = {(rel, fname, inner) for rel, fname, inner, _ in _SAFE_ROWS}
+    stale = set(_SAFE_ALLOWLIST) - live
+    assert not stale, f"stale _safe allowlist entries: {stale}"

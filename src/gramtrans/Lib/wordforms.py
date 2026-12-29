@@ -460,7 +460,16 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
             )
         spelling = None
         if wf_ops is not None and hasattr(wf_ops, "GetSpellingStatus"):
-            spelling = _texts._safe(lambda: wf_ops.GetSpellingStatus(wordform))
+            def _spelling_failed(exc, _wf=wordform):
+                _report_texts_drop(dropped, DroppedItemRecord(
+                    owner_kind="WfiWordform",
+                    owner_guid=_guid_str(_wf) or "?", owner_label="",
+                    field_name="SpellingStatus", item_name="", item_guid="",
+                    reason=("spelling status could not be read from the "
+                            f"source: {type(exc).__name__}: {exc}")), ctx)
+            spelling = _texts._safe(
+                lambda: wf_ops.GetSpellingStatus(wordform),
+                on_error=_spelling_failed)
 
         seen_analyses = set()
         for token in tokens:
@@ -668,12 +677,32 @@ def plan_glosses(analysis, source, target, ctx, dropped) -> List:
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
     tgt_ws_ids = target_ws_ids(target)
 
-    glosses = []
+    analysis_guid = _guid_str(analysis) or "?"
+    glosses: list = []
+    read_err = None
     if gl_ops is not None and hasattr(gl_ops, "GetAll"):
-        glosses = _texts._safe(lambda: list(gl_ops.GetAll(analysis) or [])) or []
+        try:
+            glosses = list(gl_ops.GetAll(analysis) or [])
+        except Exception as exc:  # noqa: BLE001 -- reported when no fallback
+            read_err = exc
     if not glosses:
         glosses = list(getattr(analysis, "glosses", None)
                        or getattr(analysis, "MeaningsOC", None) or [])
+    if read_err is not None and not glosses:
+        _log.warning(
+            "plan_glosses: analysis %s glosses could not be read: %s: %s",
+            analysis_guid, type(read_err).__name__, read_err)
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=analysis_guid,
+            owner_label="",
+            field_name="Glosses",
+            item_name="",
+            item_guid="",
+            reason=("analysis glosses could not be read from the source: "
+                    f"{type(read_err).__name__}: {read_err}"),
+        ), ctx)
+        return []
 
     plans: List[GlossPlan] = []
     for gloss in glosses:
@@ -742,8 +771,32 @@ def _apply_glosses(plan, target, analysis_obj, ctx, dropped) -> None:
             tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
             h = tgt_id2h.get(tgt_id)
             if text and (h is not None or not tgt_id2h):
-                _texts._safe(lambda t=text, hh=h: gl_ops.SetForm(gloss, t, hh))
+                _apply_gloss_set_form(
+                    gl_ops, gloss, text, h, gplan, tgt_id=tgt_id,
+                    dropped=dropped, ctx=ctx)
     return None
+
+
+def _apply_gloss_set_form(gl_ops, gloss, text, handle, gplan, *, tgt_id,
+                          dropped, ctx=None):
+    """Issue #896: gloss multistring SetForm must not vanish in `texts._safe`."""
+    try:
+        gl_ops.SetForm(gloss, text, handle)
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        _log.warning(
+            "apply_analyses: WfiGloss SetForm failed for %s ws %s: %s",
+            gplan.source_guid, tgt_id, exc)
+        drop = DroppedItemRecord(
+            owner_kind="WfiGloss",
+            owner_guid=gplan.source_guid or "?",
+            owner_label="",
+            field_name="Form",
+            item_name=str(tgt_id),
+            item_guid="",
+            reason=f"gloss SetForm failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 # ===========================================================================
@@ -813,7 +866,7 @@ def _plan_analysis_fingerprint(plan):
     return (_effective_verdict(plan), mb_fp, gl_fp)
 
 
-def _obj_form_texts(obj, ops, handles) -> frozenset:
+def _obj_form_texts(obj, ops, handles, on_error=None) -> frozenset:
     """The set of non-empty per-WS forms of a target morph bundle / gloss, read
     through its ops `GetForm` across the target WS handles (mirrors how the plan
     forms were written)."""
@@ -823,25 +876,29 @@ def _obj_form_texts(obj, ops, handles) -> frozenset:
     out = set()
     hs = handles or [None]
     for h in hs:
-        text = _texts._safe(lambda hh=h: getter(obj, hh))
+        text = _texts._safe(lambda hh=h: getter(obj, hh), on_error=on_error)
         if text:
             out.add(text)
     return frozenset(out)
 
 
-def _target_analysis_fingerprint(analysis, wa_ops, mb_ops, gl_ops, handles):
+def _target_analysis_fingerprint(analysis, wa_ops, mb_ops, gl_ops, handles,
+                                 on_error=None):
     """The same structural fingerprint as `_plan_analysis_fingerprint`, read off
     an EXISTING target analysis (its reproduced morph bundles + glosses)."""
-    mbs = _texts._safe(lambda: list(wa_ops.GetMorphBundles(analysis) or [])) or []
-    mb_fp = tuple(_obj_form_texts(mb, mb_ops, handles) for mb in mbs)
+    mbs = _texts._safe(lambda: list(wa_ops.GetMorphBundles(analysis) or []),
+                       on_error=on_error) or []
+    mb_fp = tuple(_obj_form_texts(mb, mb_ops, handles, on_error) for mb in mbs)
     gls = []
     if hasattr(wa_ops, "GetGlosses"):
-        gls = _texts._safe(lambda: list(wa_ops.GetGlosses(analysis) or [])) or []
-    gl_fp = tuple(_obj_form_texts(g, gl_ops, handles) for g in gls)
+        gls = _texts._safe(lambda: list(wa_ops.GetGlosses(analysis) or []),
+                           on_error=on_error) or []
+    gl_fp = tuple(_obj_form_texts(g, gl_ops, handles, on_error) for g in gls)
     return (_target_verdict(analysis), mb_fp, gl_fp)
 
 
-def _analysis_fp_index(ctx, cache, wordform, wa_ops, mb_ops, gl_ops, handles) -> dict:
+def _analysis_fp_index(ctx, cache, wordform, wa_ops, mb_ops, gl_ops, handles,
+                       on_error=None, dropped=None) -> dict:
     """Return (seeding + caching once per wordform) the `fingerprint → analysis`
     index of the analyses ALREADY on this target wordform.
 
@@ -855,9 +912,23 @@ def _analysis_fp_index(ctx, cache, wordform, wa_ops, mb_ops, gl_ops, handles) ->
     idx = {}
     existing = []
     if wa_ops is not None and hasattr(wa_ops, "GetAll"):
-        existing = _texts._safe(lambda: list(wa_ops.GetAll(wordform) or [])) or []
+        _read_err: list = []
+        existing = _texts._safe(lambda: list(wa_ops.GetAll(wordform) or []),
+                                on_error=_read_err.append) or []
+        if _read_err and not existing:
+            existing = list(getattr(wordform, "analyses", None) or [])
+        if _read_err and not existing:
+            exc = _read_err[0]
+            _report_texts_drop(dropped, DroppedItemRecord(
+                owner_kind="WfiWordform",
+                owner_guid=_guid_str(wordform) or "?", owner_label="",
+                field_name="AnalysesOS", item_name="", item_guid="",
+                reason=("existing target analyses (AnalysesOS) could not "
+                        "be read for the dedup check, so analyses may be "
+                        f"duplicated: {type(exc).__name__}: {exc}")), ctx)
     for a in existing:
-        fp = _target_analysis_fingerprint(a, wa_ops, mb_ops, gl_ops, handles)
+        fp = _target_analysis_fingerprint(a, wa_ops, mb_ops, gl_ops, handles,
+                                          on_error)
         idx.setdefault(fp, a)
     cache[key] = idx
     return idx
@@ -1024,7 +1095,7 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
             continue
         wordform_map[plan.source_guid] = wordform  # keyed by SOURCE analysis guid's wordform
         # Spelling status (FR-013), non-destructive.
-        _apply_spelling(plan, wf_ops, wordform)
+        _apply_spelling(plan, wf_ops, wordform, dropped=dropped, ctx=ctx)
 
         if wa_ops is None:
             continue
@@ -1044,8 +1115,18 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
             continue
 
         fp = _plan_analysis_fingerprint(plan)
+        def _dedup_read_failed(exc, _plan=plan):
+            _report_texts_drop(dropped, DroppedItemRecord(
+                owner_kind="WfiAnalysis",
+                owner_guid=_plan.source_guid or "?", owner_label="",
+                field_name="Analyses", item_name="", item_guid="",
+                reason=("existing target analyses could not be read for "
+                        "the dedup check, so this analysis may be "
+                        f"duplicated: {type(exc).__name__}: {exc}")), ctx)
         fp_index = _analysis_fp_index(ctx, fp_index_cache, wordform, wa_ops,
-                                      mb_ops, gl_ops, tgt_handles)
+                                      mb_ops, gl_ops, tgt_handles,
+                                      on_error=_dedup_read_failed,
+                                      dropped=dropped)
         existing = fp_index.get(fp)
         if existing is not None:
             # Matched by SHAPE, not identity. Counted and warned about in
@@ -1083,7 +1164,7 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
         _apply_glosses(plan, target, analysis_obj, ctx, dropped)
 
         # Verdict write (the crux).
-        _write_verdict(plan, wa_ops, analysis_obj, agent)
+        _write_verdict(plan, wa_ops, analysis_obj, agent, dropped=dropped, ctx=ctx)
 
         # Issue #889: residue WRITE_FAILED reaches dropped/exec_skips,
         # not `_safe`'s debug log.
@@ -1101,18 +1182,43 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
     return None
 
 
-def _write_verdict(plan, wa_ops, analysis_obj, agent):
+def _write_verdict(plan, wa_ops, analysis_obj, agent, *, dropped, ctx=None):
     """Apply the human verdict, honoring the needs-review no-verdict path (R2)."""
     if plan.verdict == EvalVerdict.HUMAN_APPROVED and not plan.needs_review:
-        _texts._safe(lambda: wa_ops.ApproveAnalysis(analysis_obj))
+        _apply_verdict_write(
+            lambda: wa_ops.ApproveAnalysis(analysis_obj),
+            "ApproveAnalysis", plan, dropped=dropped, ctx=ctx)
     elif plan.verdict == EvalVerdict.HUMAN_DENIED:
-        _texts._safe(lambda: wa_ops.RejectAnalysis(analysis_obj))
+        _apply_verdict_write(
+            lambda: wa_ops.RejectAnalysis(analysis_obj),
+            "RejectAnalysis", plan, dropped=dropped, ctx=ctx)
     else:
         # NEEDS_REVIEW: create + write NO human evaluation (natural no-verdict
         # state). No ApproveAnalysis/RejectAnalysis, no in-FLEx marker, no
         # proxy-deny — the report entries convey needs-review (R2/FR-014).
         _log.debug("apply_analyses: analysis %s left needs-review (no verdict)",
                    plan.source_guid)
+
+
+def _apply_verdict_write(thunk, action_name, plan, *, dropped, ctx=None):
+    """Issue #892: verdict flexicon writes must not vanish in `texts._safe`."""
+    try:
+        thunk()
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        _log.warning(
+            "apply_analyses: %s failed for analysis %s: %s",
+            action_name, plan.source_guid, exc)
+        drop = DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=plan.source_guid or "?",
+            owner_label="",
+            field_name="EvaluationsRC",
+            item_name=action_name,
+            item_guid="",
+            reason=f"{action_name} failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 def _report_category_drop(dropped, record, ctx=None) -> None:
@@ -1241,12 +1347,30 @@ def _as_part_of_speech(item):
         return raw
 
 
-def _apply_spelling(plan, wf_ops, wordform):
+def _apply_spelling(plan, wf_ops, wordform, *, dropped, ctx=None):
     if plan.spelling_status is None or wf_ops is None:
         return
     setter = getattr(wf_ops, "SetSpellingStatus", None)
-    if setter is not None:
-        _texts._safe(lambda: setter(wordform, plan.spelling_status))
+    if setter is None:
+        return
+    try:
+        setter(wordform, plan.spelling_status)
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        wf_owner = getattr(plan, "wordform_guid", "") or plan.source_guid or "?"
+        _log.warning(
+            "apply_analyses: SetSpellingStatus failed for wordform %s: %s",
+            wf_owner, exc)
+        drop = DroppedItemRecord(
+            owner_kind="WfiWordform",
+            owner_guid=wf_owner,
+            owner_label="",
+            field_name="SpellingStatus",
+            item_name=str(plan.spelling_status),
+            item_guid="",
+            reason=f"SetSpellingStatus failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 def _find_or_create_wordform(plan, wf_ops, ws_map, tgt_id2h, dropped, *, ctx=None):
@@ -1342,12 +1466,32 @@ def plan_morph_bundles(analysis, target, ctx, dropped, context_label="") -> List
     ws_map = dict(getattr(ctx, "_ws_map", None) or {})
     tgt_ws_ids = target_ws_ids(target)
 
-    bundles = []
+    analysis_guid = _guid_str(analysis) or "?"
+    bundles: list = []
+    read_err = None
     if mb_ops is not None and hasattr(mb_ops, "GetAll"):
-        bundles = _texts._safe(lambda: list(mb_ops.GetAll(analysis) or [])) or []
+        try:
+            bundles = list(mb_ops.GetAll(analysis) or [])
+        except Exception as exc:  # noqa: BLE001 -- reported when no fallback
+            read_err = exc
     if not bundles:
         bundles = list(getattr(analysis, "morph_bundles", None)
                        or getattr(analysis, "MorphBundlesOS", None) or [])
+    if read_err is not None and not bundles:
+        _log.warning(
+            "plan_morph_bundles: analysis %s morph bundles could not be read: %s: %s",
+            analysis_guid, type(read_err).__name__, read_err)
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=analysis_guid,
+            owner_label=context_label,
+            field_name="MorphBundlesOS",
+            item_name="",
+            item_guid="",
+            reason=("analysis morph bundles could not be read from the source: "
+                    f"{type(read_err).__name__}: {read_err}"),
+        ), ctx)
+        return []
 
     plans: List[MorphBundlePlan] = []
     for bundle in bundles:
@@ -1413,7 +1557,9 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
             tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
             h = tgt_id2h.get(tgt_id)
             if text and (h is not None or not tgt_id2h):
-                _texts._safe(lambda t=text, hh=h: mb_ops.SetForm(bundle, t, hh))
+                _apply_morph_bundle_set_form(
+                    mb_ops, bundle, text, h, plan, tgt_id=tgt_id,
+                    dropped=dropped, ctx=ctx)
         # Wire each RESOLVED reference; unresolved stay unset (reported at plan).
         # Issue #168 sweep: MorphRA is the bundle's ALLOMORPH (IMoForm) and is
         # wired by `SetMorph`. It used to go through `SetMorphType`, which
@@ -1424,6 +1570,28 @@ def apply_morph_bundles(analysis_obj, plans, target, ctx, dropped) -> None:
         _wire_ref(mb_ops, "SetMorph", bundle, plan.morph_ref, plan, dropped, ctx)
         _wire_ref(mb_ops, "SetInflType", bundle, plan.infl_type_ref, plan, dropped, ctx)
     return None
+
+
+def _apply_morph_bundle_set_form(mb_ops, bundle, text, handle, plan, *, tgt_id,
+                                 dropped, ctx=None):
+    """Issue #898: morph-bundle multistring SetForm must not vanish in `texts._safe`."""
+    try:
+        mb_ops.SetForm(bundle, text, handle)
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        _log.warning(
+            "apply_morph_bundles: WfiMorphBundle SetForm failed for %s ws %s: %s",
+            plan.source_guid, tgt_id, exc)
+        drop = DroppedItemRecord(
+            owner_kind="WfiMorphBundle",
+            owner_guid=plan.source_guid or "?",
+            owner_label="",
+            field_name="Form",
+            item_name=str(tgt_id),
+            item_guid="",
+            reason=f"morph-bundle SetForm failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 # Issue #168: fixed reason for a Move-time morph-bundle reference set failure.
@@ -1520,11 +1688,31 @@ def plan_alignment(segment, ctx, dropped) -> List:
     target maps built by `apply_analyses` (R7)."""
     source = getattr(ctx, "source_handle", None)
     seg_ops = getattr(source, "Segments", None) if source is not None else None
-    tokens = []
+    seg_guid = _guid_str(segment) or "?"
+    tokens: list = []
+    read_err = None
     if seg_ops is not None and hasattr(seg_ops, "GetAnalyses"):
-        tokens = _texts._safe(lambda: list(seg_ops.GetAnalyses(segment) or [])) or []
+        try:
+            tokens = list(seg_ops.GetAnalyses(segment) or [])
+        except Exception as exc:  # noqa: BLE001 -- reported when no fallback
+            read_err = exc
     if not tokens:
         tokens = list(getattr(segment, "analyses_rs", None) or [])
+    if read_err is not None and not tokens:
+        _log.warning(
+            "plan_alignment: segment %s analyses could not be read: %s: %s",
+            seg_guid, type(read_err).__name__, read_err)
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="Segment",
+            owner_guid=seg_guid,
+            owner_label="",
+            field_name="AnalysesRS",
+            item_name="",
+            item_guid="",
+            reason=("segment analyses could not be read from the source: "
+                    f"{type(read_err).__name__}: {read_err}"),
+        ), ctx)
+        return []
     out: List[AlignmentToken] = []
     for tok in tokens:
         kind = _classify_token(source, tok)

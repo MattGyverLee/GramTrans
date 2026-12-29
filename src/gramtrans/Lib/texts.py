@@ -207,15 +207,30 @@ def capture_per_ws(getter, obj, source, ws_map, tgt_ws_ids, *,
     systems; for each non-empty slot, gates the (mapped) WS Id against the
     target inventory. An unmappable WS yields exactly one `DroppedItemRecord`
     (reason "writing system not mapped", FR-020) and that slot alone is skipped.
-    Never raises — a getter that throws for a WS is treated as an empty slot.
+    Never raises — but a failure is reported, not treated as an empty
+    slot: a thrown getter / WS inventory means the field could not be
+    read, which reaches dropped/exec_skips once per field.
     """
     out: dict = {}
     ws_ops = getattr(source, "WritingSystems", None)
     if ws_ops is None:
         return out
+
+    def _report_read_failed(exc):
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind=owner_kind, owner_guid=owner_guid or "?",
+                owner_label=owner_label, field_name=field_name,
+                item_name="", item_guid="",
+                reason=(f"{field_name} could not be read from the source: "
+                        f"{type(exc).__name__}: {exc}")),
+            ctx, category=GrammarCategory.TEXTS)
+
     try:
         ws_list = list(ws_ops.GetAll() or [])
-    except Exception:
+    except Exception as exc:
+        _report_read_failed(exc)
         return out
     for ws in ws_list:
         src_id = getattr(ws, "Id", None)
@@ -224,7 +239,8 @@ def capture_per_ws(getter, obj, source, ws_map, tgt_ws_ids, *,
             continue
         try:
             text = getter(obj, handle)
-        except Exception:
+        except Exception as exc:
+            _report_read_failed(exc)
             text = None
         if not text or text in ("***",):
             continue
@@ -791,7 +807,19 @@ def _walk_paragraphs(source_text, source, target, ctx, ws_map, tgt_ws_ids,
                     segments = []
         for seg in segments:
             seg_guid = _guid_str(seg)
-            baseline_text = _safe(lambda: seg_ops.GetBaselineText(seg)) if seg_ops else None
+            def _baseline_failed(exc, _guid=seg_guid):
+                _categories_mod._append_dropped_once_or_exec_skip(
+                    dropped,
+                    DroppedItemRecord(
+                        owner_kind="Segment", owner_guid=_guid or "?",
+                        owner_label=text_label, field_name="BaselineText",
+                        item_name=text_label or "", item_guid="",
+                        reason=("segment baseline could not be read from "
+                                f"the source: {type(exc).__name__}: {exc}")),
+                    ctx, category=GrammarCategory.TEXTS)
+            baseline_text = (_safe(lambda: seg_ops.GetBaselineText(seg),
+                                   on_error=_baseline_failed)
+                             if seg_ops else None)
             baseline = capture_vernacular(
                 baseline_text, source, ws_map, tgt_ws_ids,
                 owner_kind="Segment", owner_guid=seg_guid, owner_label=text_label,
@@ -1200,12 +1228,21 @@ def apply_texts(plans, source, target, ctx, tag, report_sink,
         else:
             _updated += 1
         # Non-string container props (FR-002).
-        _set_if(text_ops, "SetAbbreviation", target_text, plan.abbreviation)
+        _set_if(
+            text_ops, "SetAbbreviation", target_text, plan.abbreviation,
+            dropped=dropped, ctx=ctx,
+            owner_guid=plan.source_guid or "?",
+            owner_label=plan.title or UNTITLED_LABEL,
+            field_name="Abbreviation",
+        )
         if _created:
             _copy_text_source(plan, source, target, target_text, ws_map, dropped,
                               ctx)
         if plan.is_translated is not None:
-            _safe(lambda: text_ops.SetIsTranslated(target_text, plan.is_translated))
+            _apply_text_container_field(
+                lambda: text_ops.SetIsTranslated(target_text, plan.is_translated),
+                field_name="IsTranslated",
+                plan=plan, dropped=dropped, ctx=ctx)
         # Genres (FR-005) via the shared resolver.
         _apply_genres(plan, target, target_text, resolver_cache, tag, source,
                       ws_map, dropped, ctx)
@@ -1539,15 +1576,36 @@ def _apply_segment_tags(seg_plan, target, target_text, tgt_seg, resolver_cache,
             spec.field_name, ctx=ctx)
         if decision is None:
             continue
-        possibility = _safe(lambda d=decision: _references.apply_reference(
-            d, target, None, spec, resolver_cache, tag,
-            ws_map=ws_map or None, source=source, dropped=dropped,
-            owner_guid=seg_plan.source_guid or "", owner_label="",
-        ))
+        src = getattr(decision, "source_item", None)
+        try:
+            possibility = _references.apply_reference(
+                decision, target, None, spec, resolver_cache, tag,
+                ws_map=ws_map or None, source=source, dropped=dropped,
+                owner_guid=seg_plan.source_guid or "", owner_label="",
+            )
+        except Exception as exc:  # noqa: BLE001 -- reported; never fall back
+            _log.warning(
+                "texts.apply: tag apply_reference failed for segment %s: %s: %s",
+                seg_plan.source_guid, type(exc).__name__, exc)
+            _categories_mod._append_dropped_once_or_exec_skip(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="Segment",
+                    owner_guid=seg_plan.source_guid or "?",
+                    owner_label="",
+                    field_name=spec.field_name,
+                    item_name=_references._item_label(src) if src is not None else "",
+                    item_guid=_guid_str(src) if src is not None else "",
+                    reason=("text-markup tag reference apply failed on the target: "
+                            f"{type(exc).__name__}: {exc}"),
+                ),
+                ctx,
+                category=GrammarCategory.TEXTS,
+            )
+            continue
         if possibility is None:
             possibility = getattr(decision, "target_item", None)
         if possibility is None:
-            src = getattr(decision, "source_item", None)
             _categories_mod._append_dropped_once_or_exec_skip(
                 dropped,
                 DroppedItemRecord(
@@ -1952,9 +2010,14 @@ def _create_paragraph(para_ops, target, target_text, content, ws_handle, guid=No
         if content != content.strip():
             # flexicon#242: the wrapper would silently drop the surrounding
             # whitespace. Write it verbatim instead.
+            def _raw_failed(exc):
+                if _failure_out is not None and not _failure_out:
+                    _failure_out.append(
+                        f"raw paragraph create failed: "
+                        f"{type(exc).__name__}: {exc}")
             raw = _safe(lambda: _raw_create_paragraph(
                 target, target_text, content, ws_handle, guid,
-                _failure_out=_failure_out))
+                _failure_out=_failure_out), on_error=_raw_failed)
             if raw is not None:
                 return raw
             # Raw surface unavailable (host-free/older LCM): fall through to
@@ -1991,7 +2054,22 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
     # already carries paragraphs, its structure + analyses + alignment are
     # present -- leave them as-is (surfaced in the run summary as "already
     # present", never silently duplicated).
-    existing = _safe(lambda: list(para_ops.GetAll(target_text) or [])) or []
+    _existing_err: list = []
+    existing = _safe(lambda: list(para_ops.GetAll(target_text) or []),
+                     on_error=_existing_err.append) or []
+    if _existing_err:
+        exc = _existing_err[0]
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped,
+            DroppedItemRecord(
+                owner_kind="StText", owner_guid=plan.source_guid or "?",
+                owner_label=plan.title, field_name="Paragraphs",
+                item_name=plan.title or "", item_guid="",
+                reason=("target paragraphs could not be read, so the "
+                        "idempotency check cannot run and paragraphs "
+                        f"were not reproduced: {type(exc).__name__}: {exc}")),
+            ctx, category=GrammarCategory.TEXTS)
+        return False, 0
     if existing:
         _log.info("apply_texts: %r already reproduced (%d paragraph(s)); "
                   "re-Move leaves its structure as-is (SC-005)",
@@ -2114,7 +2192,9 @@ def _apply_paragraphs(plan, target, target_text, para_ops, seg_ops, ctx, tag,
                         category=GrammarCategory.TEXTS,
                     )
                     continue
-            _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h)
+            _write_segment_fields(
+                seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h,
+                dropped=dropped, ctx=ctx, owner_label=plan.title)
             _apply_segment_notes(seg_plan, tgt_seg, dropped, ctx)
             # US2: analyses + AnalysesRS alignment.
             _wordforms.apply_analyses(
@@ -2132,7 +2212,8 @@ def source_of(ctx):
     return getattr(ctx, "source_handle", None)
 
 
-def _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h):
+def _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h, *,
+                          dropped, ctx=None, owner_label=""):
     """Non-destructive per-WS write of free/literal translation (FR-021).
 
     Never blanks a populated target alt from an empty source alt — only source
@@ -2141,12 +2222,53 @@ def _write_segment_fields(seg_plan, target, seg_ops, tgt_seg, ws_map, tgt_id2h):
         tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
         h = tgt_id2h.get(tgt_id)
         if h is not None and text:
-            _safe(lambda t=text, hh=h: seg_ops.SetFreeTranslation(tgt_seg, t, hh))
+            _apply_segment_translation_write(
+                lambda t=text, hh=h: seg_ops.SetFreeTranslation(tgt_seg, t, hh),
+                field_name="FreeTranslation",
+                seg_plan=seg_plan,
+                tgt_id=tgt_id,
+                text=text,
+                dropped=dropped,
+                ctx=ctx,
+                owner_label=owner_label,
+                action_label="free translation set")
     for src_id, text in (seg_plan.literal_translation or {}).items():
         tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
         h = tgt_id2h.get(tgt_id)
         if h is not None and text:
-            _safe(lambda t=text, hh=h: seg_ops.SetLiteralTranslation(tgt_seg, t, hh))
+            _apply_segment_translation_write(
+                lambda t=text, hh=h: seg_ops.SetLiteralTranslation(tgt_seg, t, hh),
+                field_name="LiteralTranslation",
+                seg_plan=seg_plan,
+                tgt_id=tgt_id,
+                text=text,
+                dropped=dropped,
+                ctx=ctx,
+                owner_label=owner_label,
+                action_label="literal translation set")
+
+
+def _apply_segment_translation_write(thunk, *, field_name, seg_plan, tgt_id, text,
+                                     dropped, ctx=None, owner_label="",
+                                     action_label):
+    """Issue #900: segment translation multistring writes must not vanish in `_safe`."""
+    try:
+        thunk()
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        _log.warning(
+            "apply_texts: segment %s %s failed for ws %s: %s",
+            seg_plan.source_guid, action_label, tgt_id, exc)
+        drop = DroppedItemRecord(
+            owner_kind="Segment",
+            owner_guid=seg_plan.source_guid or "?",
+            owner_label=owner_label or "",
+            field_name=field_name,
+            item_name=str(tgt_id),
+            item_guid="",
+            reason=f"{action_label} failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 def _first_mapped(ws_dict, ws_map, tgt_id2h) -> Optional[str]:
@@ -2165,13 +2287,55 @@ def _first_mapped(ws_dict, ws_map, tgt_id2h) -> Optional[str]:
     return None
 
 
-def _set_if(ops, method, obj, value):
+def _apply_text_container_field(thunk, *, field_name, plan, dropped, ctx=None):
+    """Issue #902: FR-002 container writes must not vanish in `_safe`."""
+    try:
+        thunk()
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        _log.warning(
+            "apply_texts: text %s %s set failed: %s",
+            plan.source_guid, field_name, exc)
+        drop = DroppedItemRecord(
+            owner_kind="Text",
+            owner_guid=plan.source_guid or "?",
+            owner_label=plan.title or UNTITLED_LABEL,
+            field_name=field_name,
+            item_name="",
+            item_guid="",
+            reason=f"{field_name} set failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
+
+
+def _set_if(ops, method, obj, value, *, dropped=None, ctx=None,
+            owner_guid="?", owner_label="", field_name=None):
     if not value:
         return
     fn = getattr(ops, method, None)
     if fn is None:
         return
-    _safe(lambda: fn(obj, value))
+    if dropped is None and ctx is None:
+        _safe(lambda: fn(obj, value))
+        return
+    fname = field_name or (method[3:] if method.startswith("Set") else method)
+    try:
+        fn(obj, value)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning(
+            "apply_texts: text %s %s set failed: %s",
+            owner_guid, fname, exc)
+        drop = DroppedItemRecord(
+            owner_kind="Text",
+            owner_guid=owner_guid or "?",
+            owner_label=owner_label or "",
+            field_name=fname,
+            item_name=str(value),
+            item_guid="",
+            reason=f"{fname} set failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 def _apply_residue_or_report(obj, ws, tag, class_name, *, dropped, ctx,
@@ -2219,12 +2383,18 @@ def _apply_residue_or_report(obj, ws, tag, class_name, *, dropped, ctx,
         )
 
 
-def _safe(thunk):
+def _safe(thunk, on_error=None):
     """Run `thunk`, swallowing runtime errors so one field's failure never
-    aborts the walk (each real failure that matters is reported by its caller
-    via a DroppedItemRecord). Returns the thunk's value or None."""
+    aborts the walk. Returns the thunk's value or None.
+
+    A swallowed failure must still reach dropped/exec_skips: pass
+    ``on_error(exc)`` to report it, or check the None result and report
+    at the call site. Bare ``_safe`` is only for probes with a genuine
+    fallback (fenced by test_ratchet_write_failed_reporting)."""
     try:
         return thunk()
     except Exception as e:  # pragma: no cover - live-host paths
         _log.debug("texts.apply: swallowed %s: %s", type(e).__name__, e)
+        if on_error is not None:
+            on_error(e)
         return None
