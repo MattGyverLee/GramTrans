@@ -742,8 +742,32 @@ def _apply_glosses(plan, target, analysis_obj, ctx, dropped) -> None:
             tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
             h = tgt_id2h.get(tgt_id)
             if text and (h is not None or not tgt_id2h):
-                _texts._safe(lambda t=text, hh=h: gl_ops.SetForm(gloss, t, hh))
+                _apply_gloss_set_form(
+                    gl_ops, gloss, text, h, gplan, tgt_id=tgt_id,
+                    dropped=dropped, ctx=ctx)
     return None
+
+
+def _apply_gloss_set_form(gl_ops, gloss, text, handle, gplan, *, tgt_id,
+                          dropped, ctx=None):
+    """Issue #896: gloss multistring SetForm must not vanish in `texts._safe`."""
+    try:
+        gl_ops.SetForm(gloss, text, handle)
+    except Exception as exc:  # noqa: BLE001 -- LCM/COM failures are wide
+        _log.warning(
+            "apply_analyses: WfiGloss SetForm failed for %s ws %s: %s",
+            gplan.source_guid, tgt_id, exc)
+        drop = DroppedItemRecord(
+            owner_kind="WfiGloss",
+            owner_guid=gplan.source_guid or "?",
+            owner_label="",
+            field_name="Form",
+            item_name=str(tgt_id),
+            item_guid="",
+            reason=f"gloss SetForm failed: {exc}",
+        )
+        _categories_mod._append_dropped_once_or_exec_skip(
+            dropped, drop, ctx, category=GrammarCategory.TEXTS)
 
 
 # ===========================================================================
