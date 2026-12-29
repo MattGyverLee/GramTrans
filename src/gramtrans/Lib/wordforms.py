@@ -841,7 +841,8 @@ def _target_analysis_fingerprint(analysis, wa_ops, mb_ops, gl_ops, handles):
     return (_target_verdict(analysis), mb_fp, gl_fp)
 
 
-def _analysis_fp_index(ctx, cache, wordform, wa_ops, mb_ops, gl_ops, handles) -> dict:
+def _analysis_fp_index(ctx, cache, wordform, wa_ops, mb_ops, gl_ops, handles,
+                       dropped=None) -> dict:
     """Return (seeding + caching once per wordform) the `fingerprint → analysis`
     index of the analyses ALREADY on this target wordform.
 
@@ -853,9 +854,30 @@ def _analysis_fp_index(ctx, cache, wordform, wa_ops, mb_ops, gl_ops, handles) ->
     if idx is not None:
         return idx
     idx = {}
+    wf_guid = _guid_str(wordform) or "?"
     existing = []
+    read_err = None
     if wa_ops is not None and hasattr(wa_ops, "GetAll"):
-        existing = _texts._safe(lambda: list(wa_ops.GetAll(wordform) or [])) or []
+        try:
+            existing = list(wa_ops.GetAll(wordform) or [])
+        except Exception as exc:  # noqa: BLE001 -- reported when no fallback
+            read_err = exc
+    if not existing:
+        existing = list(getattr(wordform, "analyses", None) or [])
+    if read_err is not None and not existing:
+        _log.warning(
+            "_analysis_fp_index: wordform %s analyses could not be read: %s: %s",
+            wf_guid, type(read_err).__name__, read_err)
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiWordform",
+            owner_guid=wf_guid,
+            owner_label="",
+            field_name="AnalysesOS",
+            item_name="",
+            item_guid="",
+            reason=("wordform analyses could not be read for dedup index: "
+                    f"{type(read_err).__name__}: {read_err}"),
+        ), ctx)
     for a in existing:
         fp = _target_analysis_fingerprint(a, wa_ops, mb_ops, gl_ops, handles)
         idx.setdefault(fp, a)
@@ -1045,7 +1067,7 @@ def apply_analyses(plans, source, target, ctx, tag, resolver_cache, dropped) -> 
 
         fp = _plan_analysis_fingerprint(plan)
         fp_index = _analysis_fp_index(ctx, fp_index_cache, wordform, wa_ops,
-                                      mb_ops, gl_ops, tgt_handles)
+                                      mb_ops, gl_ops, tgt_handles, dropped=dropped)
         existing = fp_index.get(fp)
         if existing is not None:
             # Matched by SHAPE, not identity. Counted and warned about in
