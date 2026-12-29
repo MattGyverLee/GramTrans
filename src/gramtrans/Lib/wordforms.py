@@ -336,7 +336,7 @@ def _human_evaluation(source, analysis):
     return _live_human_evaluation(analysis)
 
 
-def _iter_segment_wordforms(source, segment):
+def _iter_segment_wordforms(source, segment, *, dropped=None, ctx=None):
     """Yield the (wordform, [analyses]) pairs occurring in a segment.
 
     Uses `Segments.GetAnalyses` (tokens) and groups by owning wordform via
@@ -352,10 +352,31 @@ def _iter_segment_wordforms(source, segment):
         return
     if seg_ops is None:
         return
-    try:
-        tokens = list(seg_ops.GetAnalyses(segment) or [])
-    except Exception:
-        tokens = []
+    tokens: list = []
+    read_err = None
+    if hasattr(seg_ops, "GetAnalyses"):
+        try:
+            tokens = list(seg_ops.GetAnalyses(segment) or [])
+        except Exception as exc:  # noqa: BLE001 -- reported when no fallback
+            read_err = exc
+    if not tokens:
+        tokens = list(getattr(segment, "analyses_rs", None) or [])
+    if read_err is not None and not tokens:
+        seg_guid = _guid_str(segment) or "?"
+        _log.warning(
+            "plan_analyses: segment %s analyses could not be read: %s: %s",
+            seg_guid, type(read_err).__name__, read_err)
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="Segment",
+            owner_guid=seg_guid,
+            owner_label="",
+            field_name="AnalysesRS",
+            item_name="",
+            item_guid="",
+            reason=("segment analyses could not be read from the source: "
+                    f"{type(read_err).__name__}: {read_err}"),
+        ), ctx)
+        return
     seen = {}
     order = []
     for tok in tokens:
@@ -450,7 +471,8 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
     wf_ops = getattr(source, "Wordforms", None)
     plans: List[AnalysisPlan] = []
 
-    for wordform, tokens in _iter_segment_wordforms(source, segment):
+    for wordform, tokens in _iter_segment_wordforms(
+            source, segment, dropped=dropped, ctx=ctx):
         wf_form = {}
         if wf_ops is not None and hasattr(wf_ops, "GetForm"):
             wf_form = capture_per_ws(
