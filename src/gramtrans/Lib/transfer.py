@@ -1982,6 +1982,30 @@ def planned_destination_for(plan_item, target, *,
 # created objects)
 # ============================================================================
 
+def _object_guid_probe_exc_means_absent(exc) -> bool:
+    """True when ``target.Object(guid)`` raised because the GUID is absent.
+
+    flexicon/LCM typically surfaces a missing GUID as ``FP_ParameterError`` or
+    a message containing "not found". Host/COM read failures must not be treated
+    as absent -- the idempotency probe would authorize Create and risk silent
+    duplicate-GUID corruption."""
+    name = type(exc).__name__
+    if name in ("FP_ParameterError", "KeyError", "ArgumentException"):
+        return True
+    msg = str(exc).lower()
+    for hint in (
+        "not found",
+        "no such",
+        "does not exist",
+        "invalid guid",
+        "not a valid",
+        "unknown guid",
+    ):
+        if hint in msg:
+            return True
+    return False
+
+
 def _idempotency_guard(target, src_guid: str, expected_classname: str, report_sink,
                        *, match_basis=None):
     """Idempotency guard: check if an object with `src_guid` already exists.
@@ -2056,8 +2080,16 @@ def _idempotency_guard(target, src_guid: str, expected_classname: str, report_si
     # is a different question from "did the plan find a counterpart".
     try:
         existing = target.Object(src_guid)
-    except Exception:
-        existing = None
+    except Exception as exc:  # noqa: BLE001 -- absent vs read failure below
+        if _object_guid_probe_exc_means_absent(exc):
+            existing = None
+        else:
+            report_sink.Warning(
+                f"  [IDEMPOTENCY] could not probe target for GUID "
+                f"{src_guid[:8]}... ({type(exc).__name__}: {exc}); skipping "
+                f"Create to avoid duplicate-GUID corruption"
+            )
+            return (True, None)
 
     if existing is None:
         return (False, None)
