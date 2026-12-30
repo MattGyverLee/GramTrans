@@ -1697,7 +1697,11 @@ def _resolve_guid_in_target(target, guid_str: str):
     except Exception as exc:  # noqa: BLE001 -- absent vs read failure
         if type(exc).__name__ == "FP_ParameterError":
             return None
-        raise
+        raise PlannedDestinationError(
+            "destination GUID " + repr(guid_str) + " could not be read "
+            "from the target (" + type(exc).__name__ + ": " + str(exc)
+            + ") -- a read failure is not absence; refusing to report "
+            "the destination gone or fall back to creating it") from exc
 
 
 def _resolved_class_name(obj) -> str:

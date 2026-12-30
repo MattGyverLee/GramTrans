@@ -36,7 +36,7 @@ def test_resolve_guid_absent_none_read_failure_raises():
     absent = SimpleNamespace(Object=_raiser(FP_ParameterError("no such")))
     assert transfer._resolve_guid_in_target(absent, "g-1") is None
     broken = SimpleNamespace(Object=_raiser(OSError("host down")))
-    with pytest.raises(OSError):
+    with pytest.raises(transfer.PlannedDestinationError):
         transfer._resolve_guid_in_target(broken, "g-1")
 
 
