@@ -1686,16 +1686,18 @@ def _resolve_guid_in_target(target, guid_str: str):
     helpers below (`_find_target_pos_by_guid` and friends) each walk one
     collection and can only ever answer for their own category.
 
-    Swallowing the exception is correct HERE and only here: "the GUID is not
-    in this project" and "the GUID is malformed" are the same answer to the
-    caller's question, and the caller (`resolve_planned_destination`) turns a
-    None into a loud `PlannedDestinationError` that names the class, the GUID
-    and the source object. Nothing is silently dropped.
+    Swallowing FP_ParameterError is correct HERE and only here: flexicon
+    `Object` raises it for "the GUID is not in this project" / malformed,
+    and the caller (`resolve_planned_destination`) turns a None into a loud
+    `PlannedDestinationError`. Any other exception is a read failure, not
+    absence -- it propagates rather than mislabeling the destination gone.
     """
     try:
         return target.Object(guid_str)
-    except Exception:  # noqa: BLE001 -- see docstring
-        return None
+    except Exception as exc:  # noqa: BLE001 -- absent vs read failure
+        if type(exc).__name__ == "FP_ParameterError":
+            return None
+        raise
 
 
 def _resolved_class_name(obj) -> str:
@@ -2056,7 +2058,14 @@ def _idempotency_guard(target, src_guid: str, expected_classname: str, report_si
     # is a different question from "did the plan find a counterpart".
     try:
         existing = target.Object(src_guid)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 -- absent vs read failure
+        if type(exc).__name__ != "FP_ParameterError":
+            # Read failure != absent: creating could duplicate the GUID.
+            report_sink.Warning(
+                f"  [IDEMPOTENCY] GUID {src_guid[:8]}... could not be read "
+                f"in target ({type(exc).__name__}: {exc}); skipping Create "
+                "to avoid duplicating it")
+            return (True, None)
         existing = None
 
     if existing is None:

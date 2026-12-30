@@ -528,8 +528,6 @@ _CAST_ALLOWLIST = {
     ('Lib/transfer.py', '_wire_enriched_template_slots', '_unwrap_lcm'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
     ('Lib/wordforms.py', '_analyses_rs', 'ISegment'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
     ('Lib/wordforms.py', '_as_part_of_speech', 'IPartOfSpeech'): 'cast helper: failure returns raw object, downstream verified/reported',
-    ('Lib/wordforms.py', '_normalize_token_to_analysis', 'IWfiAnalysis'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
-    ('Lib/wordforms.py', '_normalize_token_to_analysis', 'IWfiGloss'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
 }
 
 
@@ -644,3 +642,165 @@ def test_safe_on_error_param_cannot_default_to_none(rel, fname, param, lineno):
         f"{rel}:{lineno} in {fname}: _safe(on_error={param}) with "
         f"{param}=None default -- make on_error required or sink via "
         f"dropped/ctx so an omitting caller cannot silently swallow")
+
+
+# --- Generalized seam (#936-#944): GUID lookup + conditional sink --------
+# #935 fenced cast/ops-named reads. These slices escaped because
+# (1) flexicon `Object(guid)` / getattr-lookup calls match neither
+# _OPS_CALL nor _CAST_CALL, and absence itself raises FP_ParameterError,
+# so a broad swallow mislabels host read failures as not-copied/absent
+# (and, in the idempotency guard, would Create a duplicate GUID);
+# (2) the token cast ladder was allowlisted as probe/fallback, but
+# wrong-type is TypeError -- non-TypeError is a host read failure that
+# silently skipped the token/analysis (entries removed above; the
+# cast fence now bites on regression); (3) a handler whose sink sits
+# under a data condition (`if analysis is not None: report`) passed
+# the sink regex while the other branch fell through silent.
+# Principle: failure != absent/not-copied/skip. GUID lookups must
+# carve out FP_ParameterError (genuine absence) and sink/raise the
+# rest; conditional sinks must cover every data branch or be
+# allowlisted with a reason. _resolve_target_by_guid (categories,
+# warning-log only, no sink threaded through ~30 callers) and
+# matcher._find_by_guid/_find_by_fingerprint (preview matching, no
+# sink) are named DESIGN residuals, not fenced here.
+_GUID_LOOKUP_FUNCS = {
+    "_target_object_by_guid", "_target_object", "_resolve_guid_in_target",
+    "_idempotency_guard",
+}
+_GUID_SINK = re.compile(
+    r"exec_skip|_append_dropped|dropped|_report_\w+\(|on_error|"
+    r"report_sink|Warning|raise")
+
+
+def _guid_lookup_rows():
+    rows = []
+    for path in sorted(_SRC.rglob("*.py")):
+        rel = path.relative_to(_SRC).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        parents = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Try):
+                continue
+            calls = [_call_name(c) for s in node.body
+                     for c in ast.walk(s) if isinstance(c, ast.Call)]
+            cur, fname = node, "<module>"
+            while cur in parents:
+                cur = parents[cur]
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fname = cur.name
+                    break
+            if not ({"Object", "lookup", "getter"} & set(calls)):
+                continue
+            if fname not in _GUID_LOOKUP_FUNCS and "Object" not in calls:
+                continue
+            for handler in node.handlers:
+                t = ast.unparse(handler.type) if handler.type else "bare"
+                if "Exception" not in t and t != "bare":
+                    continue
+                body = "\n".join(ast.unparse(s) for s in handler.body)
+                rows.append((rel, fname, handler.lineno, body))
+    return rows
+
+
+_GUID_ROWS = _guid_lookup_rows()
+
+
+@pytest.mark.parametrize(
+    "rel,fname,lineno,body", _GUID_ROWS,
+    ids=[f"{r[0]}:{r[2]}:{r[1]}" for r in _GUID_ROWS] or ["none"])
+def test_guid_lookup_distinguishes_absent_from_read_failure(
+        rel, fname, lineno, body):
+    assert "FP_ParameterError" in body, (
+        f"{rel}:{lineno} in {fname}: GUID lookup handler does not carve "
+        f"out FP_ParameterError (genuine absence) -- read failures will "
+        f"mislabel as absent/not-copied")
+    assert _GUID_SINK.search(body), (
+        f"{rel}:{lineno} in {fname}: GUID lookup read failure reaches "
+        f"no sink and does not raise")
+
+
+# Conditional sink: sink call nested under a data-condition If inside a
+# broad handler, with no sink/raise on the other branch. Sink-presence
+# guards (`if dropped is not None: report`) are caller contract, not
+# data branches, and are excluded by the test-text filter.
+_COND_SINK_ALLOWLIST = {
+    ('Lib/pictures.py', '_own_file_in_pictures_folder'):
+        'owned=True already landed; post-ownership failure returns True, '
+        'no skip/mislabel (2026-12-29 audit)',
+    ('Lib/categories.py', 'natural_classes_execute_action'):
+        'PhNCSegments sync failure tolerated: SegmentsRC wired explicitly '
+        'below regardless; PhNCFeatures re-raises (2026-12-29 audit)',
+    ('Lib/owned.py', '_get_owned_factory'):
+        'fallback ladder: string-name GetService retry, raise when no '
+        'retry remains (2026-12-29 audit)',
+}
+_SINK_GUARD = re.compile(
+    r"(dropped|exec_skips|errors|on_\w+|outcome|_skip\w*|"
+    r"record_failure|_failure_out|recorded) (is not None|is None)|"
+    r"^(dropped|exec_skips|errors|on_\w+|outcome|recorded|record_failure)$")
+
+
+def _cond_sink_rows():
+    rows = []
+    for path in sorted(_SRC.rglob("*.py")):
+        rel = path.relative_to(_SRC).as_posix()
+        if rel == "Lib/verified_write.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        parents = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Try):
+                continue
+            cur, fname = node, "<module>"
+            while cur in parents:
+                cur = parents[cur]
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fname = cur.name
+                    break
+            for handler in node.handlers:
+                t = ast.unparse(handler.type) if handler.type else "bare"
+                if "Exception" not in t and t != "bare":
+                    continue
+                for stmt in handler.body:
+                    if not isinstance(stmt, ast.If):
+                        continue
+                    if not _CAST_SINK.search(ast.unparse(stmt)):
+                        continue
+                    if _SINK_GUARD.search(ast.unparse(stmt.test)):
+                        continue
+                    other = "\n".join(ast.unparse(s) for s in stmt.orelse)
+                    # Only unconditional (non-If) sibling sinks cover
+                    # this branch; a sink under the opposite data
+                    # condition is exactly the #944 shape.
+                    rest = "\n".join(
+                        ast.unparse(s) for s in handler.body
+                        if s is not stmt and not isinstance(s, ast.If))
+                    if _CAST_SINK.search(other + rest):
+                        continue
+                    rows.append((rel, fname, handler.lineno))
+    return rows
+
+
+_COND_ROWS = _cond_sink_rows()
+
+
+@pytest.mark.parametrize(
+    "rel,fname,lineno", _COND_ROWS,
+    ids=[f"{r[0]}:{r[2]}:{r[1]}" for r in _COND_ROWS] or ["none"])
+def test_conditional_sink_covers_every_data_branch(rel, fname, lineno):
+    assert (rel, fname) in _COND_SINK_ALLOWLIST, (
+        f"{rel}:{lineno} in {fname}: sink under a data condition, other "
+        f"branch silent -- report on every branch or allowlist with a "
+        f"reason")
+
+
+def test_cond_sink_allowlist_has_no_stale_entries():
+    live = {(rel, fname) for rel, fname, _ in _COND_ROWS}
+    stale = set(_COND_SINK_ALLOWLIST) - live
+    assert not stale, f"stale conditional-sink allowlist entries: {stale}"

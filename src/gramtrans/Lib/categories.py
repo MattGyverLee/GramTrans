@@ -21526,6 +21526,8 @@ def _target_object_by_guid(target, guid_str, *, context=None):
     try:
         return lookup(guid_str)
     except Exception as exc:  # noqa: BLE001 -- failure != missing referent
+        if type(exc).__name__ == "FP_ParameterError":
+            return None  # flexicon Object(): GUID genuinely absent
         _report_target_object_read_failure(context, guid_str, exc)
         return _TARGET_GUID_READ_FAILED
 
