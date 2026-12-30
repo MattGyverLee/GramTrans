@@ -13205,6 +13205,26 @@ def _resolve_process_referent(context, src_obj, identity_remap,
     return None
 
 
+def _natural_key_out_of_scope_class_ok(matched, expect_class):
+    """Whether a natural-key hit may be accepted outside a ``by_guid`` dict.
+
+    Readable ``ClassName`` must equal ``expect_class``. When ``ClassName`` is
+    unreadable on a live LCM object, verify via interface cast so a
+    roster-admitted natural-key match is not discarded (issue #957). Host-free
+    fakes
+    without ``ClassName`` still pass, matching the offline tolerance of
+    ``_class_matches``."""
+    cn = _class_name_of(matched)
+    if cn == expect_class:
+        return True
+    if isinstance(cn, str):
+        return False
+    if not _is_dotnet(matched):
+        return True
+    casted = _cast_lcm(matched, "I" + str(expect_class))
+    return casted is not matched
+
+
 def _resolve_scoped_referent(context, src_ref, by_guid, expect_class):
     """The destination object `src_ref` denotes within a CLASS-SCOPED lookup,
     plus HOW it was found: `(obj, basis)`, basis one of `"guid"`,
@@ -13262,7 +13282,7 @@ def _resolve_scoped_referent(context, src_ref, by_guid, expect_class):
         mg = _guid_str_from(matched)
         if mg and mg in by_guid:
             return by_guid[mg], "natural_key"
-        if _class_name_of(matched) == expect_class:
+        if _natural_key_out_of_scope_class_ok(matched, expect_class):
             # Right class, outside the scope this dict enumerated. Accepted:
             # the roster's scope function and this dict's construction are two
             # readings of the same set, and disagreeing with the roster here
