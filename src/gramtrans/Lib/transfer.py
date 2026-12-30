@@ -2075,16 +2075,13 @@ def _idempotency_guard(target, src_guid: str, expected_classname: str, report_si
     if existing is None:
         return (False, None)
 
-    # Object exists. Check ClassName.
-    try:
-        classname = existing.ClassName
-    except Exception:
-        classname = None
-
-    if classname == expected_classname:
-        return (True, existing)
+    reuse = _idempotency_reuse_existing_object(
+        existing, src_guid, expected_classname, report_sink)
+    if reuse is not None:
+        return reuse
 
     # Wrong class -- log and skip without create.
+    classname = _idempotency_existing_classname_label(existing)
     report_sink.Warning(
         f"  [IDEMPOTENCY] GUID {src_guid[:8]}... exists as {classname!r} "
         f"(expected {expected_classname!r}); skipping Create to avoid corruption"
@@ -2126,6 +2123,63 @@ def _cast_existing_to_lexsense(obj):
     """cast_to_concrete maps LexSense; use ILexSense directly."""
     from SIL.LCModel import ILexSense
     return ILexSense(obj)
+
+
+_IDEMPOTENCY_CASTERS = {
+    "PartOfSpeech": _cast_existing_to_pos,
+    "MoInflAffixTemplate": _cast_existing_to_template,
+    "MoInflAffixSlot": _cast_existing_to_slot,
+    "PhEnvironment": _cast_existing_to_environment,
+    "LexEntry": _cast_existing_to_lexentry,
+    "LexSense": _cast_existing_to_lexsense,
+}
+
+
+def _idempotency_existing_classname_label(existing) -> str:
+    try:
+        return existing.ClassName
+    except Exception:
+        return "?"
+
+
+def _idempotency_reuse_existing_object(existing, src_guid, expected_classname,
+                                       report_sink):
+    """Same-class reuse for an object already found by GUID (#949).
+
+    Returns ``(True, existing)`` or ``(True, None)`` when decided; ``None`` when
+    the caller should treat this as a known class mismatch."""
+    classname = None
+    read_err = None
+    try:
+        classname = existing.ClassName
+    except Exception as exc:  # noqa: BLE001 -- unreadable != absent
+        read_err = exc
+    if classname == expected_classname:
+        return (True, existing)
+    if read_err is None:
+        return None
+    caster = _IDEMPOTENCY_CASTERS.get(expected_classname)
+    if caster is None:
+        report_sink.Warning(
+            f"  [IDEMPOTENCY] GUID {src_guid[:8]}... ClassName could not be "
+            f"read ({type(read_err).__name__}: {read_err}); skipping Create "
+            "to avoid duplicating it")
+        return (True, None)
+    try:
+        caster(existing)
+    except TypeError:
+        return None
+    except Exception as exc:  # noqa: BLE001 -- cast/read failure
+        report_sink.Warning(
+            f"  [IDEMPOTENCY] GUID {src_guid[:8]}... could not be verified "
+            f"for reuse ({type(exc).__name__}: {exc}); skipping Create to "
+            "avoid duplicating it")
+        return (True, None)
+    report_sink.Warning(
+        f"  [IDEMPOTENCY] GUID {src_guid[:8]}... ClassName could not be read "
+        f"({type(read_err).__name__}: {read_err}); reusing object after "
+        f"successful {expected_classname!r} interface cast")
+    return (True, existing)
 
 
 def _create_pos_with_guid(target, src_guid: str, src_props, tag: ImportResidueTag,
