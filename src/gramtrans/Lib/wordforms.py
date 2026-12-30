@@ -140,8 +140,11 @@ def build_target_guid_index(ctx, target) -> dict:
     return idx
 
 
-def _target_object_by_guid(target, guid: str):
-    """Best-effort live-target lookup by (source-preserved) GUID, or None."""
+def _target_object_by_guid(target, guid: str, *, dropped=None, ctx=None):
+    """Best-effort live-target lookup by (source-preserved) GUID, or None.
+
+    Returns ``_TARGET_GUID_READ_FAILED`` when ``Object`` raised (reported:
+    failure ≠ absent)."""
     if not guid:
         return None
     getter = getattr(target, "Object", None)
@@ -149,18 +152,34 @@ def _target_object_by_guid(target, guid: str):
         return None
     try:
         return getter(guid)
-    except Exception:
-        return None
+    except Exception as exc:  # noqa: BLE001 -- failure != missing referent
+        if type(exc).__name__ == "FP_ParameterError":
+            return None  # flexicon Object(): GUID genuinely absent
+        _report_drop(
+            dropped, ctx, "CmObject", guid, "Guid",
+            "target morph-bundle referent could not be read by GUID, "
+            "so wiring may be left unset: "
+            f"{type(exc).__name__}: {exc}",
+            item_guid=guid)
+        return _TARGET_GUID_READ_FAILED
 
 
-def _resolve_ref(ctx, target, field_name: str, referent) -> Optional[IdentityRef]:
+def _resolve_ref(ctx, target, field_name: str, referent, *,
+                 dropped=None) -> Optional[IdentityRef]:
     """Build an IdentityRef for a source morph-bundle referent, or None when the
     source did not set that reference (absent ≠ unresolved)."""
     if referent is None:
         return None
     guid = _guid_str(referent)
     idx = build_target_guid_index(ctx, target)
-    obj = idx.get(guid) or _target_object_by_guid(target, guid)
+    obj = idx.get(guid)
+    if obj is None:
+        obj = _target_object_by_guid(target, guid, dropped=dropped, ctx=ctx)
+    if obj is _TARGET_GUID_READ_FAILED:
+        return IdentityRef(
+            field_name=field_name, source_guid=guid,
+            target_obj=None, resolved=False,
+            target_lookup_read_failed=True)
     return IdentityRef(
         field_name=field_name, source_guid=guid,
         target_obj=obj, resolved=obj is not None,
@@ -483,6 +502,18 @@ def _iter_segment_wordforms(source, segment, *, dropped=None, ctx=None):
                                 f"the source: {type(exc).__name__}: {exc}"),
                     ), ctx)
                     continue
+                # Bare wordform / punctuation (#919): still bucket on `tok`,
+                # but a read failure is not "no owning wordform" — report it.
+                _report_texts_drop(dropped, DroppedItemRecord(
+                    owner_kind="WfiWordform",
+                    owner_guid=_guid_str(tok) or "?",
+                    owner_label="",
+                    field_name="OwningWordform",
+                    item_name="",
+                    item_guid="",
+                    reason=("owning wordform could not be read from "
+                            f"the source: {type(exc).__name__}: {exc}"),
+                ), ctx)
                 wf = None
         if wf is None:
             wf = tok  # bare wordform / punctuation token
@@ -537,11 +568,38 @@ def _normalize_token_to_analysis(token, *, dropped=None, ctx=None):
         return None
     try:
         return IWfiAnalysis(token)
-    except Exception:
+    except TypeError:
+        # Wrong LCM surface for this token — try gloss-backed analysis next.
         pass
+    except Exception as exc:  # noqa: BLE001 -- analysis cast/read failure
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiAnalysis",
+            owner_guid=_guid_str(token) or "?",
+            owner_label="",
+            field_name="IWfiAnalysis",
+            item_name="",
+            item_guid="",
+            reason=("segment analysis token could not be read "
+                    f"from the source: {type(exc).__name__}: {exc}"),
+        ), ctx)
+        return None
     try:
         gloss = IWfiGloss(token)
-    except Exception:
+    except TypeError:
+        # Wrong LCM surface for this token (wordform / punctuation) — not a
+        # gloss-backed analysis and not a reportable read failure.
+        return None
+    except Exception as exc:  # noqa: BLE001 -- gloss cast/read failure
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiGloss",
+            owner_guid=_guid_str(token) or "?",
+            owner_label="",
+            field_name="IWfiGloss",
+            item_name="",
+            item_guid="",
+            reason=("segment gloss token could not be read "
+                    f"from the source: {type(exc).__name__}: {exc}"),
+        ), ctx)
         return None
     try:
         return IWfiAnalysis(gloss.Owner)
@@ -1736,6 +1794,7 @@ _BUNDLE_REF_GETTERS = (
 )
 
 _BUNDLE_REF_READ_FAILED = object()
+_TARGET_GUID_READ_FAILED = object()
 
 
 def _bundle_referent(source_ops, bundle, field_name, getter_name, *,
@@ -1825,9 +1884,10 @@ def plan_morph_bundles(analysis, target, ctx, dropped, context_label="") -> List
             if referent is _BUNDLE_REF_READ_FAILED:
                 refs[field_name] = None
                 continue
-            ref = _resolve_ref(ctx, target, field_name, referent)
+            ref = _resolve_ref(ctx, target, field_name, referent, dropped=dropped)
             refs[field_name] = ref
-            if ref is not None and not ref.resolved:
+            if (ref is not None and not ref.resolved
+                    and not ref.target_lookup_read_failed):
                 # FR-016: unresolved referent — unlinked + reported, with the
                 # wordform (owner_label) + morpheme form (item_name) so the gap
                 # can be located and finished manually.

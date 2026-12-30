@@ -52,9 +52,13 @@ def _make_fake_target_with_object(guid_to_classname: dict):
 
     `guid_to_classname` maps guid_str -> classname string (or None to raise).
     """
+    class FP_ParameterError(Exception):
+        pass
+
     def fake_object(guid):
         if guid not in guid_to_classname:
-            raise Exception(f"Object not found: {guid}")
+            # flexicon Object() raises FP_ParameterError for absent GUIDs
+            raise FP_ParameterError(f"Object not found: {guid}")
         classname = guid_to_classname[guid]
         obj = MagicMock()
         obj.ClassName = classname

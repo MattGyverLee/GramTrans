@@ -289,30 +289,34 @@ def _identity_remap(context, explicit) -> dict:
     }
 
 
-def _target_object(target, guid: str):
+_TARGET_READ_FAILED = object()
+
+
+def _target_object(target, guid: str, *, on_error=None):
     """Target object by GUID (fake `get_object_by_guid`, flexicon
-    `Object`), or None when absent. A lookup that raises is an absent
-    GUID (flexicon `Object` raises for one); the caller reports the
-    unresolved item, so the failure is never silent."""
+    `Object`), or None when absent. flexicon `Object` raises
+    FP_ParameterError for an absent GUID -- that is absence. Any other
+    raise is a read failure: reported via `on_error(guid, exc)` and
+    returned as `_TARGET_READ_FAILED`, never mislabeled not-in-target."""
     if target is None or not guid:
         return None
     getter = getattr(target, "get_object_by_guid", None)
-    if callable(getter):
-        try:
-            return getter(guid)
-        except Exception:  # noqa: BLE001 -- absent GUID; caller reports
+    lookup = getter if callable(getter) else getattr(target, "Object", None)
+    if not callable(lookup):
+        return None
+    try:
+        return lookup(guid)
+    except Exception as exc:  # noqa: BLE001 -- absent vs read failure
+        if type(exc).__name__ == "FP_ParameterError":
             return None
-    lookup = getattr(target, "Object", None)
-    if callable(lookup):
-        try:
-            return lookup(guid)
-        except Exception:  # noqa: BLE001 -- absent GUID; caller reports
-            return None
-    return None
+        if on_error is not None:
+            on_error(guid, exc)
+        return _TARGET_READ_FAILED
 
 
-def _resolve_guid(context, target, source_guid: str, remap: dict):
-    """`(target_guid, target_obj_or_None, resolves)` for one source GUID.
+def _resolve_guid(context, target, source_guid: str, remap: dict,
+                  *, on_error=None):
+    """`(target_guid, target_obj_or_None, resolves, read_failed)`.
 
     Resolves when the object was transferred this run (copy set; in
     Preview the value is a `True` placeholder and the object does not
@@ -322,11 +326,13 @@ def _resolve_guid(context, target, source_guid: str, remap: dict):
     copy_set = getattr(context, "_copy_set", None) or {}
     copied = copy_set.get(source_guid)
     if copied is not None and copied is not True:
-        return target_guid, copied, True
-    found = _target_object(target, target_guid)
+        return target_guid, copied, True, False
+    found = _target_object(target, target_guid, on_error=on_error)
+    if found is _TARGET_READ_FAILED:
+        return target_guid, None, False, True
     if found is not None:
-        return target_guid, found, True
-    return target_guid, None, copied is True
+        return target_guid, found, True, False
+    return target_guid, None, copied is True, False
 
 
 def _member_guids(vo) -> list:
@@ -370,11 +376,18 @@ def _final_pass(context, dropped, identity_remap, *, write: bool) -> None:
                     "custom virtual-list order members unreadable: "
                     f"{type(exc).__name__}: {exc} (#310)")
             continue
-        _owner_tguid, owner_obj, owner_resolves = _resolve_guid(
-            context, target, owner_guid, remap)
+        def _read_failed(guid, exc, _field=field):
+            _report(_field, guid,
+                    "custom virtual-list order target object could not be "
+                    f"read by GUID: {type(exc).__name__}: {exc} (#310)")
+
+        _owner_tguid, owner_obj, owner_resolves, owner_read_failed = \
+            _resolve_guid(context, target, owner_guid, remap,
+                          on_error=_read_failed)
         if not owner_resolves:
-            _report(field, vo_guid or owner_guid,
-                    "custom virtual-list order owner not in target (#310)")
+            if not owner_read_failed:
+                _report(field, vo_guid or owner_guid,
+                        "custom virtual-list order owner not in target (#310)")
             continue
         resolved: list = []
         for member_guid in member_guids:
@@ -382,11 +395,11 @@ def _final_pass(context, dropped, identity_remap, *, write: bool) -> None:
                 _report(field, vo_guid or owner_guid,
                         "custom virtual-list order member has no GUID (#310)")
                 continue
-            target_guid, _obj, resolves = _resolve_guid(
-                context, target, member_guid, remap)
+            target_guid, _obj, resolves, read_failed = _resolve_guid(
+                context, target, member_guid, remap, on_error=_read_failed)
             if resolves:
                 resolved.append(target_guid)
-            else:
+            elif not read_failed:
                 _report(field, member_guid,
                         "custom virtual-list order item not in target "
                         "(#310)")
