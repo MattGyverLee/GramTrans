@@ -541,7 +541,21 @@ def _normalize_token_to_analysis(token, *, dropped=None, ctx=None):
         pass
     try:
         gloss = IWfiGloss(token)
-    except Exception:
+    except TypeError:
+        # Wrong LCM surface for this token (wordform / punctuation) — not a
+        # gloss-backed analysis and not a reportable read failure.
+        return None
+    except Exception as exc:  # noqa: BLE001 -- gloss cast/read failure
+        _report_texts_drop(dropped, DroppedItemRecord(
+            owner_kind="WfiGloss",
+            owner_guid=_guid_str(token) or "?",
+            owner_label="",
+            field_name="IWfiGloss",
+            item_name="",
+            item_guid="",
+            reason=("segment gloss token could not be read "
+                    f"from the source: {type(exc).__name__}: {exc}"),
+        ), ctx)
         return None
     try:
         return IWfiAnalysis(gloss.Owner)
