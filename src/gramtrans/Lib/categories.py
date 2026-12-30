@@ -16906,10 +16906,24 @@ def _class_matches(obj, expected_class):
     (a str or tuple of str). Objects with no string ClassName (offline fakes)
     are accepted -- the check only bites on live LCM objects, where a wrong-type
     GUID hit would otherwise fail later at `.Add` as a generic WRITE_FAILED."""
-    name = getattr(obj, "ClassName", None)
-    if not isinstance(name, str):
-        return True
+    import logging as _logging
+    _log_cm = _logging.getLogger("gramtrans.Lib.categories")
     wanted = (expected_class,) if isinstance(expected_class, str)         else tuple(expected_class)
+    try:
+        name = getattr(obj, "ClassName", None)
+    except Exception as exc:  # noqa: BLE001 -- unreadable != absent
+        _log_cm.warning(
+            "_class_matches: could not read ClassName (%s: %s); "
+            "treating as non-match",
+            type(exc).__name__, exc)
+        return False
+    if not isinstance(name, str):
+        if _is_dotnet(obj):
+            _log_cm.warning(
+                "_class_matches: live object has no string ClassName "
+                "(%r); treating as non-match", name)
+            return False
+        return True
     return name in wanted
 
 
