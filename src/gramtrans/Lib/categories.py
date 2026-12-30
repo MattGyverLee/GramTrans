@@ -26156,6 +26156,23 @@ REPOINT_REASONS = {
 _REPOINT_FIELD = "MsEnvPartOfSpeechRA"
 
 
+def _is_mo_affix_allomorph_form(form):
+    """Whether ``form`` is a ``MoAffixAllomorph`` eligible for stale-ref re-point.
+
+    Readable ``ClassName`` via ``_class_name_of`` is authoritative. When class is
+    unreadable on a live LCM object, accept a successful ``IMoAffixAllomorph``
+    cast so the sweep does not silently omit affix allomorphs (issue #967)."""
+    cn = _class_name_of(form)
+    if cn == "MoAffixAllomorph":
+        return True
+    if isinstance(cn, str):
+        return False
+    if not _is_dotnet(form):
+        return False
+    casted = _cast_lcm(form, "IMoAffixAllomorph")
+    return casted is not form
+
+
 def classify_ref_repoint(src_ref, tgt_ref, tgt_by_guid):
     """Pure predicate for spec 041. Returns `(outcome, referent)`.
 
@@ -26221,7 +26238,7 @@ def compute_ref_repoints(source, target, selection):
         for src_form in forms:
             g = _guid_str_from(src_form)
             tgt_form = tgt_allos.get(g)
-            if tgt_form is None or getattr(src_form, "ClassName", None) != "MoAffixAllomorph":
+            if tgt_form is None or not _is_mo_affix_allomorph_form(src_form):
                 continue
             src_ref = getattr(_cast_moaffix_allomorph(src_form), _REPOINT_FIELD, None)
             tgt_ref = getattr(_cast_moaffix_allomorph(tgt_form), _REPOINT_FIELD, None)
