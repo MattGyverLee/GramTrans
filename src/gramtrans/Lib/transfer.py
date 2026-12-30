@@ -1708,10 +1708,42 @@ def _resolved_class_name(obj) -> str:
     """The exact LCM class name of a resolved object, or "" when it has none."""
     concrete = _unwrap(obj)
     try:
+        from SIL.LCModel import ICmObject
+        name = ICmObject(concrete).ClassName
+        if name:
+            return str(name)
+    except Exception:  # noqa: BLE001 -- unreadable; fall back below
+        pass
+    try:
         name = getattr(concrete, "ClassName", None)
     except Exception:  # noqa: BLE001 -- a proxy may raise on attribute access
         return ""
     return str(name) if name else ""
+
+
+def _planned_destination_class_mismatch(obj, object_class: str):
+    """Return a short mismatch fragment, or None when the plan class is OK.
+
+    Offline fakes with no ``ClassName`` are accepted (absence of evidence is
+    not a contradiction). A live LCM object whose class cannot be read after
+    the ``ICmObject`` path is a contradiction -- #138 never-silent."""
+    if not object_class:
+        return None
+    resolved_class = _resolved_class_name(obj)
+    if resolved_class:
+        if resolved_class != object_class:
+            return ("named a " + repr(object_class) + " but the target holds "
+                    + repr(resolved_class))
+        return None
+    if __package__:
+        from .texts import _is_dotnet_object
+    else:
+        from texts import _is_dotnet_object  # type: ignore
+    if not _is_dotnet_object(obj):
+        return None
+    return ("named a " + repr(object_class)
+            + " but the target object's ClassName could not be read to "
+            "verify that type")
 
 
 def _creation_policy(object_class: str, creation_licensed: bool):
@@ -1844,12 +1876,12 @@ def resolve_planned_destination(match_basis: Optional[MatchBasisRecord], target,
                 "under a second GUID) nor to skipping it (that discards the "
                 "analysis). Re-run Preview against the current target."
             )
-        resolved_class = _resolved_class_name(obj)
-        if object_class and resolved_class and resolved_class != object_class:
+        mismatch = _planned_destination_class_mismatch(obj, object_class)
+        if mismatch:
             raise PlannedDestinationError(
-                "plan match_basis named a " + repr(object_class) + " at GUID "
-                + repr(target_guid) + " but the target holds a "
-                + repr(resolved_class) + " there. `PhNCSegments` must never "
+                "plan match_basis " + mismatch + " at GUID "
+                + repr(target_guid) + " for source object "
+                + repr(source_guid) + ". `PhNCSegments` must never "
                 "match `PhNCFeatures` and `LexEntryInflType` must never match "
                 "`LexEntryType`, however identical their names -- writing "
                 "source properties onto the wrong class is a corruption, not "
@@ -2032,8 +2064,22 @@ def _idempotency_guard(target, src_guid: str, expected_classname: str, report_si
     )
     if dest.resolved:
         resolved_class = _resolved_class_name(dest.obj)
-        if not resolved_class or resolved_class == expected_classname:
+        if resolved_class == expected_classname:
             return (True, dest.obj)
+        if not resolved_class:
+            if __package__:
+                from .texts import _is_dotnet_object
+            else:
+                from texts import _is_dotnet_object  # type: ignore
+            if not _is_dotnet_object(dest.obj):
+                return (True, dest.obj)
+            report_sink.Warning(
+                f"  [038 T036] plan resolved {dest.object_class or '?'} "
+                f"{dest.target_guid[:8]}... for source {src_guid[:8]}..., "
+                "but this create site could not verify the target object's "
+                f"class against {expected_classname!r}; skipping Create to "
+                "avoid duplicating it")
+            return (True, None)
         # `resolve_planned_destination` already rejects a class that
         # contradicts the RECORD; this catches a record whose class is right
         # but does not match what THIS create helper builds -- a wiring bug in
