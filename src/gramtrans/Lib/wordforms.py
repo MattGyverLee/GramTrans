@@ -500,6 +500,18 @@ def _iter_segment_wordforms(source, segment, *, dropped=None, ctx=None):
                                 f"the source: {type(exc).__name__}: {exc}"),
                     ), ctx)
                     continue
+                # Bare wordform / punctuation (#919): still bucket on `tok`,
+                # but a read failure is not "no owning wordform" — report it.
+                _report_texts_drop(dropped, DroppedItemRecord(
+                    owner_kind="WfiWordform",
+                    owner_guid=_guid_str(tok) or "?",
+                    owner_label="",
+                    field_name="OwningWordform",
+                    item_name="",
+                    item_guid="",
+                    reason=("owning wordform could not be read from "
+                            f"the source: {type(exc).__name__}: {exc}"),
+                ), ctx)
                 wf = None
         if wf is None:
             wf = tok  # bare wordform / punctuation token
