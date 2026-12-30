@@ -25827,7 +25827,7 @@ def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
                     "PartOfSpeechRA", pos_by_guid,
                     dropped=dropped, context=context,
                     category=GrammarCategory.ADHOC_COMPOUND_RULES,
-                    owner_kind=getattr(s_msa, "ClassName", None)
+                    owner_kind=_class_name_of(s_msa)
                     or "MoMorphSynAnalysis",
                     owner_guid=msa_guid or g)
         except Exception as exc:  # noqa: BLE001 -- one rule only
