@@ -25798,7 +25798,7 @@ def _repair_template_and_rule_refs(context, target, picks_unused, dropped,
         if g:
             tgt_rules[g] = obj
     for src_rule in _rules_enumerate_all(source):
-        cn = getattr(src_rule, "ClassName", None)
+        cn = _class_name_of(src_rule)
         if cn not in ("MoEndoCompound", "MoExoCompound"):
             continue
         g = _guid_str_from(src_rule)
