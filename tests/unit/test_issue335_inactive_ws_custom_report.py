@@ -58,7 +58,11 @@ def source_with_custom(tmp_path):
 
 
 def test_inactive_ws_loss_counts_builtin_only(source_with_custom):
-    losses = wm.ws_usage_losses(source_with_custom, _target(), _map(("fr", "fr")))
+    # Unmapped inactive: loss counts built-in only. (Mapped inactive is
+    # carried since #305 Layer 1 and yields no loss record at all.)
+    assert wm.ws_usage_losses(
+        source_with_custom, _target(), _map(("fr", "fr"))) == []
+    losses = wm.ws_usage_losses(source_with_custom, _target(), _map())
     fr = next(d for d in losses if d.owner_label == "fr")
     assert "2 built-in alternative(s)" in fr.reason
     assert "built-in field text" in fr.reason

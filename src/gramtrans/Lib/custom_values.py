@@ -213,7 +213,7 @@ class ValueFiller:
 
     @cached_property
     def _src_ids(self):
-        return _cats()._ws_id_by_handle(self.source)
+        return _cats()._ws_id_by_handle(self.source, include_stored_inactive=True)
 
     @cached_property
     def _tgt_handles(self):

@@ -48,6 +48,7 @@ if __package__:
         ws_create_state,        ws_entries_to_create, ws_is_active,
     )
     from .debuglog import enable_from_env as _enable_debug_logging
+    from .sync_props import ws_defs as _ws_defs_incl_stored
 else:
     from models import (  # type: ignore
         CreateDefinitionAction,
@@ -72,6 +73,7 @@ else:
         ws_entries_to_create, ws_is_active,
     )
     from debuglog import enable_from_env as _enable_debug_logging  # type: ignore
+    from sync_props import ws_defs as _ws_defs_incl_stored  # type: ignore
 
 _log = logging.getLogger(__name__)
 
@@ -942,7 +944,7 @@ def _ensure_writing_systems(proj, source, plan, failures=None) -> list:
         if src_ops is None:
             return fallback
         try:
-            for w in src_ops.GetAll():
+            for w in _ws_defs_incl_stored(src_ops, include_stored_inactive=True):
                 if str(getattr(w, "Id", "")) == str(source_ws_id):
                     dn = src_ops.GetDisplayName(w)
                     return dn or fallback

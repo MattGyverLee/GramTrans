@@ -87,6 +87,10 @@ if __package__:
         WSMapping,
     )
     from .residue import ImportResidueTag, strip_residue_text
+    from .sync_props import read_syncable_props as _read_syncable_props
+    from .sync_props import ws_defs as _ws_defs_incl_stored
+    from .sync_props import active_ws_ids as _active_ws_ids
+    from .sync_props import inactive_not_carried as _inactive_not_carried
     from . import matcher as _matcher
     from .lcm_unwrap import unwrap as _shared_unwrap
     from .models import MatchBasis as _MatchBasis
@@ -131,6 +135,10 @@ else:
         WSMapping,
     )
     from residue import ImportResidueTag, strip_residue_text  # type: ignore
+    from sync_props import read_syncable_props as _read_syncable_props  # type: ignore
+    from sync_props import ws_defs as _ws_defs_incl_stored  # type: ignore
+    from sync_props import active_ws_ids as _active_ws_ids  # type: ignore
+    from sync_props import inactive_not_carried as _inactive_not_carried  # type: ignore
     import matcher as _matcher  # type: ignore
     from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
     from models import MatchBasis as _MatchBasis  # type: ignore
@@ -1159,12 +1167,17 @@ def _plan_gold_reserved_edit(piece, category, context, target_iter_fn):
     # Per-WS edit detection (FR-E04 to FR-E07).
     # Enumerate writing systems from source side.
     source = context.source_handle
-    ws_list = []
-    try:
-        for ws_obj in source.WritingSystems.GetAll():
-            ws_list.append((getattr(ws_obj, "Id", str(ws_obj)), ws_obj.Handle))
-    except Exception:
-        pass
+    # Issue #305: include stored-but-inactive source writing systems, so a
+    # target object missing a mapped inactive alternative plans an UPDATE
+    # instead of skipping as already-present. (No ws_mapping in scope here:
+    # an unmapped/SKIPped inactive gap may over-plan an UPDATE whose write
+    # then filters it -- the same over-plan an unmapped active gap makes;
+    # ws_usage_losses reports the loss either way.)
+    ws_list = [(getattr(ws_obj, "Id", str(ws_obj)), ws_obj.Handle)
+               for ws_obj in _ws_defs_incl_stored(
+                   getattr(source, "WritingSystems", None),
+                   include_stored_inactive=True)
+               if getattr(ws_obj, "Handle", None) is not None]
 
     all_gaps = []    # (field_name, ws_handle, src_text)
     all_conflicts = []  # (field_name, ws_handle, src_text, tgt_text)
@@ -1720,7 +1733,7 @@ def gram_categories_execute_action(action: PlannedAction, context: RunContext, w
                 e, "Create(Guid, ICmPossibilityList)")
 
     # Apply syncable properties (Name, Abbreviation, Description, etc.).
-    src_props = source.POS.GetSyncableProperties(src_obj)
+    src_props = _read_syncable_props(source.POS, src_obj, ws_mapping)
     target.POS.ApplySyncableProperties(new_pos, src_props, ws_map=ws_mapping)
 
     dropped = getattr(context, "_dropped", None)
@@ -1939,11 +1952,20 @@ def _copy_multistrings_ws_mapped(src_typed, new_typed, prop_names, *,
     the real callables (or lets these SIL-optional defaults resolve them)."""
     if read_text is None:
         read_text = _tss_read_text
-    ws_map = ws_map or {}
-    try:
-        src_id_by_handle = {ws.Handle: ws.Id for ws in source.WritingSystems.GetAll()}
-    except (AttributeError, TypeError):
-        src_id_by_handle = {}
+    ws_map = _ws_map_dict(ws_map) if not isinstance(ws_map, dict) else ws_map
+    # Issue #305: the SOURCE enumeration includes stored-but-inactive
+    # writing systems (this is the semantic-domain Name/Description path,
+    # the top inactive loss); the TARGET table stays active-only, matching
+    # ApplySyncableProperties -- a mapped CREATE target is ensured active
+    # before any write.
+    src_id_by_handle = {
+        ws.Handle: ws.Id
+        for ws in _ws_defs_incl_stored(
+            getattr(source, "WritingSystems", None),
+            include_stored_inactive=True)
+        if getattr(ws, "Id", None) is not None
+        and getattr(ws, "Handle", None) is not None}
+    src_active_ids = _active_ws_ids(source)
     try:
         tgt_handle_by_id = {ws.Id: ws.Handle for ws in target.WritingSystems.GetAll()}
     except (AttributeError, TypeError):
@@ -1962,6 +1984,10 @@ def _copy_multistrings_ws_mapped(src_typed, new_typed, prop_names, *,
         if mk is None:
             mk = _tss_make_string if _is_dotnet(tgt_prop) else _plain_make_string
         for src_handle, src_id in src_id_by_handle.items():
+            if _inactive_not_carried(src_id, src_active_ids, ws_map):
+                # Stored-but-inactive and unmapped/SKIPped: reported once
+                # per writing system by ws_usage_losses, not per object.
+                continue
             text = read_text(src_prop.get_String(src_handle))
             if not text:
                 continue
@@ -2217,7 +2243,7 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
         # surface, falling back to the explicit handle-translation copy
         # (mirrors the closed-feature path immediately below).
         try:
-            src_props = source.InflectionFeatures.GetSyncableProperties(src_feat_typed)
+            src_props = _read_syncable_props(source.InflectionFeatures, src_feat_typed, ws_map)
             target.InflectionFeatures.ApplySyncableProperties(
                 new_feat, src_props, ws_map=ws_map)
         except Exception as exc:
@@ -2310,7 +2336,7 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
         src_feat_typed = IFsOpenFeature(src_feat)
 
         try:
-            src_props = source.InflectionFeatures.GetSyncableProperties(src_feat_typed)
+            src_props = _read_syncable_props(source.InflectionFeatures, src_feat_typed, ws_map)
             target.InflectionFeatures.ApplySyncableProperties(
                 new_feat, src_props, ws_map=ws_map)
         except Exception as exc:
@@ -2424,7 +2450,7 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
     src_feat_typed = IFsClosedFeature(src_feat)
     # ws_map already computed above (shared by all ClassName branches).
     try:
-        src_props = source.InflectionFeatures.GetSyncableProperties(src_feat_typed)
+        src_props = _read_syncable_props(source.InflectionFeatures, src_feat_typed, ws_map)
         target.InflectionFeatures.ApplySyncableProperties(
             new_feat, src_props, ws_map=ws_map)
     except Exception as exc:
@@ -3500,7 +3526,7 @@ def inflection_classes_execute_action(action: PlannedAction, context: RunContext
 
     # Apply syncable properties.
     try:
-        src_props = source.InflectionFeatures.GetSyncableProperties(src_obj)
+        src_props = _read_syncable_props(source.InflectionFeatures, src_obj, ws_mapping)
         target.InflectionFeatures.ApplySyncableProperties(
             new_ic, src_props, ws_map=ws_mapping)
     except Exception as exc:  # noqa: BLE001
@@ -7387,7 +7413,7 @@ def adhoc_compound_rules_execute_action(action, context, ws_mapping, tag):
     dropped = getattr(context, "_dropped", None)
     # Apply scalar/text syncable properties (Name, Description, Disabled, StratumGuid)
     try:
-        props = source.MorphRules.GetSyncableProperties(src_rule)
+        props = _read_syncable_props(source.MorphRules, src_rule, ws_mapping)
         target.MorphRules.ApplySyncableProperties(new_rule, props, ws_map=ws_mapping)
     except (AttributeError, TypeError) as exc:
         # Issue #569: MorphRules sync must not vanish when only exec_skips is wired.
@@ -8117,7 +8143,8 @@ def _stash_entry_bindings(entry, context):
                 # `_merge_entryref_value_fields`.
                 if src_ws_ids is None:
                     src_ws_ids = _ws_id_by_handle(
-                        getattr(context, "source_handle", None))
+                        getattr(context, "source_handle", None),
+                        include_stored_inactive=True)
                 ref_typed = _cast_lcm(ref, "ILexEntryRef")
                 hide = getattr(ref_typed, "HideMinorEntry", None)
                 record["hide_minor_entry"] = int(hide) if hide is not None else None
@@ -8149,6 +8176,18 @@ def _stash_entry_bindings(entry, context):
                                     f"stashed"),
                             exc=exc))
                 record["summary_src_ws_ids"] = src_ws_ids
+                # Issue #305: a stored-but-inactive Summary alternative the
+                # run does not carry is reported once per writing system
+                # (ws_usage_losses), not stashed for a per-ref drop.
+                _stash_ws_map = getattr(context, "_ws_map", None)
+                if _stash_ws_map is not None:
+                    _src_active = _active_ws_ids(
+                        getattr(context, "source_handle", None))
+                    for _key in ("summary", "summary_tss"):
+                        record[_key] = {
+                            ws_id: text for ws_id, text in record[_key].items()
+                            if not _inactive_not_carried(
+                                ws_id, _src_active, _stash_ws_map)}
                 create_map.setdefault(entry_guid, []).append(record)
 
 
@@ -8612,7 +8651,7 @@ def _sync_pos_properties(context, new_pos, src_pos, ws_mapping, tag) -> None:
     dropped = getattr(context, "_dropped", None)
     pos_guid = _guid_str_from(src_pos) or _guid_str_from(new_pos)
     try:
-        props = context.source_handle.POS.GetSyncableProperties(src_pos)
+        props = _read_syncable_props(context.source_handle.POS, src_pos, ws_mapping)
         context.target_handle.POS.ApplySyncableProperties(
             new_pos, props, ws_map=ws_mapping)
     except Exception as exc:
@@ -8886,8 +8925,8 @@ def _sync_inflection_class_properties(context, new_ic, src_class, ws_mapping,
     dropped = getattr(context, "_dropped", None)
     class_guid = _guid_str_from(src_class) or _guid_str_from(new_ic)
     try:
-        props = context.source_handle.InflectionFeatures.GetSyncableProperties(
-            src_class)
+        props = _read_syncable_props(context.source_handle.InflectionFeatures,
+                                     src_class, ws_mapping)
         context.target_handle.InflectionFeatures.ApplySyncableProperties(
             new_ic, props, ws_map=ws_mapping)
     except Exception as exc:
@@ -12677,7 +12716,7 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
             return None
         raise err from e
     try:
-        props = context.source_handle.LexEntry.GetSyncableProperties(src_entry)
+        props = _read_syncable_props(context.source_handle.LexEntry, src_entry, ws_map)
         target.LexEntry.ApplySyncableProperties(new_entry, props, ws_map=ws_map)
     except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
         _report_dropped_entry_sync_failure(dropped, src_entry, exc, context)
@@ -12768,7 +12807,7 @@ def _walk_lex_entry_closure(src_entry, context, tag, category, dropped=None):
                 context)
             continue
         try:
-            sprops = context.source_handle.Senses.GetSyncableProperties(src_sense)
+            sprops = _read_syncable_props(context.source_handle.Senses, src_sense, ws_map)
             target.Senses.ApplySyncableProperties(new_sense, sprops, ws_map=ws_map)
         except Exception as exc:  # noqa: BLE001 -- reported, never silent (#374)
             _report_dropped_sense_sync_failure(
@@ -14095,8 +14134,8 @@ def _reproduce_affix_process(src_rule, src_entry, entry_ie, is_lexeme_form,
     ws = getattr(getattr(target, "Cache", None), "DefaultAnalWs", None)
     resolver_cache = _get_resolver_cache(context)
     try:
-        aprops = context.source_handle.Allomorphs.GetSyncableProperties(
-            src_rule)
+        aprops = _read_syncable_props(context.source_handle.Allomorphs,
+                                      src_rule, getattr(context, "_ws_map", None))
         target.Allomorphs.ApplySyncableProperties(
             new_rule, aprops, ws_map=getattr(context, "_ws_map", None))
     except Exception as exc:  # noqa: BLE001 -- flexicon disclaims this class
@@ -14331,7 +14370,7 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
         except (AttributeError, TypeError):
             pass
         try:
-            aprops = context.source_handle.Allomorphs.GetSyncableProperties(src_allo)
+            aprops = _read_syncable_props(context.source_handle.Allomorphs, src_allo, ws_map)
             msenv_props = {k: aprops.pop(k) for k in _MSENV_STRUCT_PROPS
                            if k in aprops}
             target.Allomorphs.ApplySyncableProperties(new_allo, aprops, ws_map=ws_map)
@@ -16292,13 +16331,19 @@ def _entryref_type_source(rec):
     return ns, skip
 
 
-def _ws_id_by_handle(project):
+def _ws_id_by_handle(project, *, include_stored_inactive=False):
     """`{ws_handle: ws_id}` for every writing system of `project`, or {} when
-    the project exposes none (offline fakes, `object()` handles)."""
-    try:
-        return {ws.Handle: ws.Id for ws in project.WritingSystems.GetAll()}
-    except (AttributeError, TypeError):
-        return {}
+    the project exposes none (offline fakes, `object()` handles).
+
+    Source-side callers pass ``include_stored_inactive=True`` (issue #305);
+    target-side callers keep the active-only default, matching the table
+    ``ApplySyncableProperties`` writes through."""
+    return {ws.Handle: ws.Id
+            for ws in _ws_defs_incl_stored(
+                getattr(project, "WritingSystems", None),
+                include_stored_inactive=include_stored_inactive)
+            if getattr(ws, "Id", None) is not None
+            and getattr(ws, "Handle", None) is not None}
 
 
 def _multistring_alts_by_ws_id(multistring, ws_id_by_handle, on_error=None):
@@ -18349,7 +18394,7 @@ def affix_templates_execute_action(action, context, ws_mapping, tag):
             if _outcome is None:
                 dropped = getattr(context, "_dropped", None)
                 try:
-                    props = source.MorphRules.GetSyncableProperties(src_tpl)
+                    props = _read_syncable_props(source.MorphRules, src_tpl, ws_mapping)
                     target.MorphRules.ApplySyncableProperties(
                         new_tpl, props, ws_map=ws_mapping)
                 except (AttributeError, TypeError) as exc:
@@ -19330,7 +19375,7 @@ def phonological_features_execute_action(action, context, ws_mapping, tag):
         raise
     dropped = getattr(context, "_dropped", None)
     try:
-        props = source.PhonFeatures.GetSyncableProperties(src_feat)
+        props = _read_syncable_props(source.PhonFeatures, src_feat, ws_mapping)
         target.PhonFeatures.ApplySyncableProperties(new_feat, props, ws_map=ws_mapping)
     except Exception as exc:  # noqa: BLE001
         import logging as _logging
@@ -19513,7 +19558,7 @@ def phonemes_execute_action(action, context, ws_mapping, tag):
 
     dropped = getattr(context, "_dropped", None)
     try:
-        props = source.Phonemes.GetSyncableProperties(src_phon)
+        props = _read_syncable_props(source.Phonemes, src_phon, ws_mapping)
         target.Phonemes.ApplySyncableProperties(new_phon, props, ws_map=ws_mapping)
     except Exception as exc:  # noqa: BLE001
         # Broad on purpose: the phoneme is already created with its GUID
@@ -19880,7 +19925,7 @@ def _wire_phoneme_features(context, target, tag):
             continue
         tgt_phon = _cast_lcm(tgt_phon, "IPhPhoneme")
         try:
-            props = source.Phonemes.GetSyncableProperties(src_phon)
+            props = _read_syncable_props(source.Phonemes, src_phon, ws_map)
         except Exception as exc:  # noqa: BLE001
             # Mirrors the create path's Ruling Y guard -- flexicon raised
             # ITsString.get_String for phonemes until the shape-tolerant
@@ -20336,7 +20381,7 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
 
     try:
         try:
-            props = source.NaturalClasses.GetSyncableProperties(src_nc)
+            props = _read_syncable_props(source.NaturalClasses, src_nc, ws_mapping)
             target.NaturalClasses.ApplySyncableProperties(new_nc, props, ws_map=ws_mapping)
         except Exception as e:
             # Broadened from (AttributeError, TypeError) -- but ONLY tolerated
@@ -20840,7 +20885,7 @@ def ph_environment_execute_action(action, context, ws_mapping, tag):
 
     dropped = getattr(context, "_dropped", None)
     try:
-        props = source.Environments.GetSyncableProperties(src_env)
+        props = _read_syncable_props(source.Environments, src_env, ws_mapping)
         target.Environments.ApplySyncableProperties(new_env, props, ws_map=ws_mapping)
     except Exception as exc:  # noqa: BLE001
         # Broad on purpose: the environment is already created GUID-preserved;
@@ -20990,7 +21035,7 @@ def strata_execute_action(action, context, ws_mapping, tag):
 
     dropped = getattr(context, "_dropped", None)
     try:
-        props = source.Strata.GetSyncableProperties(src_stratum)
+        props = _read_syncable_props(source.Strata, src_stratum, ws_mapping)
         target.Strata.ApplySyncableProperties(new_stratum, props, ws_map=ws_mapping)
     except Exception as exc:  # noqa: BLE001
         import logging as _logging
@@ -23112,7 +23157,7 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     # This may NotImplementedError for some subtypes; that is non-fatal --
     # the deep-copy below runs regardless.
     try:
-        props = source.PhonRules.GetSyncableProperties(src_rule)
+        props = _read_syncable_props(source.PhonRules, src_rule, ws_mapping)
         target.PhonRules.ApplySyncableProperties(new_rule, props, ws_map=ws_mapping)
     except Exception as exc:
         # Issue #573: flat PhonRules sync must not vanish when only exec_skips

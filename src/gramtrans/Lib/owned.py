@@ -69,6 +69,7 @@ if __package__:
         SkipReason,
     )
     from . import references as _references
+    from .sync_props import read_syncable_props as _read_syncable_props
     from . import verified_write as _verified_write
 else:
     from models import (  # type: ignore
@@ -86,6 +87,7 @@ else:
         SkipReason,
     )
     import references as _references  # type: ignore
+    from sync_props import read_syncable_props as _read_syncable_props  # type: ignore
     import verified_write as _verified_write  # type: ignore
 
 _log = logging.getLogger("gramtrans.Lib.owned")
@@ -1156,7 +1158,7 @@ def _copy_one_owned_child(spec, src_child, new_owner, ctx, tag, resolver_cache, 
     try:
         src_ops = getattr(source, sync_name)
         tgt_ops = getattr(target, sync_name)
-        props = src_ops.GetSyncableProperties(src_child)
+        props = _read_syncable_props(src_ops, src_child, ws_map)
         missing_types = _report_missing_translation_types(
             src_child, target, dropped, ctx)
         if missing_types:

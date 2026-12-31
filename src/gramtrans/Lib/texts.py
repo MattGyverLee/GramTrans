@@ -48,6 +48,8 @@ if __package__:
     )
     from . import categories as _categories_mod
     from . import references as _references
+    from .sync_props import active_ws_ids as _active_ws_ids
+    from .sync_props import inactive_not_carried as _inactive_not_carried
     from . import owned as _owned
     from . import verified_write as _verified_write
 else:  # pragma: no cover - executed only when run as a bare script
@@ -65,6 +67,8 @@ else:  # pragma: no cover - executed only when run as a bare script
     )
     import categories as _categories_mod  # type: ignore
     import references as _references  # type: ignore
+    from sync_props import active_ws_ids as _active_ws_ids  # type: ignore
+    from sync_props import inactive_not_carried as _inactive_not_carried  # type: ignore
     import owned as _owned  # type: ignore
     import verified_write as _verified_write  # type: ignore
 
@@ -180,7 +184,7 @@ def source_handle_to_id(source) -> dict:
     reader). Returns {} on any failure — callers then key strings by raw
     handle, which still round-trips for identity WS maps.
     """
-    return _references._project_handle_to_id(source)
+    return _references._project_handle_to_id(source, include_stored_inactive=True)
 
 
 def target_ws_ids(target, dropped=None, ctx=None) -> frozenset:
@@ -273,15 +277,24 @@ def capture_per_ws(getter, obj, source, ws_map, tgt_ws_ids, *,
                         f"{type(exc).__name__}: {exc}")),
             ctx, category=GrammarCategory.TEXTS)
 
+    # Issue #305: include stored-but-inactive source WSs; an unmapped/
+    # SKIPped inactive slot is reported once per WS (ws_usage_losses),
+    # not once per segment field. A broken inventory still reports here
+    # (the sync_props fallback would degrade silently to active-only).
     try:
-        ws_list = list(ws_ops.GetAll() or [])
+        _getter = getattr(ws_ops, "GetAllInStore", None)
+        ws_list = list((_getter() if callable(_getter)
+                        else ws_ops.GetAll()) or [])
     except Exception as exc:
         _report_read_failed(exc)
         return out
+    src_active_ids = _active_ws_ids(source)
     for ws in ws_list:
         src_id = getattr(ws, "Id", None)
         handle = getattr(ws, "Handle", None)
         if not src_id:
+            continue
+        if _inactive_not_carried(str(src_id), src_active_ids, ws_map):
             continue
         try:
             text = getter(obj, handle)

@@ -61,6 +61,7 @@ if __package__:
     )
     from .config_views import _target_style_names
     from . import references as _references
+    from .sync_props import read_syncable_props as _read_syncable_props
     from . import verified_write as _verified_write
 else:
     from models import (  # type: ignore
@@ -73,6 +74,7 @@ else:
     )
     from config_views import _target_style_names  # type: ignore
     import references as _references  # type: ignore
+    from sync_props import read_syncable_props as _read_syncable_props  # type: ignore
     import verified_write as _verified_write  # type: ignore
 
 _log = logging.getLogger(__name__)
@@ -531,7 +533,8 @@ def _apply_definition(source, target, dropped, context, name, src_style,
     props = None
     if src_ops is not None and callable(getattr(src_ops, "GetSyncableProperties", None)):
         try:
-            props = dict(src_ops.GetSyncableProperties(src_style))
+            props = dict(_read_syncable_props(
+                src_ops, src_style, getattr(context, "_ws_map", None)))
         except Exception as exc:  # noqa: BLE001 -- routed to the drop sink
             _drop(source, dropped, context, name=name, style=src_style,
                   reason=("style definition not applied: "

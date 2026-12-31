@@ -25,6 +25,7 @@ _log = logging.getLogger(__name__)
 
 if __package__:
     from .residue import strip_residue_props
+    from .sync_props import read_syncable_props as _read_syncable_props
     from .lcm_unwrap import unwrap as _shared_unwrap
     from .models import (
         ConflictPrompt,
@@ -38,6 +39,7 @@ if __package__:
     )
 else:
     from residue import strip_residue_props  # type: ignore
+    from sync_props import read_syncable_props as _read_syncable_props  # type: ignore
     from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
     from models import (  # type: ignore
         ConflictPrompt,
@@ -517,7 +519,9 @@ def collect_overwrite_conflicts(plan, source, target, prior_logs_by_guid=None,
                         f"tgt={'found' if tgt_obj is not None else 'missing'})")
             continue
         try:
-            src_props = src_ops.GetSyncableProperties(src_obj)
+            # Issue #305: source incl. stored-but-inactive alternatives;
+            # target stays active-only (see Lib/sync_props.py).
+            src_props = _read_syncable_props(src_ops, src_obj)
             # Issue #87: compare the target without our own [GT-Tag] line.
             tgt_pre_props = strip_residue_props(
                 tgt_ops.GetSyncableProperties(tgt_obj)
@@ -1009,6 +1013,9 @@ def apply_update_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
     if not attempted:
         return 0
 
+    # Target read-back stays active-only: a mapped CREATE target WS is
+    # ensured active before writes, so a carried inactive-source
+    # alternative is visible here (issue #305; Lib/sync_props.py).
     getter = getattr(ops, "GetSyncableProperties", None)
     if getter is None:
         return len(attempted)  # nothing to verify against (test doubles)

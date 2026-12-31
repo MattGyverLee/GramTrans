@@ -121,7 +121,11 @@ def copy_supplemental_fields(owner_class, src_obj, new_obj, *, source, target,
     c = _cats()
     written = []
     ws_map = ws_map or {}
-    src_ids = c._ws_id_by_handle(source)
+    # Issue #305: source alternatives include stored-but-inactive WSs;
+    # the target handle table stays active-only (mapped CREATE targets
+    # are ensured active before writes).
+    src_ids = c._ws_id_by_handle(source, include_stored_inactive=True)
+    src_active_ids = c._active_ws_ids(source)
     tgt_ids = c._ws_id_by_handle(target)
     tgt_handle_by_id = {i: h for h, i in tgt_ids.items()}
 
@@ -155,6 +159,8 @@ def copy_supplemental_fields(owner_class, src_obj, new_obj, *, source, target,
             mk = c._tss_make_string if c._is_dotnet(tgt_ms) else c._plain_make_string
             src_id_by_handle = {h: i for h, i in src_ids.items()}
             for src_ws, text in src_alts.items():
+                if c._inactive_not_carried(src_ws, src_active_ids, ws_map):
+                    continue  # per-WS loss record covers it (#305)
                 tgt_ws = ws_map.get(src_ws, src_ws)
                 handle = tgt_handle_by_id.get(tgt_ws)
                 if handle is None:

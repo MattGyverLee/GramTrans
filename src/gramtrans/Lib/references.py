@@ -35,6 +35,9 @@ if __package__:
     )
     from . import protection
     from .residue import strip_residue_text
+    from .sync_props import ws_defs as _ws_defs_incl_stored
+    from .sync_props import active_ws_ids as _active_ws_ids
+    from .sync_props import inactive_not_carried as _inactive_not_carried
     from .verified_write import verified_add, verified_setattr_or_raise
 else:
     from models import (  # type: ignore
@@ -47,6 +50,9 @@ else:
     )
     import protection  # type: ignore
     from residue import strip_residue_text  # type: ignore
+    from sync_props import ws_defs as _ws_defs_incl_stored  # type: ignore
+    from sync_props import active_ws_ids as _active_ws_ids  # type: ignore
+    from sync_props import inactive_not_carried as _inactive_not_carried  # type: ignore
     from verified_write import (  # type: ignore
         verified_add, verified_setattr_or_raise)
 
@@ -560,7 +566,7 @@ def _resolve_target_ws_by_id(ops) -> dict:
     return {}
 
 
-def _project_handle_to_id(project) -> dict:
+def _project_handle_to_id(project, *, include_stored_inactive=False) -> dict:
     """Best-effort ``{ws_handle: ws_id}`` for `project` -- a FLExProject-like
     handle exposing `.WritingSystems.GetAll()` directly (the SAME top-level
     accessor every other WS-map builder in this codebase already uses, e.g.
@@ -575,13 +581,16 @@ def _project_handle_to_id(project) -> dict:
     """
     if project is None:
         return {}
-    ws_ops = getattr(project, "WritingSystems", None)
-    if ws_ops is None:
-        return {}
-    try:
-        return {ws.Handle: ws.Id for ws in (ws_ops.GetAll() or [])}
-    except Exception:
-        return {}
+    # Issue #305: source-side callers pass include_stored_inactive=True so a
+    # stored-but-inactive alternative resolves to its real Id (and can be
+    # ws_map-routed) instead of a stringified raw handle that no target
+    # lookup can match. Target-side callers keep active-only.
+    return {ws.Handle: ws.Id
+            for ws in _ws_defs_incl_stored(
+                getattr(project, "WritingSystems", None),
+                include_stored_inactive=include_stored_inactive)
+            if getattr(ws, "Id", None) is not None
+            and getattr(ws, "Handle", None) is not None}
 
 
 def _best_effort_id_keyed(src_snapshot: dict, tgt_snapshot: dict, target_ws_by_id: dict) -> dict:
@@ -711,7 +720,7 @@ def _fields_identical(source_item, target_item, source=None, target=None) -> boo
     sides whose resolver comes back empty (`object()` test doubles, a caller
     that hasn't threaded `source` through yet, etc).
     """
-    src_handle_to_id = _project_handle_to_id(source)
+    src_handle_to_id = _project_handle_to_id(source, include_stored_inactive=True)
     tgt_handle_to_id = _project_handle_to_id(target)
     return (
         divergence_fingerprint(source_item, handle_to_id=src_handle_to_id or None)
@@ -1591,7 +1600,9 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
         # identical-skip actually matches an unchanged alt run-over-run.
         target_ws_by_id = _resolve_target_ws_by_id(ops)  # {id: handle}
         target_id_by_handle = {h: i for i, h in target_ws_by_id.items()}
-        source_handle_to_id = _project_handle_to_id(source) if source is not None else {}
+        source_handle_to_id = (_project_handle_to_id(source, include_stored_inactive=True)
+                               if source is not None else {})
+        source_active_ids = _active_ws_ids(source) if source is not None else None
         src_props = {}
         tgt_props = {}
         for field_name in _FINGERPRINT_FIELDS:
@@ -1623,6 +1634,8 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                 for src_id, text in src_id_keyed.items():
                     if not text:
                         continue
+                    if _inactive_not_carried(src_id, source_active_ids, ws_map):
+                        continue  # per-WS loss record covers it (#305)
                     tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
                     if tgt_id not in target_ws_by_id:
                         # `ApplySyncableProperties` would silently `continue`
@@ -1843,7 +1856,8 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                 ops = target.PossibilityLists
                 target_ws_by_id = _resolve_target_ws_by_id(ops)
                 source_handle_to_id = (
-                    _project_handle_to_id(source) if source is not None else {}
+                    _project_handle_to_id(source, include_stored_inactive=True)
+                    if source is not None else {}
                 )
                 create_props = {}
                 # Issue #169: records for THIS item are buffered and emitted
@@ -1857,6 +1871,8 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                 source_vern_ids = (
                     _source_vernacular_ids(source) if source_handle_to_id else None
                 )
+                source_active_ids = (
+                    _active_ws_ids(source) if source is not None else None)
                 for field_name in _FINGERPRINT_FIELDS:
                     field_ms = getattr(anc, field_name, None)
                     if field_ms is None:
@@ -1870,6 +1886,9 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                         for src_id, text in src_id_keyed.items():
                             if not text:
                                 continue
+                            if _inactive_not_carried(
+                                    src_id, source_active_ids, ws_map):
+                                continue  # per-WS loss record (#305)
                             tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
                             if tgt_id not in target_ws_by_id:
                                 pending_drops.append(_drop_record(

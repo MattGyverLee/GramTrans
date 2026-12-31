@@ -73,13 +73,21 @@ def test_handle_without_a_project_file_reports_nothing():
     assert wm.ws_usage_losses(_target(), _target(), None) == []
 
 
-def test_inactive_ws_is_reported_even_when_mapped(source):
+def test_mapped_inactive_ws_is_carried_not_reported_lost(source):
+    """Layer 1 (#305): a MAP/CREATE row for an inactive tag transfers its
+    stored text, so no loss record; the unmapped inactive tag still is."""
     losses = wm.ws_usage_losses(source, _target(), _map(("fr", "fr")))
     by_tag = {d.owner_label: d for d in losses}
-    assert set(by_tag) == {"fr", "etu-fonipa"}
-    assert "2 built-in alternative(s)" in by_tag["fr"].reason
-    assert by_tag["fr"].reason.startswith("unmapped_ws: ")
+    assert set(by_tag) == {"etu-fonipa"}
+    assert by_tag["etu-fonipa"].reason.startswith("unmapped_ws: ")
+    assert "not mapped" in by_tag["etu-fonipa"].reason
     assert {d.severity for d in losses} == {"warning"}
+
+
+def test_unmapped_inactive_ws_loss_counts_builtin(source):
+    losses = wm.ws_usage_losses(source, _target(), _map())
+    fr = next(d for d in losses if d.owner_label == "fr")
+    assert "2 built-in alternative(s)" in fr.reason
 
 
 def test_operator_skip_is_reported_as_such(source):

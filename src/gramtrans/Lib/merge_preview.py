@@ -44,10 +44,14 @@ from typing import Any, Callable
 if __package__:
     from .ws_fonts import WsFont, WsFontRegistry, WsRole  # noqa: F401
     from .residue import strip_residue_props
+    from .sync_props import read_syncable_props as _read_syncable_props
+    from .sync_props import ws_defs as _ws_defs_incl_stored
     from .lcm_unwrap import unwrap as _shared_unwrap
 else:
     from ws_fonts import WsFont, WsFontRegistry, WsRole  # type: ignore  # noqa: F401
     from residue import strip_residue_props  # type: ignore
+    from sync_props import read_syncable_props as _read_syncable_props  # type: ignore
+    from sync_props import ws_defs as _ws_defs_incl_stored  # type: ignore
     from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
 
 
@@ -1242,17 +1246,17 @@ def _direct_read_gap(
 def _ws_defs(handle: Any) -> list[tuple[str, Any]]:
     """Return ``[(ws_id, ws_handle), …]`` for the project, or ``[]`` on failure.
 
-    Mirrors flexicon's ``GetSyncableProperties``, which enumerates
-    ``project.WritingSystems.GetAll()`` and keys each alternative by
-    ``ws.Id`` using ``ws.Handle``.  Computed once per gather/read and threaded
-    into ``_ms_to_dict`` so multistrings resolve correctly.
+    Keys each alternative by ``ws.Id`` using ``ws.Handle``, including
+    stored-but-inactive writing systems (issue #305: Preview must show the
+    alternative a mapped Move will carry).  Computed once per gather/read
+    and threaded into ``_ms_to_dict`` so multistrings resolve correctly.
     """
     out: list[tuple[str, Any]] = []
     try:
         ws_ops = getattr(handle, "WritingSystems", None)
         if ws_ops is None:
             return out
-        for ws in ws_ops.GetAll() or []:
+        for ws in _ws_defs_incl_stored(ws_ops, include_stored_inactive=True):
             wid = _safe_ws_id(ws)
             wh = getattr(ws, "Handle", None)
             if wid and wh is not None:
@@ -1555,7 +1559,7 @@ def props_for(
         if ops is None:
             return None
 
-        raw = ops.GetSyncableProperties(obj)
+        raw = _read_syncable_props(ops, obj)  # #305: incl. stored-inactive
         if raw is None:
             return None
 
@@ -2527,7 +2531,7 @@ def _read_writing_system(handle: Any, guid: str, owner_guid: str = "") -> dict[s
     if ws_ops is None:
         return None
     try:
-        all_ws = list(ws_ops.GetAll() or [])
+        all_ws = _ws_defs_incl_stored(ws_ops, include_stored_inactive=True)
     except Exception:
         all_ws = []
     key = str(guid).lower()

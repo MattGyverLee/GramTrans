@@ -905,7 +905,9 @@ def _source_custom_field_labels(source) -> Optional[FrozenSet[str]]:
 def _mapped_source_ws_tags(ws_mapping) -> Set[str]:
     if ws_mapping is None:
         return set()
-    return {e.source_ws_id for e in (getattr(ws_mapping, "entries", None) or ())}
+    return {e.source_ws_id
+            for e in (getattr(ws_mapping, "entries", None) or ())
+            if getattr(e, "target_ws_id", None)}
 
 
 @lru_cache(maxsize=8)
@@ -1052,11 +1054,13 @@ def ws_usage_losses(source, target, ws_mapping, ws_choices=()) -> list:
 
     * Not mapped, and the target has no active writing system with that tag:
       skipped by the operator when `ws_choices` says so, else simply unmapped.
-    * Inactive in the source: built-in field text is lost (flexicon reads
-      active writing systems only). Custom-field values may still transfer
-      (#306) and are excluded from the count (#335). Reported even for a
-      MAP/CREATE row, so creating the target writing system cannot look like a
-      transfer of its content."""
+    * Inactive in the source and NOT mapped: built-in field text is lost.
+      Since issue #305 Layer 1 the transfer reads stored-but-inactive
+      alternatives (`Lib/sync_props.py`) and carries them when the operator
+      MAPs/CREATEs the tag (the target writing system is ensured before any
+      write; a failed ensure reports its own `ws_create_failure`), so a
+      mapped inactive tag yields NO loss record here. Custom-field values
+      may still transfer (#306) and are excluded from the count (#335)."""
     usage = source_ws_usage(source)
     if not usage:
         return []
@@ -1072,15 +1076,18 @@ def ws_usage_losses(source, target, ws_mapping, ws_choices=()) -> list:
             alt_count = u.alternatives
             field_phrase = "text"
         elif not u.active:
+            if not unmapped:
+                # MAP/CREATE row: Layer 1 reads the stored alternatives and
+                # the ensured target writing system receives them (#305).
+                continue
             n_builtin = u.builtin_alternatives
             if n_builtin <= 0:
                 continue
             code, severity = SkipReason.UNMAPPED_WS, "warning"
-            why = ("inactive in the source project; built-in field text in "
-                   "inactive writing systems cannot be read by the transfer "
-                   "engine (custom-field values may still transfer); to "
-                   "transfer built-in text, add the writing system to the "
-                   "source project's active list in FieldWorks")
+            why = ("inactive in the source project and not mapped on the "
+                   "Writing Systems page (custom-field values may still "
+                   "transfer); map or create it there to transfer its "
+                   "built-in field text")
             alt_count = n_builtin
             field_phrase = "built-in field text"
         elif u.active and (not unmapped or u.tag.lower() in target_ids):
