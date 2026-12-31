@@ -63,6 +63,10 @@ _CLASSIFIED = {
          "ICmObject ladder; unknown class raises, never defaults"),
     ("Lib/categories.py", "adhoc_compound_rules_dependencies"):
         ("ladder", "ICmObject", "ICmObject ladder with fake fallback"),
+    ("Lib/categories.py", "natural_classes_execute_action"):
+        ("explicit", "_class_name_of",
+         "ladder first; raw probe only to log the exception before the "
+         "#27 logged PhNCSegments default"),
     ("Lib/categories.py", "_entry_type_factory_for_source"):
         ("explicit", "on_error",
          "ICmObject ladder; unreadable reported via on_error"),
