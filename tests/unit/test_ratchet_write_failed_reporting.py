@@ -497,7 +497,7 @@ _CAST_ALLOWLIST = {
     ('Lib/merge_preview.py', '_find_target_inflection_feature_by_guid', 'FeatureGetAll'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
     ('Lib/merge_preview.py', '_ms_to_dict', 'ITsString'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
     ('Lib/merge_preview.py', '_natural_class_members', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
-    ('Lib/merge_preview.py', '_obj_guid', 'ICmObject'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
+    ('Lib/conflict.py', '_obj_guid', 'ICmObject'): 'DESIGN residual: GUID-identity/preview posture, ruling owed (moved from merge_preview by #289 shared lookup)',
     ('Lib/merge_preview.py', '_phon_feature_system', 'ILangProject'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
     ('Lib/merge_preview.py', '_read_inflection_feature', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
     ('Lib/merge_preview.py', '_render_feature_struct', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
