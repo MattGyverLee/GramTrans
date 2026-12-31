@@ -5,7 +5,7 @@ Covers T009–T016 (plus T015a):
 - OVERWRITE mode: multistring / plain str / list-tuple-set / scalar / other-object.
 - MERGE-KEEP mode: per-ws emptiness, target-wins semantics.
 - LINK-ONLY mode: target unchanged, source-only note.
-- Target-only key invariant (never implies deletion).
+- Target-only key: preserved except OVERWRITE blanking (#289).
 - Field ordering: alphabetical by field_name (SC-003).
 
 All tests are pure — no Qt, no LCM.
@@ -115,16 +115,21 @@ class TestMultistringDispatch:
         koh_segs = [s for s in fd.segments if "[koh]" in s.text]
         assert any(s.kind == SegmentKind.ADDED for s in koh_segs), "koh (source-only) must be ADDED"
 
-    def test_target_only_ws_unchanged(self):
-        """Target-only ws → unchanged (conflict.py L188-190 one-sided-key pass-through)."""
+    def test_target_only_ws_removed_under_overwrite(self):
+        """Target-only ws → REMOVED under OVERWRITE (issues #289 + #22 Part 2).
+
+        True Overwrite blanks target-only alternatives; the pane formerly
+        rendered them unchanged, promising a preservation Move does not
+        perform.  The pane now renders the writer decision's deletions.
+        """
         src = {"Form": {"en": "source_en"}}
         tgt = {"Form": {"en": "tgt_en", "koh": "tgt_koh"}}
         result = diff_props(src, tgt, OVERWRITE, _role_of)
         fd = next(f for f in result.fields if f.field_name == "Form")
         koh_segs = [s for s in fd.segments if "[koh]" in s.text]
         assert any(
-            s.kind == SegmentKind.UNCHANGED for s in koh_segs
-        ), "koh (tgt-only) must be UNCHANGED"
+            s.kind == SegmentKind.REMOVED for s in koh_segs
+        ), "koh (tgt-only) must be REMOVED: Overwrite blanks it"
 
     def test_differing_ws_removed_and_added(self):
         """Both sides differ for a ws → removed + added; no run-id marker in preview."""
@@ -237,9 +242,9 @@ class TestLinkOnly:
 
 
 class TestTargetOnlyKeyInvariant:
-    @pytest.mark.parametrize("mode", [OVERWRITE, MERGE_KEEP, LINK_ONLY])
+    @pytest.mark.parametrize("mode", [MERGE_KEEP, LINK_ONLY])
     def test_target_only_key_is_unchanged(self, mode):
-        """Target-only key → UNCHANGED (never implies deletion) across all modes."""
+        """Target-only key → UNCHANGED where the writer preserves it."""
         src = {}
         tgt = {"TargetOnly": "value"}
         result = diff_props(src, tgt, mode, _no_role)
@@ -248,6 +253,16 @@ class TestTargetOnlyKeyInvariant:
         assert all(
             s.kind == SegmentKind.UNCHANGED for s in fd.segments
         ), f"Target-only key must be UNCHANGED in mode {mode}"
+
+    def test_target_only_key_removed_under_overwrite(self):
+        """Target-only plain field → REMOVED under OVERWRITE (#289/#22).
+
+        The writer decision blanks it; rendering it unchanged was the
+        pane/write divergence issue #289 removes.
+        """
+        result = diff_props({}, {"TargetOnly": "value"}, OVERWRITE, _no_role)
+        fd = next(f for f in result.fields if f.field_name == "TargetOnly")
+        assert all(s.kind == SegmentKind.REMOVED for s in fd.segments)
 
     def test_both_absent_not_emitted(self):
         """Keys absent on both sides are NOT emitted."""

@@ -15,10 +15,16 @@ Public surface:
 - `detect_conflicts(...)`: producer (T017, Phase 3 / US1).
 - `_deterministic_merge(...)`: research.md R4 (T018, US1).
 - `load_prior_decision(...)`: US3 prior-run recall (T040).
+- `decide_merge_write(...)`: issue #289's one props-level write decision.
+  The UPDATE writer, Overwrite blanking Preview/Move, and the merge pane
+  all render/apply this decision instead of re-deriving outcomes from the
+  same source/target property dicts.
 """
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
+from enum import Enum
 from typing import Optional, Protocol
 
 _log = logging.getLogger(__name__)
@@ -321,35 +327,94 @@ def _unwrap(obj):
     return _shared_unwrap(obj)
 
 
-def _find_target_entry_by_guid(target, guid):
-    from SIL.LCModel import ICmObject  # lazy
+def _obj_guid(obj) -> str:
+    """Extract a GUID string from an LCM object or a duck-typed fake.
+
+    Issue #289: this is the one GUID reader for the entry/sense/allomorph
+    target lookups shared by conflict collection and the merge pane.  The
+    live path casts through ``ICmObject`` exactly as the former copies did;
+    the ``guid``/``Guid`` fallback keeps the pane's offline fakes working
+    without a second lookup implementation.
+    """
+    try:
+        from SIL.LCModel import ICmObject  # lazy
+
+        return str(ICmObject(_unwrap(obj)).Guid).lower()
+    except Exception:
+        for attr in ("guid", "Guid"):
+            value = getattr(obj, attr, None)
+            if value is not None:
+                return str(value).lower()
+        return ""
+
+
+def find_target_entry_by_guid(target, guid):
+    """Locate a LexEntry in ``target`` by GUID (issue #289 shared lookup)."""
+    wanted = str(guid or "").lower()
     for te in target.LexEntry.GetAll():
-        concrete = _unwrap(te)
-        if str(ICmObject(concrete).Guid).lower() == guid.lower():
-            return concrete
+        if _obj_guid(te) == wanted:
+            return _unwrap(te)
     return None
+
+
+def find_target_sense_by_guid(target, guid, owner_entry_guid=""):
+    """Locate a Sense by GUID, scoped to its owner entry when given.
+
+    Without an owner this scans every entry — the merge pane's historical
+    behaviour when a row carries no owner GUID.  Conflict collection keeps
+    its stricter owner-required contract through
+    :func:`_find_target_sense_by_guid` below.
+    """
+    wanted = str(guid or "").lower()
+    if owner_entry_guid:
+        entry = find_target_entry_by_guid(target, owner_entry_guid)
+        entries = (entry,) if entry is not None else ()
+    else:
+        entries = target.LexEntry.GetAll()
+    for entry in entries:
+        for sense in target.LexEntry.GetSenses(entry):
+            if _obj_guid(sense) == wanted:
+                return _unwrap(sense)
+    return None
+
+
+def find_target_allo_by_guid(target, guid, owner_entry_guid=""):
+    """Locate an Allomorph by GUID, scoped to its owner entry when given.
+
+    The unscoped scan preserves the merge pane's historical behaviour;
+    conflict collection uses the owner-required wrapper below.
+    """
+    wanted = str(guid or "").lower()
+    if owner_entry_guid:
+        entry = find_target_entry_by_guid(target, owner_entry_guid)
+        entries = (entry,) if entry is not None else ()
+    else:
+        entries = target.LexEntry.GetAll()
+    for entry in entries:
+        for allo in target.Allomorphs.GetAll(entry):
+            if _obj_guid(allo) == wanted:
+                return _unwrap(allo)
+    return None
+
+
+# Historical conflict-collection names.  ``_OW_OPS`` looks these up by
+# string through ``globals()``, and tests monkeypatch them, so the names
+# stay.  Sense/allomorph keep the writer-side owner-required contract: a
+# conflict prompt without an owner entry must not silently widen to a
+# whole-lexicon scan.
+_find_target_entry_by_guid = find_target_entry_by_guid
 
 
 def _find_target_sense_by_guid(target, guid, owner_entry_guid=""):
-    from SIL.LCModel import ICmObject  # lazy
-    entry = _find_target_entry_by_guid(target, owner_entry_guid) if owner_entry_guid else None
-    if entry is not None:
-        for s in target.LexEntry.GetSenses(entry):
-            concrete = _unwrap(s)
-            if str(ICmObject(concrete).Guid).lower() == guid.lower():
-                return concrete
-    return None
+    if not owner_entry_guid:
+        return None
+    return find_target_sense_by_guid(target, guid, owner_entry_guid)
 
 
 def _find_target_allo_by_guid(target, guid, owner_entry_guid=""):
-    from SIL.LCModel import ICmObject  # lazy
-    entry = _find_target_entry_by_guid(target, owner_entry_guid) if owner_entry_guid else None
-    if entry is not None:
-        for a in target.Allomorphs.GetAll(entry):
-            concrete = _unwrap(a)
-            if str(ICmObject(concrete).Guid).lower() == guid.lower():
-                return concrete
-    return None
+    if not owner_entry_guid:
+        return None
+    return find_target_allo_by_guid(target, guid, owner_entry_guid)
 
 
 def _find_target_pos_by_guid(target, guid):
@@ -704,6 +769,14 @@ def _is_empty(value) -> bool:
     return False
 
 
+#: Public name for the one empty-value definition (issue #289).  The merge
+#: pane used to treat only ``None``/``""`` as empty while the writer also
+#: treats whitespace and the flexicon ``"***"`` sentinel as empty, so the
+#: pane could promise a fill/blanking the write never performs (or hide one
+#: it does).  Every props-level consumer now asks this function.
+is_empty_value = _is_empty
+
+
 def compute_field_diff(src_props: dict, tgt_props: dict) -> dict:
     """Return a dict of {field_name: (src_value, tgt_value)} for fields that differ.
 
@@ -783,8 +856,9 @@ def compute_merge_fillable(src_props: dict, tgt_props: dict, ws_map=None) -> dic
     :func:`compute_disposition` resolves UPDATE vs SKIP from it, so disposition
     and writer agree by construction.
 
-    It is used ONLY on the UPDATE path; the OVERWRITE path continues to rely on
-    :func:`compute_field_diff` and is unaffected (Part 2 of issue #22).
+    This is the UPDATE arm of :func:`decide_merge_write` (issue #289);
+    the OVERWRITE arm pairs its source writes with
+    :func:`compute_overwrite_deletions`.
     """
     if not isinstance(src_props, dict) or not isinstance(tgt_props, dict):
         return {}
@@ -998,9 +1072,11 @@ def apply_update_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
         )
 
     attempted = {}
-    for key, (value, _tgt_val) in compute_merge_fillable(
-        src_props, tgt_props, ws_map=ws_map
-    ).items():
+    # Issue #289: the writer applies the same decision object the pane
+    # renders, rather than a writer-private derivation of it.
+    decision = decide_merge_write(
+        src_props, tgt_props, MergeWriteMode.UPDATE, ws_map=ws_map)
+    for key, value in decision.writes:
         try:
             ops.ApplySyncableProperties(tgt_obj, {key: value}, ws_map=ws_map)
         except (AttributeError, TypeError) as exc:
@@ -1203,6 +1279,243 @@ def compute_overwrite_deletions(src_props, tgt_props, ws_map=None,
             elif _is_empty(src_val):
                 out.append(OverwriteDeletion(field, None, tgt_val))
     return tuple(out)
+
+
+# ============================================================================
+# Issue #289 -- one merge decision for write and pane
+# ============================================================================
+# Before this seam the merge pane re-derived outcomes from the same props
+# dicts the writer had already decided, with its own mode taxonomy and its
+# own empty-value definition.  ``decide_merge_write`` is now the single
+# props-level decision: ``apply_update_semantic`` applies its UPDATE writes,
+# Preview/Move apply its OVERWRITE deletions, and ``merge_preview.diff_props``
+# renders its writes/deletions.  The pane's display modes map onto these
+# writer modes in exactly one place (``merge_preview``); in particular the
+# pane's MERGE_KEEP is the SIMILAR-resolution fill-gaps semantic, NOT the
+# UPDATE real-Merge semantic that updates diverged fields.  Keeping those
+# two named separately is deliberate: the bare word "merge" has meant both,
+# so it is rejected here rather than silently guessed.
+
+
+class MergeWriteMode(str, Enum):
+    """Canonical props-level write semantics (issue #289)."""
+
+    UPDATE = "update"
+    """Real Merge (#22 Part 1): source wins where non-empty and diverged;
+    target-only alternatives and empty-source fields are preserved."""
+
+    FILL_GAPS = "fill_gaps"
+    """SIMILAR-resolution merge: source fills only empty target slots;
+    a diverged non-empty target value wins."""
+
+    OVERWRITE = "overwrite"
+    """True Overwrite (#22 Part 2): source wins, and the decision's
+    deletions blank what the source no longer holds."""
+
+    LINK = "link"
+    """Identity only: no field writes, no deletions."""
+
+    NEW = "new"
+    """Create: every non-empty source field is a write."""
+
+
+@dataclass(frozen=True)
+class MergeWriteDecision:
+    """The decided field writes + blankings for one props pair.
+
+    ``writes`` is an ordered tuple of ``(field, value_to_write)`` pairs —
+    for a multistring, only the alternatives being written, keyed by
+    SOURCE writing-system id (the shape ``ApplySyncableProperties``
+    consumes with ``ws_map``).  ``deletions`` is non-empty only under
+    OVERWRITE.  Renderers must not re-derive either half.
+    """
+
+    mode: MergeWriteMode
+    writes: tuple = ()
+    deletions: tuple = ()
+
+    def write_map(self) -> dict:
+        """``{field: value_to_write}`` for renderers/appliers."""
+        return dict(self.writes)
+
+    def write_for(self, field, default=None):
+        """The decided write for ``field``, or ``default`` if none."""
+        for name, value in self.writes:
+            if name == field:
+                return value
+        return default
+
+    def deletions_for(self, field) -> tuple:
+        """The decided blankings for ``field`` (OVERWRITE only)."""
+        return tuple(d for d in self.deletions if d.field == field)
+
+
+_MERGE_WRITE_MODE_ALIASES = {
+    "update": MergeWriteMode.UPDATE,
+    "fill_gaps": MergeWriteMode.FILL_GAPS,
+    # Pane display taxonomy (merge_preview) -> writer semantics.
+    "merge_keep": MergeWriteMode.FILL_GAPS,
+    "overwrite": MergeWriteMode.OVERWRITE,
+    "link": MergeWriteMode.LINK,
+    "link_only": MergeWriteMode.LINK,
+    "new": MergeWriteMode.NEW,
+    "add_new": MergeWriteMode.NEW,
+    "add": MergeWriteMode.NEW,
+}
+
+
+def _normalize_merge_write_mode(mode) -> MergeWriteMode:
+    if isinstance(mode, MergeWriteMode):
+        return mode
+    key = str(getattr(mode, "value", mode) or "").strip().lower()
+    try:
+        return _MERGE_WRITE_MODE_ALIASES[key]
+    except KeyError:
+        raise ValueError(
+            "unknown merge write mode %r; the bare word 'merge' is "
+            "ambiguous (UPDATE real Merge vs FILL_GAPS) and must be "
+            "named explicitly" % (mode,)) from None
+
+
+def _without_skipped_alts(value, skipped):
+    """Drop operator-SKIPped source alternatives from a multistring write."""
+    if not skipped or not _is_multistring(value):
+        return value
+    kept = {ws: text for ws, text in value.items() if ws not in skipped}
+    return kept or None
+
+
+def _fill_gaps_delta(src_val, tgt_val, ws_map=None, skipped=()):
+    """The FILL_GAPS write for one field, or None (issue #289).
+
+    Mirrors the SIMILAR-resolution writer's ``fill_gaps=True`` contract
+    (flexicon ``_apply_props_loop``) with the canonical empty definition:
+    an empty source (None / "" / whitespace / "***" / all-empty
+    multistring) never writes; a multistring alternative fills only an
+    empty target alternative at the mapped WS; a bool never writes (a
+    stored False is a real choice); an int fills only an absent/zero
+    target; anything else fills only an empty target.
+    """
+    if _is_empty(src_val):
+        return None
+    if _is_multistring(src_val):
+        tgt_alts = tgt_val if isinstance(tgt_val, dict) else {}
+        delta = {}
+        for ws_id, text in src_val.items():
+            if ws_id in skipped or _is_empty(text):
+                continue
+            tgt_ws = ws_map.get(ws_id, ws_id) if ws_map else ws_id
+            if _is_empty(tgt_alts.get(tgt_ws)):
+                delta[ws_id] = text
+        return delta or None
+    if isinstance(src_val, bool):
+        return None
+    if isinstance(src_val, int):
+        return src_val if tgt_val is None or tgt_val == 0 else None
+    if isinstance(src_val, (list, tuple, set, frozenset)):
+        # flexicon's fill-gaps loop has no sequence shape; it skips them.
+        # The pane still renders member-level union display for nested
+        # collections, which are not syncable-props fields.
+        return None
+    if _is_empty(tgt_val) and src_val != tgt_val:
+        return src_val
+    return None
+
+
+def _overwrite_write_delta(src_val, tgt_val, ws_map=None, skipped=()):
+    """The OVERWRITE source write for one field, or None (issue #289).
+
+    The blanking half is :func:`compute_overwrite_deletions`; this is the
+    writing half the pane renders as added/replaced.  An empty source
+    writes nothing here — if it blanks anything, that is a deletion row,
+    never an added empty value.
+    """
+    if src_val == tgt_val:
+        return None
+    if _is_multistring(src_val):
+        tgt_alts = tgt_val if isinstance(tgt_val, dict) else {}
+        delta = {}
+        for ws_id, text in src_val.items():
+            if ws_id in skipped or _is_empty(text):
+                continue
+            tgt_ws = ws_map.get(ws_id, ws_id) if ws_map else ws_id
+            if not _text_eq(text, tgt_alts.get(tgt_ws)):
+                delta[ws_id] = text
+        return delta or None
+    if isinstance(src_val, dict):
+        return None if _is_empty(src_val) else src_val
+    if isinstance(src_val, str) and _is_empty(src_val):
+        return None
+    if src_val is None:
+        return None
+    return src_val
+
+
+def decide_merge_write(src_props, tgt_props, mode, ws_map=None,
+                       skipped_ws=(), keep_fields=()) -> MergeWriteDecision:
+    """Decide the field writes + blankings for one source/target props pair.
+
+    This is the ONE decision the writer applies and the pane renders
+    (issue #289).  ``mode`` is a :class:`MergeWriteMode` (pane display
+    strings ``merge_keep``/``link_only`` and ConflictMode values are
+    accepted through the alias table; the ambiguous bare ``"merge"`` is
+    rejected).  ``ws_map`` is the run's source->target writing-system
+    mapping, ``skipped_ws`` the operator-SKIPped source tags (never
+    written or blanked), and ``keep_fields`` fields an interactive
+    decision resolved against taking the source (never written or
+    blanked).
+    """
+    write_mode = _normalize_merge_write_mode(mode)
+    src = src_props if isinstance(src_props, dict) else {}
+    tgt = tgt_props if isinstance(tgt_props, dict) else {}
+    skipped = {str(t) for t in (skipped_ws or ())}
+    keep = {str(f) for f in (keep_fields or ())}
+
+    if write_mode is MergeWriteMode.LINK:
+        return MergeWriteDecision(mode=write_mode)
+    if write_mode is MergeWriteMode.NEW:
+        return MergeWriteDecision(
+            mode=write_mode,
+            writes=tuple(
+                (field, src[field]) for field in sorted(src)
+                if field not in keep and not _is_empty(src[field])),
+        )
+    if write_mode is MergeWriteMode.UPDATE:
+        writes = []
+        for field, (value, _tgt_val) in compute_merge_fillable(
+                src, tgt, ws_map=ws_map).items():
+            if field in keep:
+                continue
+            value = _without_skipped_alts(value, skipped)
+            if value is not None:
+                writes.append((field, value))
+        return MergeWriteDecision(mode=write_mode, writes=tuple(writes))
+    if write_mode is MergeWriteMode.FILL_GAPS:
+        writes = []
+        for field in sorted(src):
+            if field in keep:
+                continue
+            delta = _fill_gaps_delta(
+                src[field], tgt.get(field), ws_map=ws_map, skipped=skipped)
+            if delta is not None:
+                writes.append((field, delta))
+        return MergeWriteDecision(mode=write_mode, writes=tuple(writes))
+    # OVERWRITE
+    writes = []
+    for field in sorted(src):
+        if field in keep:
+            continue
+        delta = _overwrite_write_delta(
+            src[field], tgt.get(field), ws_map=ws_map, skipped=skipped)
+        if delta is not None:
+            writes.append((field, delta))
+    return MergeWriteDecision(
+        mode=write_mode,
+        writes=tuple(writes),
+        deletions=compute_overwrite_deletions(
+            src, tgt, ws_map=ws_map, skipped_ws=skipped,
+            keep_fields=keep),
+    )
 
 
 def _target_ws_handles(target):

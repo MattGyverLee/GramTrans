@@ -126,8 +126,14 @@ def test_merge_preview_module_no_qt_imports():
     assert qt_imports == [], f"Qt imports found in merge_preview.py: {qt_imports}"
 
 
-def test_merge_preview_no_conflict_import():
-    """T008: merge_preview.py must NOT import conflict (mirror-not-import boundary)."""
+def test_merge_preview_imports_decision_not_deterministic_merge():
+    """Issue #289 supersedes T008's mirror-not-import boundary.
+
+    The pane now imports the one writer decision from conflict.py so it
+    cannot disagree with the write.  What must still never be imported
+    is ``_deterministic_merge`` -- the interactive per-field resolution
+    semantic, which is not a props write mode.
+    """
     import ast
     import pathlib
 
@@ -141,18 +147,14 @@ def test_merge_preview_no_conflict_import():
     source = module_path.read_text(encoding="utf-8")
     tree = ast.parse(source)
 
-    conflict_imports = []
+    imported_names = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if "conflict" in alias.name:
-                    conflict_imports.append(("import", alias.name))
-        elif isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            if "conflict" in module:
-                conflict_imports.append(("from", module))
+        if isinstance(node, ast.ImportFrom):
+            imported_names.extend(alias.name for alias in node.names)
 
-    assert conflict_imports == [], (
-        "merge_preview.py MUST NOT import conflict (mirror-not-import boundary): "
-        f"{conflict_imports}"
+    assert "decide_merge_write" in imported_names, (
+        "merge_preview.py must render conflict.decide_merge_write (#289)")
+    assert "_deterministic_merge" not in imported_names, (
+        "merge_preview.py must never import _deterministic_merge: "
+        f"{imported_names}"
     )
