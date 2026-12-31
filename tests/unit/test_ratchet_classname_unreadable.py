@@ -161,7 +161,7 @@ def _sites():
                 and isinstance(node.args[1], ast.Constant)
                 and node.args[1].value == "ClassName")
             if is_attr or is_getattr:
-                rel = str(path.relative_to(_SRC))
+                rel = path.relative_to(_SRC).as_posix()  # Windows CI too
                 rows.setdefault((rel, enclosing(node.lineno)),
                                 []).append(node.lineno)
     return rows
