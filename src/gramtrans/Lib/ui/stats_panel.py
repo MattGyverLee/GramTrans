@@ -17,13 +17,14 @@ from PyQt6 import QtCore, QtWidgets
 
 if __package__:
     from ..models import GrammarCategory, RunMode, RunReport, is_blocked_skip
-    from ..report import (not_dispatched_categories, render_custom_field_fills,
-                          render_text_summary)
+    from ..report import not_dispatched_categories, render_custom_field_fills
+    from ..narration import narrate as _narrate  # issue #286
     from .theme import theme
 else:
     from models import GrammarCategory, RunMode, RunReport, is_blocked_skip  # type: ignore
     from report import (not_dispatched_categories,  # type: ignore
-                        render_custom_field_fills, render_text_summary)
+                        render_custom_field_fills)
+    from narration import narrate as _narrate  # type: ignore  # issue #286
     from theme import theme  # type: ignore
 
 
@@ -95,6 +96,21 @@ class StatsPanel(QtWidgets.QWidget):
         self._extra_view.setVisible(False)
         layout.addWidget(self._extra_label)
         layout.addWidget(self._extra_view, 1)
+
+        # Issue #286: dropped + relocated items. The panel never rendered
+        # these (CLI text only), so a GUI operator could not see what was
+        # lost or written in a different writing system. Lines come from
+        # the narration seam -- the SAME sections the text summary embeds.
+        # Hidden when empty, like the sections around it.
+        self._dropped_label = QtWidgets.QLabel(
+            "Dropped / relocated items:", self)
+        self._dropped_view = QtWidgets.QPlainTextEdit(self)
+        self._dropped_view.setReadOnly(True)
+        self._dropped_view.setMaximumBlockCount(2000)
+        self._dropped_label.setVisible(False)
+        self._dropped_view.setVisible(False)
+        layout.addWidget(self._dropped_label)
+        layout.addWidget(self._dropped_view, 1)
 
         # Identity remap (hidden unless non-empty)
         self._remap_label = QtWidgets.QLabel("Identity remap (LCM denied GUID-on-create):", self)
@@ -216,6 +232,18 @@ class StatsPanel(QtWidgets.QWidget):
             self._extra_label.setVisible(False)
             self._extra_view.setVisible(False)
 
+        # Issue #286: dropped/relocated via the narration seam.
+        _narration = _narrate(report=report)
+        _loss_lines = _narration.dropped_lines + _narration.relocated_lines
+        if _loss_lines:
+            self._dropped_label.setVisible(True)
+            self._dropped_view.setVisible(True)
+            self._dropped_view.setPlainText("\n".join(_loss_lines))
+        else:
+            self._dropped_label.setVisible(False)
+            self._dropped_view.setVisible(False)
+            self._dropped_view.setPlainText("")
+
         self._footer.setText(f"Wall clock: {report.wall_clock_seconds:.3f}s")
 
     def clear(self) -> None:
@@ -247,9 +275,12 @@ class StatsPanel(QtWidgets.QWidget):
         self._remap_view.setPlainText("")
         self._remap_label.setVisible(False)
         self._remap_view.setVisible(False)
+        self._dropped_view.setPlainText("")
+        self._dropped_label.setVisible(False)
+        self._dropped_view.setVisible(False)
         self._footer.setText("")
 
     def render_text(self, report: RunReport) -> str:
-        """Helper for tests / report-pane fallback. Uses
-        `Lib/report.render_text_summary` directly."""
-        return "\n".join(render_text_summary(report))
+        """Helper for tests / report-pane fallback. The narration seam's
+        summary section (issue #286)."""
+        return "\n".join(_narrate(report=report).summary_lines)

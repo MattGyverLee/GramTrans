@@ -2220,6 +2220,56 @@ def render_custom_field_fills(fills, *, moved: bool) -> tuple:
             *_rows(fills, _fill_row))
 
 
+def render_dropped_lines(report) -> tuple:
+    """The dropped-references section as standalone lines (issue #286).
+
+    Feature 024 (FR-010/FR-013): the never-silent report channel. Renders
+    identically whether `report` came from Preview or Move -- both thread
+    through `RunReport.build_from_plan` into `report.dropped_items`.
+    ASCII-only (`->`/`-`) per Windows console rules. Empty -> no section.
+    Extracted from `render_text_summary` so the narration seam
+    (`Lib/narration.py`) and the GUI stats panel render the SAME lines
+    instead of the panel silently omitting drops."""
+    dropped = tuple(getattr(report, "dropped_items", ()) or ())
+    if not dropped:
+        return ()
+    # Issue #78: warning-severity drops counted in the header, listed first.
+    warns = [d for d in dropped if getattr(d, "severity", "info") == "warning"]
+    header = f"  Dropped references / owned items -- {len(dropped)} total"
+    if warns:
+        header += f", {len(warns)} warning(s)"
+    lines = [header + ":"]
+    rest = [d for d in dropped if getattr(d, "severity", "info") != "warning"]
+    for d in warns + rest:
+        flag = "[WARN] " if getattr(d, "severity", "info") == "warning" else ""
+        lines.append(
+            f"    - {flag}{d.owner_label} [{d.owner_kind} {d.owner_guid[:8]}] . "
+            f"{d.field_name} -> \"{d.item_name}\" ({d.item_guid[:8]}) - {d.reason}"
+            f"{_origin_suffix(d)}"
+        )
+    return tuple(lines)
+
+
+def render_relocated_lines(report) -> tuple:
+    """The relocations section as standalone lines (issues #169/#286):
+    text kept but written in a different writing system, apart from the
+    dropped bucket so loss triage does not wade through kept text.
+    Relocation is classified when the report is built (#169 ruling);
+    this only renders `report.relocated_items`. Empty -> no section."""
+    relocated = tuple(getattr(report, "relocated_items", ()) or ())
+    if not relocated:
+        return ()
+    lines = [f"  Written in a different writing system - review "
+             f"-- {len(relocated)} total:"]
+    for d in relocated:
+        lines.append(
+            f"    - {d.owner_label} [{d.owner_kind} {d.owner_guid[:8]}] . "
+            f"{d.field_name} -> \"{d.item_name}\" ({d.item_guid[:8]}) - {d.reason}"
+            f"{_origin_suffix(d)}"
+        )
+    return tuple(lines)
+
+
 def render_text_summary(report: RunReport) -> Iterable[str]:
     """Yield human-readable summary lines for the FlexTools report pane.
 
@@ -2323,49 +2373,11 @@ def render_text_summary(report: RunReport) -> Iterable[str]:
         yield f"  Warnings (entries with missing references) -- {len(report.excluded_lossy)} total:"
         for el in report.excluded_lossy:
             yield f"    - [WARN] {el.message}"
-    # Feature 024 (FR-010/FR-013, contracts/dropped-item-report.md): the
-    # never-silent report channel. Renders identically whether `report` came
-    # from Preview (`extra_dropped_items=payload.dropped_items`,
-    # `Lib/ui/selection_wizard.py`) or Move
-    # (`extra_dropped_items=_dropped`, `Lib/transfer.py.execute`) -- both
-    # thread through `RunReport.build_from_plan` into the same
-    # `report.dropped_items` field this section reads, so the section
-    # automatically appears in both the Preview pane and the post-run
-    # statistics panel with no mode-specific code here. ASCII-only line
-    # format (`->`/`-`, never unicode arrows/dashes) per Windows console
-    # rules. An empty `dropped_items` renders no section at all.
-    if report.dropped_items:
-        # Issue #78: warning-severity drops (a whole writing system or reversal
-        # index lost) are counted in the header and listed first, flagged
-        # [WARN], so they are not buried among per-field drops.
-        _warns = [d for d in report.dropped_items
-                  if getattr(d, "severity", "info") == "warning"]
-        _header = f"  Dropped references / owned items -- {len(report.dropped_items)} total"
-        if _warns:
-            _header += f", {len(_warns)} warning(s)"
-        yield _header + ":"
-        _rest = [d for d in report.dropped_items
-                 if getattr(d, "severity", "info") != "warning"]
-        for d in _warns + _rest:
-            _flag = "[WARN] " if getattr(d, "severity", "info") == "warning" else ""
-            yield (
-                f"    - {_flag}{d.owner_label} [{d.owner_kind} {d.owner_guid[:8]}] . "
-                f"{d.field_name} -> \"{d.item_name}\" ({d.item_guid[:8]}) - {d.reason}"
-                f"{_origin_suffix(d)}"
-            )
-    # Issue #169 (cycle-4 domain ruling c): relocations get their own section,
-    # so a reader triaging losses above does not wade through text that was
-    # kept. Each line still names the field and source/target WS (ruling a).
-    _relocated = tuple(getattr(report, "relocated_items", ()))
-    if _relocated:
-        yield (f"  Written in a different writing system - review "
-               f"-- {len(_relocated)} total:")
-        for d in _relocated:
-            yield (
-                f"    - {d.owner_label} [{d.owner_kind} {d.owner_guid[:8]}] . "
-                f"{d.field_name} -> \"{d.item_name}\" ({d.item_guid[:8]}) - {d.reason}"
-                f"{_origin_suffix(d)}"
-            )
+    # Dropped + relocated sections: extracted to render_dropped_lines /
+    # render_relocated_lines (issue #286) so narration/GUI share them;
+    # byte-identical output here.
+    yield from render_dropped_lines(report)
+    yield from render_relocated_lines(report)
     if report.identity_remap:
         yield "  Identity remap (LCM denied GUID-on-create):"
         for src, dst in sorted(report.identity_remap.items()):
