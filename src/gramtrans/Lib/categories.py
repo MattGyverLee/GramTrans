@@ -20243,10 +20243,15 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
         # #27: the default picks the PhNCSegments factory; log it so a
         # wrong-subtype pick is visible in the run log, not silent.
         import logging as _logging
+        try:
+            getattr(src_nc, "ClassName", None)
+            _cast_exc = "no readable ClassName"
+        except Exception as exc:  # noqa: BLE001 -- logged below
+            _cast_exc = exc
         _logging.getLogger("gramtrans.Lib.categories").warning(
-            "natural_classes_execute_action: ClassName unreadable "
-            "for guid=%s obj=%r -- defaulting to PhNCSegments",
-            src_guid, src_nc,
+            "natural_classes_execute_action: ICmObject(...).ClassName cast "
+            "failed for guid=%s obj=%r: %r -- defaulting to PhNCSegments",
+            src_guid, src_nc, _cast_exc,
         )
         class_name = "PhNCSegments"
     factory_iface = IPhNCFeaturesFactory if class_name == "PhNCFeatures" else IPhNCSegmentsFactory

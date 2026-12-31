@@ -2133,13 +2133,13 @@ def _idempotency_guard(target, src_guid: str, expected_classname: str, report_si
     try:
         existing = target.Object(src_guid)
     except Exception as exc:  # noqa: BLE001 -- absent vs read failure below
-        if _object_guid_probe_exc_means_absent(exc):
+        if type(exc).__name__ == "FP_ParameterError" or _object_guid_probe_exc_means_absent(exc):
             existing = None
         else:
             report_sink.Warning(
-                f"  [IDEMPOTENCY] could not probe target for GUID "
-                f"{src_guid[:8]}... ({type(exc).__name__}: {exc}); skipping "
-                f"Create to avoid duplicate-GUID corruption"
+                f"  [IDEMPOTENCY] GUID {src_guid[:8]}... could not be read "
+                f"in target ({type(exc).__name__}: {exc}); skipping Create "
+                f"to avoid duplicate-GUID corruption"
             )
             return (True, None)
 
