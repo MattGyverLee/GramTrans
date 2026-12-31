@@ -170,7 +170,7 @@ def test_the_deselection_does_not_disturb_the_rest_of_the_selection() -> None:
     put in the Selection -- `dataclasses.replace`, never a fresh build."""
     selection, _plan = _run(_FakeWizard({"dep-1"}))
     assert selection.is_on(GrammarCategory.AFFIXES) is True
-    assert selection.affix_picks == frozenset({"aff-1"})
+    assert selection.leaf_picks_for(GrammarCategory.AFFIXES) == frozenset({"aff-1"})
 
 
 # ===========================================================================

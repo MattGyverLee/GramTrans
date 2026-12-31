@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import pytest
 
+from gramtrans.Lib.models import GrammarCategory
 from gramtrans.Lib.selection import (
     AffixRow,
     PosGroupedAffixInventory,
@@ -198,7 +199,7 @@ class TestStatusDisplayOnly:
         checked = frozenset({"g1", "g2"})
         sel_no_tgt = collapse_pos_grouped(checked, inv_no_target)
         sel_with_tgt = collapse_pos_grouped(checked, inv_with_target)
-        assert sel_no_tgt.affix_picks == sel_with_tgt.affix_picks
+        assert sel_no_tgt.leaf_picks_for(GrammarCategory.AFFIXES) == sel_with_tgt.leaf_picks_for(GrammarCategory.AFFIXES)
 
 
 # ---------------------------------------------------------------------------

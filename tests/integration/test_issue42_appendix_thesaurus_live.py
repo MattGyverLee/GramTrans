@@ -35,7 +35,7 @@ Fixture construction ("author-then-fork"):
    - sense s2: AppendixesRC [A-PRESENT], ThesaurusItemsRC [C, C2, E, D]
 
 Scenario (STEMS only, so nothing else moves; STEMS transfers EVERY source
-stem -- `Selection.stem_picks` does not filter it -- which is why entry 2 is
+stem -- no `leaf_item_picks[STEMS]` entry filters it -- which is why entry 2 is
 authored only after Move 1):
 
 * Preview  -- writes nothing; its 030 drop set equals Move 1's, and (issue

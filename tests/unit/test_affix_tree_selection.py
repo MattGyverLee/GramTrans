@@ -116,7 +116,7 @@ def test_explicit_template_picks_propagate() -> None:
 def test_build_selection_sets_affixes_category_when_picks_present() -> None:
     picker = PickerState(checked_affixes=frozenset({"a1"}))
     sel = build_selection(picker, INV)
-    assert sel.affix_picks == frozenset({"a1"})
+    assert sel.leaf_picks_for(GrammarCategory.AFFIXES) == frozenset({"a1"})
     assert sel.categories.get(GrammarCategory.AFFIXES) is True
     # No templates picked → AFFIX_TEMPLATES not in categories
     assert sel.categories.get(GrammarCategory.AFFIX_TEMPLATES) is not True
@@ -127,7 +127,7 @@ def test_build_selection_sets_templates_category_when_picks_present() -> None:
     sel = build_selection(picker, INV)
     assert sel.template_picks == frozenset({"T1"})
     # T1 expansion pulled a1, a2, a3 into affix_picks too
-    assert sel.affix_picks == frozenset({"a1", "a2", "a3"})
+    assert sel.leaf_picks_for(GrammarCategory.AFFIXES) == frozenset({"a1", "a2", "a3"})
     assert sel.categories.get(GrammarCategory.AFFIX_TEMPLATES) is True
     assert sel.categories.get(GrammarCategory.AFFIXES) is True
 
@@ -165,7 +165,7 @@ def test_build_selection_empty_picker_and_no_extras_returns_empty_categories() -
     assert sel.categories == {}
     assert len(sel.categories) == 0
     assert sel.include_closure is True
-    assert sel.affix_picks == frozenset()
+    assert sel.leaf_picks_for(GrammarCategory.AFFIXES) is None  # absent entry = all (#288)
     assert sel.template_picks == frozenset()
 
 

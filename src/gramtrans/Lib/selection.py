@@ -1,8 +1,8 @@
 """Selection helpers (T073, spec.md FR-007 / Clarification Q4).
 
 Pure-Python translation between the affix-tree picker's output (template /
-slot / affix node toggles) and the `Selection.affix_picks` /
-`Selection.template_picks` frozenset that the closure walker consumes.
+slot / affix node toggles) and the `Selection.leaf_item_picks[AFFIXES]` /
+`Selection.template_picks` pick sets that the closure walker consumes.
 
 The tree-picker UI emits a `PickerState` describing which template, slot,
 and individual affix nodes are checked. This module collapses that state
@@ -1052,8 +1052,9 @@ def collapse_pos_grouped(
     Returns
     -------
     Selection
-        affix_picks = deduped intersection with inventory.all_affix_guids();
-        template_picks = frozenset(); categories populated when picks non-empty.
+        leaf_item_picks[AFFIXES] = deduped intersection with
+        inventory.all_affix_guids() (absent when empty -- absent means all,
+        and AFFIXES stays off); template_picks = frozenset().
     """
     all_known = inventory.all_affix_guids()
     deduped = frozenset(checked_guids) & all_known
@@ -2207,10 +2208,20 @@ def build_selection(picker: PickerState,
     if template_picks:
         categories[GrammarCategory.AFFIX_TEMPLATES] = True
 
+    # #288: affix picks go in the one pick map. Only when non-empty: an
+    # absent entry means "all affixes" (the old empty-`affix_picks`
+    # sentinel), while a present empty entry would mean "none" -- the
+    # empty-set flip this collapse must not introduce. AFFIXES is flagged
+    # on above exactly when picks are non-empty.
+    leaf_item_picks = (
+        {GrammarCategory.AFFIXES: frozenset(
+            str(g).lower() for g in affix_picks)}
+        if affix_picks else {}
+    )
     return Selection(
         categories=categories,
         include_closure=include_closure,
-        affix_picks=affix_picks,
+        leaf_item_picks=leaf_item_picks,
         template_picks=template_picks,
         category_scopes=dict(category_scopes) if category_scopes else {},
         excluded_deps=excluded_deps if excluded_deps is not None else frozenset(),

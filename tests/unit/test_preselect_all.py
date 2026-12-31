@@ -20,6 +20,7 @@ from _fakes_affix import (
     make_pos,
     make_source,
 )
+from gramtrans.Lib.models import GrammarCategory
 from gramtrans.Lib.selection import (
     build_pos_grouped_inventory,
     collapse_pos_grouped,
@@ -39,7 +40,7 @@ def test_preselect_all_affixes_collapse_yields_all_guids():
     assert all_guids == frozenset(["e1", "e2", "e3"])
     # Collapse with all guids checked (simulating preselect-all)
     sel = collapse_pos_grouped(all_guids, inventory)
-    assert sel.affix_picks == all_guids
+    assert sel.leaf_picks_for(GrammarCategory.AFFIXES) == all_guids
 
 
 def test_preselect_all_single_deselect():
@@ -54,8 +55,8 @@ def test_preselect_all_single_deselect():
     # User deselects e2
     checked_after_deselect = all_guids - {"e2"}
     sel = collapse_pos_grouped(checked_after_deselect, inventory)
-    assert sel.affix_picks == frozenset(["e1", "e3"])
-    assert "e2" not in sel.affix_picks
+    assert sel.leaf_picks_for(GrammarCategory.AFFIXES) == frozenset(["e1", "e3"])
+    assert "e2" not in sel.leaf_picks_for(GrammarCategory.AFFIXES)
 
 
 def test_preselect_all_junk_drawer_included():
@@ -74,4 +75,4 @@ def test_preselect_all_junk_drawer_included():
     assert "ea" in all_guids
     # Collapse with all checked
     sel = collapse_pos_grouped(all_guids, inventory)
-    assert "en" in sel.affix_picks
+    assert "en" in sel.leaf_picks_for(GrammarCategory.AFFIXES)

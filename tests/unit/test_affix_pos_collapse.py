@@ -64,7 +64,7 @@ class TestCollapsePosGrouped:
     def test_checked_guids_become_affix_picks(self):
         inv = _make_simple_inventory(["g1", "g2", "g3"])
         sel = collapse_pos_grouped({"g1", "g2"}, inv)
-        assert sel.affix_picks == frozenset({"g1", "g2"})
+        assert sel.leaf_picks_for(GrammarCategory.AFFIXES) == frozenset({"g1", "g2"})
 
     def test_template_and_slot_picks_are_empty(self):
         inv = _make_simple_inventory(["g1"])
@@ -74,8 +74,8 @@ class TestCollapsePosGrouped:
     def test_unknown_guids_filtered(self):
         inv = _make_simple_inventory(["g1"])
         sel = collapse_pos_grouped({"g1", "ghost"}, inv)
-        assert "ghost" not in sel.affix_picks
-        assert sel.affix_picks == frozenset({"g1"})
+        assert "ghost" not in (sel.leaf_picks_for(GrammarCategory.AFFIXES) or frozenset())
+        assert sel.leaf_picks_for(GrammarCategory.AFFIXES) == frozenset({"g1"})
 
     def test_guid_appearing_in_multiple_groups_deduped(self):
         """An entry in both attaches and produces groups -> one GUID in affix_picks."""
@@ -86,17 +86,17 @@ class TestCollapsePosGrouped:
         inv = build_pos_grouped_inventory(src)
         # Check the guid as found in both appearances
         sel = collapse_pos_grouped({"multi_guid"}, inv)
-        assert sel.affix_picks == frozenset({"multi_guid"})
+        assert sel.leaf_picks_for(GrammarCategory.AFFIXES) == frozenset({"multi_guid"})
 
     def test_empty_checked_guids(self):
         inv = _make_simple_inventory(["g1", "g2"])
         sel = collapse_pos_grouped(set(), inv)
-        assert sel.affix_picks == frozenset()
+        assert sel.leaf_picks_for(GrammarCategory.AFFIXES) is None  # absent entry = all (#288)
 
     def test_all_guids_checked(self):
         inv = _make_simple_inventory(["g1", "g2", "g3"])
         sel = collapse_pos_grouped({"g1", "g2", "g3"}, inv)
-        assert sel.affix_picks == frozenset({"g1", "g2", "g3"})
+        assert sel.leaf_picks_for(GrammarCategory.AFFIXES) == frozenset({"g1", "g2", "g3"})
 
     def test_affix_picks_populates_affixes_category(self):
         inv = _make_simple_inventory(["g1"])
@@ -170,7 +170,7 @@ class TestCollapseMirroringWiring:
         all_guids = {r.entry_guid for r in inv.roots[0].inflectional}
         checked = all_guids - {"g2"}
         sel = collapse_pos_grouped(checked, inv)
-        assert sel.affix_picks == frozenset({"g1", "g3"})
+        assert sel.leaf_picks_for(GrammarCategory.AFFIXES) == frozenset({"g1", "g3"})
 
     def test_produces_only_guid_excluded_from_header_check(self):
         """A GUID that appears only in deriv_produces is NOT selected by header check."""
@@ -188,4 +188,4 @@ class TestCollapseMirroringWiring:
         # deriv1 should NOT be in header_guids
         assert "deriv1" not in header_guids
         sel = collapse_pos_grouped(header_guids, inv)
-        assert "deriv1" not in sel.affix_picks
+        assert "deriv1" not in (sel.leaf_picks_for(GrammarCategory.AFFIXES) or frozenset())

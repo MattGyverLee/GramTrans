@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import pytest
 
+from gramtrans.Lib.models import GrammarCategory
 from gramtrans.Lib.selection import (
     AffixRow,
     JunkDrawer,
@@ -189,7 +190,7 @@ class TestFr008ProducesExcludedFromHeaderCheck:
         # deriv1 is NOT in attaches groups of n, only in produces
         assert "deriv1" not in checked
         sel = collapse_pos_grouped(checked, inv)
-        assert "deriv1" not in sel.affix_picks
+        assert "deriv1" not in (sel.leaf_picks_for(GrammarCategory.AFFIXES) or frozenset())
 
     def test_header_check_includes_attaches_guid(self):
         """The same entry's GUID IS selected when the v-node header is checked
@@ -204,7 +205,7 @@ class TestFr008ProducesExcludedFromHeaderCheck:
         # deriv1 IS in v.deriv_attaches
         assert "deriv1" in checked
         sel = collapse_pos_grouped(checked, inv)
-        assert "deriv1" in sel.affix_picks
+        assert "deriv1" in sel.leaf_picks_for(GrammarCategory.AFFIXES)
 
     def test_mixed_node_header_check_attaches_included_produces_excluded(self):
         """POS node with both attaches and produces rows: header sweeps only
@@ -227,9 +228,9 @@ class TestFr008ProducesExcludedFromHeaderCheck:
         # g_prod_v only appears in v.deriv_produces -> excluded
         assert "g_prod_v" not in checked
         sel = collapse_pos_grouped(checked, inv)
-        assert "g_prod_v" not in sel.affix_picks
-        assert "g_infl" in sel.affix_picks
-        assert "g_deriv" in sel.affix_picks
+        assert "g_prod_v" not in (sel.leaf_picks_for(GrammarCategory.AFFIXES) or frozenset())
+        assert "g_infl" in sel.leaf_picks_for(GrammarCategory.AFFIXES)
+        assert "g_deriv" in sel.leaf_picks_for(GrammarCategory.AFFIXES)
 
 
 # =============================================================================
@@ -262,11 +263,11 @@ class TestTemplatePicsPreservedThroughReWrap:
 
         # Simulate _on_preview re-wrap (fixed version)
         picker2 = PickerState(
-            checked_affixes=affix_sel.affix_picks,
+            checked_affixes=affix_sel.leaf_picks_for(GrammarCategory.AFFIXES) or frozenset(),
             checked_templates=affix_sel.template_picks,
         )
         inv2 = SourceAffixInventory(
-            unbound_affixes=affix_sel.affix_picks,
+            unbound_affixes=affix_sel.leaf_picks_for(GrammarCategory.AFFIXES) or frozenset(),
             template_to_slots={t: () for t in affix_sel.template_picks},
         )
         sel2 = build_selection(picker2, inv2)
@@ -296,8 +297,8 @@ class TestTemplatePicsPreservedThroughReWrap:
         assert tpl_guid in affix_sel.template_picks
 
         # Old (broken) re-wrap: only checked_affixes, no checked_templates
-        picker_old = PickerState(checked_affixes=affix_sel.affix_picks)
-        inv_old = SourceAffixInventory(unbound_affixes=affix_sel.affix_picks)
+        picker_old = PickerState(checked_affixes=affix_sel.leaf_picks_for(GrammarCategory.AFFIXES) or frozenset())
+        inv_old = SourceAffixInventory(unbound_affixes=affix_sel.leaf_picks_for(GrammarCategory.AFFIXES) or frozenset())
         sel_old = build_selection(picker_old, inv_old)
         assert tpl_guid not in sel_old.template_picks, (
             "Expected old re-wrap to lose template_picks"
