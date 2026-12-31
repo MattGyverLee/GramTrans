@@ -56,6 +56,10 @@ if __package__:
         compute_overwrite_deletions,
     )
     from .ws_mapping import operator_skipped_ws_tags, to_ws_map_dict
+    from .sync_props import read_syncable_props as _read_syncable_props
+    from .sync_props import ws_defs as _ws_defs_incl_stored
+    from .sync_props import active_ws_ids as _active_ws_ids
+    from .sync_props import inactive_not_carried as _inactive_not_carried
     from .verified_write import (
         verified_add, verified_setattr_or_raise,
         verified_set_string_or_raise,
@@ -98,6 +102,10 @@ else:
         compute_overwrite_deletions,
     )
     from ws_mapping import operator_skipped_ws_tags, to_ws_map_dict  # type: ignore
+    from sync_props import read_syncable_props as _read_syncable_props  # type: ignore
+    from sync_props import ws_defs as _ws_defs_incl_stored  # type: ignore
+    from sync_props import active_ws_ids as _active_ws_ids  # type: ignore
+    from sync_props import inactive_not_carried as _inactive_not_carried  # type: ignore
     from verified_write import (  # type: ignore
         verified_add, verified_setattr_or_raise,
         verified_set_string_or_raise,
@@ -1456,6 +1464,15 @@ def _pos_guids_from_plan(plan: RunPlan) -> list:
     return ordered
 
 
+def _plan_ws_map(plan):
+    """The run's {source_ws_id: target_ws_id} dict from a plan (issue #305:
+    source reads filter stored-but-inactive alternatives against it)."""
+    selection = getattr(plan, "selection", None)
+    return to_ws_map_dict(
+        getattr(plan, "ws_mapping", None),
+        getattr(selection, "ws_mapping_choices", ()) if selection else ())
+
+
 def _execute_verb_vertical(
     plan: RunPlan,
     source,
@@ -1484,7 +1501,9 @@ def _execute_verb_vertical(
         # For every plan built today it is None, and the creator behaves
         # exactly as it did before 038.
         target_verb = _create_pos_with_guid(
-            target, action.source_guid, source.POS.GetSyncableProperties(src_pos), tag, report_sink,
+            target, action.source_guid,
+            _read_syncable_props(source.POS, src_pos, _plan_ws_map(plan)),
+            tag, report_sink, ws_map=_plan_ws_map(plan),
             match_basis=getattr(action, "match_basis", None),
         )
 
@@ -1517,9 +1536,10 @@ def _execute_verb_vertical(
             target,
             target_verb,
             action.source_guid,
-            source.MorphRules.GetSyncableProperties(src_template_wrap),
+            _read_syncable_props(source.MorphRules, src_template_wrap,
+                                 _plan_ws_map(plan)),
             tag,
-            report_sink,
+            report_sink, ws_map=_plan_ws_map(plan),
             match_basis=getattr(action, "match_basis", None),  # 038 T036
         )
 
@@ -2313,7 +2333,7 @@ def _idempotency_reuse_existing_object(existing, src_guid, expected_classname,
 
 
 def _create_pos_with_guid(target, src_guid: str, src_props, tag: ImportResidueTag,
-                          report_sink, *, match_basis=None):
+                          report_sink, *, match_basis=None, ws_map=None):
     """Create a Part-of-Speech in the target with `src_guid` preserved.
 
     Idempotency guard (P0): if a PartOfSpeech with this GUID already exists,
@@ -2341,7 +2361,7 @@ def _create_pos_with_guid(target, src_guid: str, src_props, tag: ImportResidueTa
     cache = target.Cache
     pos_list = ICmPossibilityList(cache.LangProject.PartsOfSpeechOA)
     new_pos = factory.Create(DotNetGuid.Parse(src_guid), pos_list)
-    target.POS.ApplySyncableProperties(new_pos, src_props)
+    target.POS.ApplySyncableProperties(new_pos, src_props, ws_map=ws_map)
     apply_carrier_b(new_pos, cache.DefaultAnalWs, tag)
     report_sink.Info(f"  POS created  guid={src_guid}")
     return new_pos
@@ -2349,7 +2369,7 @@ def _create_pos_with_guid(target, src_guid: str, src_props, tag: ImportResidueTa
 
 def _create_template_with_guid(target, owner_pos, src_guid: str, src_props,
                                tag: ImportResidueTag, report_sink, *,
-                               match_basis=None):
+                               match_basis=None, ws_map=None):
     """Create an Affix Template in the target owned by `owner_pos`.
 
     Idempotency guard (P0): if a MoInflAffixTemplate with this GUID already
@@ -2387,7 +2407,7 @@ def _create_template_with_guid(target, owner_pos, src_guid: str, src_props,
             f"  WRITE_FAILED: Template not owned by POS -- {detail}  "
             f"guid={src_guid}")
         return None
-    target.MorphRules.ApplySyncableProperties(new_template, src_props)
+    target.MorphRules.ApplySyncableProperties(new_template, src_props, ws_map=ws_map)
     cache = target.Cache
     apply_carrier_b(new_template, cache.DefaultAnalWs, tag)
     report_sink.Info(f"  Template created  guid={src_guid}")
@@ -2796,6 +2816,7 @@ def _execute_layer3(
         new_entry = _create_lexentry_with_guid(
             target, entry_guid, src_entry, source, tag, report_sink,
             match_basis=entry_match_basis.get(entry_guid),
+            ws_map=_plan_ws_map(plan),
         )
 
         _populate_entry_children(
@@ -2860,10 +2881,11 @@ def _execute_overwrite_identity_remap(
         return
 
     tgt_pre_props = strip_residue_props(target.LexEntry.GetSyncableProperties(tgt_entry))
-    src_props = source.LexEntry.GetSyncableProperties(src_entry)
+    _ws_map = getattr(context, "_ws_map", None)
+    src_props = _read_syncable_props(source.LexEntry, src_entry, _ws_map)
     target.LexEntry.ApplySyncableProperties(
         tgt_entry, src_props,
-        fill_gaps=fill_gaps,
+        fill_gaps=fill_gaps, ws_map=_ws_map,
     )
     cache = target.Cache
     apply_residue(tgt_entry, cache.DefaultAnalWs, tag.with_snapshot(tgt_pre_props))
@@ -2905,7 +2927,7 @@ def _populate_entry_children(
     # 2. Create senses + MSAs in source order.
     for sense in source.LexEntry.GetSenses(src_entry):
         sense_guid = _guid_str(sense)
-        new_sense = _create_lexsense_with_guid(target, new_entry, sense_guid, sense, source, tag, report_sink)
+        new_sense = _create_lexsense_with_guid(target, new_entry, sense_guid, sense, source, tag, report_sink, ws_map=getattr(context, "_ws_map", None))
         msa = _lex_sense_msa(sense)
         if msa is None:
             continue
@@ -3026,7 +3048,7 @@ def _create_environment_with_guid(target, src_guid: str, report_sink,
 
 def _create_lexentry_with_guid(target, src_guid: str, src_entry, source,
                                tag: ImportResidueTag, report_sink, *,
-                               match_basis=None):
+                               match_basis=None, ws_map=None):
     """Create ILexEntry owned by target.LexDb with GUID preserved + apply
     syncable string properties.
 
@@ -3055,14 +3077,14 @@ def _create_lexentry_with_guid(target, src_guid: str, src_entry, source,
     cache = target.Cache
     lex_db = ILexDb(cache.LangProject.LexDbOA)
     new_entry = factory.Create(DotNetGuid.Parse(src_guid), lex_db)
-    src_props = source.LexEntry.GetSyncableProperties(src_entry)
-    target.LexEntry.ApplySyncableProperties(new_entry, src_props)
+    src_props = _read_syncable_props(source.LexEntry, src_entry, ws_map)
+    target.LexEntry.ApplySyncableProperties(new_entry, src_props, ws_map=ws_map)
     apply_residue(new_entry, cache.DefaultAnalWs, tag)
     report_sink.Info(f"  LexEntry created  guid={src_guid}")
     return new_entry
 
 
-def _create_lexsense_with_guid(target, new_entry, src_guid: str, src_sense, source, tag: ImportResidueTag, report_sink):
+def _create_lexsense_with_guid(target, new_entry, src_guid: str, src_sense, source, tag: ImportResidueTag, report_sink, ws_map=None):
     """Create ILexSense owned by new_entry with GUID preserved.
 
     Idempotency guard (P0): if a LexSense with this GUID already exists,
@@ -3081,8 +3103,8 @@ def _create_lexsense_with_guid(target, new_entry, src_guid: str, src_sense, sour
     factory = ILexSenseFactory(target.GetFactory(ILexSenseFactory))
     new_sense = factory.Create(DotNetGuid.Parse(src_guid), new_entry)
     cache = ICmObject(new_entry).Cache
-    src_props = source.Senses.GetSyncableProperties(src_sense)
-    target.Senses.ApplySyncableProperties(new_sense, src_props)
+    src_props = _read_syncable_props(source.Senses, src_sense, ws_map)
+    target.Senses.ApplySyncableProperties(new_sense, src_props, ws_map=ws_map)
     apply_residue(new_sense, cache.DefaultAnalWs, tag)
     report_sink.Info(f"  LexSense created  guid={src_guid}")
     return new_sense
@@ -3309,13 +3331,15 @@ def _create_allomorph_with_guid(target, new_entry, src_guid: str, src_allo, sour
     # Apply syncable properties (Form multistring + scalar bools, etc.).
     # flexicon's BaseOperations.ApplySyncableProperties now handles ITsString
     # wrapping for raw-str scalars (landed 2026-06-19).
-    src_props = source.Allomorphs.GetSyncableProperties(src_allo)
+    src_props = _read_syncable_props(source.Allomorphs, src_allo,
+                                     getattr(context, "_ws_map", None))
     if __package__:
         from . import categories as _cats
     else:
         import categories as _cats  # type: ignore
     _cats._apply_allomorph_syncable_props_split_msenv(
-        target, new_allo, src_props, src_guid)
+        target, new_allo, src_props, src_guid,
+        ws_map=getattr(context, "_ws_map", None))
 
     # MorphTypeRA is an object reference to a global FW morph-type list item
     # — same GUID across every FW project. ApplySyncableProperties dropped
@@ -4902,7 +4926,7 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
                 f"tgt={'found' if tgt_obj is not None else 'missing'}); "
                 "planned merge not applied")
 
-        src_props = src_ops.GetSyncableProperties(src_obj)
+        src_props = _read_syncable_props(src_ops, src_obj, ws_map)
         # Issue #87: a Carrier-B target's Description carries OUR OWN
         # `[GT-Tag]` line. Compare (and snapshot) the target WITHOUT it, else
         # an identical-except-tag object resolves to UPDATE on every re-run and
@@ -5522,7 +5546,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             report_sink.Warning(f"  [OW] POS {src_guid[:8]} not found in source or target")
             return
         tgt_pre_props = strip_residue_props(target.POS.GetSyncableProperties(tgt_obj))
-        src_props = source.POS.GetSyncableProperties(src_obj)
+        src_props = _read_syncable_props(source.POS, src_obj, ws_map)
         src_props_raw = dict(src_props)
         log = _resolve_decisions_for(overwrite, interactive_session)
         src_props, tagged, ow_skips = _resolve_and_tag(
@@ -5576,7 +5600,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             report_sink.Warning(f"  [OW] Template {tgt_guid[:8]} not in target")
             return
         tgt_pre_props = strip_residue_props(target.MorphRules.GetSyncableProperties(tgt_tpl))
-        src_props = source.MorphRules.GetSyncableProperties(src_tpl_wrap)
+        src_props = _read_syncable_props(source.MorphRules, src_tpl_wrap, ws_map)
         target.MorphRules.ApplySyncableProperties(tgt_tpl, src_props, ws_map=ws_map)
         _overwrite_blanking(
             overwrite, src_props, tgt_pre_props, tgt_tpl, target,
@@ -5665,7 +5689,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             report_sink.Warning(f"  [OW] Source LexEntry {src_guid[:8]} vanished")
             return
         tgt_pre_props = strip_residue_props(target.LexEntry.GetSyncableProperties(tgt_entry))
-        src_props = source.LexEntry.GetSyncableProperties(src_entry)
+        src_props = _read_syncable_props(source.LexEntry, src_entry, ws_map)
         src_props_raw = dict(src_props)
         # Feature 024 US2 (FIX 1, root-cause option (a)): strip the
         # entry-level reference fields UNCONDITIONALLY (empty or not)
@@ -5776,7 +5800,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             report_sink.Warning(f"  [OW] Source LexSense {src_guid[:8]} vanished")
             return
         tgt_pre_props = strip_residue_props(target.Senses.GetSyncableProperties(tgt_sense))
-        src_props = source.Senses.GetSyncableProperties(src_sense)
+        src_props = _read_syncable_props(source.Senses, src_sense, ws_map)
         src_props_raw = dict(src_props)
         # Feature 024 US2 (FIX 1, root-cause option (a)): strip the
         # sense-level reference fields UNCONDITIONALLY (empty or not)
@@ -5994,7 +6018,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         ow_skips = []
         tagged = tag.with_snapshot(tgt_pre_props)
         if src_allo is not None:
-            src_props = source.Allomorphs.GetSyncableProperties(src_allo)
+            src_props = _read_syncable_props(source.Allomorphs, src_allo, ws_map)
             src_props_raw = dict(src_props)
             log = _resolve_decisions_for(overwrite, interactive_session)
             src_props, tagged, ow_skips = _resolve_and_tag(
@@ -6043,7 +6067,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             pass
         if src_env is not None:
             try:
-                src_props = source.Environments.GetSyncableProperties(src_env)
+                src_props = _read_syncable_props(source.Environments, src_env, ws_map)
                 target.Environments.ApplySyncableProperties(tgt_env, src_props, ws_map=ws_map)
                 _overwrite_blanking(
                     overwrite, src_props, tgt_pre_props, tgt_env, target,
@@ -6268,9 +6292,16 @@ def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
               f"({type(exc).__name__}: {exc}); merge slots cannot be paired")
     ws_list = []
     unmapped_ws = []  # (src_id, src_handle) with no counterpart target WS
+    # Issue #305: source enumeration includes stored-but-inactive WSs (the
+    # semantic-domain merge path); target table above stays active-only.
+    _src_active_ids = _active_ws_ids(source)
     try:
-        for ws_obj in source.WritingSystems.GetAll():
+        for ws_obj in _ws_defs_incl_stored(
+                getattr(source, "WritingSystems", None),
+                include_stored_inactive=True):
             src_id = getattr(ws_obj, "Id", str(ws_obj))
+            if _inactive_not_carried(src_id, _src_active_ids, ws_map):
+                continue  # per-WS loss record covers it (#305)
             tgt_id = ws_map.get(src_id, src_id)  # identity when unmapped
             tgt_handle = tgt_handle_by_id.get(tgt_id)
             if tgt_handle is None:

@@ -44,6 +44,8 @@ if __package__:
     from . import protection
     from . import report
     from . import references
+    from .sync_props import active_ws_ids as _active_ws_ids
+    from .sync_props import inactive_not_carried as _inactive_not_carried
     from . import residue
     from . import texts as _texts
     from . import verified_write as _verified_write
@@ -65,6 +67,8 @@ else:
     import protection
     import report
     import references
+    from sync_props import active_ws_ids as _active_ws_ids  # type: ignore
+    from sync_props import inactive_not_carried as _inactive_not_carried  # type: ignore
     import residue
     import texts as _texts  # type: ignore
     import verified_write as _verified_write  # type: ignore
@@ -236,13 +240,16 @@ def _reversal_form_alts(src_entry, src_project, ctx) -> dict:
     on, so a real multi-WS `ICmMultiString` snapshot keys correctly by
     portable Id rather than per-project handle."""
     ws_map = getattr(ctx, "_ws_map", None) or {}
-    handle_to_id = references._project_handle_to_id(src_project)
+    handle_to_id = references._project_handle_to_id(src_project, include_stored_inactive=True)
     src_snapshot = references._multistring_dict(
         getattr(src_entry, "ReversalForm", None), handle_to_id or None)
+    src_active_ids = _active_ws_ids(src_project)
     alts: dict = {}
     for src_id, text in src_snapshot.items():
         if not text:
             continue
+        if _inactive_not_carried(src_id, src_active_ids, ws_map):
+            continue  # per-WS loss record covers it (#305)
         target_ws_id = ws_map.get(src_id, src_id)
         alts[target_ws_id] = text
     return alts

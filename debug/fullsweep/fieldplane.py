@@ -1493,7 +1493,13 @@ def _writing_systems(proj) -> tuple:
     """
     tags: list = []
     handle_to_tag: dict = {}
-    for ws in proj.WritingSystems.GetAll():
+    # Issue #305: include stored-but-inactive WSs so the comparator counts
+    # their alternatives instead of reading them as unresolvable handles.
+    _ws_ops = proj.WritingSystems
+    _all_ws = (_ws_ops.GetAllInStore()
+               if callable(getattr(_ws_ops, "GetAllInStore", None))
+               else _ws_ops.GetAll())
+    for ws in _all_ws:
         tag = str(ws.Id)
         tags.append(tag)
         handle = getattr(ws, "Handle", None)

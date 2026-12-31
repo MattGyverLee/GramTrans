@@ -530,15 +530,33 @@ def run_full_transfer(
             # -- worse -- resolves silently to a DIFFERENT writing system.
             target_ids = {w.Id
                           for w in context.target_handle.WritingSystems.GetAll()}
+            # Issue #305: "full" includes stored-but-inactive source WSs.
+            # Kind mirrors ws_mapping.source_ws_usage: an inactive tag
+            # sharing the vernacular base language is vernacular
+            # (etu-fonipa beside etu), else analysis.
+            _src_ws_ops = source_handle.WritingSystems
+            _src_ws = (_src_ws_ops.GetAllInStore()
+                       if callable(getattr(_src_ws_ops, "GetAllInStore", None))
+                       else _src_ws_ops.GetAll())
+            _vern_base = src_vern_tag.split("-", 1)[0]
+            try:
+                _vern_ids = {w.Id for w in _src_ws_ops.GetVernacular()}
+            except Exception:
+                _vern_ids = {src_vern_tag}
+            _active_ids = {w.Id for w in _src_ws_ops.GetAll()}
             entries = tuple(
                 WSMappingEntry(
                     source_ws_id=w.Id,
-                    source_ws_kind=(WSKind.VERNACULAR if w.Id == src_vern_tag
-                                    else WSKind.ANALYSIS),
+                    source_ws_kind=(
+                        WSKind.VERNACULAR
+                        if w.Id in _vern_ids or (
+                            w.Id not in _active_ids
+                            and w.Id.split("-", 1)[0] == _vern_base)
+                        else WSKind.ANALYSIS),
                     target_ws_id=w.Id,
                     create_in_target=(w.Id not in target_ids),
                 )
-                for w in source_handle.WritingSystems.GetAll()
+                for w in _src_ws
             )
             ws_mapping = WSMapping(entries=entries)
         elif ws_mapping_mode == "default-vernacular":

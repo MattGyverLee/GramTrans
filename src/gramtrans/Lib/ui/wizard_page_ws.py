@@ -286,9 +286,10 @@ class _PageWritingSystems(_FlowPage):
         the project does not have them active, after the active rows.
 
         They default to their own tag when the target has it and no active row
-        already took it, else to SKIP. Not CREATE: their text cannot be read yet
-        (Preview says so per writing system), and creating them would only add
-        empty writing systems to the target."""
+        already took it, else to SKIP. Not CREATE by default: creating a target
+        writing system is the operator's explicit choice, even though a
+        MAP/CREATE row now carries the stored text (issue #305 Layer 1); an
+        untouched SKIP is reported per writing system in Preview."""
         self._default_skips = set()
         taken = {s["target"] for s in self._row_state.values()
                  if s["choice"] != self._CHOICE_SKIP}
