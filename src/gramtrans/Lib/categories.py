@@ -25482,7 +25482,7 @@ def _repair_rule_input_poses(context, target, picks, dropped, skips):
         if picks is not None and rule_guid not in picks:
             continue
         tgt_rule = tgt_rules.get(rule_guid)
-        if tgt_rule is None or getattr(src_rule, "ClassName", None) != "PhRegularRule":
+        if tgt_rule is None or _class_name_of(src_rule) != "PhRegularRule":
             continue
         try:
             tgt_rhs = {_guid_str_from(x): x for x in
