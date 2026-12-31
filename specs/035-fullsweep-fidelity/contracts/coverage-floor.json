@@ -117,7 +117,7 @@
     },
     {
       "class": "CmBaseAnnotation",
-      "reason": "UNMEASURED CANDIDATE for in_scope: annotations, some possibly interlinear annotations on texts; the user has ruled text annotations must transfer (issue #312: classify owners, then comparator). Listed, not compared; never reported clean."
+      "reason": "UNMEASURED CANDIDATE for in_scope: text/interlinear annotations now transfer (Lib/annotations.py, #312: classified by owner/BeginObjectRA class/annotation type; Scripture, discourse-chart and general notes reported as drops, CmIndirectAnnotation classify-and-report only). Promotion to in_scope_classes held: the floor is class-level while the ruling is kind-level, so promoting the whole class would bucket every ruled-out annotation as unaccounted loss (no honest loss-allowlist cap without the corpus owner/type classification, which needs corpus projects), and GUID-preserved create (ICmBaseAnnotationFactory.Create(Guid)) needs its live check. Listed, not compared; never reported clean."
     },
     {
       "class": "CmCell",
@@ -133,7 +133,7 @@
     },
     {
       "class": "CmIndirectAnnotation",
-      "reason": "User annotation data (3 instances in 3 projects) that GramTrans does not transfer. No spec covers it; out of product scope."
+      "reason": "User annotation data (3 instances in 3 projects). #312 decision: classify-and-report only, never transferred -- no flexicon surface, begin-object semantics unverified; every instance is reported as a drop by Lib/annotations.py until a live probe verifies its shape."
     },
     {
       "class": "CmLocation",
