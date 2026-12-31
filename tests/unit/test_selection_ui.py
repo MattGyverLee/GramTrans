@@ -473,10 +473,13 @@ class TestBackCompatRegressionSelectionConstruction:
         for cat in GrammarCategory:
             assert sel.scope_for(cat) == CategoryScope.NONE
 
-    def test_affix_picks_still_validates_category(self):
-        """affix_picks still raises if AFFIXES not in categories."""
-        with pytest.raises(ValueError):
-            Selection(affix_picks=frozenset({"guid-1"}))
+    def test_affix_leaf_picks_inert_without_category(self):
+        """#288 decision (c): leaf AFFIXES picks do not raise when AFFIXES
+        is off -- the map's inert-when-off exemption covers them (the #84
+        expansion producer relies on it)."""
+        sel = Selection(leaf_item_picks={
+            GrammarCategory.AFFIXES: frozenset({"guid-1"})})
+        assert sel.leaf_picks_for(GrammarCategory.AFFIXES) == frozenset({"guid-1"})
 
 
 # ===========================================================================
@@ -592,7 +595,7 @@ class TestStemsPageWiring:
     def test_stem_and_affix_picks_are_disjoint(self, qapp):
         stem_page = _make_stem_page()
         affix_page = _make_affix_page()
-        affix_picks = affix_page.collect_selection().affix_picks
+        affix_picks = affix_page.collect_selection().leaf_picks_for(GrammarCategory.AFFIXES) or frozenset()
         stem_picks = stem_page.stem_picks()
         assert stem_picks.isdisjoint(affix_picks)
         assert "s1" in stem_picks and "a1" in affix_picks
@@ -643,9 +646,9 @@ class TestStemsPaneNoConflictUINoWrite:
 def test_stem_picks_flow_into_compute_plan_owned_children():
     sel = Selection(
         categories={GrammarCategory.STEMS: True},
-        stem_picks=frozenset({"stem-guid-1"}),
+        leaf_item_picks={GrammarCategory.STEMS: frozenset({"stem-guid-1"})},
     )
-    # Issue #117 decided: honour the picks. leaf_picks_for falls back to
-    # stem_picks and stems_enumerate_source filters on it (see
+    # Issue #117 decided: honour the picks; #288 put them in the one pick
+    # map. stems_enumerate_source filters on leaf_picks_for (see
     # tests/unit/test_117_honour_picks.py).
     assert sel.leaf_picks_for(GrammarCategory.STEMS) == frozenset({"stem-guid-1"})

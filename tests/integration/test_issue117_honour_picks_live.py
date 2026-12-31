@@ -94,11 +94,11 @@ def live():
                 selection_transform=lambda _f: sel, preview_only=preview_only)
 
         res["pre_stem"] = run([GC.STEMS], preview_only=True,
-                              stem_picks=frozenset({fx["stemA"]}))[0]
+                              leaf_item_picks={GC.STEMS: frozenset({fx["stemA"]})})[0]
         res["pre_none"] = run([GC.STEMS], preview_only=True)[0]
-        run([GC.STEMS], stem_picks=frozenset({fx["stemA"]}))
+        run([GC.STEMS], leaf_item_picks={GC.STEMS: frozenset({fx["stemA"]})})
         res["after_stem"] = _entry_guids(TARGET_NAME)
-        run([GC.AFFIXES], affix_picks=frozenset({fx["affA"]}))
+        run([GC.AFFIXES], leaf_item_picks={GC.AFFIXES: frozenset({fx["affA"]})})
         res["after_aff"] = _entry_guids(TARGET_NAME)
         print("[LIVE] fixture=%s" % fx)
         print("[LIVE] new after stem run=%s" % sorted(res["after_stem"] - res["before"]))

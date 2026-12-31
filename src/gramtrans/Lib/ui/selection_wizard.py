@@ -1110,7 +1110,8 @@ class SelectionWizard(QtWidgets.QWizard):
         items = getattr(self, "_page_items", None)
         stems = getattr(self, "_page_stems", None)
         try:
-            affix_picks = items.collect_selection().affix_picks if items else frozenset()
+            affix_picks = (items.collect_selection().leaf_picks_for(
+                GrammarCategory.AFFIXES) or frozenset()) if items else frozenset()
             stem_picks = stems.stem_picks() if stems else frozenset()
             populated = (getattr(items, "_inventory", None) is not None
                          or getattr(stems, "_stem_inventory", None) is not None)

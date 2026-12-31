@@ -257,7 +257,14 @@ class _PickDerivedMixin:
             if page_items is None:
                 return frozenset()
             sel = page_items.collect_selection()
-            return sel.affix_picks
+            # #288: affix picks live in the one pick map. This foundation
+            # module imports nothing from the package (see module docstring),
+            # so match the map key by name rather than importing the enum;
+            # absent entry = no picks, exactly the old empty-field reading.
+            for cat, picks in (sel.leaf_item_picks or {}).items():
+                if getattr(cat, "name", None) == "AFFIXES":
+                    return frozenset(str(g).lower() for g in picks)
+            return frozenset()
         except Exception:  # noqa: BLE001
             return frozenset()
 

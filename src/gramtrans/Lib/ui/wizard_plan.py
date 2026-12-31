@@ -245,11 +245,13 @@ def _compute_wizard_plan(wizard) -> tuple:
     # Step 3: build selection + apply Layer-1 conflict-mode defaults.
     selection = build_selection(
         PickerState(
-            checked_affixes=affix_selection.affix_picks,
+            checked_affixes=(affix_selection.leaf_picks_for(
+                GrammarCategory.AFFIXES) or frozenset()),
             checked_templates=affix_selection.template_picks,
         ),
         SourceAffixInventory(
-            unbound_affixes=affix_selection.affix_picks,
+            unbound_affixes=(affix_selection.leaf_picks_for(
+                GrammarCategory.AFFIXES) or frozenset()),
             template_to_slots={t: () for t in affix_selection.template_picks},
         ),
         category_scopes={},
