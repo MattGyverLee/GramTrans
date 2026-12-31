@@ -15690,6 +15690,28 @@ def _wire_owner_feat_strucs(context, target, plan):
     idempotency and never-silent reporting are the same code, not a parallel
     implementation that can drift.
 
+    `MsEnvFeaturesOA` SINGLE-WRITER PARTITION (issue #139). Exactly one leg
+    writes/reports the field per allomorph, by how the allomorph arrived:
+
+    * Created this run via `_walk_entry_allomorphs` (owner in
+      `context._copy_set`): flexicon's syncable-props write carries what it
+      can (complex specs + TypeRA + structure GUID), then feature 028's
+      `owned._reproduce_msenv_features_oa` completes the closed specs and
+      REPORT_DROPPEDs each value that did not arrive. This pass SKIPS the
+      binding -- running it would double-report the same loss as a Skip and
+      could fight the owned deep-copy. Removing flexicon's leg instead is
+      NOT safe offline: owned alone drops complex specs and the type.
+    * Pre-existing / matched / overwritten / Layer-3-created (owner NOT in
+      `_copy_set`): this pass is the writer -- it fills hollow structures,
+      completes a partial flexicon write idempotently (existing pairs are
+      not duplicated), and reports unresolved endpoints as Skips.
+
+    The partition is pinned by
+    `tests/unit/test_issue139_msenv_single_writer.py`. What remains open on
+    #139 is the live census confirming owned-only REPORT_DROPPED on the
+    created path matches what the tail Skip used to say; no live FLEx is
+    available in the VM, so that confirmation is Matthew's.
+
     Returns a list of Skip.
     """
     skips = []
@@ -15720,11 +15742,16 @@ def _wire_owner_feat_strucs(context, target, plan):
             continue
         if attr == "MsEnvFeaturesOA":
             _copy_set = getattr(context, "_copy_set", None) or {}
-            if owner_guid in _copy_set:
-                # Issue #139: single writer. Feature 028's
-                # `owned.reproduce_moaffix_msenv_data` already reproduced this
-                # field when the allomorph was created this run; T119's
-                # row-wiring pass must not run again on the same owner.
+            # `_copy_set` keys are lower-cased source GUIDs
+            # (`_guid_str_from`); a binding reconstructed from a Deferred
+            # Link payload / snapshot may carry another casing, and an
+            # exact-match miss would silently re-enable the dual writer.
+            if str(owner_guid).lower() in {
+                    str(g).lower() for g in _copy_set}:
+                # Issue #139: single writer (partition in the docstring).
+                # Feature 028's owned leg already reproduced + reported
+                # this field when the allomorph was created this run;
+                # T119's row-wiring pass must not run again on the owner.
                 continue
 
         category = getattr(GrammarCategory,
