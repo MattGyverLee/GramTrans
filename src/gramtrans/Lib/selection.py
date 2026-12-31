@@ -2881,7 +2881,7 @@ def build_phonology_inventory(source, target=None, *,
     rules = objs_by_cat.get(GrammarCategory.PHONOLOGICAL_RULES, [])
     for rule in rules:
         rg = _phon_guid(rule)
-        if getattr(rule, "ClassName", "") in _UNTRAVERSED_RULE_CLASSES:
+        if _rule_class_name(rule) in _UNTRAVERSED_RULE_CLASSES:
             untraversed.add(rg)
         ncs: Set[str] = set()
         phs: Set[str] = set()
