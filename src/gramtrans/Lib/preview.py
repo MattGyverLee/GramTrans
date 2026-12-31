@@ -3069,7 +3069,7 @@ def render_lexical_relation_decisions(plan: RunPlan) -> Tuple[str, ...]:
 
 # Issue #22 Part 2: categories whose OVERWRITE executor blanks (transfer
 # ._execute_overwrite branches). Preview computes deletions with the SAME
-# conflict.compute_overwrite_deletions Move applies.
+# conflict.decide_merge_write(OVERWRITE).deletions Move applies (#289).
 _OVERWRITE_BLANKING_CATEGORIES = frozenset({
     GrammarCategory.POS,
     GrammarCategory.AFFIX_TEMPLATES,
@@ -3086,7 +3086,7 @@ def render_overwrite_deletions(plan: RunPlan) -> Tuple[str, ...]:
     """Issue #22 Part 2 (Principle III): the blanking true Overwrite will do.
 
     One ``Blank`` row per (overwrite, field[, writing system]) deletion
-    ``conflict.compute_overwrite_deletions`` derives from the source and
+    ``conflict.decide_merge_write`` derives from the source and
     pre-overwrite target props -- the same function, mapping, and SKIP set
     Move's ``transfer._overwrite_blanking`` applies, so the Blank rows are
     the clears Move performs. ``write_mode="merge"`` overwrites never
@@ -3106,11 +3106,11 @@ def render_overwrite_deletions(plan: RunPlan) -> Tuple[str, ...]:
     if source is None or target is None:
         return ()
     if __package__:
-        from .conflict import compute_overwrite_deletions
+        from .conflict import MergeWriteMode, decide_merge_write
         from .merge_preview import props_for
         from .residue import strip_residue_props
     else:
-        from conflict import compute_overwrite_deletions  # type: ignore
+        from conflict import MergeWriteMode, decide_merge_write  # type: ignore
         from merge_preview import props_for  # type: ignore
         from residue import strip_residue_props  # type: ignore
     selection = getattr(plan, "selection", None)
@@ -3142,9 +3142,10 @@ def render_overwrite_deletions(plan: RunPlan) -> Tuple[str, ...]:
         elif ow.category in (GrammarCategory.ENTRY, GrammarCategory.AFFIXES,
                              GrammarCategory.STEMS):
             keep = tuple(_OVERWRITE_ENTRY_REF_FIELDS)
-        for d in compute_overwrite_deletions(
-                src_props, strip_residue_props(tgt_props), ws_map=ws_map,
-                skipped_ws=skipped, keep_fields=keep):
+        for d in decide_merge_write(
+                src_props, strip_residue_props(tgt_props),
+                MergeWriteMode.OVERWRITE, ws_map=ws_map,
+                skipped_ws=skipped, keep_fields=keep).deletions:
             field = f"{d.field}[{d.ws_id}]" if d.ws_id else d.field
             lines.append(
                 f"    Blank  {ow.category.value} {label}: {field} "

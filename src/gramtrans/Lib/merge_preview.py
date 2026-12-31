@@ -3,9 +3,9 @@
 Three layers, one Qt-free module:
 
 1. **Pure diff core** -- ``diff_props`` / ``DiffSegment`` / ``FieldDiff`` /
-   ``MergePreview``.  Mirrors (never imports) the ``_deterministic_merge``
-   taxonomy from ``conflict.py`` across four conflict modes and five value
-   shapes.  No I/O; no registry.
+   ``MergePreview``.  Renders the one props-level write decision from
+   ``conflict.decide_merge_write`` (issue #289) across four pane modes and
+   five value shapes.  No I/O; no registry.
 
 2. **LCM props fetch + category registry** -- ``props_for`` / ``ws_role_map``.
    Pulls a comparable ``{field: value}`` dict per transfer category via
@@ -23,8 +23,12 @@ HARD CONSTRAINTS
 ----------------
 - Qt-free (SC-007): this module MUST NOT import PyQt / PySide at any level.
 - py38 target: ``from __future__ import annotations`` + typing generics only.
-- Mirror-not-import: ``_deterministic_merge`` taxonomy is re-implemented here;
-  ``conflict._deterministic_merge`` is NEVER imported.
+- Decision-not-mirror (issue #289, superseding the feature-012
+  mirror-not-import rule): write outcomes, the empty-value definition,
+  and the entry/sense/allomorph GUID lookups come from ``conflict.py`` so
+  the pane cannot disagree with the writer.  The interactive
+  ``conflict._deterministic_merge`` is still NEVER imported -- it is a
+  different (per-field user-resolution) semantic, not a props write mode.
 - ``rtl`` is resolved at render time in ``to_html`` from ``WsFontRegistry``
   (A2), NOT stored on ``DiffSegment``.
 - Cache key is the 4-tuple ``(category, source_guid, target_guid, mode)`` (A1).
@@ -47,12 +51,30 @@ if __package__:
     from .sync_props import read_syncable_props as _read_syncable_props
     from .sync_props import ws_defs as _ws_defs_incl_stored
     from .lcm_unwrap import unwrap as _shared_unwrap
+    from .conflict import (
+        MergeWriteMode as _MergeWriteMode,
+        decide_merge_write as _decide_merge_write,
+        find_target_allo_by_guid as _conflict_find_allo,
+        find_target_entry_by_guid as _conflict_find_entry,
+        find_target_sense_by_guid as _conflict_find_sense,
+        is_empty_value as _writer_is_empty,
+        _obj_guid as _conflict_obj_guid,
+    )
 else:
     from ws_fonts import WsFont, WsFontRegistry, WsRole  # type: ignore  # noqa: F401
     from residue import strip_residue_props  # type: ignore
     from sync_props import read_syncable_props as _read_syncable_props  # type: ignore
     from sync_props import ws_defs as _ws_defs_incl_stored  # type: ignore
     from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
+    from conflict import (  # type: ignore
+        MergeWriteMode as _MergeWriteMode,
+        decide_merge_write as _decide_merge_write,
+        find_target_allo_by_guid as _conflict_find_allo,
+        find_target_entry_by_guid as _conflict_find_entry,
+        find_target_sense_by_guid as _conflict_find_sense,
+        is_empty_value as _writer_is_empty,
+        _obj_guid as _conflict_obj_guid,
+    )
 
 
 # ============================================================================
@@ -158,11 +180,28 @@ OVERWRITE = "overwrite"
 """Source wins on every differing value.  (FR-004)"""
 
 MERGE_KEEP = "merge_keep"
-"""Target-preserving fill-gaps: source fills only empty target slots.  (FR-004a)"""
+"""Target-preserving fill-gaps: source fills only empty target slots.  (FR-004a)
+
+This is the SIMILAR-resolution ``fill_gaps`` semantic.  It is NOT the
+UPDATE real-Merge semantic (source wins where diverged) -- issue #289
+keeps the two named separately in ``conflict.MergeWriteMode``.
+"""
+
+#: Pane display mode -> canonical writer mode (issue #289).  This table is
+#: the one place the second taxonomy is translated; ``diff_props`` renders
+#: ``conflict.decide_merge_write`` for the mapped mode and derives nothing
+#: itself.
+_PANE_MODE_TO_WRITE_MODE = {
+    NEW: _MergeWriteMode.NEW,
+    LINK_ONLY: _MergeWriteMode.LINK,
+    OVERWRITE: _MergeWriteMode.OVERWRITE,
+    MERGE_KEEP: _MergeWriteMode.FILL_GAPS,
+}
 
 
 # ============================================================================
-# Value-shape taxonomy (mirrors _deterministic_merge — never imports it)
+# Value-shape taxonomy (rendering shapes only; outcomes are decided in
+# conflict.decide_merge_write — issue #289)
 # ============================================================================
 
 _NON_MERGEABLE_TYPES = (int, bool, type(None))
@@ -170,8 +209,15 @@ _SET_TYPES = (list, tuple, set, frozenset)
 
 
 def _is_empty_ms_value(v: Any) -> bool:
-    """Return True if a multistring value is absent or empty-string."""
-    return v is None or (isinstance(v, str) and v == "")
+    """Return True if a multistring alternative is writer-empty.
+
+    Issue #289: this delegates to the writer's one empty definition
+    (``conflict.is_empty_value``), so whitespace and the ``"***"``
+    sentinel are empty here exactly as they are for the write.  The pane
+    formerly recognised only ``None``/``""`` and could promise a fill or
+    blanking the write never performs.
+    """
+    return _writer_is_empty(v)
 
 
 def _is_sequence_value(v: Any) -> bool:
@@ -195,34 +241,104 @@ def _empty_list_segments() -> list[DiffSegment]:
     return [DiffSegment(text=_EMPTY_LIST_NOTE, kind=SegmentKind.NOTE, ws_role=None)]
 
 
+def _is_ms_dict(value: Any) -> bool:
+    """True for a ``{ws_id: text}`` multistring dict (values str/None)."""
+    return isinstance(value, dict) and all(
+        v is None or isinstance(v, str) for v in value.values())
+
+
+def _segments_for_decided_ms(
+    src_ms: dict[str, str],
+    tgt_ms: dict[str, str],
+    mode: str,
+    ws_role_of: Callable[[str], WsRole | None],
+    *,
+    write_delta: dict[str, str] | None = None,
+    deletions: tuple = (),
+    ws_map: dict[str, str] | None = None,
+) -> list[DiffSegment]:
+    """Render one multistring field from the writer decision (issue #289).
+
+    ``write_delta`` is the decision's ``{source_ws: text}`` write for this
+    field (None when the decision writes nothing here) and ``deletions``
+    its OVERWRITE blankings.  This renderer derives no outcome of its
+    own: an alternative is ADDED only if the decision writes it, REMOVED
+    only if the decision blanks it (or replaces a diverged target
+    alternative under OVERWRITE), and a source alternative the decision
+    does not apply is shown as a note against the surviving target text.
+    """
+    write_delta = write_delta or {}
+    deleted_ws = {d.ws_id for d in deletions if d.ws_id is not None}
+    segs: list[DiffSegment] = []
+    handled_tgt: set[str] = set()
+
+    for src_ws in sorted(src_ms):
+        src_text = src_ms[src_ws]
+        tgt_ws = ws_map.get(src_ws, src_ws) if ws_map else src_ws
+        tgt_text = tgt_ms.get(tgt_ws)
+        if src_ws in write_delta:
+            if (mode == OVERWRITE and tgt_ws in tgt_ms
+                    and not _writer_is_empty(tgt_text)
+                    and tgt_text != src_text):
+                segs.append(DiffSegment(
+                    text=f"[{tgt_ws}] {tgt_text}",
+                    kind=SegmentKind.REMOVED, ws_role=ws_role_of(tgt_ws)))
+            handled_tgt.add(tgt_ws)
+            segs.append(DiffSegment(
+                text=f"[{src_ws}] {write_delta[src_ws]}",
+                kind=SegmentKind.ADDED, ws_role=ws_role_of(src_ws)))
+            continue
+        if tgt_ws in deleted_ws:
+            handled_tgt.add(tgt_ws)
+            segs.append(DiffSegment(
+                text=f"[{tgt_ws}] {tgt_text}",
+                kind=SegmentKind.REMOVED, ws_role=ws_role_of(tgt_ws)))
+            continue
+        if tgt_ws in tgt_ms:
+            handled_tgt.add(tgt_ws)
+            segs.append(DiffSegment(
+                text=f"[{tgt_ws}] {tgt_text}",
+                kind=SegmentKind.UNCHANGED, ws_role=ws_role_of(tgt_ws)))
+            if src_text != tgt_text:
+                # The decision does not apply this source alternative:
+                # fill-gaps target wins, an operator-SKIPped/unmapped WS,
+                # an empty source, or an interactive keep.  Say so rather
+                # than implying a replacement.
+                segs.append(DiffSegment(
+                    text=f"(source [{src_ws}] not applied: {src_text!r})",
+                    kind=SegmentKind.NOTE, ws_role=None))
+        elif not _writer_is_empty(src_text):
+            segs.append(DiffSegment(
+                text=f"(source [{src_ws}] not applied: {src_text!r})",
+                kind=SegmentKind.NOTE, ws_role=None))
+        else:
+            segs.append(DiffSegment(
+                text=f"[{src_ws}] {src_text}",
+                kind=SegmentKind.UNCHANGED, ws_role=ws_role_of(src_ws)))
+
+    for tgt_ws in sorted(tgt_ms):
+        if tgt_ws in handled_tgt:
+            continue
+        kind = (SegmentKind.REMOVED if tgt_ws in deleted_ws
+                else SegmentKind.UNCHANGED)
+        segs.append(DiffSegment(
+            text=f"[{tgt_ws}] {tgt_ms[tgt_ws]}",
+            kind=kind, ws_role=ws_role_of(tgt_ws)))
+    return segs
+
+
 def _segments_for_overwrite_ms(
     src_ms: dict[str, str],
     tgt_ms: dict[str, str],
     ws_role_of: Callable[[str], WsRole | None],
 ) -> list[DiffSegment]:
-    """Recurse per ws-key for OVERWRITE multistring dispatch."""
-    segs: list[DiffSegment] = []
-    all_keys = sorted(set(src_ms) | set(tgt_ms))
-    for wid in all_keys:
-        role = ws_role_of(wid)
-        label = f"[{wid}] "
-        if wid in src_ms and wid in tgt_ms:
-            sv, tv = src_ms[wid], tgt_ms[wid]
-            if sv == tv:
-                segs.append(DiffSegment(text=label + sv, kind=SegmentKind.UNCHANGED, ws_role=role))
-            else:
-                # target-side removed, source-side added
-                segs.append(DiffSegment(text=label + tv, kind=SegmentKind.REMOVED, ws_role=role))
-                segs.append(DiffSegment(text=label + sv, kind=SegmentKind.ADDED, ws_role=role))
-        elif wid in src_ms:
-            # source-only: added
-            segs.append(DiffSegment(text=label + src_ms[wid], kind=SegmentKind.ADDED, ws_role=role))
-        else:
-            # target-only: unchanged (target-only keys pass through, no deletion implied)
-            segs.append(
-                DiffSegment(text=label + tgt_ms[wid], kind=SegmentKind.UNCHANGED, ws_role=role)
-            )
-    return segs
+    """OVERWRITE multistring rendering, decided by conflict (issue #289)."""
+    decision = _decide_merge_write(
+        {"_field": src_ms}, {"_field": tgt_ms}, _MergeWriteMode.OVERWRITE)
+    return _segments_for_decided_ms(
+        src_ms, tgt_ms, OVERWRITE, ws_role_of,
+        write_delta=decision.write_for("_field"),
+        deletions=decision.deletions_for("_field"))
 
 
 def _segments_for_merge_keep_ms(
@@ -230,37 +346,12 @@ def _segments_for_merge_keep_ms(
     tgt_ms: dict[str, str],
     ws_role_of: Callable[[str], WsRole | None],
 ) -> list[DiffSegment]:
-    """Recurse per ws-key for MERGE-KEEP multistring dispatch (FR-004a, R3)."""
-    segs: list[DiffSegment] = []
-    all_keys = sorted(set(src_ms) | set(tgt_ms))
-    for wid in all_keys:
-        role = ws_role_of(wid)
-        label = f"[{wid}] "
-        src_val = src_ms.get(wid, "")
-        tgt_val = tgt_ms.get(wid, "")
-
-        # "empty target ws" = ws key absent OR value is empty string (lex-domain constraint 1)
-        tgt_empty = _is_empty_ms_value(tgt_val)
-
-        if wid not in src_ms:
-            # target-only key: unchanged
-            segs.append(DiffSegment(text=label + tgt_val, kind=SegmentKind.UNCHANGED, ws_role=role))
-        elif tgt_empty:
-            # source fills the gap
-            segs.append(DiffSegment(text=label + src_val, kind=SegmentKind.ADDED, ws_role=role))
-        elif src_val == tgt_val:
-            segs.append(DiffSegment(text=label + tgt_val, kind=SegmentKind.UNCHANGED, ws_role=role))
-        else:
-            # differing, non-empty target: target wins, source noted
-            segs.append(DiffSegment(text=label + tgt_val, kind=SegmentKind.UNCHANGED, ws_role=role))
-            segs.append(
-                DiffSegment(
-                    text=f"(source [{wid}] not applied: {src_val!r})",
-                    kind=SegmentKind.NOTE,
-                    ws_role=None,
-                )
-            )
-    return segs
+    """MERGE-KEEP (fill-gaps) multistring rendering, decided in conflict."""
+    decision = _decide_merge_write(
+        {"_field": src_ms}, {"_field": tgt_ms}, _MergeWriteMode.FILL_GAPS)
+    return _segments_for_decided_ms(
+        src_ms, tgt_ms, MERGE_KEEP, ws_role_of,
+        write_delta=decision.write_for("_field"))
 
 
 def _segments_for_value(
@@ -268,75 +359,71 @@ def _segments_for_value(
     tgt_val: Any,
     mode: str,
     ws_role_of: Callable[[str], WsRole | None],
+    *,
+    write_delta: Any = None,
+    has_write: bool = False,
+    deletions: tuple = (),
+    ws_map: dict[str, str] | None = None,
 ) -> list[DiffSegment]:
-    """Return diff segments for a single field value.
+    """Render one field's decided outcome (issue #289).
 
-    Dispatch order (mirrors _deterministic_merge taxonomy, conflict.py L176+):
-    1. multistring dict {ws_id: str}
-    2. plain str
-    3. list / tuple / set / frozenset  (union: common unchanged, src-only added, tgt-only unchanged)
-    4. scalar int / bool / None        (removed + added)
-    5. other object                    (repr() then treat as str)
-
-    For NEW mode, tgt_val is None; callers pass ``None`` and we return all-added.
-    For LINK_ONLY, callers short-circuit before reaching here.
-
-    Two intentional preview-vs-merge divergences (display-only; documented per
-    the cycle-2 domain review):
-    - **Sequences (shape 3)** collapse every member to a flat ``DiffSegment``
-      list; the real merge preserves the original collection type
-      (tuple/set/frozenset).  The type distinction is not user-visible in the
-      rendered diff, so the preview does not carry it.
-    - **Other objects (shape 5)** are ``repr()``-ed on each side and rendered as
-      a removed+added *replacement*; the real ``_deterministic_merge`` would
-      concat the two reprs with its run-id separator.  The preview correctly
-      shows "source wins" without leaking the run-id marker -- it does not
-      reproduce the concatenated string.  Low-risk given real FLEx value shapes.
+    Value shapes only choose the rendering; whether anything is written
+    or blanked was decided by ``conflict.decide_merge_write`` and arrives
+    as ``has_write``/``write_delta``/``deletions``.  Sequences keep their
+    member-level union display: nested collections are not syncable-props
+    fields, so no props decision covers their members (named remainder).
     """
     # -- NEW: tgt is None, everything is added ---------------------------------
     if tgt_val is None and mode == NEW:
         return _added_segments(src_val, ws_role_of)
 
     # -- multistring dict -------------------------------------------------------
-    if isinstance(src_val, dict) and isinstance(tgt_val, dict):
-        if mode == OVERWRITE:
-            return _segments_for_overwrite_ms(src_val, tgt_val, ws_role_of)
-        if mode == MERGE_KEEP:
-            return _segments_for_merge_keep_ms(src_val, tgt_val, ws_role_of)
-        # Fallback: treat as unchanged (shouldn't happen in normal flow)
-        return [DiffSegment(text=repr(src_val), kind=SegmentKind.UNCHANGED, ws_role=None)]
+    if _is_ms_dict(src_val) or _is_ms_dict(tgt_val):
+        return _segments_for_decided_ms(
+            src_val if _is_ms_dict(src_val) else {},
+            tgt_val if _is_ms_dict(tgt_val) else {},
+            mode, ws_role_of,
+            write_delta=write_delta if _is_ms_dict(write_delta) else None,
+            deletions=deletions, ws_map=ws_map)
 
-    if isinstance(src_val, dict) and tgt_val is None:
-        # source-only multistring in non-NEW context: added
-        return _added_segments(src_val, ws_role_of)
-
-    # -- plain str -------------------------------------------------------------
-    if isinstance(src_val, str) and isinstance(tgt_val, str):
-        if src_val == tgt_val:
-            return [DiffSegment(text=src_val, kind=SegmentKind.UNCHANGED, ws_role=None)]
-        return [
-            DiffSegment(text=tgt_val, kind=SegmentKind.REMOVED, ws_role=None),
-            DiffSegment(text=src_val, kind=SegmentKind.ADDED, ws_role=None),
-        ]
-
-    # -- list / tuple / set / frozenset ----------------------------------------
+    # -- sequence: member-level union display (see docstring) ------------------
     if isinstance(src_val, _SET_TYPES) or isinstance(tgt_val, _SET_TYPES):
         src_seq = list(src_val) if src_val is not None else []
         tgt_seq = list(tgt_val) if tgt_val is not None else []
         return _segments_for_sequence(src_seq, tgt_seq)
 
-    # -- scalar (int / bool / None) --------------------------------------------
-    if isinstance(src_val, _NON_MERGEABLE_TYPES) or isinstance(tgt_val, _NON_MERGEABLE_TYPES):
-        if src_val == tgt_val:
-            return [DiffSegment(text=repr(src_val), kind=SegmentKind.UNCHANGED, ws_role=None)]
+    # -- scalar / plain str / other object --------------------------------------
+    if has_write:
         segs: list[DiffSegment] = []
-        if tgt_val is not None:
-            segs.append(DiffSegment(text=repr(tgt_val), kind=SegmentKind.REMOVED, ws_role=None))
-        segs.append(DiffSegment(text=repr(src_val), kind=SegmentKind.ADDED, ws_role=None))
+        if mode == OVERWRITE and tgt_val is not None and tgt_val != src_val:
+            tgt_text = tgt_val if isinstance(tgt_val, str) else repr(tgt_val)
+            segs.append(DiffSegment(
+                text=tgt_text, kind=SegmentKind.REMOVED, ws_role=None))
+            src_text = src_val if isinstance(src_val, str) else repr(src_val)
+            segs.append(DiffSegment(
+                text=src_text, kind=SegmentKind.ADDED, ws_role=None))
+            return segs
+        return _added_segments(write_delta, ws_role_of)
+    if deletions:
+        tgt_text = tgt_val if isinstance(tgt_val, str) else repr(tgt_val)
+        return [DiffSegment(
+            text=tgt_text, kind=SegmentKind.REMOVED, ws_role=None)]
+    if tgt_val is not None:
+        tgt_text = tgt_val if isinstance(tgt_val, str) else repr(tgt_val)
+        segs = [DiffSegment(
+            text=tgt_text, kind=SegmentKind.UNCHANGED, ws_role=None)]
+        if src_val != tgt_val:
+            src_text = src_val if isinstance(src_val, str) else repr(src_val)
+            segs.append(DiffSegment(
+                text=f"(source value not applied: {src_text!r})",
+                kind=SegmentKind.NOTE, ws_role=None))
         return segs
-
-    # -- other object: repr then treat as str ----------------------------------
-    return _segments_for_value(repr(src_val), repr(tgt_val), mode, ws_role_of)
+    # Source-only value the decision does not write (empty source, or a
+    # bool under fill-gaps): say so instead of promising an addition.
+    src_text = src_val if isinstance(src_val, str) else repr(src_val)
+    return [DiffSegment(
+        text=f"(source value not applied: {src_text!r})",
+        kind=SegmentKind.NOTE, ws_role=None)]
 
 
 def _ws_dict_to_segments(
@@ -415,8 +502,12 @@ def diff_props(
     *,
     status: str = "",
     meta: dict[str, Any] | None = None,
+    ws_map: dict[str, str] | None = None,
+    skipped_ws: tuple = (),
+    keep_fields: tuple = (),
+    decision: Any = None,
 ) -> MergePreview:
-    """Compute a field-by-field diff of source vs target properties.
+    """Render the writer decision for source vs target properties.
 
     Pure — no I/O, no Qt, no LCM.  ``ws_role_of`` maps a ws-id string to
     an optional ``WsRole`` (from ``ws_role_map``).
@@ -427,17 +518,26 @@ def diff_props(
     ``display_name``/``sort_key``/``indent``/``group`` onto each emitted
     ``FieldDiff`` for that key.  When ``None`` behavior is identical to today (G8).
 
-    Guarantees (FR-002 – FR-006):
+    Issue #289: OVERWRITE/MERGE_KEEP outcomes are NOT re-derived here.
+    ``decision`` may carry a precomputed ``conflict.MergeWriteDecision``;
+    otherwise one is computed from the pane mode's mapped writer mode
+    (``_PANE_MODE_TO_WRITE_MODE``) with the run's ``ws_map`` /
+    ``skipped_ws`` / ``keep_fields`` context, and this function only
+    renders it.  In particular an OVERWRITE target-only alternative the
+    writer blanks renders REMOVED (it formerly rendered unchanged, which
+    stopped being true when true Overwrite landed in #22 Part 2), and
+    empty means the writer's empty (whitespace / ``"***"`` included).
+
+    Guarantees (FR-002 – FR-006, as amended by #289):
     - ``tgt_props is None`` -> every field/value ``added`` (SC-001, FR-002).
     - ``LINK_ONLY`` -> target fields ``unchanged``; source-only fields ``note``.
-    - ``OVERWRITE`` -> per union key: equal unchanged; source-only added;
-      target-only unchanged; differing -> value-shape dispatch, source wins.
-    - ``MERGE_KEEP`` -> per union key: equal unchanged; source-only/empty-target
-      added; target-only unchanged; differing-with-nonempty-target -> target
-      unchanged + note.
+    - ``OVERWRITE`` -> decided writes added/replaced; decided blankings
+      removed; everything else unchanged (with a note where a source
+      value is not applied).
+    - ``MERGE_KEEP`` -> fill-gaps writes added; diverged non-empty target
+      unchanged + note; target-only unchanged.
     - When any FieldDiff has non-empty sort_key, list sorted by sort_key
       (tie-break field_name); otherwise alphabetical by field_name (SC-003).
-    - Mirrors, never imports, ``conflict._deterministic_merge`` (FR-006).
     """
     field_diffs: list[FieldDiff] = []
     notes: list[str] = []
@@ -500,33 +600,33 @@ def diff_props(
         return MergePreview(status=status, fields=tuple(field_diffs), notes=tuple(notes))
 
     if mode in (OVERWRITE, MERGE_KEEP):
-        all_keys = sorted(set(src_props) | set(tgt_props))
-        for key in all_keys:
+        # Issue #289: render the one writer decision; derive nothing.
+        if decision is None:
+            decision = _decide_merge_write(
+                src_props, tgt_props, _PANE_MODE_TO_WRITE_MODE[mode],
+                ws_map=ws_map, skipped_ws=skipped_ws,
+                keep_fields=keep_fields)
+        write_map = decision.write_map()
+        for key in sorted(set(src_props) | set(tgt_props)):
             src_val = src_props.get(key)
             tgt_val = tgt_props.get(key)
-
-            if key not in src_props:
-                # target-only: unchanged (never implies deletion)
+            if (key in src_props and key in tgt_props
+                    and src_val == tgt_val
+                    and key not in write_map
+                    and not decision.deletions_for(key)):
                 segs = _value_to_unchanged(tgt_val, ws_role_of)
-                field_diffs.append(_make_fd(key, segs))
-                continue
-
-            if key not in tgt_props:
-                # source-only: added
-                segs = _added_segments(src_val, ws_role_of)
-                field_diffs.append(_make_fd(key, segs))
-                continue
-
-            if src_val == tgt_val:
+            elif key not in src_props and not decision.deletions_for(key):
+                # Target-only and not blanked: unchanged.  (Under
+                # OVERWRITE a decided blanking falls through and renders
+                # REMOVED -- the #22 Part 2 truth the pane formerly hid.)
                 segs = _value_to_unchanged(tgt_val, ws_role_of)
-                field_diffs.append(_make_fd(key, segs))
-                continue
-
-            # differing values: dispatch by mode and shape
-            if mode == MERGE_KEEP:
-                segs = _segments_merge_keep_field(src_val, tgt_val, ws_role_of)
-            else:  # OVERWRITE
-                segs = _segments_for_value(src_val, tgt_val, OVERWRITE, ws_role_of)
+            else:
+                segs = _segments_for_value(
+                    src_val, tgt_val, mode, ws_role_of,
+                    write_delta=write_map.get(key),
+                    has_write=key in write_map,
+                    deletions=decision.deletions_for(key),
+                    ws_map=ws_map)
             field_diffs.append(_make_fd(key, segs))
 
         field_diffs = _sort_field_diffs(field_diffs)
@@ -545,34 +645,15 @@ def _segments_merge_keep_field(
     tgt_val: Any,
     ws_role_of: Callable[[str], WsRole | None],
 ) -> list[DiffSegment]:
-    """MERGE-KEEP semantics for one differing field (FR-004a)."""
-    # multistring: per-ws dispatch already handles per-ws emptiness
-    if isinstance(src_val, dict) and isinstance(tgt_val, dict):
-        return _segments_for_merge_keep_ms(src_val, tgt_val, ws_role_of)
-    if isinstance(src_val, dict) and tgt_val is None:
-        return _added_segments(src_val, ws_role_of)
-
-    # sequence: source fills gaps (items absent from target are added)
-    if isinstance(src_val, _SET_TYPES) or isinstance(tgt_val, _SET_TYPES):
-        src_seq = list(src_val) if src_val is not None else []
-        tgt_seq = list(tgt_val) if tgt_val is not None else []
-        return _segments_for_sequence(src_seq, tgt_seq)
-
-    # plain str / scalar / other: target non-empty → target wins, note source
-    tgt_empty = tgt_val is None or (isinstance(tgt_val, str) and tgt_val == "")
-    if tgt_empty:
-        return _added_segments(src_val, ws_role_of)
-    # target holds a value: target unchanged + note
-    tgt_text = tgt_val if isinstance(tgt_val, str) else repr(tgt_val)
-    src_text = src_val if isinstance(src_val, str) else repr(src_val)
-    return [
-        DiffSegment(text=tgt_text, kind=SegmentKind.UNCHANGED, ws_role=None),
-        DiffSegment(
-            text=f"(source value not applied: {src_text!r})",
-            kind=SegmentKind.NOTE,
-            ws_role=None,
-        ),
-    ]
+    """Render one MERGE-KEEP field from the fill-gaps decision (#289)."""
+    decision = _decide_merge_write(
+        {"_field": src_val}, {"_field": tgt_val},
+        _MergeWriteMode.FILL_GAPS)
+    write_map = decision.write_map()
+    return _segments_for_value(
+        src_val, tgt_val, MERGE_KEEP, ws_role_of,
+        write_delta=write_map.get("_field"),
+        has_write="_field" in write_map)
 
 
 def _value_to_unchanged(val: Any, ws_role_of: Callable[[str], WsRole | None]) -> list[DiffSegment]:
@@ -946,7 +1027,7 @@ def _safe_ws_id(ws: Any) -> str:
 # Coverage: 4 fully covered / 8 finder-needed (net-new) / 3 gaps (direct-read)
 # (A3, research.md R4)
 #
-# _OW_OPS finders reused from conflict.py (4 covered):
+# Covered finders delegate to conflict.py (4 covered, issue #289):
 #   _find_target_pos_by_guid, _find_target_entry_by_guid,
 #   _find_target_sense_by_guid, _find_target_allo_by_guid
 #
@@ -964,19 +1045,12 @@ def _guid_eq(a: str, b: str) -> bool:
 
 
 def _obj_guid(obj: Any) -> str:
-    """Extract GUID string from an LCM object; returns '' on failure."""
-    try:
-        from SIL.LCModel import ICmObject  # lazy
+    """Extract GUID string from an LCM object; returns '' on failure.
 
-        concrete = _unwrap(obj)
-        return str(ICmObject(concrete).Guid).lower()
-    except Exception:
-        # Duck-typed fake in tests
-        for attr in ("guid", "Guid"):
-            v = getattr(obj, attr, None)
-            if v is not None:
-                return str(v).lower()
-        return ""
+    Issue #289: delegates to ``conflict._obj_guid`` -- one GUID reader
+    for the shared entry/sense/allomorph lookups.
+    """
+    return _conflict_obj_guid(obj)
 
 
 # ---- Covered finders (reuse conflict._OW_OPS pattern) ----------------------
@@ -1006,43 +1080,24 @@ def _find_target_pos_by_guid(target: Any, guid: str) -> Any:
 
 
 def _find_target_entry_by_guid(target: Any, guid: str) -> Any:
-    """Locate a LexEntry in target by GUID."""
-    for te in target.LexEntry.GetAll():
-        if _guid_eq(_obj_guid(te), guid):
-            return _unwrap(te)
-    return None
+    """Locate a LexEntry in target by GUID (shared lookup, issue #289)."""
+    return _conflict_find_entry(target, guid)
 
 
 def _find_target_sense_by_guid(target: Any, guid: str, owner_entry_guid: str = "") -> Any:
-    """Locate a Sense in target by GUID (scoped to owner entry when given)."""
-    if owner_entry_guid:
-        entry = _find_target_entry_by_guid(target, owner_entry_guid)
-        if entry is not None:
-            for s in target.LexEntry.GetSenses(entry):
-                if _guid_eq(_obj_guid(s), guid):
-                    return _unwrap(s)
-        return None
-    for te in target.LexEntry.GetAll():
-        for s in target.LexEntry.GetSenses(te):
-            if _guid_eq(_obj_guid(s), guid):
-                return _unwrap(s)
-    return None
+    """Locate a Sense by GUID (shared lookup, issue #289).
+
+    Scoped to the owner entry when given; the unscoped whole-lexicon
+    scan is preserved for pane rows that carry no owner GUID.  Conflict
+    collection's stricter owner-required contract lives in
+    ``conflict._find_target_sense_by_guid``.
+    """
+    return _conflict_find_sense(target, guid, owner_entry_guid)
 
 
 def _find_target_allo_by_guid(target: Any, guid: str, owner_entry_guid: str = "") -> Any:
-    """Locate an Allomorph in target by GUID (scoped to owner entry)."""
-    if owner_entry_guid:
-        entry = _find_target_entry_by_guid(target, owner_entry_guid)
-        if entry is not None:
-            for a in target.Allomorphs.GetAll(entry):
-                if _guid_eq(_obj_guid(a), guid):
-                    return _unwrap(a)
-        return None
-    for te in target.LexEntry.GetAll():
-        for a in target.Allomorphs.GetAll(te):
-            if _guid_eq(_obj_guid(a), guid):
-                return _unwrap(a)
-    return None
+    """Locate an Allomorph by GUID (shared lookup, issue #289)."""
+    return _conflict_find_allo(target, guid, owner_entry_guid)
 
 
 # ---- Net-new finders (8 finder-needed categories, T023/T024) ---------------
@@ -1826,26 +1881,18 @@ def _coerce_cf_value(value: Any) -> Any:
 
 # R-b: Empty-value suppression helpers
 def _is_empty_value(v: Any) -> bool:
-    """Return True if v is None, empty string, empty dict, or all-whitespace multistring.
+    """Return True if ``v`` is writer-empty for display suppression.
 
-    FLEx's "***" empty-alternative sentinel is treated as empty here too, as a
-    display-side backstop: it should already be filtered at each Best*Alternative
-    read site, but suppressing it here guarantees it never reaches the pane even
-    if a future reader forgets to strip it.
+    Issue #289: the empty definition itself is the writer's
+    (``conflict.is_empty_value`` -- None, whitespace, and the ``"***"``
+    sentinel included), so suppression cannot disagree with the write
+    decision.  The one display exception is sequences: an empty list
+    field must still render its explicit ``(none)`` note (spec-036
+    FR-036) instead of being suppressed as writer-empty.
     """
-    def _blank(s: Any) -> bool:
-        return s is None or (isinstance(s, str) and (s.strip() == "" or s.strip() == "***"))
-
-    if v is None:
-        return True
-    if isinstance(v, str):
-        return _blank(v)
-    if isinstance(v, dict):
-        if len(v) == 0:
-            return True
-        # multistring: all ws values empty/whitespace/sentinel
-        return all(_blank(val) for val in v.values())
-    return False
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return False
+    return _writer_is_empty(v)
 
 
 def _filter_props(props: dict[str, Any]) -> dict[str, Any]:
@@ -3676,6 +3723,9 @@ class MergePreviewService:
         ws_role_of: Callable[[str], WsRole | None] | None = None,
         *,
         ops_table: dict[str, tuple[Any, ...]] | None = None,
+        ws_map: dict[str, str] | None = None,
+        skipped_ws: tuple = (),
+        keep_fields: tuple = (),
     ) -> None:
         """Initialise the service.
 
@@ -3684,6 +3734,16 @@ class MergePreviewService:
         no-role function when omitted.
 
         ``ops_table`` is the injectable seam (R6a/B5) for testing without LCM.
+
+        ``ws_map`` / ``skipped_ws`` / ``keep_fields`` are the run's
+        decision context (issue #289), fixed for the life of the service
+        so the 4-tuple preview cache key stays sound: the pane renders
+        ``conflict.decide_merge_write`` under the same writing-system
+        mapping and SKIP set the writer will use.  Callers that do not
+        supply them get the identity mapping (the historical pane
+        behaviour); wiring the wizard's live WS choices into every page's
+        service is the named remainder (it needs the ConflictMode/WS
+        pages visible to the pane -- SC-008 territory).
         """
         self._source = source_handle
         self._target = target_handle
@@ -3691,6 +3751,9 @@ class MergePreviewService:
             ws_role_of if ws_role_of is not None else lambda _wid: None
         )
         self._ops_table = ops_table  # None -> module default
+        self._ws_map = dict(ws_map) if ws_map else None
+        self._skipped_ws = tuple(skipped_ws or ())
+        self._keep_fields = tuple(keep_fields or ())
         # Preview cache: (category, source_guid, target_guid, mode) -> MergePreview
         self._preview_cache: dict[tuple[str, str, str, str], MergePreview] = {}
         # Props-dict cache: (side, category, guid, owner_guid) -> Optional[dict]
@@ -3757,6 +3820,9 @@ class MergePreviewService:
             self._ws_role_of,
             status=status,
             meta=combined_meta if combined_meta else None,
+            ws_map=self._ws_map,
+            skipped_ws=self._skipped_ws,
+            keep_fields=self._keep_fields,
         )
         if read_notes:
             preview = MergePreview(

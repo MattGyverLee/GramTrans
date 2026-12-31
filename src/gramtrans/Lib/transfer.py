@@ -53,7 +53,8 @@ if __package__:
         ItemDisposition,
         _phoneme_env_field_diff_enabled,
         apply_overwrite_deletions,
-        compute_overwrite_deletions,
+        MergeWriteMode,
+        decide_merge_write,
     )
     from .ws_mapping import operator_skipped_ws_tags, to_ws_map_dict
     from .sync_props import read_syncable_props as _read_syncable_props
@@ -99,7 +100,8 @@ else:
         ItemDisposition,
         _phoneme_env_field_diff_enabled,
         apply_overwrite_deletions,
-        compute_overwrite_deletions,
+        MergeWriteMode,
+        decide_merge_write,
     )
     from ws_mapping import operator_skipped_ws_tags, to_ws_map_dict  # type: ignore
     from sync_props import read_syncable_props as _read_syncable_props  # type: ignore
@@ -3506,9 +3508,11 @@ def _overwrite_blanking(overwrite, src_props, tgt_pre_props, tgt_obj, target,
         keep = tuple(
             d.field_name for d in log.decisions
             if d.resolution != MergeResolution.TAKE_SOURCE)
-    deletions = compute_overwrite_deletions(
-        src_props, tgt_pre_props, ws_map=ws_map, skipped_ws=skipped_ws,
-        keep_fields=tuple(keep) + tuple(extra_keep))
+    # Issue #289: Move applies the same decision Preview rendered.
+    deletions = decide_merge_write(
+        src_props, tgt_pre_props, MergeWriteMode.OVERWRITE,
+        ws_map=ws_map, skipped_ws=skipped_ws,
+        keep_fields=tuple(keep) + tuple(extra_keep)).deletions
     return apply_overwrite_deletions(
         tgt_obj, deletions, target, dropped=dropped, context=context,
         category=overwrite.category, owner_kind=overwrite.category.value,
