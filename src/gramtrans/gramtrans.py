@@ -57,11 +57,11 @@ from flexicon import (  # noqa: F401 — flexicon provides the grammar wrappers
 )
 
 # Helpers under Lib/ (resolved via site.addsitedir above).
-from preview import (build_run_plan, render_preview_extra_lines,
-                     safe_preview_extra_lines)
+from preview import build_run_plan, render_preview_extra_lines
+from narration import narrate as _narrate  # issue #286: one narration seam
 from transfer import execute
 from residue import ImportResidueTag
-from report import render_text_summary, to_snapshot_json
+from report import to_snapshot_json
 from models import (
     GrammarCategory,
     RunContext,
@@ -400,8 +400,9 @@ def _headless_phase0(project, report, modifyAllowed):
             # the same `render_preview_extra_lines` seam the GUI Preview
             # renders. Without this the module Preview omitted them entirely,
             # breaking Principle III (show it before Move writes it).
-            _extra, _extra_warn = safe_preview_extra_lines(
-                plan, render_preview_extra_lines)
+            _narration = _narrate(plan=plan,
+                                  render_extra=render_preview_extra_lines)
+            _extra, _extra_warn = _narration.extra_lines, _narration.warning
             for line in _extra:
                 report.Info(line)
             if _extra_warn:  # Issue #164: a renderer bug must not abort Move
@@ -416,7 +417,7 @@ def _headless_phase0(project, report, modifyAllowed):
             run_report = execute(plan, source, project, report, tag)
 
             report.Blank()
-            for line in render_text_summary(run_report):
+            for line in _narrate(report=run_report).summary_lines:
                 report.Info(line)
 
         finally:
@@ -571,8 +572,9 @@ def phase2_interactive_move(
                                f"'{d.owner_label}': {d.reason}")
         # Issue #145: the Preview-only extra lines, shown BEFORE the conflict
         # dialog and the Move -- see the matching block in `_headless_phase0`.
-        _extra, _extra_warn = safe_preview_extra_lines(
-            plan, render_preview_extra_lines)
+        _narration = _narrate(plan=plan,
+                              render_extra=render_preview_extra_lines)
+        _extra, _extra_warn = _narration.extra_lines, _narration.warning
         for line in _extra:
             report.Info(f"[Phase 2] [Preview] {line}")
         if _extra_warn:  # Issue #164: a renderer bug must not abort Move
@@ -635,7 +637,7 @@ def phase2_interactive_move(
         elapsed = time.time() - t0
         report.Blank()
         report.Info(f"[Phase 2] Move done in {elapsed:.3f}s")
-        for line in render_text_summary(run_report):
+        for line in _narrate(report=run_report).summary_lines:
             report.Info(line)
         return run_report
     finally:

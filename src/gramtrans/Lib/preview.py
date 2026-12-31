@@ -3205,32 +3205,30 @@ def render_preview_extra_lines(plan: RunPlan) -> Tuple[str, ...]:
     )
 
 
-def safe_preview_extra_lines(plan: RunPlan, render=None) -> Tuple[Tuple[str, ...], str]:
-    """Issue #164 (Principle I): run the Preview extra-lines renderer without
-    letting a renderer bug abort the Preview -- and, on the module paths, the
-    Move that follows it.
 
-    Returns ``(lines, warning)``: `lines` is the renderer's output (``()`` on
-    failure) and `warning` is ``""`` on success, else one line naming the
-    failure for the caller to surface (`report.Warning` / the stats panel).
-    `render` defaults to `render_preview_extra_lines`; callers pass their own
-    module-level name so a patched renderer is honoured. Preview is
-    read-only, so degrading to "no extra lines + a warning" loses nothing
-    that Move depends on."""
-    renderer = render if render is not None else render_preview_extra_lines
-    try:
-        return tuple(renderer(plan)), ""
-    except Exception as exc:  # noqa: BLE001 - boundary: report, don't abort
-        return (), (f"Preview detail lines could not be rendered "
-                    f"({type(exc).__name__}: {exc}); the preview above is "
-                    f"incomplete.")
+def safe_preview_extra_lines(plan: RunPlan, render=None) -> Tuple[Tuple[str, ...], str]:
+    """Issue #164 safe wrapper, now owned by the narration seam (#286):
+    delegates to `narration.safe_extra_lines`, preserving the exact
+    ``(lines, warning)`` contract. `render` defaults to this module's
+    `render_preview_extra_lines` so a patched renderer is honoured."""
+    if __package__:
+        from . import narration as _narration
+    else:
+        import narration as _narration  # type: ignore
+    return _narration.safe_extra_lines(
+        plan, render if render is not None else render_preview_extra_lines)
+
 
 
 def preview_extra_lines_or_warning(plan: RunPlan, render=None) -> Tuple[str, ...]:
-    """GUI form of `safe_preview_extra_lines` (issue #164): the extra lines,
-    with a trailing ``[WARN]`` line when the renderer failed."""
-    lines, warning = safe_preview_extra_lines(plan, render)
-    return lines + (("[WARN] " + warning,) if warning else ())
+    """GUI form of `safe_preview_extra_lines` (issue #164), via the
+    narration seam (#286)."""
+    if __package__:
+        from . import narration as _narration
+    else:
+        import narration as _narration  # type: ignore
+    return _narration.preview_detail_lines(
+        plan, render if render is not None else render_preview_extra_lines)
 
 
 # ============================================================================
