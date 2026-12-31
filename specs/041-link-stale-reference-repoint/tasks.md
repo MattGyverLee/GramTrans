@@ -30,3 +30,43 @@ Slice decisions (conservative picks for spec section 4 open questions):
       (sandbox GT-Sandbox-15; source fixture GT-Sandbox-15-Src)
 - [ ] Deferred: collection refs; other allow-list fields; wizard checkbox and
       saved-selection persistence of the flag; open Q2 constitution review.
+
+## Generalization slice (issue #15 remainder, 2026-12-31)
+
+Allow-list extended by ONE field on the same owner/cast/gating seam:
+`IMoAffixAllomorph.MorphTypeRA` (allomorph -> morph type,
+`LexDbOA.MorphTypesOA`, GUID-stable across projects; create-time-only
+wiring; no #134 pass touches it; null on a MoAffixAllomorph is
+inconsistent). Rows now carry the field name; Preview rows, deferred-link
+`attr`, Skip details and write-failure reports label the actual field.
+Default OFF and AFFIXES+LINK gating unchanged; valid-but-different
+same-class refs still never re-pointed.
+
+Evaluated and excluded, with reasons:
+
+- MSA `PartOfSpeechRA` / `FromPartOfSpeechRA` / `ToPartOfSpeechRA`: null
+  POS is a legal "<Not Sure>" state FLEx itself produces, so null is not
+  provably stale; compound-rule MSA `PartOfSpeechRA` is already repaired
+  add-only by #134. Needs a ruling distinguishing stale-null from
+  deliberate-null before inclusion.
+- `StemNameRA`, `PhoneEnvRC`, `PositionRS`, template/compound `StratumRA`,
+  template slot sequences, adhoc `First*RA`/`RestOf*RS`, rule
+  `InputPOSesRC`: already repaired add-only by #134 on every run.
+- affix->slot (`SlotsRC`/template `*SlotsRS`), `LexEntryRef`
+  `VariantEntryTypesRS`/`ComplexEntryTypesRS`/`ComponentLexemesRS`,
+  `InflectionClassesRC`: collections/sequences (template slot sequences
+  are owning); no clean add-missing semantics in this pass -- held named
+  as the collection-refs remainder.
+- `LexSense.SenseTypeRA` / `StatusRA`, `CmTranslation.TypeRA`,
+  `LexExtendedNote.ExtendedNoteTypeRA`: single-valued and GUID-resolvable,
+  but the owner closure spans AFFIXES+STEMS entries, so which category's
+  LINK mode/picks govern is a scope ruling (Matthew), not this seam.
+- `MsEnvFeaturesOA`: owning atomic, not a reference; excluded outright.
+- Spec section 3 "slot->template" / "APR->category": direction backwards
+  (templates own slot sequences; APR first/rest refs already #134).
+
+Remainders (unchanged): collection refs; sense/example-owner fields
+(scope ruling); wizard checkbox + saved-selection persistence; Q2
+constitution review; live-LCM gate for the MorphTypeRA leg
+(`FLEXLIBS_REQUIRE_LIVE=1`, restored Target) -- offline fakes only in
+this slice, live behaviour not claimed.

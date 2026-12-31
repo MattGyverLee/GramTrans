@@ -2094,7 +2094,7 @@ def build_run_plan(
             _log.exception("build_run_plan: ref-repoint gather failed")
             _report_preview_drop(
                 _dropped, context, owner_kind="MoAffixAllomorph",
-                owner_label="ref repoints", field_name="MsEnvPartOfSpeechRA",
+                owner_label="ref repoints", field_name="MsEnvPartOfSpeechRA/MorphTypeRA",
                 item_name="stale-reference repoints", severity="warning",
                 category=GrammarCategory.AFFIXES,
                 reason=("could not gather stale-reference repoints; they "
@@ -2555,13 +2555,16 @@ def render_ref_repoints(plan: RunPlan) -> Tuple[str, ...]:
             ctx.source_handle, ctx.target_handle, selection)
     except Exception:  # noqa: BLE001 -- render must never break Preview
         return ("  Stale reference re-point: REPORT (could not classify)",)
-    lines: List[str] = ["  Stale reference re-point (MsEnvPartOfSpeechRA):"]
-    for g, label, outcome, _ref, _tgt in rows:
+    lines: List[str] = ["  Stale reference re-point:"]
+    for row in rows:
+        g, label, outcome = row[0], row[1], row[2]
+        field = row[5] if len(row) > 5 else _cats._REPOINT_FIELD
         if outcome == _cats.REPOINT:
-            lines.append(f"    Re-point  allomorph {label or g} ({g})")
+            lines.append(f"    Re-point  {field} on allomorph "
+                         f"{label or g} ({g})")
         else:
             lines.append(f"    SKIP ({_cats.REPOINT_REASONS[outcome]})  "
-                         f"allomorph {label or g} ({g})")
+                         f"{field} on allomorph {label or g} ({g})")
     return tuple(lines) if len(lines) > 1 else ()
 
 
