@@ -25437,7 +25437,7 @@ def _repair_adhoc_prohib_refs(context, target, picks, dropped, skips):
     writes = 0
     for src_rule in _rules_enumerate_all(source):
         g = _guid_str_from(src_rule)
-        class_name = getattr(src_rule, "ClassName", None)
+        class_name = _class_name_of(src_rule)
         if class_name not in ("MoAlloAdhocProhib", "MoMorphAdhocProhib"):
             continue
         if picks is not None and g not in picks:
