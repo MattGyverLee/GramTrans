@@ -782,10 +782,7 @@ def build_pos_grouped_inventory(source, target=None, want_affix: bool = True,
         any_placed = False
 
         for msa in msas:
-            try:
-                class_name = msa.ClassName
-            except (AttributeError, TypeError):
-                class_name = None
+            class_name = _rule_class_name(msa) or None
 
             if want_affix and class_name == "MoInflAffMsa":
                 try:
@@ -1354,10 +1351,7 @@ def build_skeleton_inventory(
             msas = []
 
         for msa in msas:
-            try:
-                class_name = msa.ClassName
-            except (AttributeError, TypeError):
-                continue
+            class_name = _rule_class_name(msa)
             if class_name != "MoInflAffMsa":
                 continue
             msa_c = _cast(msa, "IMoInflAffMsa")
@@ -1415,10 +1409,7 @@ def build_skeleton_inventory(
         except (AttributeError, TypeError):
             msas = []
         for msa in msas:
-            try:
-                class_name = msa.ClassName
-            except (AttributeError, TypeError):
-                continue
+            class_name = _rule_class_name(msa)
             if class_name not in ("MoInflAffMsa", "MoUnclassifiedAffixMsa"):
                 continue
             msa_c = _cast(msa, "IMoInflAffMsa") if class_name == "MoInflAffMsa" \
@@ -1456,10 +1447,7 @@ def build_skeleton_inventory(
         except (AttributeError, TypeError):
             msas = []
         for msa in msas:
-            try:
-                cn = msa.ClassName
-            except (AttributeError, TypeError):
-                continue
+            cn = _rule_class_name(msa)
             if cn not in ("MoInflAffMsa", "MoUnclassifiedAffixMsa"):
                 continue
             mc = _cast(msa, "IMoInflAffMsa") if cn == "MoInflAffMsa" \
@@ -1757,10 +1745,7 @@ def build_deps_inventory(
         except (AttributeError, TypeError):
             msas = []
         for msa in msas:
-            try:
-                class_name = msa.ClassName
-            except (AttributeError, TypeError):
-                continue
+            class_name = _rule_class_name(msa)
             if class_name not in ("MoInflAffMsa", "MoUnclassifiedAffixMsa"):
                 continue
             msa_c = _cast(msa, "IMoInflAffMsa") if class_name == "MoInflAffMsa" \
@@ -1792,10 +1777,7 @@ def build_deps_inventory(
         except (AttributeError, TypeError):
             msas = []
         for msa in msas:
-            try:
-                class_name = msa.ClassName
-            except (AttributeError, TypeError):
-                continue
+            class_name = _rule_class_name(msa)
             # FR-013: only MoStemMsa on a stem entry; others skipped, not recast.
             if class_name != "MoStemMsa":
                 continue
@@ -3072,20 +3054,33 @@ def _rule_label(obj) -> str:
     except (AttributeError, TypeError):
         pass
     # Synthesized fallback using subclass + guid prefix
-    class_name = getattr(obj, "class_name",
-                         getattr(obj, "ClassName", None)) or "Rule"
+    class_name = _rule_class_name(obj) or "Rule"
     guid = _rule_guid(obj)
     return f"{class_name}({guid[:8]})" if guid else class_name
 
 
 def _rule_class_name(obj) -> str:
-    """ClassName of a rule object, guarded for fakes."""
+    """ClassName of an object via the ICmObject ladder, "" when unreadable.
+
+    A live wrapper may hide the static ``ClassName`` (#977); reading it raw
+    treated the object as classless and silently skipped identity guards.
+    "" is the explicit unreadable answer -- callers must not read it as a
+    class. Fakes fall back to ``class_name``/``ClassName``."""
     try:
         from SIL.LCModel import ICmObject
-        return ICmObject(obj).ClassName
-    except Exception:  # noqa: BLE001
-        return getattr(obj, "class_name",
-                       getattr(obj, "ClassName", "")) or ""
+        name = ICmObject(obj).ClassName
+        if isinstance(name, str) and name:
+            return name
+    except Exception:  # noqa: BLE001 -- fall through to the fake ladder
+        pass
+    for attr in ("class_name", "ClassName"):
+        try:
+            name = getattr(obj, attr, None)
+        except Exception:  # noqa: BLE001 -- unreadable, not absent
+            return ""
+        if isinstance(name, str) and name:
+            return name
+    return ""
 
 
 def _rule_target_status(obj_guid: str, target_guids: set,

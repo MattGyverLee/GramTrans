@@ -52,7 +52,8 @@ def test_late_pos_miss_records_concrete_msa_owner_kind(monkeypatch):
     monkeypatch.setattr(
         categories,
         "_class_name_of",
-        lambda obj: "MoInflAffixMsa" if obj is s_msa else None,
+        lambda obj: ("MoInflAffixMsa" if obj is s_msa
+                     else "MoEndoCompound" if obj is src_rule else None),
     )
     monkeypatch.setattr(categories, "_cast_rule_concrete", lambda r: r)
     monkeypatch.setattr(categories, "_cast_to_concrete", lambda o: o)

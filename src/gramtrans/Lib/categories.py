@@ -879,7 +879,7 @@ def _match_collection_child(child, candidates, child_class, ws_handles,
     """
     if not candidates:
         return None
-    declared = getattr(_unwrap_lcm(child), "ClassName", None) or child_class
+    declared = _class_name_of(_unwrap_lcm(child)) or child_class
     object_class = str(declared) if declared else ""
     if not object_class or not _guid_str_from(child):
         # `resolve_match` keys every `MatchBasisRecord` by the source GUID and
@@ -1784,7 +1784,7 @@ def inflection_features_type_dependencies(piece):
     CAST DISCIPLINE: `FeatureGetAll()` yields base `IFsFeatDefn` proxies, on
     which the complex-only `TypeRA` is invisible until cast."""
     raw = _unwrap_lcm(piece)
-    if getattr(raw, "ClassName", None) != "FsComplexFeature":
+    if _class_name_of(raw) != "FsComplexFeature":
         return ()
     src_type = getattr(_cast_lcm(raw, "IFsComplexFeature"), "TypeRA", None)
     type_guid = _guid_str_from(src_type) if src_type is not None else ""
@@ -2128,7 +2128,7 @@ def inflection_features_execute_action(action: PlannedAction, context: RunContex
     sl = cache.ServiceLocator
     ws_map = _ws_map_dict(ws_mapping)
 
-    src_class = getattr(src_feat, "ClassName", None)
+    src_class = _class_name_of(src_feat)
 
     def _maybe_sink_infl_feat_create_failed(detail: str):
         """Issue #673: Create/Add failures must reach exec_skips (#138) when wired."""
@@ -2553,7 +2553,7 @@ def _stash_complex_feature_type_ref(piece, context):
     if ref_map is None:
         return
     raw = _unwrap_lcm(piece)
-    if getattr(raw, "ClassName", None) != "FsComplexFeature":
+    if _class_name_of(raw) != "FsComplexFeature":
         return
     feat_guid = _guid_str_from(piece)
     if not feat_guid:
@@ -2636,7 +2636,11 @@ def _classify_complex_type_ra(target, feat_guid, type_guid, *,
                     f"complex feature {feat_guid} is not in the target "
                     "MsFeatureSystemOA.FeaturesOC; TypeRA not wired")
     else:
-        cls = getattr(tgt_feat, "ClassName", None)
+        cls = _class_name_of(tgt_feat)
+        if cls is None and _is_dotnet(tgt_feat):
+            return (TYPE_RA_CONFLICT, tgt_feat, tgt_type,
+                    f"target object {feat_guid} ClassName could not be read; "
+                    "refusing to wire TypeRA onto an unverified class")
         if cls is not None and cls != "FsComplexFeature":
             return (TYPE_RA_CONFLICT, tgt_feat, tgt_type,
                     f"target object {feat_guid} is {cls}, not FsComplexFeature;"
@@ -6930,7 +6934,7 @@ def adhoc_compound_rules_enumerate_source(context, selection):
     # to exist in the target before MembersOC is populated.  Sort group nodes
     # (MoAdhocProhibGr) last so all children are created first — lowest-risk
     # ordering fix that works within the existing sequential execute_action loop.
-    results.sort(key=lambda o: 1 if getattr(o, "ClassName", "") == "MoAdhocProhibGr" else 0)
+    results.sort(key=lambda o: 1 if _class_name_of(o) == "MoAdhocProhibGr" else 0)
     return results
 
 
@@ -8490,11 +8494,7 @@ def _resolve_target_pos_by_natural_key(target, src_pos, source_handle):
 def _pos_class_name(obj):
     """Best-effort real `ClassName` for a POS-owner probe (host-free fallback
     to a duck-typed `ClassName`/`class_name` attribute)."""
-    try:
-        from SIL.LCModel import ICmObject
-        return ICmObject(obj).ClassName
-    except Exception:
-        return getattr(obj, "ClassName", getattr(obj, "class_name", None))
+    return _class_name_of(obj)
 
 
 def _owner_is_pos(owner) -> bool:
@@ -11459,13 +11459,54 @@ def _dispatch_allomorph_subclass(class_name):
 
 
 def _class_name_of(obj):
-    """Best-effort LCM ClassName, host-free fallback to a `ClassName`/
-    `class_name` attribute on fakes."""
+    """Best-effort LCM ClassName, or None when unreadable.
+
+    The one ClassName ladder for this module (ClassName-unreadable ratchet,
+    #947-#979): a live object's static pythonnet wrapper may hide
+    ``ClassName``, so read it through ``ICmObject`` first; host-free fakes
+    fall back to a ``ClassName``/``class_name`` attribute. ``None`` means
+    UNREADABLE -- callers making an identity decision must refuse, report,
+    or cast-verify (``_class_ok_unreadable``), never treat it as absent,
+    a match, or a mismatch by silence. A read that raises on the fake
+    fallback also yields None rather than propagating a proxy error into
+    a dispatch branch."""
     try:
         from SIL.LCModel import ICmObject
-        return ICmObject(obj).ClassName
-    except Exception:
-        return getattr(obj, "ClassName", getattr(obj, "class_name", None))
+        name = ICmObject(obj).ClassName
+        if isinstance(name, str) and name:
+            return name
+    except Exception:  # noqa: BLE001 -- fall through to the fake ladder
+        pass
+    for attr in ("ClassName", "class_name"):
+        try:
+            name = getattr(obj, attr, None)
+        except Exception:  # noqa: BLE001 -- unreadable, not absent
+            return None
+        if isinstance(name, str) and name:
+            return name
+    return None
+
+
+def _class_ok_unreadable(obj, expect_class, *, fake_ok=True):
+    """Whether ``obj`` may serve where ``expect_class`` is required.
+
+    Readable ClassName must equal ``expect_class``. When ClassName is
+    unreadable on a live LCM object, verify by interface cast -- unreadable
+    is neither a match nor a mismatch until the cast decides. Host-free
+    fakes without ClassName pass only when ``fake_ok`` (offline tolerance
+    of the GUID/natural-key guards); enumeration sweeps pass
+    ``fake_ok=False`` so an unclassifiable member is not swept in."""
+    if not expect_class:
+        return True
+    cn = _class_name_of(obj)
+    if cn == expect_class:
+        return True
+    if cn is not None:
+        return False
+    if not _is_dotnet(obj):
+        return fake_ok
+    casted = _cast_lcm(obj, "I" + str(expect_class))
+    return casted is not obj
 
 
 # ----------------------------------------------------------------------------
@@ -13206,23 +13247,9 @@ def _resolve_process_referent(context, src_obj, identity_remap,
 
 
 def _natural_key_out_of_scope_class_ok(matched, expect_class):
-    """Whether a natural-key hit may be accepted outside a ``by_guid`` dict.
-
-    Readable ``ClassName`` must equal ``expect_class``. When ``ClassName`` is
-    unreadable on a live LCM object, verify via interface cast so a
-    roster-admitted natural-key match is not discarded (issue #957). Host-free
-    fakes
-    without ``ClassName`` still pass, matching the offline tolerance of
-    ``_class_matches``."""
-    cn = _class_name_of(matched)
-    if cn == expect_class:
-        return True
-    if isinstance(cn, str):
-        return False
-    if not _is_dotnet(matched):
-        return True
-    casted = _cast_lcm(matched, "I" + str(expect_class))
-    return casted is not matched
+    """Natural-key hit outside a ``by_guid`` dict (#957): shared
+    unreadable-ClassName posture, fakes tolerated."""
+    return _class_ok_unreadable(matched, expect_class)
 
 
 def _resolve_scoped_referent(context, src_ref, by_guid, expect_class):
@@ -16929,15 +16956,19 @@ def _class_matches(obj, expected_class):
     import logging as _logging
     _log_cm = _logging.getLogger("gramtrans.Lib.categories")
     wanted = (expected_class,) if isinstance(expected_class, str)         else tuple(expected_class)
-    try:
-        name = getattr(obj, "ClassName", None)
-    except Exception as exc:  # noqa: BLE001 -- unreadable != absent
-        _log_cm.warning(
-            "_class_matches: could not read ClassName (%s: %s); "
-            "treating as non-match",
-            type(exc).__name__, exc)
-        return False
-    if not isinstance(name, str):
+    name = _class_name_of(obj)
+    if name is None:
+        # A ClassName read that RAISES is a read failure, not a classless
+        # fake (#951): refuse even offline. Absent/non-string on a fake
+        # keeps the offline tolerance below.
+        try:
+            getattr(obj, "ClassName", None)
+        except Exception as exc:  # noqa: BLE001 -- unreadable != absent
+            _log_cm.warning(
+                "_class_matches: could not read ClassName (%s: %s); "
+                "treating as non-match",
+                type(exc).__name__, exc)
+            return False
         if _is_dotnet(obj):
             _log_cm.warning(
                 "_class_matches: live object has no string ClassName "
@@ -16982,7 +17013,7 @@ def _resolve_target_by_guid(target, guid, expected_class=None):
             _logging.getLogger("gramtrans.Lib.categories").warning(
                 "_resolve_target_by_guid: guid %s resolved to class %s, "
                 "expected %s -- treating as unresolved",
-                guid, getattr(found, "ClassName", None), expected_class)
+                guid, _class_name_of(found), expected_class)
             return None
         return found
     except Exception as exc:  # noqa: BLE001 -- absent repo / bad guid -> unresolved
@@ -18606,7 +18637,7 @@ def _natural_key_object_class(piece, category):
         return "PhPhoneme"
     if category is GrammarCategory.NATURAL_CLASSES:
         obj = _unwrap_lcm(piece)
-        name = getattr(obj, "ClassName", None) or getattr(piece, "ClassName", None)
+        name = _class_name_of(obj) or _class_name_of(piece)
         name = str(name) if name else ""
         return name if name in ("PhNCSegments", "PhNCFeatures") else ""
     return ""
@@ -20207,16 +20238,15 @@ def natural_classes_execute_action(action, context, ws_mapping, tag):
     cache = getattr(target, "Cache")
     owner = cache.LangProject.PhonologicalDataOA.NaturalClassesOS
     # Branch on subtype via ClassName.
-    try:
-        class_name = ICmObject(src_nc).ClassName
-    except (AttributeError, TypeError) as _cast_exc:
+    class_name = _class_name_of(src_nc)
+    if class_name is None:
         # #27: the default picks the PhNCSegments factory; log it so a
         # wrong-subtype pick is visible in the run log, not silent.
         import logging as _logging
         _logging.getLogger("gramtrans.Lib.categories").warning(
-            "natural_classes_execute_action: ICmObject(...).ClassName cast "
-            "failed for guid=%s obj=%r: %r -- defaulting to PhNCSegments",
-            src_guid, src_nc, _cast_exc,
+            "natural_classes_execute_action: ClassName unreadable "
+            "for guid=%s obj=%r -- defaulting to PhNCSegments",
+            src_guid, src_nc,
         )
         class_name = "PhNCSegments"
     factory_iface = IPhNCFeaturesFactory if class_name == "PhNCFeatures" else IPhNCSegmentsFactory
@@ -21101,10 +21131,7 @@ def _drain_phon_rule_stratum_wiring(context, target, tag):
             continue
         tgt_rr = _cast_phon_rule_for_stratum_wiring(tgt_rule)
         if tgt_rr is None:
-            try:
-                class_name = ICmObject(tgt_rule).ClassName
-            except (AttributeError, TypeError):
-                class_name = "PhSegmentRule"
+            class_name = _class_name_of(tgt_rule) or "PhSegmentRule"
             for strat_attr, sg in (("InitialStratumRA", initial_sg),
                                    ("FinalStratumRA", final_sg)):
                 if sg is None:
@@ -21233,9 +21260,13 @@ def phonological_rules_dependencies(piece):
         branching; boundary cells contribute no hard dependency."""
         if cell is None:
             return
-        try:
-            cn = ICmObject(cell).ClassName
-        except (AttributeError, TypeError):
+        cn = _class_name_of(cell)
+        if cn is None:
+            if _is_dotnet(cell):
+                import logging as _logging
+                _logging.getLogger("gramtrans.Lib.categories").warning(
+                    "_collect_cell: ClassName unreadable for cell %r; "
+                    "its referent dependency is not collected", cell)
             return
         if cn == "PhSimpleContextSeg":
             try:
@@ -21808,7 +21839,7 @@ def _phon_rule_fingerprint(raw_rule, map_cell_ref=None, map_rc_ref=None):
         final = getattr(raw_rule, "FinalStratumRA", None)
         disabled = getattr(raw_rule, "Disabled", None)
         return (
-            getattr(raw_rule, "ClassName", None),
+            _class_name_of(raw_rule),
             getattr(raw_rule, "Direction", None),
             bool(disabled) if disabled is not None else None,
             _guid_str_from(initial) if initial is not None else None,
@@ -21840,9 +21871,8 @@ def _phon_rule_fingerprint(raw_rule, map_cell_ref=None, map_rc_ref=None):
     def _cell_fp(cell):
         if cell is None:
             return None
-        try:
-            cn = ICmObject(cell).ClassName
-        except (AttributeError, TypeError):
+        cn = _class_name_of(cell)
+        if cn is None:
             return ("unknown", None)
         if cn == "PhSimpleContextSeg":
             try:
@@ -21898,10 +21928,7 @@ def _phon_rule_fingerprint(raw_rule, map_cell_ref=None, map_rc_ref=None):
                 return ("Iter", None, None, None)
         return ("other", cn)
 
-    try:
-        class_name = ICmObject(raw_rule).ClassName
-    except (AttributeError, TypeError):
-        class_name = None
+    class_name = _class_name_of(raw_rule)
 
     disabled = getattr(raw_rule, "Disabled", None)
     direction = getattr(raw_rule, "Direction", None)
@@ -23285,10 +23312,12 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
             if cell is None:
                 continue
             yield cell
-            try:
-                cn = ICmObject(cell).ClassName
-            except (AttributeError, TypeError):
-                cn = ""
+            cn = _class_name_of(cell) or ""
+            if not cn and _is_dotnet(cell):
+                import logging as _logging
+                _logging.getLogger("gramtrans.Lib.categories").warning(
+                    "_walk_context_cells: ClassName unreadable for cell %r; "
+                    "nested members are not walked", cell)
             if cn == "PhSequenceContext":
                 try:
                     yield from _walk_context_cells(IPhSequenceContext(cell).MembersRS)
@@ -23305,10 +23334,7 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     def _collect_nc_constraints(context_seq):
         """Yield (constraint_obj, constraint_guid) from NC contexts in seq."""
         for cell in _walk_context_cells(context_seq):
-            try:
-                cn = ICmObject(cell).ClassName
-            except (AttributeError, TypeError):
-                cn = ""
+            cn = _class_name_of(cell) or ""
             if cn != "PhSimpleContextNC":
                 continue
             try:
@@ -23488,15 +23514,14 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
     def _copy_context_cell(src_cell, owner_collection):
         """Create one context cell GUID-preserving into owner_collection."""
         cell_guid = _guid_str_from(src_cell)
-        try:
-            cn = ICmObject(src_cell).ClassName
-        except (AttributeError, TypeError) as _cast_exc:
-            # #27 sibling: log the cast failure before defaulting the factory.
+        cn = _class_name_of(src_cell)
+        if cn is None:
+            # #27 sibling: log the unreadable class before defaulting the factory.
             import logging as _logging
             _logging.getLogger("gramtrans.Lib.categories").warning(
-                "_copy_context_cell: ICmObject(...).ClassName cast failed for "
-                "guid=%s obj=%r: %r -- defaulting to PhSimpleContextSeg",
-                cell_guid, src_cell, _cast_exc,
+                "_copy_context_cell: ClassName unreadable for "
+                "guid=%s obj=%r -- defaulting to PhSimpleContextSeg",
+                cell_guid, src_cell,
             )
             cn = "PhSimpleContextSeg"
 
@@ -23710,15 +23735,14 @@ def _phon_rule_apply_body(src_rule, new_rule, class_name, source, target,
         if src_ctx_oa is None:
             return
         ctx_guid = _guid_str_from(src_ctx_oa)
-        try:
-            cn = ICmObject(src_ctx_oa).ClassName
-        except (AttributeError, TypeError) as _cast_exc:
-            # #27 sibling: log the cast failure before defaulting the branch.
+        cn = _class_name_of(src_ctx_oa)
+        if cn is None:
+            # #27 sibling: log the unreadable class before defaulting the branch.
             import logging as _logging
             _logging.getLogger("gramtrans.Lib.categories").warning(
-                "_copy_rhs_oa_context: ICmObject(...).ClassName cast failed "
-                "for guid=%s obj=%r: %r -- defaulting to PhSimpleContextSeg",
-                ctx_guid, src_ctx_oa, _cast_exc,
+                "_copy_rhs_oa_context: ClassName unreadable "
+                "for guid=%s obj=%r -- defaulting to PhSimpleContextSeg",
+                ctx_guid, src_ctx_oa,
             )
             cn = "PhSimpleContextSeg"
 
@@ -24288,14 +24312,20 @@ def _execute_phon_rule_structural_update(overwrite, source, target, report_sink,
         )
         return []
 
-    try:
-        src_class = ICmObject(src_rule).ClassName
-    except (AttributeError, TypeError):
-        src_class = "PhRegularRule"
-    try:
-        tgt_class = ICmObject(tgt_rule).ClassName
-    except (AttributeError, TypeError):
-        tgt_class = "PhRegularRule"
+    src_class = _class_name_of(src_rule)
+    tgt_class = _class_name_of(tgt_rule)
+    if src_class is None or tgt_class is None:
+        if _is_dotnet(src_rule) or _is_dotnet(tgt_rule):
+            # Unreadable is not "same class": rebuilding across an
+            # unverified concrete type could clear the wrong tree.
+            report_sink.Warning(
+                f"  [{overwrite.category.value}] structural_rebuild: rule "
+                f"guid={src_guid[:8]} ClassName unreadable "
+                f"(source={src_class!r}, target={tgt_class!r}); "
+                "left unchanged")
+            return []
+        src_class = src_class or "PhRegularRule"
+        tgt_class = tgt_class or "PhRegularRule"
     if src_class != tgt_class:
         report_sink.Warning(
             f"  [{overwrite.category.value}] structural_rebuild: rule "
@@ -26195,23 +26225,9 @@ _REPOINT_FIELD = "MsEnvPartOfSpeechRA"
 
 
 def _ref_repoint_referent_class_ok(referent, expect_class):
-    """Whether ``referent`` may serve as the re-point target for ``src_ref``.
-
-    Readable ``ClassName`` must equal ``expect_class``. When ``ClassName`` is
-    unreadable on a live LCM object, verify via interface cast so a GUID-matched
-    object in ``tgt_by_guid`` is not discarded (issue #959). Host-free fakes
-    without ``ClassName`` still pass."""
-    if not expect_class:
-        return True
-    cn = _class_name_of(referent)
-    if cn == expect_class:
-        return True
-    if isinstance(cn, str):
-        return False
-    if not _is_dotnet(referent):
-        return True
-    casted = _cast_lcm(referent, "I" + str(expect_class))
-    return casted is not referent
+    """Re-point target class check (#959): shared unreadable-ClassName
+    posture, fakes tolerated."""
+    return _class_ok_unreadable(referent, expect_class)
 
 
 def _is_mo_affix_allomorph_form(form):
@@ -26244,8 +26260,17 @@ def classify_ref_repoint(src_ref, tgt_ref, tgt_by_guid):
     if tgt_ref is not None:
         if _guid_str_from(tgt_ref) == src_g:
             return REPOINT_NOOP, None
-        if _class_name_of(tgt_ref) == src_cls:
+        tgt_cls = _class_name_of(tgt_ref)
+        if src_cls is not None and tgt_cls == src_cls:
             return REPOINT_SKIP_NOT_STALE, None
+        if src_cls is None or tgt_cls is None:
+            # Unreadable on either side: same-class (not stale) is unproven,
+            # and re-pointing over an unverified referent is unproven too.
+            # Fakes without ClassName keep the offline path only when the
+            # GUID-matched referent below verifies; a live unreadable
+            # referent is refused by _ref_repoint_referent_class_ok.
+            if _is_dotnet(src_ref) or _is_dotnet(tgt_ref):
+                return REPOINT_SKIP_UNRESOLVED, None
     referent = tgt_by_guid.get(src_g)
     if referent is None or not _ref_repoint_referent_class_ok(referent, src_cls):
         return REPOINT_SKIP_UNRESOLVED, None

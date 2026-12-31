@@ -331,9 +331,19 @@ def _owner_class_name(obj):
     child row."""
     try:
         from SIL.LCModel import ICmObject
-        return ICmObject(obj).ClassName
-    except Exception:
-        return getattr(obj, "ClassName", getattr(obj, "class_name", None))
+        name = ICmObject(obj).ClassName
+        if isinstance(name, str) and name:
+            return name
+    except Exception:  # noqa: BLE001 -- fall through to the fake ladder
+        pass
+    for attr in ("ClassName", "class_name"):
+        try:
+            name = getattr(obj, attr, None)
+        except Exception:  # noqa: BLE001 -- unreadable, not absent
+            return None
+        if isinstance(name, str) and name:
+            return name
+    return None
 
 
 def _matches_owner_class(spec, src_owner) -> bool:
@@ -2395,7 +2405,7 @@ def _msenv_spec_key(spec):
     `value` is the value GUID for a closed spec and the frozenset of nested keys
     for a complex one -- so a half-copied nested structure is not mistaken for
     a complete copy."""
-    if getattr(spec, "ClassName", "") == "FsComplexValue":
+    if _owner_class_name(spec) == "FsComplexValue":
         cx = _cast_ifs_complex_value(spec)
         value = frozenset(_msenv_spec_key(sp) for sp in _nested_specs(cx))
         return _references._guid_str(getattr(cx, "FeatureRA", None)), value
@@ -2464,7 +2474,7 @@ def _complex_spec_resolves(target, spec) -> bool:
     """True when complex `spec`'s feature and everything nested under it exist
     in the target, i.e. flexicon's write will carry it. Preview-only: Move looks
     at what actually arrived instead."""
-    if getattr(spec, "ClassName", "") != "FsComplexValue":
+    if _owner_class_name(spec) != "FsComplexValue":
         return False
     cx = _cast_ifs_complex_value(spec)
     feat_guid = _references._guid_str(getattr(cx, "FeatureRA", None))
@@ -2477,7 +2487,7 @@ def _complex_spec_resolves(target, spec) -> bool:
     except (AttributeError, TypeError):
         return False
     for sp in nested:
-        if getattr(sp, "ClassName", "") == "FsComplexValue":
+        if _owner_class_name(sp) == "FsComplexValue":
             if not _complex_spec_resolves(target, sp):
                 return False
             continue
