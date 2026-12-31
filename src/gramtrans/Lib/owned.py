@@ -1636,6 +1636,121 @@ def _target_phonological_environments(target) -> list:
         return []
 
 
+# ============================================================================
+# Issue #283 -- decide each hung field ONCE; Move applies the decision
+# ============================================================================
+#
+# Each allomorph-hung field used to be implemented twice: a Preview twin
+# deciding LINK/CREATE/REPORT_DROPPED and a Move twin re-deciding the same
+# question before writing. The twins diverged repeatedly (see the T094 /
+# #146 / #172 notes in the legs below). Now each field has ONE decision
+# core (`_decide_*`) that both twins call, the Preview twin records its
+# decision (including REPORT_DROPPED, with the reason) on the plan, and
+# the Move twin first consults that planned record (`_planned_hung_record`,
+# the #287 index on the run context): a planned refusal is re-emitted
+# verbatim and never reopened by a target that changed since Preview, and
+# a planned LINK whose target vanished is reported as a stale plan rather
+# than silently re-decided. With no planned record (owner never planned),
+# Move applies the shared core's fresh decision -- Preview decided
+# nothing, so nothing is reopened. Copying content still reads the source;
+# only the DECISION is planned.
+
+def _planned_hung_record(ctx, owner_guid, field_name, item_guid):
+    """Preview's planned record for one hung-field item, or None (#283/#287)."""
+    index = getattr(ctx, "_planned_reference_decisions", None)
+    if not index or not item_guid:
+        return None
+    return index.get(((owner_guid or "").lower(), field_name,
+                      (item_guid or "").lower()))
+
+
+def _hung_record(owner_kind, owner_guid, field_name, action, src_item,
+                 target_item=None, reason=""):
+    """One hung-field decision record, carrying what Move needs to apply
+    it without re-deciding (target GUID + refusal reason, #287)."""
+    return ReferenceDecisionRecord(
+        owner_kind=owner_kind, owner_guid=owner_guid, field_name=field_name,
+        action=action,
+        item_name=_references._item_label(src_item) if src_item is not None else "",
+        item_guid=_references._guid_str(src_item) if src_item is not None else "",
+        target_guid=(_references._guid_str(target_item)
+                     if target_item is not None else ""),
+        reason=reason,
+    )
+
+
+def _decide_env_links(src_envs, ctx):
+    """The ONE PhoneEnvRC/PositionRS decision: ``[(src_env, target_env|None)]``
+    in source order, resolving against the target's flat environment list
+    by GUID. Never creates an environment (contract non-goal)."""
+    target_envs = _target_phonological_environments(getattr(ctx, "target_handle", None))
+    return [
+        (src_env, next(
+            (e for e in target_envs
+             if _references._guid_str(e) == _references._guid_str(src_env)),
+            None))
+        for src_env in src_envs
+    ]
+
+
+def _apply_env_decisions(decisions, new_coll, ctx, dropped, *, owner_kind,
+                         owner_guid, owner_label, field_name, absent_reason):
+    """Move leg shared by PhoneEnvRC/PositionRS: apply each planned (or
+    freshly decided) env decision -- link, or report the refusal."""
+    for src_env, target_env in decisions:
+        env_guid = _references._guid_str(src_env)
+        planned = _planned_hung_record(ctx, owner_guid, field_name, env_guid)
+        if planned is not None and planned.action == ReferenceAction.REPORT_DROPPED:
+            _append_owned_drop(dropped, DroppedItemRecord(
+                owner_kind=owner_kind, owner_guid=owner_guid,
+                owner_label=owner_label, field_name=field_name,
+                item_name=_references._item_label(src_env),
+                item_guid=env_guid,
+                reason=planned.reason or absent_reason(src_env),
+            ), ctx)
+            continue
+        if target_env is not None:
+            _link_resolved_item(
+                dropped, new_coll, target_env, src_env,
+                owner_kind=owner_kind, owner_guid=owner_guid,
+                owner_label=owner_label, field_name=field_name, ctx=ctx)
+            continue
+        reason = absent_reason(src_env)
+        if planned is not None and planned.action == ReferenceAction.LINK:
+            reason = (f"planned LINK target absent at Move time; {reason} "
+                      "(stale plan -- re-run Preview)")
+        _append_owned_drop(dropped, DroppedItemRecord(
+            owner_kind=owner_kind, owner_guid=owner_guid,
+            owner_label=owner_label, field_name=field_name,
+            item_name=_references._item_label(src_env),
+            item_guid=env_guid, reason=reason,
+        ), ctx)
+
+
+def _plan_env_decisions(decisions, ctx, dropped, *, owner_kind, owner_guid,
+                        owner_label, field_name, absent_reason):
+    """Preview leg shared by PhoneEnvRC/PositionRS: record each decision
+    (LINK or REPORT_DROPPED-with-reason) and report each refusal."""
+    records = []
+    for src_env, target_env in decisions:
+        if target_env is not None:
+            records.append(_hung_record(
+                owner_kind, owner_guid, field_name, ReferenceAction.LINK,
+                src_env, target_env))
+            continue
+        reason = absent_reason(src_env)
+        records.append(_hung_record(
+            owner_kind, owner_guid, field_name,
+            ReferenceAction.REPORT_DROPPED, src_env, reason=reason))
+        _report_owned_plan_drop(dropped, DroppedItemRecord(
+            owner_kind=owner_kind, owner_guid=owner_guid,
+            owner_label=owner_label, field_name=field_name,
+            item_name=_references._item_label(src_env),
+            item_guid=_references._guid_str(src_env), reason=reason,
+        ), ctx)
+    return records
+
+
 def _link_resolved_item(dropped, coll, target_item, src_item, *, owner_kind,
                         owner_guid, owner_label, field_name, ctx=None) -> None:
     """`coll.Add(target_item)` with read-back; report failures (#316, #851).
@@ -1690,39 +1805,28 @@ def _drop_failed_write(dropped, exc, src_item, *, owner_kind, owner_guid,
         reason=reason), ctx)
 
 
+
 def _reproduce_phone_env_rc(src_allo, new_allo, ctx, dropped) -> None:
     """Link each of `src_allo.PhoneEnvRC`'s members to its target-project
     counterpart by GUID, or report it dropped -- never creates an
-    environment (contract non-goal)."""
+    environment (contract non-goal). Issue #283: applies the ONE
+    `_decide_env_links` decision (and Preview's planned record when the
+    run context carries one) instead of re-deciding in a Move twin."""
     src_allo = _cast_allomorph_for_hung_data(src_allo)
     new_allo = _cast_allomorph_for_hung_data(new_allo)
     src_envs = list(getattr(src_allo, "PhoneEnvRC", None) or [])
     if not src_envs:
         return
-    owner_guid = _references._guid_str(src_allo)
-    owner_label = _references._item_label(src_allo)
-    target_envs = _target_phonological_environments(ctx.target_handle)
-    new_coll = getattr(new_allo, "PhoneEnvRC", None)
-    for src_env in src_envs:
-        env_guid = _references._guid_str(src_env)
-        target_env = next(
-            (e for e in target_envs if _references._guid_str(e) == env_guid), None)
-        if target_env is not None:
-            _link_resolved_item(
-                dropped, new_coll, target_env, src_env,
-                owner_kind="MoForm", owner_guid=owner_guid, owner_label=owner_label,
-                field_name="PhoneEnvRC", ctx=ctx)
-            continue
-        label = _references._item_label(src_env) or env_guid
-        _append_owned_drop(dropped, DroppedItemRecord(
-            owner_kind="MoForm",
-            owner_guid=owner_guid,
-            owner_label=owner_label,
-            field_name="PhoneEnvRC",
-            item_name=_references._item_label(src_env),
-            item_guid=env_guid,
-            reason=f"environment {label} not present in target",
-        ), ctx)
+    _apply_env_decisions(
+        _decide_env_links(src_envs, ctx),
+        getattr(new_allo, "PhoneEnvRC", None), ctx, dropped,
+        owner_kind="MoForm", owner_guid=_references._guid_str(src_allo),
+        owner_label=_references._item_label(src_allo),
+        field_name="PhoneEnvRC",
+        absent_reason=lambda e: (
+            f"environment {_references._item_label(e) or _references._guid_str(e)}"
+            " not present in target"),
+    )
 
 
 def _owner_of(obj):
@@ -1769,17 +1873,16 @@ def _resolve_target_pos_by_guid(target, pos_guid: str, *, src_pos=None,
         target, pos_guid, src_pos=src_pos, source_handle=source_handle)
 
 
-def _reproduce_stem_name_ra(src_allo, new_allo, ctx, dropped) -> None:
-    """Resolve `src_allo.StemNameRA` against the OWNING POS's own
-    `StemNamesOC` in the target (POS-scoped, not a single global list), or
-    report it dropped (REPORT-only -- no StemName is ever created here)."""
-    src_allo = _cast_allomorph_for_hung_data(src_allo)
-    new_allo = _cast_allomorph_for_hung_data(new_allo)
-    src_sn = getattr(src_allo, "StemNameRA", None)
+
+def _decide_stem_name_ra(src_allo, ctx):
+    """The ONE StemNameRA decision (#283): ``(src_sn, target_sn, reason)``
+    -- resolve against the OWNING POS's own `StemNamesOC` in the target
+    (POS-scoped, not a single global list), REPORT-only when unresolvable
+    (no StemName is ever created here). ``src_sn`` is None when the source
+    field is unset (no decision to make)."""
+    src_sn = getattr(_cast_allomorph_for_hung_data(src_allo), "StemNameRA", None)
     if src_sn is None:
-        return
-    owner_guid = _references._guid_str(src_allo)
-    owner_label = _references._item_label(src_allo)
+        return None, None, ""
     sn_guid = _references._guid_str(src_sn)
     src_pos = _owner_of(src_sn)
     pos_guid = _references._guid_str(src_pos) if src_pos is not None else ""
@@ -1787,35 +1890,52 @@ def _reproduce_stem_name_ra(src_allo, new_allo, ctx, dropped) -> None:
     # category is passed on for the natural key and cast where the key is
     # computed -- identity first, always.
     target_pos = _resolve_target_pos_by_guid(
-        ctx.target_handle, pos_guid, src_pos=src_pos,
+        getattr(ctx, "target_handle", None), pos_guid, src_pos=src_pos,
         source_handle=getattr(ctx, "source_handle", None))
-    target_sn = None
     if target_pos is not None:
         for sn in getattr(target_pos, "StemNamesOC", None) or []:
             if _references._guid_str(sn) == sn_guid:
-                target_sn = sn
-                break
+                return src_sn, sn, ""
+        return src_sn, None, "stem name not found in target POS's StemNamesOC"
+    return src_sn, None, "stem name's owning POS not resolvable in target"
+
+
+def _reproduce_stem_name_ra(src_allo, new_allo, ctx, dropped) -> None:
+    """Move leg of StemNameRA (#283): apply the ONE `_decide_stem_name_ra`
+    decision (and Preview's planned record when present)."""
+    src_allo = _cast_allomorph_for_hung_data(src_allo)
+    new_allo = _cast_allomorph_for_hung_data(new_allo)
+    src_sn, target_sn, reason = _decide_stem_name_ra(src_allo, ctx)
+    if src_sn is None:
+        return
+    owner_guid = _references._guid_str(src_allo)
+    owner_label = _references._item_label(src_allo)
+    sn_guid = _references._guid_str(src_sn)
+    planned = _planned_hung_record(ctx, owner_guid, "StemNameRA", sn_guid)
+    if planned is not None and planned.action == ReferenceAction.REPORT_DROPPED:
+        _append_owned_drop(dropped, DroppedItemRecord(
+            owner_kind="MoForm", owner_guid=owner_guid,
+            owner_label=owner_label, field_name="StemNameRA",
+            item_name=_references._item_label(src_sn), item_guid=sn_guid,
+            reason=planned.reason or reason,
+        ), ctx)
+        return
     if target_sn is not None:
         if __package__:
             from . import categories as _categories
         else:
             import categories as _categories  # type: ignore
-        if _categories._try_wire_allomorph_stem_name_ra(
-                new_allo, target_sn, sn_guid,
-                owner_guid=owner_guid, src_allo=src_allo, dropped=dropped):
-            return
+        _categories._try_wire_allomorph_stem_name_ra(
+            new_allo, target_sn, sn_guid,
+            owner_guid=owner_guid, src_allo=src_allo, dropped=dropped)
         return
-    reason = (
-        "stem name not found in target POS's StemNamesOC" if target_pos is not None
-        else "stem name's owning POS not resolvable in target"
-    )
+    if planned is not None and planned.action == ReferenceAction.LINK:
+        reason = (f"planned LINK target absent at Move time; {reason} "
+                  "(stale plan -- re-run Preview)")
     _append_owned_drop(dropped, DroppedItemRecord(
-        owner_kind="MoForm",
-        owner_guid=owner_guid,
-        owner_label=owner_label,
-        field_name="StemNameRA",
-        item_name=_references._item_label(src_sn),
-        item_guid=sn_guid,
+        owner_kind="MoForm", owner_guid=owner_guid,
+        owner_label=owner_label, field_name="StemNameRA",
+        item_name=_references._item_label(src_sn), item_guid=sn_guid,
         reason=reason,
     ), ctx)
 
@@ -1918,11 +2038,19 @@ def _wipe_stale_apr_dropped_records(dropped, apr_guid) -> None:
     ]
 
 
-def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
-                        dropped, reproduced_guids) -> None:
-    src_apr = _categories()._cast_rule_concrete(src_apr)
-    _wipe_stale_apr_dropped_records(dropped, apr_guid)
+def _decide_apr_members(member_fields, copy_set):
+    """The ONE APR copy-set gate decision (#283):
+    ``(all_present, [(field_name, member), ...missing])`` -- missing
+    members deduped by GUID, first field wins. Both the Preview twin and
+    the Move leg call this; they differ only in how they report/apply.
 
+    NOTE (#283 remainder): the gate reads a copy set that GROWS during
+    the run, so Move cannot simply apply Preview's CREATE record -- an
+    APR refused early in Preview may become reproducible once a later
+    allomorph is copied, and vice versa the record carries no members.
+    The decision LOGIC is single-sourced here; applying the planned
+    record wholesale awaits Deferred Links (triage suggestion)."""
+    missing = []
     missing_seen: set = set()
     all_present = True
     for field_name, member in member_fields:
@@ -1932,15 +2060,26 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
         all_present = False
         if m_guid and m_guid not in missing_seen:
             missing_seen.add(m_guid)
-            _append_owned_drop(dropped, DroppedItemRecord(
-                owner_kind="MoAlloAdhocProhib",
-                owner_guid=apr_guid,
-                owner_label="",
-                field_name=field_name,
-                item_name=_references._item_label(member),
-                item_guid=m_guid,
-                reason="member not in copy set",
-            ), ctx)
+            missing.append((field_name, member))
+    return all_present, missing
+
+
+def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
+                        dropped, reproduced_guids) -> None:
+    src_apr = _categories()._cast_rule_concrete(src_apr)
+    _wipe_stale_apr_dropped_records(dropped, apr_guid)
+
+    all_present, missing = _decide_apr_members(member_fields, copy_set)
+    for field_name, member in missing:
+        _append_owned_drop(dropped, DroppedItemRecord(
+            owner_kind="MoAlloAdhocProhib",
+            owner_guid=apr_guid,
+            owner_label="",
+            field_name=field_name,
+            item_name=_references._item_label(member),
+            item_guid=_references._guid_str(member),
+            reason="member not in copy set",
+        ), ctx)
     if not all_present:
         return
 
@@ -2181,15 +2320,74 @@ def _resolve_or_create_msenv_pos(src_pos, ctx, tag, resolver_cache):
     return target_pos
 
 
-def _reproduce_msenv_pos_ra(src_allo, new_allo, ctx, tag, resolver_cache,
-                            dropped) -> None:
-    """Move leg for `MsEnvPartOfSpeechRA` (US1). Empty source -> no-op
-    (FR-005/G2). Resolves/creates the target POS and points the new allomorph
-    at it; an uncreatable POS is REPORT_DROPPED (never-silent, G1)."""
+
+_MSENV_POS_UNCREATABLE_REASON = "target POS not present and could not be created"
+
+
+def _decide_msenv_pos_ra(src_allo, ctx, planned_guids=()):
+    """The ONE MsEnvPartOfSpeechRA decision (#283):
+    ``(src_pos, action, target_pos)`` -- LINK when the POS is already
+    present (identity THEN natural key, T094 -- the same verdict
+    `categories.resolve_or_create_target_pos` reaches) or planned for
+    creation by an earlier allomorph this run (#146), CREATE when
+    absent-but-creatable, REPORT_DROPPED when uncreatable. ``src_pos``
+    is None when the source field is unset."""
     src_pos = getattr(_cast_moaffix_allomorph(src_allo),
                       "MsEnvPartOfSpeechRA", None)
     if src_pos is None:
+        return None, None, None
+    pos_guid = _references._guid_str(src_pos)
+    target_pos = _resolve_target_pos_by_guid(
+        getattr(ctx, "target_handle", None), pos_guid, src_pos=src_pos,
+        source_handle=getattr(ctx, "source_handle", None))
+    if target_pos is not None:
+        return src_pos, ReferenceAction.LINK, target_pos
+    if pos_guid and pos_guid in planned_guids:
+        return src_pos, ReferenceAction.LINK, None
+    if _categories().target_has_pos_create_infra(getattr(ctx, "target_handle", None)):
+        return src_pos, ReferenceAction.CREATE, None
+    return src_pos, ReferenceAction.REPORT_DROPPED, None
+
+
+def _reproduce_msenv_pos_ra(src_allo, new_allo, ctx, tag, resolver_cache,
+                            dropped) -> None:
+    """Move leg for `MsEnvPartOfSpeechRA` (US1, #283). Empty source ->
+    no-op (FR-005/G2). Applies the ONE `_decide_msenv_pos_ra` decision
+    (and Preview's planned record when present): a planned refusal is
+    never reopened into a create, and a planned LINK whose POS vanished
+    is a stale plan, not a silent create. Resolves/creates the target
+    POS for LINK/CREATE; failure is REPORT_DROPPED (never-silent, G1)."""
+    src_pos, action, _target = _decide_msenv_pos_ra(src_allo, ctx)
+    if src_pos is None:
         return
+    owner_guid = _references._guid_str(src_allo)
+    owner_label = _references._item_label(src_allo)
+    planned = _planned_hung_record(
+        ctx, owner_guid, "MsEnvPartOfSpeechRA", _references._guid_str(src_pos))
+    if planned is not None and planned.action == ReferenceAction.REPORT_DROPPED:
+        _append_owned_drop(dropped, DroppedItemRecord(
+            owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
+            owner_label=owner_label, field_name="MsEnvPartOfSpeechRA",
+            item_name=_references._item_label(src_pos),
+            item_guid=_references._guid_str(src_pos),
+            reason=planned.reason or _MSENV_POS_UNCREATABLE_REASON,
+        ), ctx)
+        return
+    if (planned is not None and planned.action == ReferenceAction.LINK
+            and action == ReferenceAction.CREATE):
+        _append_owned_drop(dropped, DroppedItemRecord(
+            owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
+            owner_label=owner_label, field_name="MsEnvPartOfSpeechRA",
+            item_name=_references._item_label(src_pos),
+            item_guid=_references._guid_str(src_pos),
+            reason=("planned LINK target absent at Move time; not created "
+                    "(stale plan -- re-run Preview)"),
+        ), ctx)
+        return
+    # Attempt the resolve/create unless a planned record forbids it
+    # (above): the decision core's REPORT verdict is a Preview-parity
+    # predicate, and the executor remains the authority on whether
+    # creation actually works when no planned refusal binds it.
     target_pos = _resolve_or_create_msenv_pos(src_pos, ctx, tag, resolver_cache)
     if target_pos is not None:
         try:
@@ -2199,69 +2397,48 @@ def _reproduce_msenv_pos_ra(src_allo, new_allo, ctx, tag, resolver_cache,
         except Exception as exc:  # noqa: BLE001 -- reported, never silent
             _drop_failed_write(
                 dropped, exc, src_pos, owner_kind="MoAffixAllomorph",
-                owner_guid=_references._guid_str(src_allo),
-                owner_label=_references._item_label(src_allo),
+                owner_guid=owner_guid, owner_label=owner_label,
                 field_name="MsEnvPartOfSpeechRA", ctx=ctx)
         return
     _append_owned_drop(dropped, DroppedItemRecord(
-        owner_kind="MoAffixAllomorph",
-        owner_guid=_references._guid_str(src_allo),
-        owner_label=_references._item_label(src_allo),
-        field_name="MsEnvPartOfSpeechRA",
+        owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
+        owner_label=owner_label, field_name="MsEnvPartOfSpeechRA",
         item_name=_references._item_label(src_pos),
         item_guid=_references._guid_str(src_pos),
-        reason="target POS not present and could not be created",
+        reason=_MSENV_POS_UNCREATABLE_REASON,
     ), ctx)
 
 
+
 def _plan_msenv_pos_ra(src_allo, ctx, dropped, resolver_cache=None) -> list:
-    """Preview twin of `_reproduce_msenv_pos_ra` (G6): LINK when the POS is
-    already present, CREATE when absent-but-creatable, REPORT_DROPPED when
-    uncreatable. Writes nothing."""
-    src_pos = getattr(_cast_moaffix_allomorph(src_allo),
-                      "MsEnvPartOfSpeechRA", None)
+    """Preview leg of MsEnvPartOfSpeechRA (#283): record the ONE
+    `_decide_msenv_pos_ra` decision; Move applies this record."""
+    planned = _planned_set(resolver_cache, _MSENV_POS_PLANNED_KEY)
+    src_pos, action, target_pos = _decide_msenv_pos_ra(
+        src_allo, ctx, planned_guids=planned)
     if src_pos is None:
         return []
     owner_guid = _references._guid_str(src_allo)
     pos_guid = _references._guid_str(src_pos)
-    pos_name = _references._item_label(src_pos)
-    # T094: the preview twin must reach the same verdict as
-    # `_reproduce_msenv_pos_ra` -> `categories.resolve_or_create_target_pos`,
-    # which now resolves by identity THEN by the natural key. Without the
-    # keywords this plan says CREATE where the executor LINKs.
-    target_pos = _resolve_target_pos_by_guid(
-        ctx.target_handle, pos_guid, src_pos=src_pos,
-        source_handle=getattr(ctx, "source_handle", None))
-    if target_pos is not None:
-        return [ReferenceDecisionRecord(
-            owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
-            field_name="MsEnvPartOfSpeechRA", action=ReferenceAction.LINK,
-            item_name=pos_name, item_guid=pos_guid)]
-    planned = _planned_set(resolver_cache, _MSENV_POS_PLANNED_KEY)
-    if pos_guid and pos_guid in planned:
-        # Issue #146: Move created it for an earlier allomorph this run.
-        return [ReferenceDecisionRecord(
-            owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
-            field_name="MsEnvPartOfSpeechRA", action=ReferenceAction.LINK,
-            item_name=pos_name, item_guid=pos_guid)]
-    if _categories().target_has_pos_create_infra(ctx.target_handle):
+    if action == ReferenceAction.CREATE:
         if pos_guid:
             planned.add(pos_guid)
         # Issue #172: Move creates this POS (and any absent ancestors) and
         # links its inflectable features; make Preview's link map say so.
         _categories().stash_feature_links_for_creatable_pos(ctx, src_pos)
-        return [ReferenceDecisionRecord(
+    if action == ReferenceAction.REPORT_DROPPED:
+        _append_owned_drop(dropped, DroppedItemRecord(
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
-            field_name="MsEnvPartOfSpeechRA", action=ReferenceAction.CREATE,
-            item_name=pos_name, item_guid=pos_guid)]
-    _append_owned_drop(dropped, DroppedItemRecord(
-        owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
-        owner_label=_references._item_label(src_allo),
-        field_name="MsEnvPartOfSpeechRA", item_name=pos_name,
-        item_guid=pos_guid,
-        reason="target POS not present and could not be created",
-    ), ctx)
-    return []
+            owner_label=_references._item_label(src_allo),
+            field_name="MsEnvPartOfSpeechRA",
+            item_name=_references._item_label(src_pos),
+            item_guid=pos_guid, reason=_MSENV_POS_UNCREATABLE_REASON,
+        ), ctx)
+        return [_hung_record("MoAffixAllomorph", owner_guid,
+                             "MsEnvPartOfSpeechRA", action, src_pos,
+                             reason=_MSENV_POS_UNCREATABLE_REASON)]
+    return [_hung_record("MoAffixAllomorph", owner_guid,
+                         "MsEnvPartOfSpeechRA", action, src_pos, target_pos)]
 
 
 # ---- US2 (T009) -- InflectionClassesRC (read from the IMoAffixForm parent) --
@@ -2291,79 +2468,125 @@ def _resolve_or_create_infl_class(src_class, ctx, tag, resolver_cache):
     return target_class
 
 
-def _reproduce_inflection_classes_rc(src_allo, new_allo, ctx, tag,
-                                     resolver_cache, dropped) -> None:
-    """Move leg for `InflectionClassesRC` (US2). Read from the `IMoAffixForm`
-    parent. Empty source -> no-op (FR-005/G2). Each resolvable class is
-    linked/created (dedup) and added to the target's `InflectionClassesRC`
-    (LCM-direct `.Add`, the field being read-only through the wrapper); each
-    class whose owning POS is out-of-closure is REPORT_DROPPED (never-silent,
-    G1); resolvable classes are still added (partial fidelity)."""
+
+def _decide_inflection_classes_rc(src_allo, ctx, planned_guids=()):
+    """The ONE InflectionClassesRC decision (#283):
+    ``[(src_class, action, target_class)]`` in source order -- LINK when
+    present (or planned for creation by an earlier allomorph, #146),
+    CREATE when absent-but-owning-POS-present, REPORT_DROPPED when the
+    owning POS is out-of-closure. Read from the `IMoAffixForm` parent."""
     src_form = _cast_moaffix_form(src_allo)
     src_classes = list(getattr(src_form, "InflectionClassesRC", None) or [])
-    if not src_classes:
+    cats = _categories()
+    target = getattr(ctx, "target_handle", None)
+    decisions = []
+    for src_class in src_classes:
+        class_guid = _references._guid_str(src_class)
+        target_class = cats.resolve_target_inflection_class(target, class_guid)
+        if target_class is not None:
+            decisions.append((src_class, ReferenceAction.LINK, target_class))
+        elif class_guid and class_guid in planned_guids:
+            decisions.append((src_class, ReferenceAction.LINK, None))
+        elif cats.can_create_inflection_class(
+                target, src_class,
+                source_handle=getattr(ctx, "source_handle", None)):
+            decisions.append((src_class, ReferenceAction.CREATE, None))
+        else:
+            decisions.append(
+                (src_class, ReferenceAction.REPORT_DROPPED, None))
+    return decisions
+
+
+def _reproduce_inflection_classes_rc(src_allo, new_allo, ctx, tag,
+                                     resolver_cache, dropped) -> None:
+    """Move leg for `InflectionClassesRC` (US2, #283). Empty source ->
+    no-op (FR-005/G2). Applies the ONE `_decide_inflection_classes_rc`
+    decision per class (and Preview's planned record when present): a
+    planned refusal is never reopened into a create, a planned LINK
+    whose class vanished is a stale plan. Resolvable classes are
+    linked/created (dedup) and added; the rest REPORT_DROPPED
+    (never-silent, G1), partial fidelity preserved."""
+    decisions = _decide_inflection_classes_rc(src_allo, ctx)
+    if not decisions:
         return
     owner_guid = _references._guid_str(src_allo)
     owner_label = _references._item_label(src_allo)
     new_coll = getattr(_cast_moaffix_form(new_allo), "InflectionClassesRC", None)
-    for src_class in src_classes:
+    for src_class, action, _target in decisions:
+        class_guid = _references._guid_str(src_class)
+        planned = _planned_hung_record(
+            ctx, owner_guid, "InflectionClassesRC", class_guid)
+        if planned is not None and planned.action == ReferenceAction.REPORT_DROPPED:
+            _append_owned_drop(dropped, DroppedItemRecord(
+                owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
+                owner_label=owner_label, field_name="InflectionClassesRC",
+                item_name=_references._item_label(src_class),
+                item_guid=class_guid,
+                reason=planned.reason or _INFLCLASS_OUT_OF_CLOSURE_REASON,
+            ), ctx)
+            continue
+        if (planned is not None and planned.action == ReferenceAction.LINK
+                and action == ReferenceAction.CREATE):
+            _append_owned_drop(dropped, DroppedItemRecord(
+                owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
+                owner_label=owner_label, field_name="InflectionClassesRC",
+                item_name=_references._item_label(src_class),
+                item_guid=class_guid,
+                reason=("planned LINK target absent at Move time; not "
+                        "created (stale plan -- re-run Preview)"),
+            ), ctx)
+            continue
+        # As MsEnvPartOfSpeechRA: attempt unless a planned record
+        # forbids it; the executor is the authority absent a plan.
         target_class = _resolve_or_create_infl_class(
             src_class, ctx, tag, resolver_cache)
         if target_class is not None:
             _link_resolved_item(
                 dropped, new_coll, target_class, src_class,
-                owner_kind="MoAffixAllomorph", owner_guid=owner_guid, owner_label=owner_label,
-                field_name="InflectionClassesRC", ctx=ctx)
+                owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
+                owner_label=owner_label, field_name="InflectionClassesRC",
+                ctx=ctx)
             continue
         _append_owned_drop(dropped, DroppedItemRecord(
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
             owner_label=owner_label, field_name="InflectionClassesRC",
             item_name=_references._item_label(src_class),
-            item_guid=_references._guid_str(src_class),
-            reason=_INFLCLASS_OUT_OF_CLOSURE_REASON,
+            item_guid=class_guid, reason=_INFLCLASS_OUT_OF_CLOSURE_REASON,
         ), ctx)
+
 
 
 def _plan_inflection_classes_rc(src_allo, ctx, dropped, resolver_cache=None) -> list:
-    """Preview twin of `_reproduce_inflection_classes_rc` (G6): per class LINK
-    when present, CREATE when absent-but-owning-POS-present, REPORT_DROPPED
-    when the owning POS is out-of-closure."""
-    src_form = _cast_moaffix_form(src_allo)
-    src_classes = list(getattr(src_form, "InflectionClassesRC", None) or [])
-    if not src_classes:
-        return []
+    """Preview leg of InflectionClassesRC (#283): record the ONE
+    `_decide_inflection_classes_rc` decision per class; Move applies
+    these records."""
+    planned = _planned_set(resolver_cache, _MSENV_INFLCLASS_PLANNED_KEY)
+    decisions = _decide_inflection_classes_rc(
+        src_allo, ctx, planned_guids=planned)
     owner_guid = _references._guid_str(src_allo)
     owner_label = _references._item_label(src_allo)
-    cats = _categories()
-    target = ctx.target_handle
-    records: list = []
-    planned = _planned_set(resolver_cache, _MSENV_INFLCLASS_PLANNED_KEY)
-    for src_class in src_classes:
+    records = []
+    for src_class, action, target_class in decisions:
         class_guid = _references._guid_str(src_class)
-        class_name = _references._item_label(src_class)
-        if (class_guid and class_guid in planned) or                 cats.resolve_target_inflection_class(target, class_guid) is not None:
-            records.append(ReferenceDecisionRecord(
+        if action == ReferenceAction.CREATE and class_guid:
+            planned.add(class_guid)
+        if action == ReferenceAction.REPORT_DROPPED:
+            _report_owned_plan_drop(dropped, DroppedItemRecord(
                 owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
-                field_name="InflectionClassesRC", action=ReferenceAction.LINK,
-                item_name=class_name, item_guid=class_guid))
+                owner_label=owner_label, field_name="InflectionClassesRC",
+                item_name=_references._item_label(src_class),
+                item_guid=class_guid,
+                reason=_INFLCLASS_OUT_OF_CLOSURE_REASON,
+            ), ctx)
+            records.append(_hung_record(
+                "MoAffixAllomorph", owner_guid, "InflectionClassesRC",
+                action, src_class, reason=_INFLCLASS_OUT_OF_CLOSURE_REASON))
             continue
-        if cats.can_create_inflection_class(
-                target, src_class,
-                source_handle=getattr(ctx, "source_handle", None)):
-            if class_guid:
-                planned.add(class_guid)
-            records.append(ReferenceDecisionRecord(
-                owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
-                field_name="InflectionClassesRC", action=ReferenceAction.CREATE,
-                item_name=class_name, item_guid=class_guid))
-            continue
-        _report_owned_plan_drop(dropped, DroppedItemRecord(
-            owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
-            owner_label=owner_label, field_name="InflectionClassesRC",
-            item_name=class_name, item_guid=class_guid,
-            reason=_INFLCLASS_OUT_OF_CLOSURE_REASON,
-        ), ctx)
+        records.append(_hung_record(
+            "MoAffixAllomorph", owner_guid, "InflectionClassesRC",
+            action, src_class, target_class))
     return records
+
 
 # ---- US3 (T011) -- MsEnvFeaturesOA (owned atomic IFsFeatStruc) -------------
 
@@ -2834,80 +3057,55 @@ def _plan_msenv_features_oa(src_allo, ctx, dropped) -> list:
 
 # ---- US4 (T013) -- PositionRS (ordered infix-position env references) ------
 
+
 def _reproduce_position_rs(src_allo, new_allo, ctx, dropped) -> None:
     """Move leg for `PositionRS` (US4, R4). Ordered reference sequence of
-    `IPhEnvironment`, resolving against the SAME flat target environment list
-    as `PhoneEnvRC` (reuses `_target_phonological_environments`). Empty/absent
-    source -> no-op: never blank a populated target field (FR-005/G2).
+    `IPhEnvironment`, resolving against the SAME flat target environment
+    list as `PhoneEnvRC`. Empty/absent source -> no-op: never blank a
+    populated target field (FR-005/G2). Source order is preserved
+    (INV-5/G5); an unresolvable middle position is reported and skipped
+    without reordering the survivors; never created (G7).
 
-    Iterates the source positions IN SOURCE ORDER; each position is resolved
-    against the target environments BY GUID. Present -> appended (`.Add()`) to
-    the new allomorph's `PositionRS`, order preserved (INV-5/G5). Absent ->
-    REPORT_DROPPED and NEVER created (G7) -- a middle unresolvable position is
-    skipped without reordering or dropping the surviving positions. Never
-    raises: per-position failures are caught and reported."""
+    Issue #283: applies the ONE `_decide_env_links` decision (and
+    Preview's planned record when present) instead of a Move twin."""
     src_positions = list(
         getattr(_cast_moaffix_allomorph(src_allo), "PositionRS", None) or [])
     if not src_positions:
         return
-    owner_guid = _references._guid_str(src_allo)
-    owner_label = _references._item_label(src_allo)
-    target_envs = _target_phonological_environments(ctx.target_handle)
-    new_coll = getattr(_cast_moaffix_allomorph(new_allo), "PositionRS", None)
-    for src_env in src_positions:
-        env_guid = _references._guid_str(src_env)
-        target_env = next(
-            (e for e in target_envs if _references._guid_str(e) == env_guid), None)
-        if target_env is not None:
-            _link_resolved_item(
-                dropped, new_coll, target_env, src_env,
-                owner_kind="MoAffixAllomorph", owner_guid=owner_guid, owner_label=owner_label,
-                field_name="PositionRS", ctx=ctx)
-            continue
-        label = _references._item_label(src_env) or env_guid
-        _append_owned_drop(dropped, DroppedItemRecord(
-            owner_kind="MoAffixAllomorph",
-            owner_guid=owner_guid,
-            owner_label=owner_label,
-            field_name="PositionRS",
-            item_name=_references._item_label(src_env),
-            item_guid=env_guid,
-            reason=f"position environment {label} not present in target",
-        ), ctx)
+    _apply_env_decisions(
+        _decide_env_links(src_positions, ctx),
+        getattr(_cast_moaffix_allomorph(new_allo), "PositionRS", None),
+        ctx, dropped,
+        owner_kind="MoAffixAllomorph",
+        owner_guid=_references._guid_str(src_allo),
+        owner_label=_references._item_label(src_allo),
+        field_name="PositionRS",
+        absent_reason=lambda e: (
+            f"position environment "
+            f"{_references._item_label(e) or _references._guid_str(e)}"
+            " not present in target"),
+    )
+
 
 
 def _plan_position_rs(src_allo, ctx, dropped) -> list:
-    """Preview twin of `_reproduce_position_rs` (G6/INV-6): one LINK
-    `ReferenceDecisionRecord` per resolvable position (in source order -- the
-    leg links the existing target environment, it never creates one), plus
-    identical `DroppedItemRecord`s for unresolvable positions. Empty/absent
-    source -> nothing. Writes nothing."""
+    """Preview leg of PositionRS (#283): record the ONE `_decide_env_links`
+    decision per position, in source order; Move applies these records."""
     src_positions = list(
         getattr(_cast_moaffix_allomorph(src_allo), "PositionRS", None) or [])
     if not src_positions:
         return []
-    owner_guid = _references._guid_str(src_allo)
-    owner_label = _references._item_label(src_allo)
-    target_envs = _target_phonological_environments(ctx.target_handle)
-    records: list = []
-    for src_env in src_positions:
-        env_guid = _references._guid_str(src_env)
-        target_env = next(
-            (e for e in target_envs if _references._guid_str(e) == env_guid), None)
-        if target_env is not None:
-            records.append(ReferenceDecisionRecord(
-                owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
-                field_name="PositionRS", action=ReferenceAction.LINK,
-                item_name=_references._item_label(src_env), item_guid=env_guid))
-            continue
-        label = _references._item_label(src_env) or env_guid
-        _report_owned_plan_drop(dropped, DroppedItemRecord(
-            owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
-            owner_label=owner_label, field_name="PositionRS",
-            item_name=_references._item_label(src_env), item_guid=env_guid,
-            reason=f"position environment {label} not present in target",
-        ), ctx)
-    return records
+    return _plan_env_decisions(
+        _decide_env_links(src_positions, ctx), ctx, dropped,
+        owner_kind="MoAffixAllomorph",
+        owner_guid=_references._guid_str(src_allo),
+        owner_label=_references._item_label(src_allo),
+        field_name="PositionRS",
+        absent_reason=lambda e: (
+            f"position environment "
+            f"{_references._item_label(e) or _references._guid_str(e)}"
+            " not present in target"),
+    )
 
 
 # All four field names -- used to compute the not-yet-reproduced fallback set.
@@ -3011,73 +3209,45 @@ def reproduce_allomorph_hung_data(src_allo, new_allo, ctx, tag, resolver_cache,
 # `DroppedItemRecord`s the underlying checks already produce, for
 # `PlannedAction.reference_decisions` (Principle III).
 
+
 def _plan_phone_env_rc_decisions(src_allo, ctx, dropped) -> list:
+    """Preview leg of PhoneEnvRC (#283): record the ONE `_decide_env_links`
+    decision per member; Move applies these records."""
     src_allo = _cast_allomorph_for_hung_data(src_allo)
     src_envs = list(getattr(src_allo, "PhoneEnvRC", None) or [])
     if not src_envs:
         return []
-    owner_guid = _references._guid_str(src_allo)
-    owner_label = _references._item_label(src_allo)
-    target_envs = _target_phonological_environments(ctx.target_handle)
-    records: list = []
-    for src_env in src_envs:
-        env_guid = _references._guid_str(src_env)
-        target_env = next(
-            (e for e in target_envs if _references._guid_str(e) == env_guid), None)
-        if target_env is not None:
-            records.append(ReferenceDecisionRecord(
-                owner_kind="MoForm", owner_guid=owner_guid, field_name="PhoneEnvRC",
-                action=ReferenceAction.LINK,
-                item_name=_references._item_label(src_env), item_guid=env_guid,
-            ))
-            continue
-        label = _references._item_label(src_env) or env_guid
-        _report_owned_plan_drop(dropped, DroppedItemRecord(
-            owner_kind="MoForm", owner_guid=owner_guid, owner_label=owner_label,
-            field_name="PhoneEnvRC", item_name=_references._item_label(src_env),
-            item_guid=env_guid, reason=f"environment {label} not present in target",
-        ), ctx)
-    return records
+    return _plan_env_decisions(
+        _decide_env_links(src_envs, ctx), ctx, dropped,
+        owner_kind="MoForm", owner_guid=_references._guid_str(src_allo),
+        owner_label=_references._item_label(src_allo),
+        field_name="PhoneEnvRC",
+        absent_reason=lambda e: (
+            f"environment {_references._item_label(e) or _references._guid_str(e)}"
+            " not present in target"),
+    )
+
 
 
 def _plan_stem_name_ra_decision(src_allo, ctx, dropped) -> list:
-    src_allo = _cast_allomorph_for_hung_data(src_allo)
-    src_sn = getattr(src_allo, "StemNameRA", None)
+    """Preview leg of StemNameRA (#283): record the ONE
+    `_decide_stem_name_ra` decision; Move applies this record."""
+    src_sn, target_sn, reason = _decide_stem_name_ra(src_allo, ctx)
     if src_sn is None:
         return []
-    owner_guid = _references._guid_str(src_allo)
+    owner_guid = _references._guid_str(_cast_allomorph_for_hung_data(src_allo))
     owner_label = _references._item_label(src_allo)
-    sn_guid = _references._guid_str(src_sn)
-    src_pos = _owner_of(src_sn)
-    pos_guid = _references._guid_str(src_pos) if src_pos is not None else ""
-    # T094: `_owner_of` returns a base-typed `ICmObject.Owner`, so the owning
-    # category is passed on for the natural key and cast where the key is
-    # computed -- identity first, always.
-    target_pos = _resolve_target_pos_by_guid(
-        ctx.target_handle, pos_guid, src_pos=src_pos,
-        source_handle=getattr(ctx, "source_handle", None))
-    target_sn = None
-    if target_pos is not None:
-        for sn in getattr(target_pos, "StemNamesOC", None) or []:
-            if _references._guid_str(sn) == sn_guid:
-                target_sn = sn
-                break
     if target_sn is not None:
-        return [ReferenceDecisionRecord(
-            owner_kind="MoForm", owner_guid=owner_guid, field_name="StemNameRA",
-            action=ReferenceAction.LINK,
-            item_name=_references._item_label(src_sn), item_guid=sn_guid,
-        )]
-    reason = (
-        "stem name not found in target POS's StemNamesOC" if target_pos is not None
-        else "stem name's owning POS not resolvable in target"
-    )
+        return [_hung_record("MoForm", owner_guid, "StemNameRA",
+                             ReferenceAction.LINK, src_sn, target_sn)]
     _report_owned_plan_drop(dropped, DroppedItemRecord(
-        owner_kind="MoForm", owner_guid=owner_guid, owner_label=owner_label,
-        field_name="StemNameRA", item_name=_references._item_label(src_sn),
-        item_guid=sn_guid, reason=reason,
+        owner_kind="MoForm", owner_guid=owner_guid,
+        owner_label=owner_label, field_name="StemNameRA",
+        item_name=_references._item_label(src_sn),
+        item_guid=_references._guid_str(src_sn), reason=reason,
     ), ctx)
-    return []
+    return [_hung_record("MoForm", owner_guid, "StemNameRA",
+                         ReferenceAction.REPORT_DROPPED, src_sn, reason=reason)]
 
 
 def _plan_aprs_for_allomorph_decisions(src_allo, ctx, resolver_cache, dropped) -> list:
@@ -3096,20 +3266,15 @@ def _plan_aprs_for_allomorph_decisions(src_allo, ctx, resolver_cache, dropped) -
         if not any(_references._guid_str(m) == src_guid for _, m in member_fields):
             continue
         _wipe_stale_apr_dropped_records(dropped, apr_guid)
-        missing_seen: set = set()
-        all_present = True
-        for field_name, member in member_fields:
-            m_guid = _references._guid_str(member)
-            if m_guid and m_guid in copy_set:
-                continue
-            all_present = False
-            if m_guid and m_guid not in missing_seen:
-                missing_seen.add(m_guid)
-                _report_owned_plan_drop(dropped, DroppedItemRecord(
-                    owner_kind="MoAlloAdhocProhib", owner_guid=apr_guid, owner_label="",
-                    field_name=field_name, item_name=_references._item_label(member),
-                    item_guid=m_guid, reason="member not in copy set",
-                ), ctx)
+        # Issue #283: same gate decision as Move (`_decide_apr_members`).
+        all_present, missing = _decide_apr_members(member_fields, copy_set)
+        for field_name, member in missing:
+            _report_owned_plan_drop(dropped, DroppedItemRecord(
+                owner_kind="MoAlloAdhocProhib", owner_guid=apr_guid, owner_label="",
+                field_name=field_name, item_name=_references._item_label(member),
+                item_guid=_references._guid_str(member),
+                reason="member not in copy set",
+            ), ctx)
         if not all_present:
             continue
         planned_guids.add(apr_guid)
