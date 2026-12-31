@@ -26201,6 +26201,22 @@ def _run_late_rule_ref_repair_pass(context, target, tag=None):
 #
 # P1 slice: ONE single-valued RA -- `IMoAffixAllomorph.MsEnvPartOfSpeechRA`
 # (allomorph -> category). Chosen because no #134 pass touches it.
+# Generalization (issue #15 remainder): a second single-valued RA on the
+# SAME owner/cast/gating seam -- `IMoAffixAllomorph.MorphTypeRA`
+# (allomorph -> morph type, `LexDbOA.MorphTypesOA`, GUID-stable across
+# projects). Create-time-only wiring (`_walk_entry_allomorphs` generic
+# resolver / transfer morph-type re-wire); no #134 pass touches it, and a
+# null MorphTypeRA on a MoAffixAllomorph is inconsistent (the class itself
+# is an affix form), so the structural staleness predicate stays
+# unambiguous. Evaluated and EXCLUDED (see spec 041 tasks.md): MSA
+# PartOfSpeechRA/From/To (null POS is a legal "<Not Sure>" state; compound
+# MSA PartOfSpeechRA already #134 add-only), StemNameRA/PhoneEnvRC/
+# PositionRS/StratumRA/template slot seqs/adhoc First*RA (already #134),
+# affix->slot + LexEntryRef + InflectionClassesRC (collections/sequences,
+# no clean add-missing semantics here), LexSense SenseTypeRA/StatusRA and
+# CmTranslation.TypeRA / LexExtendedNote.ExtendedNoteTypeRA (owner closure
+# spans AFFIXES+STEMS, so the governing category/mode is a scope ruling,
+# not this seam), MsEnvFeaturesOA (owning atomic, not a reference).
 #
 # "Provably stale" (spec 041 s3c) = the target ref is NULL, or resolves to an
 # object whose class differs from the source referent's class. (LCM referential
@@ -26227,6 +26243,10 @@ REPOINT_REASONS = {
 }
 
 _REPOINT_FIELD = "MsEnvPartOfSpeechRA"
+#: Allow-listed single-valued RAs on a present-by-GUID MoAffixAllomorph,
+#: in row order. Each maps to its target referent pool in
+#: `compute_ref_repoints`.
+REPOINT_FIELDS = (_REPOINT_FIELD, "MorphTypeRA")
 
 
 def _ref_repoint_referent_class_ok(referent, expect_class):
@@ -26283,10 +26303,11 @@ def classify_ref_repoint(src_ref, tgt_ref, tgt_by_guid):
 
 
 def compute_ref_repoints(source, target, selection):
-    """Read-only: `[(owner_guid, owner_label, outcome, referent, tgt_allo)]`
-    for every in-scope present-by-GUID affix allomorph with a source
-    `MsEnvPartOfSpeechRA`. NOOP rows are omitted. Empty unless the flag is on,
-    AFFIXES is selected, and its conflict mode is LINK."""
+    """Read-only: `[(owner_guid, owner_label, outcome, referent, tgt_allo,
+    field)]` for every in-scope present-by-GUID affix allomorph with a
+    source referent on an allow-listed field (`REPOINT_FIELDS`). NOOP rows
+    are omitted. Empty unless the flag is on, AFFIXES is selected, and its
+    conflict mode is LINK."""
     if selection is None or not getattr(selection, "repoint_stale_refs", False):
         return []
     if __package__:
@@ -26306,6 +26327,17 @@ def compute_ref_repoints(source, target, selection):
         g = _guid_str_from(pos)
         if g:
             tgt_pos[g] = pos
+    tgt_morph_types = {}
+    try:
+        _mt_list = target.Cache.LangProject.LexDbOA.MorphTypesOA
+        _mt_items = list(getattr(_mt_list, "PossibilitiesOS", None) or [])
+    except (AttributeError, TypeError):
+        _mt_items = []
+    for mt in _recurse_pos(_mt_items):
+        g = _guid_str_from(mt)
+        if g and g not in tgt_morph_types:
+            tgt_morph_types[g] = mt
+    pools = {_REPOINT_FIELD: tgt_pos, "MorphTypeRA": tgt_morph_types}
     tgt_allos = {}
     for a in _iter_all_allomorphs(target):
         g = _guid_str_from(a)
@@ -26328,20 +26360,24 @@ def compute_ref_repoints(source, target, selection):
             tgt_form = tgt_allos.get(g)
             if tgt_form is None or not _is_mo_affix_allomorph_form(src_form):
                 continue
-            src_ref = getattr(_cast_moaffix_allomorph(src_form), _REPOINT_FIELD, None)
-            tgt_ref = getattr(_cast_moaffix_allomorph(tgt_form), _REPOINT_FIELD, None)
-            outcome, referent = classify_ref_repoint(src_ref, tgt_ref, tgt_pos)
-            if outcome == REPOINT_NOOP:
-                continue
-            rows.append((g, _owner_label_for("MoForm", src_form), outcome,
-                         referent, tgt_form))
+            src_cast = _cast_moaffix_allomorph(src_form)
+            tgt_cast = _cast_moaffix_allomorph(tgt_form)
+            for field in REPOINT_FIELDS:
+                src_ref = getattr(src_cast, field, None)
+                tgt_ref = getattr(tgt_cast, field, None)
+                outcome, referent = classify_ref_repoint(
+                    src_ref, tgt_ref, pools[field])
+                if outcome == REPOINT_NOOP:
+                    continue
+                rows.append((g, _owner_label_for("MoForm", src_form),
+                             outcome, referent, tgt_form, field))
     return rows
 
 
 def _report_ref_repoint_write_fail(skips, *, owner_guid, owner_label, reason,
-                                   ctx=None):
+                                   ctx=None, field=_REPOINT_FIELD):
     """Issue #833: failed re-point assign must surface on skips / exec_skips."""
-    detail = (f"{_REPOINT_FIELD} on allomorph {owner_label or owner_guid}: "
+    detail = (f"{field} on allomorph {owner_label or owner_guid}: "
               f"{reason}")
     skips.append(Skip(
         category=GrammarCategory.AFFIXES,
@@ -26359,9 +26395,10 @@ def _report_ref_repoint_write_fail(skips, *, owner_guid, owner_label, reason,
         ))
 
 
-def _try_wire_ref_repoint_msenv(tgt_form, referent, ref_guid, *, owner_guid,
-                                owner_label, skips, ctx=None):
-    """Issue #833: read-back `MsEnvPartOfSpeechRA` before counting a re-point write."""
+def _try_wire_ref_repoint(tgt_form, referent, ref_guid, *, owner_guid,
+                          owner_label, skips, ctx=None,
+                          field=_REPOINT_FIELD):
+    """Issue #833: read-back the re-pointed RA before counting a write."""
     if __package__:
         from .owned import _cast_moaffix_allomorph
     else:
@@ -26370,12 +26407,12 @@ def _try_wire_ref_repoint_msenv(tgt_form, referent, ref_guid, *, owner_guid,
     log = _logging.getLogger("gramtrans.Lib.categories")
     allo = _cast_moaffix_allomorph(tgt_form)
     _ok, _detail = verified_setattr(
-        allo, _REPOINT_FIELD, referent, catch=Exception, log=log)
+        allo, field, referent, catch=Exception, log=log)
     if _ok:
         return True
     log.warning(
-        "ref repoint: allomorph %s %s assignment failed for POS %s: %s",
-        owner_guid, _REPOINT_FIELD, ref_guid, _detail,
+        "ref repoint: allomorph %s %s assignment failed for referent %s: %s",
+        owner_guid, field, ref_guid, _detail,
     )
     fail_detail = _detail
     _report_ref_repoint_write_fail(
@@ -26383,9 +26420,13 @@ def _try_wire_ref_repoint_msenv(tgt_form, referent, ref_guid, *, owner_guid,
         owner_guid=owner_guid,
         owner_label=owner_label,
         reason=f"WRITE_FAILED: {fail_detail}",
-        ctx=ctx,
+        ctx=ctx, field=field,
     )
     return False
+
+
+# Back-compat alias (P1 name).
+_try_wire_ref_repoint_msenv = _try_wire_ref_repoint
 
 
 def _run_ref_repoint_pass(context, target):
@@ -26396,19 +26437,19 @@ def _run_ref_repoint_pass(context, target):
     selection = getattr(plan, "selection", None)
     skips = []
     writes = 0
-    for g, label, outcome, referent, tgt_form in compute_ref_repoints(
+    for g, label, outcome, referent, tgt_form, field in compute_ref_repoints(
             context.source_handle, target, selection):
         if outcome != REPOINT:
             skips.append(Skip(
                 category=GrammarCategory.AFFIXES, source_guid=g,
                 reason=SkipReason.NEEDS_MANUAL,
-                detail=(f"{_REPOINT_FIELD} on allomorph {label or g}: "
+                detail=(f"{field} on allomorph {label or g}: "
                         f"{REPOINT_REASONS[outcome]}")))
             continue
         ref_g = _guid_str_from(referent)
-        if _try_wire_ref_repoint_msenv(
+        if _try_wire_ref_repoint(
                 tgt_form, referent, ref_g, owner_guid=g, owner_label=label,
-                skips=skips, ctx=context):
+                skips=skips, ctx=context, field=field):
             writes += 1
     try:
         object.__setattr__(context, "_ref_repoint_writes", writes)

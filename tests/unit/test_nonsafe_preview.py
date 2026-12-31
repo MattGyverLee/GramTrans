@@ -139,7 +139,7 @@ def test_build_run_plan_ref_repoint_failure_reaches_dropped(monkeypatch):
     monkeypatch.setattr(categories, "compute_ref_repoints", _boom)
     plan = _plan(Selection(categories={}, repoint_stale_refs=True))
     records = [d for d in plan.dropped_items
-               if d.field_name == "MsEnvPartOfSpeechRA"]
+               if d.field_name == "MsEnvPartOfSpeechRA/MorphTypeRA"]
     assert len(records) == 1
     assert "repoint boom" in records[0].reason
 

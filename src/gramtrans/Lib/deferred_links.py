@@ -483,16 +483,19 @@ def links_from_bindings(msa_slot_bindings=None, msa_infl_feat_bindings=None,
                     kind=kind,
                     owner_guid=_SCHEDULE_REF_REPOINT,
                     endpoint_guids=(),
-                    label="MsEnvPartOfSpeechRA",
-                    attr="MsEnvPartOfSpeechRA",
+                    label="stale-reference repoint",
+                    attr="",
                     payload={"rows": []},
                 ))
                 continue
             for row in rows:
-                # ``compute_ref_repoints`` → (guid, label, outcome, referent, tgt)
+                # ``compute_ref_repoints`` →
+                # (guid, label, outcome, referent, tgt, field); 5-tuples
+                # from older callers default to the P1 field.
                 try:
-                    guid, label, outcome, referent, _tgt = row
-                except (TypeError, ValueError):
+                    guid, label, outcome, referent = row[:4]
+                    field = row[5] if len(row) > 5 else "MsEnvPartOfSpeechRA"
+                except (TypeError, ValueError, IndexError):
                     continue
                 if not guid:
                     continue
@@ -503,8 +506,8 @@ def links_from_bindings(msa_slot_bindings=None, msa_infl_feat_bindings=None,
                     kind=kind,
                     owner_guid=str(guid),
                     endpoint_guids=(end,) if end else (),
-                    label=str(label or "") or "MsEnvPartOfSpeechRA",
-                    attr="MsEnvPartOfSpeechRA",
+                    label=str(label or "") or str(field),
+                    attr=str(field),
                     payload={"outcome": str(outcome or "")},
                 ))
     return tuple(links)
@@ -1204,7 +1207,7 @@ def _apply_late_rule_refs(links, target, context, remap, owners, cats):
 
 
 def _apply_ref_repoint(links, target, context, remap, owners, cats):
-    """Opt-in stale MsEnvPartOfSpeechRA re-point (#15 / #294)."""
+    """Opt-in stale-reference re-point (#15 / #294): allow-listed allomorph RAs."""
     del remap, owners
     plan = getattr(context, "_run_plan", None) if context is not None else None
     if not getattr(getattr(plan, "selection", None), "repoint_stale_refs", False):
