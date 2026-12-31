@@ -9116,6 +9116,8 @@ def _reference_decision_record(owner_kind, owner_guid, spec, decision):
     src_item = decision.source_item
     item_name = _references._item_label(src_item) if src_item is not None else ""
     item_guid = _guid_str_from(src_item) if src_item is not None else ""
+    target_item = getattr(decision, "target_item", None)
+    dropped_rec = getattr(decision, "dropped", None)
     return ReferenceDecisionRecord(
         owner_kind=owner_kind,
         owner_guid=owner_guid,
@@ -9124,6 +9126,9 @@ def _reference_decision_record(owner_kind, owner_guid, spec, decision):
         item_name=item_name,
         item_guid=item_guid,
         planned=bool(getattr(decision, "planned", False)),
+        # Issue #287: carry what Move needs to apply, not re-decide.
+        target_guid=_guid_str_from(target_item) if target_item is not None else "",
+        reason=getattr(dropped_rec, "reason", "") or "",
     )
 
 
@@ -9581,7 +9586,10 @@ def _apply_reference_fields(owner_class, src_obj, new_obj, target, tag,
             continue
         atomic = spec.cardinality == ReferenceCardinality.ATOMIC
         for item in _iter_reference_items(spec, src_obj):
-            decision = _references.decide_reference(
+            # Issue #287: apply Preview's planned record when the run
+            # context carries one; decide fresh only when Preview made no
+            # decision for this (owner, field, item).
+            decision = _references.decide_or_planned(
                 item, target, spec, resolver_cache, source=source,
                 owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
                 context=context)

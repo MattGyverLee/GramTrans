@@ -603,9 +603,11 @@ def _apply_child_refs(child_refs, src_child, new_child, ctx, tag, resolver_cache
     for spec in child_refs:
         atomic = spec.cardinality == ReferenceCardinality.ATOMIC
         for item in _iter_ref_items(spec, src_child):
-            decision = _references.decide_reference(
+            # Issue #287: planned record wins over re-deciding.
+            decision = _references.decide_or_planned(
                 item, target, spec, resolver_cache, source=source,
-                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
+                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+                context=ctx)
             if decision is None:
                 continue
             owner_target = new_child if atomic else None
@@ -783,7 +785,7 @@ def _apply_full_sense_reference_fields(owner_class, src_child, new_child, ctx, t
     _categories._apply_reference_fields(
         owner_class, src_child, new_child, ctx.target_handle, tag,
         resolver_cache, dropped, ws_map=ws_map, source=ctx.source_handle,
-        owner_guid=owner_guid,
+        owner_guid=owner_guid, context=ctx,
     )
     # Issue #136: the 030 appendix/thesaurus resolvers and the 029 picture
     # seam are NOT part of `_apply_reference_fields`; top-level senses get
@@ -895,9 +897,11 @@ def _create_owner_plus_type_child(spec, src_child, new_owner, ctx, tag, resolver
     resolved_type = None
 
     if type_spec is not None and source_type_item is not None:
-        decision = _references.decide_reference(
+        # Issue #287: planned record wins over re-deciding.
+        decision = _references.decide_or_planned(
             source_type_item, target, type_spec, resolver_cache, source=source,
-            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
+            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+            context=ctx)
         if decision is not None:
             try:
                 resolved_type = _references.apply_reference(
@@ -1399,6 +1403,13 @@ def _plan_child_ref_decisions(child_refs, src_child, ctx, resolver_cache, droppe
                 action=decision.action,
                 item_name=_references._item_label(src_item) if src_item is not None else "",
                 item_guid=_references._guid_str(src_item) if src_item is not None else "",
+                planned=bool(getattr(decision, "planned", False)),
+                # Issue #287: Move applies this record, not a re-decision.
+                target_guid=(_references._guid_str(decision.target_item)
+                             if getattr(decision, "target_item", None) is not None
+                             else ""),
+                reason=(getattr(getattr(decision, "dropped", None), "reason", "")
+                        or ""),
             ))
     return records
 
