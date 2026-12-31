@@ -368,7 +368,11 @@ def test_msenv_pos_ra_preview_move_parity():
     recs3 = owned._plan_moaffix_msenv_decisions(
         _FakeAffixAllomorph("c", msenv_pos=_FakePOS("pos-gone")),
         _FakeCtx(target3), {}, dropped3)
-    assert not [r for r in recs3 if r.field_name == "MsEnvPartOfSpeechRA"]
+    # Issue #283: the refusal is now also a REPORT_DROPPED decision record
+    # (with reason) so Move applies it instead of re-deciding.
+    pos_recs3 = [r for r in recs3 if r.field_name == "MsEnvPartOfSpeechRA"]
+    assert [r.action for r in pos_recs3] == [ReferenceAction.REPORT_DROPPED]
+    assert pos_recs3[0].reason
     assert any(r.field_name == "MsEnvPartOfSpeechRA" for r in dropped3)
 
 
@@ -529,7 +533,10 @@ def test_infl_class_preview_move_parity():
             "c", inflection_classes=[
                 _FakeInflClass("ic-p-gone", owner=_FakePOS("pos-gone"))]),
         _FakeCtx(target3), {}, dropped3)
-    assert not [r for r in recs3 if r.field_name == "InflectionClassesRC"]
+    # Issue #283: refusal recorded as REPORT_DROPPED (see MsEnvPOS above).
+    ic_recs3 = [r for r in recs3 if r.field_name == "InflectionClassesRC"]
+    assert [r.action for r in ic_recs3] == [ReferenceAction.REPORT_DROPPED]
+    assert ic_recs3[0].reason
     assert any(r.field_name == "InflectionClassesRC" for r in dropped3)
 
 
@@ -677,9 +684,13 @@ def test_position_rs_preview_move_parity():
         src_allo, _FakeCtx(target), {}, dropped)
 
     pos_recs = [r for r in recs if r.field_name == "PositionRS"]
+    # Issue #283: the unresolvable position is a REPORT_DROPPED record in
+    # source order too, so Move applies the refusal instead of re-deciding.
     assert [r.action for r in pos_recs] == [
-        ReferenceAction.LINK, ReferenceAction.LINK]
-    assert [r.item_guid for r in pos_recs] == ["env-a", "env-c"]  # source order
+        ReferenceAction.LINK, ReferenceAction.REPORT_DROPPED,
+        ReferenceAction.LINK]
+    assert [r.item_guid for r in pos_recs] == [
+        "env-a", "env-b", "env-c"]  # source order
     pos_drops = [r for r in dropped if r.field_name == "PositionRS"]
     assert len(pos_drops) == 1
     assert pos_drops[0].item_guid == "env-b"
