@@ -1992,6 +1992,31 @@ def build_run_plan(
         _log.debug("build_run_plan: TEXTS on; plan_texts produced %d text plan(s)",
                    len(_text_plans))
 
+        # Issue #312: Preview twin of Move's text-annotation post-pass --
+        # same classification/drop reporting, no writes. Annotations on
+        # objects this run's text plans will create are planned (their
+        # GUIDs harvested from the plans), not dropped as absent.
+        if __package__:
+            from .annotations import plan_text_annotations as _plan_annotations
+        else:
+            from annotations import plan_text_annotations as _plan_annotations  # type: ignore
+        _planned_text_guids: set = set()
+        _plan_stack = list(_text_plans)
+        while _plan_stack:
+            _node = _plan_stack.pop()
+            _guid = getattr(_node, "source_guid", None)
+            if _guid:
+                _planned_text_guids.add(str(_guid).lower())
+            for _attr in ("paragraphs", "segments", "analyses",
+                          "wordforms", "children"):
+                _children = getattr(_node, _attr, None)
+                if _children:
+                    _plan_stack.extend(_children)
+        _plan_annotations(
+            source, target, _dropped, context=context,
+            planned_guids=_planned_text_guids,
+            identity_remap=identity_remap)
+
     # Feature 038 (FR-014/FR-015/FR-018): materialise the verified-edge
     # closure. A no-op while CLOSURE_EDGES_VERIFIED is empty; raises rather
     # than planning from an unverified edge once it is not.

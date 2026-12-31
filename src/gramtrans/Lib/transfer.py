@@ -1196,6 +1196,31 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
             _resolver_cache, _dropped)
         report_sink.Info(f"[Move] Texts walk applied {len(_text_plans)} text plan(s).")
 
+    # Issue #312: text/interlinear annotation post-pass, after the texts
+    # walk so annotated texts/segments/wordforms exist in the target.
+    # Same TEXTS gate as the texts walk; Preview planned with the same
+    # classification (Lib/annotations.py). Out-of-scope (Scripture/chart/
+    # general) and unresolvable annotations land in `_dropped`, never
+    # silent; CmIndirectAnnotation is classify-and-report only.
+    _selection_for_annotations = getattr(plan, "selection", None)
+    if (_selection_for_annotations is not None
+            and _selection_for_annotations.is_on(GrammarCategory.TEXTS)):
+        if __package__:
+            from .annotations import (
+                transfer_text_annotations as _transfer_annotations)
+        else:
+            from annotations import (  # type: ignore
+                transfer_text_annotations as _transfer_annotations)
+        _annotation_outcome = _transfer_annotations(
+            source, target, _dropped, context=exec_ctx,
+            identity_remap=getattr(plan, "identity_remap", None),
+            ws_map=ws_map)
+        report_sink.Info(
+            "[Move] Text annotations: %d created, %d linked, %d failed."
+            % (len(_annotation_outcome["created"]),
+               len(_annotation_outcome["linked"]),
+               len(_annotation_outcome["failed"])))
+
     # Feature 025 (full reversals, US1 T018/T020): the reversal closure
     # walk's Move-mode twin -- SAME single-final-pass timing as
     # `reproduce_all_lexical_relations` immediately above, over the SAME
