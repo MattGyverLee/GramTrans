@@ -26227,7 +26227,7 @@ def classify_ref_repoint(src_ref, tgt_ref, tgt_by_guid):
     if tgt_ref is not None:
         if _guid_str_from(tgt_ref) == src_g:
             return REPOINT_NOOP, None
-        if getattr(tgt_ref, "ClassName", None) == src_cls:
+        if _class_name_of(tgt_ref) == src_cls:
             return REPOINT_SKIP_NOT_STALE, None
     referent = tgt_by_guid.get(src_g)
     if referent is None or not _ref_repoint_referent_class_ok(referent, src_cls):
