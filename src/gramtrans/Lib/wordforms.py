@@ -1239,9 +1239,22 @@ def _resolve_by_guid(target, guid_str, expect_class="WfiAnalysis",
     def _typed(obj):
         if obj is None or not expect_class:
             return obj
-        actual = getattr(obj, "ClassName", None)
-        if actual is None:                      # duck fake without ClassName
-            return obj
+        try:
+            actual = getattr(obj, "ClassName", None)
+        except Exception as exc:  # noqa: BLE001 -- unreadable != duck fake
+            _log.warning(
+                "_resolve_by_guid: could not read ClassName for %s (%s: %s); "
+                "treating as non-match",
+                guid_str, type(exc).__name__, exc)
+            return None
+        if not isinstance(actual, str):
+            if _is_dotnet_object(obj):
+                _log.warning(
+                    "_resolve_by_guid: live object has no string ClassName "
+                    "(%r) for %s; treating as non-match",
+                    actual, guid_str)
+                return None
+            return obj  # offline duck fake without ClassName
         return obj if actual == expect_class else None
 
     getter = getattr(target, "get_object_by_guid", None)
