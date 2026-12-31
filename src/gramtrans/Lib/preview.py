@@ -39,12 +39,12 @@ if __package__:
         SkipReason,
         WSMapping,
     )
-    from .ws_mapping import to_ws_map_dict
+    from .ws_mapping import operator_skipped_ws_tags, to_ws_map_dict
     from .lcm_unwrap import unwrap as _shared_unwrap
     from . import census as _census
     from . import matcher as _matcher
 else:
-    from ws_mapping import to_ws_map_dict  # type: ignore
+    from ws_mapping import operator_skipped_ws_tags, to_ws_map_dict  # type: ignore
     from lcm_unwrap import unwrap as _shared_unwrap  # type: ignore
     import census as _census  # type: ignore
     import matcher as _matcher  # type: ignore
@@ -3041,6 +3041,98 @@ def render_lexical_relation_decisions(plan: RunPlan) -> Tuple[str, ...]:
     return tuple(lines)
 
 
+
+# Issue #22 Part 2: categories whose OVERWRITE executor blanks (transfer
+# ._execute_overwrite branches). Preview computes deletions with the SAME
+# conflict.compute_overwrite_deletions Move applies.
+_OVERWRITE_BLANKING_CATEGORIES = frozenset({
+    GrammarCategory.POS,
+    GrammarCategory.AFFIX_TEMPLATES,
+    GrammarCategory.ENTRY,
+    GrammarCategory.AFFIXES,
+    GrammarCategory.STEMS,
+    GrammarCategory.SENSE,
+    GrammarCategory.ALLOMORPH,
+    GrammarCategory.PH_ENVIRONMENT,
+})
+
+
+def render_overwrite_deletions(plan: RunPlan) -> Tuple[str, ...]:
+    """Issue #22 Part 2 (Principle III): the blanking true Overwrite will do.
+
+    One ``Blank`` row per (overwrite, field[, writing system]) deletion
+    ``conflict.compute_overwrite_deletions`` derives from the source and
+    pre-overwrite target props -- the same function, mapping, and SKIP set
+    Move's ``transfer._overwrite_blanking`` applies, so the Blank rows are
+    the clears Move performs. ``write_mode="merge"`` overwrites never
+    blank and render nothing. A props read that fails renders a REPORT row
+    rather than silently omitting a deletion Preview could not see.
+    """
+    overwrites = [
+        ow for ow in (getattr(plan, "overwrites", ()) or ())
+        if getattr(ow, "category", None) in _OVERWRITE_BLANKING_CATEGORIES
+        and getattr(ow, "write_mode", "overwrite") != "merge"
+    ]
+    if not overwrites:
+        return ()
+    ctx = getattr(plan, "context", None)
+    source = getattr(ctx, "source_handle", None)
+    target = getattr(ctx, "target_handle", None)
+    if source is None or target is None:
+        return ()
+    if __package__:
+        from .conflict import compute_overwrite_deletions
+        from .merge_preview import props_for
+        from .residue import strip_residue_props
+    else:
+        from conflict import compute_overwrite_deletions  # type: ignore
+        from merge_preview import props_for  # type: ignore
+        from residue import strip_residue_props  # type: ignore
+    selection = getattr(plan, "selection", None)
+    choices = getattr(selection, "ws_mapping_choices", ()) if selection else ()
+    ws_map = to_ws_map_dict(getattr(plan, "ws_mapping", None), choices)
+    skipped = operator_skipped_ws_tags(choices)
+    lines: List[str] = ["  Overwrite blanking (true Overwrite deletions):"]
+    for ow in overwrites:
+        label = (getattr(ow, "summary", "") or "").strip() or ow.source_guid
+        try:
+            src_props = props_for(
+                source, ow.category.value, ow.source_guid,
+                owner_guid=getattr(ow, "owner_guid", "") or "")
+            tgt_props = props_for(
+                target, ow.category.value, ow.target_guid,
+                owner_guid=getattr(ow, "owner_guid", "") or "")
+        except Exception as exc:  # noqa: BLE001 -- render must not break Preview
+            lines.append(
+                f"    REPORT (could not classify)  {ow.category.value} {label} "
+                f"({type(exc).__name__}: {exc})")
+            continue
+        if src_props is None or tgt_props is None:
+            lines.append(
+                f"    REPORT (could not classify)  {ow.category.value} {label}")
+            continue
+        keep = ()
+        if ow.category == GrammarCategory.SENSE:
+            keep = tuple(_OVERWRITE_SENSE_REF_FIELDS)
+        elif ow.category in (GrammarCategory.ENTRY, GrammarCategory.AFFIXES,
+                             GrammarCategory.STEMS):
+            keep = tuple(_OVERWRITE_ENTRY_REF_FIELDS)
+        for d in compute_overwrite_deletions(
+                src_props, strip_residue_props(tgt_props), ws_map=ws_map,
+                skipped_ws=skipped, keep_fields=keep):
+            field = f"{d.field}[{d.ws_id}]" if d.ws_id else d.field
+            lines.append(
+                f"    Blank  {ow.category.value} {label}: {field} "
+                f"(removes {d.target_value!r})")
+    return tuple(lines) if len(lines) > 1 else ()
+
+
+def count_overwrite_deletions(plan: RunPlan) -> int:
+    """Number of ``Blank`` rows Preview promises Move will clear."""
+    return sum(1 for r in render_overwrite_deletions(plan)
+               if r.strip().startswith("Blank"))
+
+
 def render_preview_extra_lines(plan: RunPlan) -> Tuple[str, ...]:
     """Compose the Preview-only extra lines -- the reversal Add/Link plan
     (`render_reversal_decisions`), the config-view Add/Overwrite/Skip
@@ -3076,6 +3168,7 @@ def render_preview_extra_lines(plan: RunPlan) -> Tuple[str, ...]:
         + tuple(render_complex_feature_type_refs(plan))
         + tuple(render_struct_type_features_rs(plan))
         + tuple(render_ref_repoints(plan))
+        + tuple(render_overwrite_deletions(plan))
         + tuple(render_sense_list_reference_decisions(plan))
         + tuple(render_other_reference_decisions(plan))
         + tuple(render_reversal_and_text_decisions(plan))

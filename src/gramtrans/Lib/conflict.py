@@ -869,12 +869,18 @@ def compute_disposition(
         # a source-only or empty-target field that a non-empty source would fill
         # is still a reason to write, but the intersection diff never sees it.
         # Detect those fillable fields so the item resolves to UPDATE, not SKIP.
-        # (OVERWRITE and LINK/ADD_NEW keep SKIP here -- their behaviour is
-        # unchanged.)
         if intent == _ConflictMode.UPDATE and compute_merge_fillable(
             src_props, tgt_props, ws_map=ws_map
         ):
             return ItemDisposition.UPDATE
+        # Issue #22 Part 2: a deletion-only divergence (target-only WS
+        # alternative, source-blanked scalar) is invisible to the
+        # intersection diff, but true Overwrite blanks it -- disposition
+        # and writer agree by consulting the same deletion computation.
+        if intent == _ConflictMode.OVERWRITE and compute_overwrite_deletions(
+            src_props, tgt_props, ws_map=ws_map
+        ):
+            return ItemDisposition.OVERWRITE
         # Zero diverged fields -> SKIP (no write needed).
         return ItemDisposition.SKIP
 
@@ -1074,3 +1080,217 @@ def _phoneme_env_field_diff_enabled() -> bool:
         return Version(installed) >= Version(_FLEXICON_ITSTRING_FIX_VERSION)
     except Exception:
         return False  # fail-closed: stay SELECTOR-ONLY if version unreadable
+
+
+# ============================================================================
+# Issue #22 Part 2 -- true Overwrite blanking (GramTrans-side mirror)
+# ============================================================================
+#
+# flexicon (checked at main d65aa5a5, 4.14.0) still has no mirror mode:
+# ``BaseOperations._apply_props_loop`` skips ``None`` values and empty text
+# alternatives and never touches target WS alternatives absent from the
+# source dict, and ``ApplySyncableProperties`` takes no ``mode=`` argument.
+# GramTrans therefore mirrors the blanking half itself, from the same two
+# props dicts the overwrite executor already holds (source props + the
+# pre-overwrite target snapshot that also feeds the residue tag):
+#
+# - :func:`compute_overwrite_deletions` is the ONE decision function. Preview
+#   renders its rows (``preview.render_overwrite_deletions``) and Move applies
+#   exactly them, so what Preview promises to blank is what Move blanks.
+# - :func:`apply_overwrite_deletions` performs the clears directly on the
+#   target object (multistring ``set_String(handle, None)`` -- the LCM
+#   alternative-removal idiom flexicon itself uses -- scalar ``""``, RA
+#   ``None``), each verified by read-back; a clear that does not land is
+#   recorded on the report sink, never counted.
+#
+# Scope, deliberately: only shapes whose "source is blank" is unambiguous
+# from the props dicts -- multistring alternatives, plain-string scalars,
+# and atomic references (``*RA`` GUID strings, only when the source key is
+# present-and-empty). Bool/int scalars (a stored False/0 is a real choice
+# and an absent key cannot be told from a default), reference collections
+# (``*RC`` -- the overwrite resolver already clear-and-rebuilds the routed
+# ones), nested structures, custom fields (the #306 value filler owns
+# them), and owned-collection reconciliation (template slots etc.) are NOT
+# mirrored here; they remain the named flexicon/upstream remainder of #22.
+#
+# Writing-system guardrails: an alternative in a writing system the
+# operator SKIPped, or whose source tag is present but unmapped, is never
+# blanked -- the operator chose not to manage that writing system in this
+# run. A target-only alternative (no source counterpart under the mapping)
+# IS blanked: clearing target-only WS alternatives is the defining half of
+# true Overwrite that Merge must never do.
+
+import collections as _collections
+
+#: One blanking Move will perform: ``field`` on the target object, at
+#: writing system ``ws_id`` (None for a whole-field scalar/RA clear),
+#: removing ``target_value`` (kept for the Preview line / report).
+OverwriteDeletion = _collections.namedtuple(
+    "OverwriteDeletion", ("field", "ws_id", "target_value"))
+
+
+def compute_overwrite_deletions(src_props, tgt_props, ws_map=None,
+                                skipped_ws=(), keep_fields=()):
+    """Return the tuple of :class:`OverwriteDeletion` true Overwrite performs.
+
+    ``src_props`` / ``tgt_props`` are the source and pre-overwrite target
+    ``GetSyncableProperties`` dicts. ``ws_map`` is the run's
+    source->target writing-system dict (None/empty = identity).
+    ``skipped_ws`` names source writing systems the operator SKIPped.
+    ``keep_fields`` names fields an interactive MergeDecision resolved
+    against taking the source (KEEP_TARGET / SKIP / MERGE / EDIT_CUSTOM):
+    those fields are never blanked.
+    """
+    if not isinstance(src_props, dict) or not isinstance(tgt_props, dict):
+        return ()
+    ws_map = dict(ws_map or {})
+    skipped = {str(t) for t in (skipped_ws or ())}
+    keep = {str(f) for f in (keep_fields or ())}
+    # target WS id -> source WS ids mapped onto it
+    src_by_tgt_ws = {}
+    for src_ws, tgt_ws in ws_map.items():
+        src_by_tgt_ws.setdefault(tgt_ws, []).append(src_ws)
+    out = []
+    for field in sorted(tgt_props):
+        if field in keep or not str(field).isidentifier():
+            continue
+        tgt_val = tgt_props[field]
+        src_val = src_props.get(field)
+        if _is_multistring(tgt_val) and tgt_val:
+            src_alts = src_val if isinstance(src_val, dict) else {}
+            for tgt_ws in sorted(tgt_val):
+                text = tgt_val[tgt_ws]
+                if _is_empty(text):
+                    continue
+                if tgt_ws in skipped:
+                    continue
+                mapped_from = src_by_tgt_ws.get(tgt_ws, ())
+                if mapped_from:
+                    if any(s in skipped for s in mapped_from):
+                        continue
+                    if all(_is_empty(src_alts.get(s)) for s in mapped_from):
+                        out.append(OverwriteDeletion(field, tgt_ws, text))
+                elif ws_map and not _is_empty(src_alts.get(tgt_ws)):
+                    # Source holds text in this tag but it is unmapped:
+                    # that text is not being transferred, so blanking the
+                    # target alternative would destroy data on both sides.
+                    # (An empty/absent source alternative is the blanking
+                    # case proper; an operator SKIP is guarded above.)
+                    continue
+                elif not ws_map and not _is_empty(src_alts.get(tgt_ws)):
+                    continue
+                else:
+                    # Target-only alternative under the mapping (or an
+                    # identity-mapped alternative the source has blanked).
+                    out.append(OverwriteDeletion(field, tgt_ws, text))
+            continue
+        if isinstance(tgt_val, str) and not _is_empty(tgt_val):
+            if field.endswith("RA"):
+                # Atomic reference: blank only on an explicit empty source
+                # key -- an absent key may mean "not syncable", and
+                # clearing a reference on that guess severs graph edges.
+                if field in src_props and _is_empty(src_val):
+                    out.append(OverwriteDeletion(field, None, tgt_val))
+            elif field.endswith("RC"):
+                continue
+            elif _is_empty(src_val):
+                out.append(OverwriteDeletion(field, None, tgt_val))
+    return tuple(out)
+
+
+def _target_ws_handles(target):
+    """``{ws_id: handle}`` for the target, active + stored-inactive."""
+    handles = {}
+    ops = getattr(target, "WritingSystems", None)
+    for method in ("GetAll", "GetAllInStore"):
+        getter = getattr(ops, method, None)
+        if not callable(getter):
+            continue
+        try:
+            for ws in getter() or ():
+                wid = getattr(ws, "Id", None)
+                handle = getattr(ws, "Handle", None)
+                if wid and handle is not None and wid not in handles:
+                    handles[wid] = handle
+        except Exception:  # noqa: BLE001 -- a missing handle is reported per deletion
+            _log.debug("overwrite blanking: %s enumeration failed",
+                       method, exc_info=True)
+    return handles
+
+
+def apply_overwrite_deletions(tgt_obj, deletions, target, *,
+                              dropped=None, context=None, exec_skips=None,
+                              category=None, owner_kind="", owner_guid="",
+                              owner_label=""):
+    """Perform ``deletions`` on ``tgt_obj``; return ``(applied, failures)``.
+
+    Every clear is verified by read-back (``Lib/verified_write``); a clear
+    that raises, silently no-ops, or cannot be addressed (no target WS
+    handle, no such property) is recorded on the report sink and counted
+    as a failure, never as applied. The pre-overwrite residue snapshot
+    (already stamped by the caller) is the undo trail for what was blanked.
+    """
+    if not deletions:
+        return 0, 0
+    if __package__:
+        from .verified_write import verified_set_string, verified_setattr
+    else:
+        from verified_write import verified_set_string, verified_setattr  # type: ignore
+    handles = _target_ws_handles(target)
+    applied = failures = 0
+
+    def _fail(deletion, reason):
+        nonlocal failures
+        failures += 1
+        _log.warning("overwrite blanking: %s", reason)
+        _record_conflict_failure(
+            dropped, context, exec_skips, category=category,
+            owner_kind=owner_kind or "Overwrite",
+            owner_guid=owner_guid,
+            owner_label=owner_label or owner_guid,
+            field_name=deletion.field,
+            item_name=(f"{deletion.field}[{deletion.ws_id}]"
+                       if deletion.ws_id else deletion.field),
+            reason=reason)
+
+    for deletion in deletions:
+        label = (f"{deletion.field}[{deletion.ws_id}]"
+                 if deletion.ws_id else deletion.field)
+        if deletion.ws_id is not None:
+            handle = handles.get(deletion.ws_id)
+            prop = getattr(tgt_obj, deletion.field, None)
+            if handle is None:
+                _fail(deletion, f"overwrite blanking of {label} not applied: "
+                                f"no target writing-system handle for "
+                                f"{deletion.ws_id!r}")
+                continue
+            if prop is None:
+                _fail(deletion, f"overwrite blanking of {label} not applied: "
+                                f"target object has no {deletion.field!r}")
+                continue
+            if not hasattr(prop, "set_String"):
+                # Single-string (ITsString) field: props carry it as a
+                # one-alternative {ws: text} dict, but the LCM property
+                # itself is cleared by assigning None.
+                ok, detail = verified_setattr(
+                    tgt_obj, deletion.field, None, label=label,
+                    catch=(Exception,))
+            else:
+                ok, detail = verified_set_string(
+                    prop, handle, None, text="", label=label,
+                    catch=(Exception,))
+        else:
+            value = None if deletion.field.endswith("RA") else ""
+            if not hasattr(tgt_obj, deletion.field):
+                _fail(deletion, f"overwrite blanking of {label} not applied: "
+                                f"target object has no {deletion.field!r}")
+                continue
+            ok, detail = verified_setattr(
+                tgt_obj, deletion.field, value, label=label,
+                catch=(Exception,))
+        if ok:
+            applied += 1
+        else:
+            _fail(deletion, f"overwrite blanking of {label} not applied: "
+                            f"{detail}")
+    return applied, failures

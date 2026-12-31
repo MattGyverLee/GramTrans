@@ -52,8 +52,10 @@ if __package__:
         compute_disposition,
         ItemDisposition,
         _phoneme_env_field_diff_enabled,
+        apply_overwrite_deletions,
+        compute_overwrite_deletions,
     )
-    from .ws_mapping import to_ws_map_dict
+    from .ws_mapping import operator_skipped_ws_tags, to_ws_map_dict
     from .verified_write import (
         verified_add, verified_setattr_or_raise,
         verified_set_string_or_raise,
@@ -92,8 +94,10 @@ else:
         compute_disposition,
         ItemDisposition,
         _phoneme_env_field_diff_enabled,
+        apply_overwrite_deletions,
+        compute_overwrite_deletions,
     )
-    from ws_mapping import to_ws_map_dict  # type: ignore
+    from ws_mapping import operator_skipped_ws_tags, to_ws_map_dict  # type: ignore
     from verified_write import (  # type: ignore
         verified_add, verified_setattr_or_raise,
         verified_set_string_or_raise,
@@ -749,6 +753,9 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                 ws_map=ws_map, dropped=_dropped, resolver_cache=_resolver_cache,
                 affix_slot_links=_affix_slot_links,
                 value_filler=_value_filler, context=plan.context,
+                skipped_ws=operator_skipped_ws_tags(
+                    getattr(_selection, "ws_mapping_choices", ())
+                    if _selection else ()),
             ) or []
             extra_skips.extend(s for s in _ow_result if isinstance(s, Skip))
 
@@ -3430,6 +3437,37 @@ def _resolve_and_tag(src_props, tgt_pre_props, tag, log, category, target_guid, 
     return filtered, tagged, skips
 
 
+def _overwrite_blanking(overwrite, src_props, tgt_pre_props, tgt_obj, target,
+                        *, ws_map, skipped_ws, log, dropped, context,
+                        extra_keep=()):
+    """Issue #22 Part 2: blank what true Overwrite must blank, after Apply.
+
+    No-op under ``write_mode="merge"`` (Merge never blanks). Interactive
+    decisions that resolved a field against the source keep that field.
+    ``src_props`` must be the UNfiltered source props (before merge-decision
+    filtering / ref-field stripping): a field the user kept is excluded via
+    ``keep_fields``, and a stripped reference field's explicit empty source
+    value is exactly what decides its clear. The residue snapshot of
+    ``tgt_pre_props`` (stamped by the caller) is the undo trail.
+    """
+    if getattr(overwrite, "write_mode", "overwrite") == "merge":
+        return 0, 0
+    keep = ()
+    if log is not None:
+        keep = tuple(
+            d.field_name for d in log.decisions
+            if d.resolution != MergeResolution.TAKE_SOURCE)
+    deletions = compute_overwrite_deletions(
+        src_props, tgt_pre_props, ws_map=ws_map, skipped_ws=skipped_ws,
+        keep_fields=tuple(keep) + tuple(extra_keep))
+    return apply_overwrite_deletions(
+        tgt_obj, deletions, target, dropped=dropped, context=context,
+        category=overwrite.category, owner_kind=overwrite.category.value,
+        owner_guid=overwrite.source_guid,
+        owner_label=(getattr(overwrite, "summary", "") or "").strip()
+        or overwrite.source_guid)
+
+
 # ============================================================================
 # Feature 038 T045 (US4, FR-020..FR-022, SC-007/SC-008/SC-010) -- the ADD-ONLY
 # owned-collection merge, executor half.
@@ -5368,14 +5406,14 @@ def _overwrite_drop_collector(dropped, context):
 def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidueTag,
                        interactive_session=None, ws_map=None, dropped=None,
                        resolver_cache=None, affix_slot_links=None,
-                       value_filler=None, context=None):
+                       value_filler=None, context=None, skipped_ws=()):
     """Apply a single PlannedOverwrite: look up the target object by GUID,
     pull source's syncable properties, and apply them via flexicon's
     `ApplySyncableProperties`.
 
-    Pre-overwrite snapshot in residue (FR-106) is currently NOT recorded —
-    queued for Phase 1.1. The existing Carrier-A/B tag is still applied so
-    the user can see the run_id that touched this object.
+    The pre-overwrite snapshot is recorded in the residue tag
+    (``tag.with_snapshot(tgt_pre_props)``) before any blanking, so a true
+    Overwrite (issue #22 Part 2) carries its undo trail.
 
     `dropped` (Feature 024 US2, FIX 1a): the per-run `DroppedItemRecord`
     collector (`execute()`'s `_dropped`, shared with the ADD/closure path).
@@ -5460,12 +5498,17 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             return
         tgt_pre_props = strip_residue_props(target.POS.GetSyncableProperties(tgt_obj))
         src_props = source.POS.GetSyncableProperties(src_obj)
+        src_props_raw = dict(src_props)
         log = _resolve_decisions_for(overwrite, interactive_session)
         src_props, tagged, ow_skips = _resolve_and_tag(
             src_props, tgt_pre_props, tag, log,
             GrammarCategory.POS, overwrite.target_guid, tag.run_id,
         )
         target.POS.ApplySyncableProperties(tgt_obj, src_props, ws_map=ws_map)
+        _overwrite_blanking(
+            overwrite, src_props_raw, tgt_pre_props, tgt_obj, target,
+            ws_map=ws_map, skipped_ws=skipped_ws, log=log,
+            dropped=dropped, context=context)
         cache = target.Cache
         apply_residue(tgt_obj, cache.DefaultAnalWs, tagged)
         report_sink.Info(f"  POS overwritten  guid={src_guid}")
@@ -5510,6 +5553,10 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         tgt_pre_props = strip_residue_props(target.MorphRules.GetSyncableProperties(tgt_tpl))
         src_props = source.MorphRules.GetSyncableProperties(src_tpl_wrap)
         target.MorphRules.ApplySyncableProperties(tgt_tpl, src_props, ws_map=ws_map)
+        _overwrite_blanking(
+            overwrite, src_props, tgt_pre_props, tgt_tpl, target,
+            ws_map=ws_map, skipped_ws=skipped_ws, log=None,
+            dropped=dropped, context=context)
         cache = target.Cache
         apply_residue(tgt_tpl, cache.DefaultAnalWs, tag.with_snapshot(tgt_pre_props))
         report_sink.Info(f"  Template overwritten  guid={src_guid}")
@@ -5594,6 +5641,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             return
         tgt_pre_props = strip_residue_props(target.LexEntry.GetSyncableProperties(tgt_entry))
         src_props = source.LexEntry.GetSyncableProperties(src_entry)
+        src_props_raw = dict(src_props)
         # Feature 024 US2 (FIX 1, root-cause option (a)): strip the
         # entry-level reference fields UNCONDITIONALLY (empty or not)
         # BEFORE the raw ApplySyncableProperties call -- see the
@@ -5633,6 +5681,11 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             clear_before_add=True,
             context=context,
         )
+        _overwrite_blanking(
+            overwrite, src_props_raw, tgt_pre_props, tgt_entry, target,
+            ws_map=ws_map, skipped_ws=skipped_ws, log=log,
+            dropped=dropped, context=context,
+            extra_keep=_OVERWRITE_ENTRY_REF_FIELDS)
         if value_filler is not None:
             value_filler.fill(
                 "LexEntry", src_entry, tgt_entry, dropped, src_guid,
@@ -5699,6 +5752,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             return
         tgt_pre_props = strip_residue_props(target.Senses.GetSyncableProperties(tgt_sense))
         src_props = source.Senses.GetSyncableProperties(src_sense)
+        src_props_raw = dict(src_props)
         # Feature 024 US2 (FIX 1, root-cause option (a)): strip the
         # sense-level reference fields UNCONDITIONALLY (empty or not)
         # BEFORE the raw ApplySyncableProperties call -- see the
@@ -5764,6 +5818,11 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
                 item_guid=str(_raw_sense_type_guid),
                 reason="unresolved custom SenseTypeRA reference (no source object available)",
             ), context=context, category=GrammarCategory.SENSE)
+        _overwrite_blanking(
+            overwrite, src_props_raw, tgt_pre_props, tgt_sense, target,
+            ws_map=ws_map, skipped_ws=skipped_ws, log=log,
+            dropped=dropped, context=context,
+            extra_keep=_OVERWRITE_SENSE_REF_FIELDS)
         if value_filler is not None:
             value_filler.fill(
                 "LexSense", src_sense, tgt_sense, dropped, src_guid,
@@ -5911,6 +5970,7 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
         tagged = tag.with_snapshot(tgt_pre_props)
         if src_allo is not None:
             src_props = source.Allomorphs.GetSyncableProperties(src_allo)
+            src_props_raw = dict(src_props)
             log = _resolve_decisions_for(overwrite, interactive_session)
             src_props, tagged, ow_skips = _resolve_and_tag(
                 src_props, tgt_pre_props, tag, log,
@@ -5922,6 +5982,10 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
                 import categories as _cats_ow  # type: ignore
             _cats_ow._apply_allomorph_syncable_props_split_msenv(
                 target, tgt_allo, src_props, src_guid, ws_map=ws_map)
+            _overwrite_blanking(
+                overwrite, src_props_raw, tgt_pre_props, tgt_allo, target,
+                ws_map=ws_map, skipped_ws=skipped_ws, log=log,
+                dropped=dropped, context=context)
         if value_filler is not None and src_allo is not None:
             value_filler.fill(
                 "MoForm", src_allo, tgt_allo, dropped, src_guid,
@@ -5956,6 +6020,10 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             try:
                 src_props = source.Environments.GetSyncableProperties(src_env)
                 target.Environments.ApplySyncableProperties(tgt_env, src_props, ws_map=ws_map)
+                _overwrite_blanking(
+                    overwrite, src_props, tgt_pre_props, tgt_env, target,
+                    ws_map=ws_map, skipped_ws=skipped_ws, log=None,
+                    dropped=dropped, context=context)
             except AttributeError:
                 pass
         cache = target.Cache
