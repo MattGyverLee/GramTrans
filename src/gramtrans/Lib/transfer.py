@@ -128,12 +128,18 @@ else:
 # OF SCOPE for this fix and is left on the raw-copy path unchanged --
 # `_overwrite_ref_skip_fields` below excludes them from the resolver pass via
 # `skip_fields=`.
-_OVERWRITE_SENSE_REF_FIELDS = frozenset(
-    {"SenseTypeRA", "DoNotPublishInRC", "DoNotShowMainEntryInRC"}
-)
-_OVERWRITE_ENTRY_REF_FIELDS = frozenset(
-    {"DoNotPublishInRC", "DoNotShowMainEntryInRC"}
-)
+# Issue #287: single-sourced in `references.py` (preview.py aliases the
+# same objects); the duplicated literal sets are deleted.
+if __package__:
+    from .references import (
+        OVERWRITE_ENTRY_REF_FIELDS as _OVERWRITE_ENTRY_REF_FIELDS,
+        OVERWRITE_SENSE_REF_FIELDS as _OVERWRITE_SENSE_REF_FIELDS,
+    )
+else:
+    from references import (  # type: ignore
+        OVERWRITE_ENTRY_REF_FIELDS as _OVERWRITE_ENTRY_REF_FIELDS,
+        OVERWRITE_SENSE_REF_FIELDS as _OVERWRITE_SENSE_REF_FIELDS,
+    )
 
 
 def _overwrite_ref_skip_fields(owner_class: str, keep_fields: frozenset) -> frozenset:
@@ -522,6 +528,24 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     # objects are attached to exec_ctx further down (`object.__setattr__`)
     # so the leaf-dispatch/closure-walk resolver calls share one collector
     # and one cache for the whole run.
+    # Issue #287: index Preview's planned reference decisions so Move
+    # applies them instead of re-deciding (`references.decide_or_planned`).
+    # Attached to `plan.context` for the OVERWRITE loop below (which runs
+    # before `exec_ctx` exists) and to `exec_ctx` further down for the
+    # leaf-dispatch/closure walks -- the SAME dict object both places.
+    if __package__:
+        from .references import index_planned_reference_decisions as _index_planned
+    else:
+        from references import index_planned_reference_decisions as _index_planned  # type: ignore
+    _planned_reference_decisions = _index_planned(
+        list(getattr(plan, "actions", ()) or ())
+        + list(getattr(plan, "overwrites", ()) or ()))
+    try:
+        object.__setattr__(
+            plan.context, "_planned_reference_decisions",
+            _planned_reference_decisions)
+    except (AttributeError, TypeError):
+        pass
     _dropped: list = []
     # Issue #133: (source POS guid, feature guid) pairs enrichment deferred to
     # the InflectableFeatsRC link pass; reconciled after it so none vanishes.
@@ -724,7 +748,7 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
                 ow, source, target, report_sink, tag, interactive_session,
                 ws_map=ws_map, dropped=_dropped, resolver_cache=_resolver_cache,
                 affix_slot_links=_affix_slot_links,
-                value_filler=_value_filler,
+                value_filler=_value_filler, context=plan.context,
             ) or []
             extra_skips.extend(s for s in _ow_result if isinstance(s, Skip))
 
@@ -825,6 +849,9 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     # cache with the ADD/closure path (FR-012 idempotency across the whole
     # run, not just within one path).
     object.__setattr__(exec_ctx, '_resolver_cache', _resolver_cache)
+    # Issue #287: planned reference decisions for the closure walks.
+    object.__setattr__(
+        exec_ctx, '_planned_reference_decisions', _planned_reference_decisions)
     # Feature 024 (T029/T030, US3, FR-009a): per-run copy-set dict
     # (`Lib/owned.py`'s `ctx._copy_set` convention) threaded the same way as
     # `_dropped`/`_resolver_cache` above, so `owned.reproduce_allomorph_hung_data`'s

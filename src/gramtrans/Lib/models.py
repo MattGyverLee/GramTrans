@@ -4425,6 +4425,17 @@ class ReferenceDecisionRecord:
     new_ancestors: tuple = ()  # tuple[tuple[str, str], ...]
     planned: bool = False  # issue #146: LINK produced from a PlannedCreate
     type_guid: str = ""  # issue #165: LexReference records -- source GUID of the relation type
+    # Issue #287: what Move needs to APPLY this record instead of re-deciding
+    # it. `target_guid` is the GUID of the decision's target item (LINK /
+    # UPDATE / diverged REPORT_DROPPED); "" when the decision had none
+    # (CREATE, target-list-absent drop, planned LINK). `reason` is the
+    # REPORT_DROPPED drop reason, so Move re-emits Preview's refusal verbatim
+    # instead of re-deriving (and possibly reopening) it. Both default "" so
+    # hand-built records (owned/pictures/lexrel rows) are unchanged; such a
+    # record applied on Move rebinds by `item_guid`, which is sound because
+    # `decide_reference` is GUID-keyed.
+    target_guid: str = ""
+    reason: str = ""
 
 
 # ============================================================================

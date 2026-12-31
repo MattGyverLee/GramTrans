@@ -148,6 +148,21 @@ def _resolve_owner_ids(owner_obj, owner_guid="", owner_label="",
 # data-model.md's single worked example (`lp.LexDbOA.SenseTypesOA`) is NOT a
 # blanket rule. Each row below uses the exact accessor confirmed live.
 
+# Issue #287: the ONE definition of the OVERWRITE-path reference-field sets.
+# `preview.py` (populating `PlannedOverwrite.reference_decisions`) and
+# `transfer.py` (stripping these fields from the raw ApplySyncableProperties
+# copy and routing them through the resolver) each carried a duplicated copy;
+# both now alias these. The ENTRY/SENSE overwrite branches that consume them
+# are currently unreached in production (`_VERB_VERTICAL_ENABLED = False`),
+# but the sets are live data for that hardening path and its unit tests, so
+# they are single-sourced here rather than deleted.
+OVERWRITE_SENSE_REF_FIELDS = frozenset(
+    {"SenseTypeRA", "DoNotPublishInRC", "DoNotShowMainEntryInRC"}
+)
+OVERWRITE_ENTRY_REF_FIELDS = frozenset(
+    {"DoNotPublishInRC", "DoNotShowMainEntryInRC"}
+)
+
 #: `ItemClsid` of the morph-types list (`LexDb.MorphTypesOA`) -- see the issue
 #: #119 note in `decide_reference`.
 _MORPH_TYPE_CLSID = 5042
@@ -869,6 +884,193 @@ def rebind_planned_link(decision, target, spec, cache, source=None,
             owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
         )
     return decision
+
+
+# ============================================================================
+# Issue #287 -- Move applies Preview's planned reference decisions
+# ============================================================================
+#
+# Preview records every reference decision it makes as a flat
+# `ReferenceDecisionRecord` on `PlannedAction.reference_decisions` /
+# `PlannedOverwrite.reference_decisions`. Move used to ignore those records
+# and re-run `decide_reference` for the same fields, so Preview and Move
+# could disagree (a create Preview refused could reopen on Move if the
+# target changed in between, and vice versa).
+#
+# `transfer.execute` indexes the plan's records onto the run context
+# (`context._planned_reference_decisions`); the Move-side resolver call
+# sites (`categories._apply_reference_fields`, `owned._apply_child_refs`,
+# `owned._create_owner_plus_type_child`) go through `decide_or_planned`,
+# which reconstructs the planned decision instead of re-deciding when a
+# record exists for (owner, field, item).
+#
+# Reconstruction is sound without live objects because `decide_reference`
+# is GUID-keyed: LINK/UPDATE target items are rebound by GUID from the
+# spec's target list (or Move's resolver cache, for an item an earlier
+# CREATE in this same run made -- the planned-LINK case, issue #146), a
+# CREATE rebuilds its ancestor chain from the source item (content copy
+# still reads the source; only the DECISION is planned), and a
+# REPORT_DROPPED re-emits Preview's refusal verbatim and links the
+# diverged existing item when Preview recorded one.
+#
+# Stale-plan posture (named, not silent): a planned LINK/UPDATE whose
+# target item is absent at Move time is REPORT_DROPPED, never re-decided
+# into a CREATE -- that would reopen exactly what Preview decided. An
+# item with NO planned record (owner never planned, planning fail-soft,
+# item added after Preview) is decided fresh: Preview made no decision
+# for it, so nothing is being reopened.
+
+PLANNED_REFERENCE_DECISIONS_KEY = "_planned_reference_decisions"
+
+
+def index_planned_reference_decisions(plan_items) -> dict:
+    """Index every `reference_decisions` record on `plan_items` (the plan's
+    actions + overwrites) by ``(owner_guid, field_name, item_guid)``, GUIDs
+    lowercased. First record for a key wins: a second planning pass over
+    the same owner/field/item sees the first pass's PlannedCreate and
+    records a planned LINK, but the decision Move must apply is the first
+    one. Records with no item GUID cannot be matched to a source item and
+    are skipped (they stay display-only)."""
+    index: dict = {}
+    for item in plan_items or ():
+        for record in getattr(item, "reference_decisions", ()) or ():
+            item_guid = (getattr(record, "item_guid", "") or "").lower()
+            if not item_guid:
+                continue
+            key = (
+                (getattr(record, "owner_guid", "") or "").lower(),
+                getattr(record, "field_name", "") or "",
+                item_guid,
+            )
+            index.setdefault(key, record)
+            # The SENSE overwrite branch stamps drops with the PARENT entry
+            # GUID (`transfer._execute_overwrite` passes
+            # `owner_guid=owner_entry_guid`) while Preview records the
+            # sense's own GUID as owner. Alias the record under the plan
+            # item's `owner_guid` too so that branch finds its planned
+            # decision without changing its drop stamping.
+            alias_owner = (getattr(item, "owner_guid", "") or "").lower()
+            if alias_owner and alias_owner != key[0]:
+                index.setdefault((alias_owner, key[1], item_guid), record)
+    return index
+
+
+def _planned_record_for(context, owner_guid, spec, source_item):
+    """The planned record for this (owner, field, item), or None."""
+    if context is None or source_item is None:
+        return None
+    index = getattr(context, PLANNED_REFERENCE_DECISIONS_KEY, None)
+    if not index:
+        return None
+    key = (
+        (owner_guid or "").lower(),
+        spec.field_name,
+        _guid_str(source_item),
+    )
+    return index.get(key)
+
+
+def decision_from_planned_record(record, source_item, target, spec, cache,
+                                 owner_guid="", owner_label="",
+                                 dropped=None, context=None):
+    """Reconstruct the `ReferenceDecision` Preview recorded, rebound
+    against Move's target/cache. Never re-decides: see the banner above
+    for the stale-plan posture. Drops are appended exactly once, owned,
+    like `decide_reference`'s own (issue #285)."""
+    item_guid = _guid_str(source_item) or (record.item_guid or "").lower()
+    target_guid = (getattr(record, "target_guid", "") or "").lower()
+
+    def _rebind(guid):
+        if not guid:
+            return None
+        cached = cache.get(guid) if cache else None
+        if cached is not None and not is_planned_create(cached):
+            return cached
+        return _find_in_possibility_list(spec.target_list_path(target), guid)
+
+    def _report(reason, target_item=None):
+        drop = _drop_record(
+            owner_kind=spec.owner_class,
+            owner_guid=owner_guid or record.owner_guid or "",
+            owner_label=owner_label or "",
+            field_name=spec.field_name,
+            item_name=record.item_name or _item_label(source_item),
+            item_guid=item_guid,
+            reason=reason,
+        )
+        append_dropped_once(dropped, drop, context=context)
+        return ReferenceDecision(
+            action=ReferenceAction.REPORT_DROPPED,
+            target_item=target_item,
+            source_item=source_item,
+            dropped=drop,
+        )
+
+    action = record.action
+    if action == ReferenceAction.REPORT_DROPPED:
+        # Preview's refusal stands. A diverged-but-protected item was
+        # recorded with its target GUID and is still linked (the
+        # `apply_reference` REPORT_DROPPED arm); a refusal with no target
+        # writes nothing. Either way Move does not retry the create.
+        target_item = _rebind(target_guid) if target_guid else None
+        return _report(
+            getattr(record, "reason", "")
+            or "planned REPORT_DROPPED: Preview refusal preserved on Move",
+            target_item=target_item,
+        )
+    if action == ReferenceAction.CREATE:
+        existing = _rebind(item_guid)
+        if existing is not None:
+            # Created earlier in this run (or appeared since Preview):
+            # linking it is the idempotent outcome `decide_reference`'s
+            # cache-hit arm would have produced.
+            return ReferenceDecision(
+                action=ReferenceAction.LINK,
+                target_item=existing,
+                source_item=source_item,
+            )
+        return ReferenceDecision(
+            action=ReferenceAction.CREATE,
+            ancestors_to_create=_ancestor_chain(source_item),
+            source_item=source_item,
+        )
+    # LINK / UPDATE: rebind the item Preview named. Absent at Move time
+    # means the plan is stale; report it, do not re-decide into a CREATE.
+    target_item = _rebind(target_guid or item_guid)
+    if target_item is None:
+        return _report(
+            f"planned {action.value} target absent at Move time; "
+            "not re-decided (stale plan -- re-run Preview)"
+        )
+    return ReferenceDecision(
+        action=action,
+        target_item=target_item,
+        source_item=source_item,
+        planned=bool(getattr(record, "planned", False)),
+    )
+
+
+def decide_or_planned(source_item, target, spec, cache, source=None,
+                      owner_guid="", owner_label="", dropped=None,
+                      context=None):
+    """Move-side resolver entry point (issue #287): apply Preview's
+    planned record for this (owner, field, item) when the run context
+    carries one; otherwise decide fresh (no planned decision exists to
+    preserve). Signature mirrors `decide_reference` plus `context`."""
+    if source_item is None:
+        return None
+    record = _planned_record_for(context, owner_guid, spec, source_item)
+    if record is not None:
+        return decision_from_planned_record(
+            record, source_item, target, spec, cache,
+            owner_guid=owner_guid, owner_label=owner_label,
+            dropped=dropped, context=context,
+        )
+    return decide_reference(
+        source_item, target, spec, cache, source=source,
+        owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+        context=context,
+    )
 
 
 # ============================================================================

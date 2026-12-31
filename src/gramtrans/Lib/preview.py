@@ -408,21 +408,24 @@ def match_basis_for_present_by_guid(object_class: str, source_guid: str,
 # Feature 024 US2 (OVERWRITE-path Preview surfacing, FIX 1a)
 # ============================================================================
 #
-# Mirrors `transfer._OVERWRITE_SENSE_REF_FIELDS` / `_OVERWRITE_ENTRY_REF_FIELDS`
-# (duplicated here rather than cross-imported, matching this module's existing
-# "Re-imported helpers from preview.py — kept here to avoid a circular import"
-# convention in transfer.py -- see that module's `_lex_sense_msa` for
-# precedent): the reference fields the OVERWRITE-path executor routes through
+# The reference fields the OVERWRITE-path executor routes through
 # the generic resolver instead of the raw blank-on-empty ApplySyncableProperties
 # copy. Used ONLY to populate `PlannedOverwrite.reference_decisions` below --
 # Preview never writes (Principle III); the read-only `_decide_reference_fields`
 # pass is safe here.
-_OVERWRITE_SENSE_REF_FIELDS = frozenset(
-    {"SenseTypeRA", "DoNotPublishInRC", "DoNotShowMainEntryInRC"}
-)
-_OVERWRITE_ENTRY_REF_FIELDS = frozenset(
-    {"DoNotPublishInRC", "DoNotShowMainEntryInRC"}
-)
+# Issue #287: single-sourced in `references.py`; aliased here under the
+# historical names (tests and the overwrite planner read them off this
+# module). The duplicated literal sets are deleted.
+if __package__:
+    from .references import (
+        OVERWRITE_ENTRY_REF_FIELDS as _OVERWRITE_ENTRY_REF_FIELDS,
+        OVERWRITE_SENSE_REF_FIELDS as _OVERWRITE_SENSE_REF_FIELDS,
+    )
+else:
+    from references import (  # type: ignore
+        OVERWRITE_ENTRY_REF_FIELDS as _OVERWRITE_ENTRY_REF_FIELDS,
+        OVERWRITE_SENSE_REF_FIELDS as _OVERWRITE_SENSE_REF_FIELDS,
+    )
 
 
 def _overwrite_reference_decisions(owner_class, owner_guid, src_obj, target,
