@@ -22147,10 +22147,14 @@ def _guid_collision_problem(existing, expected_class, guid_str,
     `rule_guid` being rebuilt (whose owned tree the rebuild clears first).
     """
     actual = _class_name_of(existing)
-    if expected_class and actual and actual != expected_class:
-        return (f"GUID {guid_str} already exists in the target as a {actual}, "
-                f"but the source object is a {expected_class}; LCM cannot "
-                f"re-class an object, so it cannot be reused")
+    if expected_class:
+        if actual and actual != expected_class:
+            return (f"GUID {guid_str} already exists in the target as a {actual}, "
+                    f"but the source object is a {expected_class}; LCM cannot "
+                    f"re-class an object, so it cannot be reused")
+        if not actual and _is_dotnet(existing):
+            return (f"GUID {guid_str} already exists in the target but its ClassName "
+                    f"could not be read; refusing reuse as a {expected_class}")
     if owner_collection is not None:
         for item in owner_collection:
             if _guid_str_from(item) == guid_str:
