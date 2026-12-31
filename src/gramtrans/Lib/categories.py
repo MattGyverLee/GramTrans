@@ -26194,6 +26194,26 @@ REPOINT_REASONS = {
 _REPOINT_FIELD = "MsEnvPartOfSpeechRA"
 
 
+def _ref_repoint_referent_class_ok(referent, expect_class):
+    """Whether ``referent`` may serve as the re-point target for ``src_ref``.
+
+    Readable ``ClassName`` must equal ``expect_class``. When ``ClassName`` is
+    unreadable on a live LCM object, verify via interface cast so a GUID-matched
+    object in ``tgt_by_guid`` is not discarded (issue #959). Host-free fakes
+    without ``ClassName`` still pass."""
+    if not expect_class:
+        return True
+    cn = _class_name_of(referent)
+    if cn == expect_class:
+        return True
+    if isinstance(cn, str):
+        return False
+    if not _is_dotnet(referent):
+        return True
+    casted = _cast_lcm(referent, "I" + str(expect_class))
+    return casted is not referent
+
+
 def classify_ref_repoint(src_ref, tgt_ref, tgt_by_guid):
     """Pure predicate for spec 041. Returns `(outcome, referent)`.
 
@@ -26203,14 +26223,14 @@ def classify_ref_repoint(src_ref, tgt_ref, tgt_by_guid):
     if src_ref is None:
         return REPOINT_NOOP, None
     src_g = _guid_str_from(src_ref)
-    src_cls = getattr(src_ref, "ClassName", None)
+    src_cls = _class_name_of(src_ref)
     if tgt_ref is not None:
         if _guid_str_from(tgt_ref) == src_g:
             return REPOINT_NOOP, None
         if getattr(tgt_ref, "ClassName", None) == src_cls:
             return REPOINT_SKIP_NOT_STALE, None
     referent = tgt_by_guid.get(src_g)
-    if referent is None or getattr(referent, "ClassName", None) != src_cls:
+    if referent is None or not _ref_repoint_referent_class_ok(referent, src_cls):
         return REPOINT_SKIP_UNRESOLVED, None
     return REPOINT, referent
 
