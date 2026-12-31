@@ -616,6 +616,16 @@ KEY_INELIGIBLE_REASONS = frozenset({
     KEY_INELIGIBLE_NO_NAME_IN_SCOPED_WS,
 })
 
+#: Roster classes whose natural-key candidates must declare an exact
+#: `ClassName` match -- never key across `PhNCFeatures`/`PhNCSegments` or
+#: `LexEntryInflType`/`LexEntryType` on a shared label alone.
+_SUBCLASS_RESTRICTED_CLASSES = frozenset({
+    "PhNCSegments",
+    "PhNCFeatures",
+    "LexEntryInflType",
+    "LexEntryType",
+})
+
 #: FLEx labels every natural class it creates for a phonological rule context
 #: after that rule. Matched with `startswith` on the invariant prefix rather
 #: than a full-string regex: the rule name is arbitrary user text and may
@@ -905,8 +915,15 @@ def _guid_text(obj) -> str:
 
 def _class_name(obj) -> str:
     """An object's exact LCM class name, or "" when it does not declare one."""
-    name = getattr(obj, "ClassName", None)
-    return str(name) if name else ""
+    try:
+        from SIL.LCModel import ICmObject
+        return str(ICmObject(obj).ClassName or "")
+    except Exception:
+        try:
+            name = getattr(obj, "ClassName", None)
+        except Exception:
+            return ""
+        return str(name) if name else ""
 
 
 def natural_key_eligibility(object_class, obj, ws_handle=None) -> str:
@@ -930,6 +947,13 @@ def natural_key_eligibility(object_class, obj, ws_handle=None) -> str:
     declared = _class_name(obj)
     if declared and declared != object_class:
         return KEY_INELIGIBLE_SUBCLASS_MISMATCH
+    if not declared and object_class in _SUBCLASS_RESTRICTED_CLASSES:
+        if __package__:
+            from . import texts as _texts
+        else:
+            import texts as _texts  # type: ignore[no-redef]
+        if _texts._is_dotnet_object(obj):
+            return KEY_INELIGIBLE_SUBCLASS_MISMATCH
 
     text = NATURAL_KEY_FNS[binding.key_fn_id](obj, ws_handle)
     if object_class in _AUTO_GENERATED_LABEL_CLASSES and text is not None:

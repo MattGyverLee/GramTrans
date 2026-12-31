@@ -1708,10 +1708,42 @@ def _resolved_class_name(obj) -> str:
     """The exact LCM class name of a resolved object, or "" when it has none."""
     concrete = _unwrap(obj)
     try:
+        from SIL.LCModel import ICmObject
+        name = ICmObject(concrete).ClassName
+        if name:
+            return str(name)
+    except Exception:  # noqa: BLE001 -- unreadable; fall back below
+        pass
+    try:
         name = getattr(concrete, "ClassName", None)
     except Exception:  # noqa: BLE001 -- a proxy may raise on attribute access
         return ""
     return str(name) if name else ""
+
+
+def _planned_destination_class_mismatch(obj, object_class: str):
+    """Return a short mismatch fragment, or None when the plan class is OK.
+
+    Offline fakes with no ``ClassName`` are accepted (absence of evidence is
+    not a contradiction). A live LCM object whose class cannot be read after
+    the ``ICmObject`` path is a contradiction -- #138 never-silent."""
+    if not object_class:
+        return None
+    resolved_class = _resolved_class_name(obj)
+    if resolved_class:
+        if resolved_class != object_class:
+            return ("named a " + repr(object_class) + " but the target holds "
+                    + repr(resolved_class))
+        return None
+    if __package__:
+        from .texts import _is_dotnet_object
+    else:
+        from texts import _is_dotnet_object  # type: ignore
+    if not _is_dotnet_object(obj):
+        return None
+    return ("named a " + repr(object_class)
+            + " but the target object's ClassName could not be read to "
+            "verify that type")
 
 
 def _creation_policy(object_class: str, creation_licensed: bool):
@@ -1844,12 +1876,12 @@ def resolve_planned_destination(match_basis: Optional[MatchBasisRecord], target,
                 "under a second GUID) nor to skipping it (that discards the "
                 "analysis). Re-run Preview against the current target."
             )
-        resolved_class = _resolved_class_name(obj)
-        if object_class and resolved_class and resolved_class != object_class:
+        mismatch = _planned_destination_class_mismatch(obj, object_class)
+        if mismatch:
             raise PlannedDestinationError(
-                "plan match_basis named a " + repr(object_class) + " at GUID "
-                + repr(target_guid) + " but the target holds a "
-                + repr(resolved_class) + " there. `PhNCSegments` must never "
+                "plan match_basis " + mismatch + " at GUID "
+                + repr(target_guid) + " for source object "
+                + repr(source_guid) + ". `PhNCSegments` must never "
                 "match `PhNCFeatures` and `LexEntryInflType` must never match "
                 "`LexEntryType`, however identical their names -- writing "
                 "source properties onto the wrong class is a corruption, not "
@@ -1988,6 +2020,30 @@ def planned_destination_for(plan_item, target, *,
 # created objects)
 # ============================================================================
 
+def _object_guid_probe_exc_means_absent(exc) -> bool:
+    """True when ``target.Object(guid)`` raised because the GUID is absent.
+
+    flexicon/LCM typically surfaces a missing GUID as ``FP_ParameterError`` or
+    a message containing "not found". Host/COM read failures must not be treated
+    as absent -- the idempotency probe would authorize Create and risk silent
+    duplicate-GUID corruption."""
+    name = type(exc).__name__
+    if name in ("FP_ParameterError", "KeyError", "ArgumentException"):
+        return True
+    msg = str(exc).lower()
+    for hint in (
+        "not found",
+        "no such",
+        "does not exist",
+        "invalid guid",
+        "not a valid",
+        "unknown guid",
+    ):
+        if hint in msg:
+            return True
+    return False
+
+
 def _idempotency_guard(target, src_guid: str, expected_classname: str, report_sink,
                        *, match_basis=None):
     """Idempotency guard: check if an object with `src_guid` already exists.
@@ -2032,8 +2088,22 @@ def _idempotency_guard(target, src_guid: str, expected_classname: str, report_si
     )
     if dest.resolved:
         resolved_class = _resolved_class_name(dest.obj)
-        if not resolved_class or resolved_class == expected_classname:
+        if resolved_class == expected_classname:
             return (True, dest.obj)
+        if not resolved_class:
+            if __package__:
+                from .texts import _is_dotnet_object
+            else:
+                from texts import _is_dotnet_object  # type: ignore
+            if not _is_dotnet_object(dest.obj):
+                return (True, dest.obj)
+            report_sink.Warning(
+                f"  [038 T036] plan resolved {dest.object_class or '?'} "
+                f"{dest.target_guid[:8]}... for source {src_guid[:8]}..., "
+                "but this create site could not verify the target object's "
+                f"class against {expected_classname!r}; skipping Create to "
+                "avoid duplicating it")
+            return (True, None)
         # `resolve_planned_destination` already rejects a class that
         # contradicts the RECORD; this catches a record whose class is right
         # but does not match what THIS create helper builds -- a wiring bug in
@@ -2062,29 +2132,27 @@ def _idempotency_guard(target, src_guid: str, expected_classname: str, report_si
     # is a different question from "did the plan find a counterpart".
     try:
         existing = target.Object(src_guid)
-    except Exception as exc:  # noqa: BLE001 -- absent vs read failure
-        if type(exc).__name__ != "FP_ParameterError":
-            # Read failure != absent: creating could duplicate the GUID.
+    except Exception as exc:  # noqa: BLE001 -- absent vs read failure below
+        if type(exc).__name__ == "FP_ParameterError" or _object_guid_probe_exc_means_absent(exc):
+            existing = None
+        else:
             report_sink.Warning(
                 f"  [IDEMPOTENCY] GUID {src_guid[:8]}... could not be read "
                 f"in target ({type(exc).__name__}: {exc}); skipping Create "
-                "to avoid duplicating it")
+                f"to avoid duplicate-GUID corruption"
+            )
             return (True, None)
-        existing = None
 
     if existing is None:
         return (False, None)
 
-    # Object exists. Check ClassName.
-    try:
-        classname = existing.ClassName
-    except Exception:
-        classname = None
-
-    if classname == expected_classname:
-        return (True, existing)
+    reuse = _idempotency_reuse_existing_object(
+        existing, src_guid, expected_classname, report_sink)
+    if reuse is not None:
+        return reuse
 
     # Wrong class -- log and skip without create.
+    classname = _idempotency_existing_classname_label(existing)
     report_sink.Warning(
         f"  [IDEMPOTENCY] GUID {src_guid[:8]}... exists as {classname!r} "
         f"(expected {expected_classname!r}); skipping Create to avoid corruption"
@@ -2126,6 +2194,63 @@ def _cast_existing_to_lexsense(obj):
     """cast_to_concrete maps LexSense; use ILexSense directly."""
     from SIL.LCModel import ILexSense
     return ILexSense(obj)
+
+
+_IDEMPOTENCY_CASTERS = {
+    "PartOfSpeech": _cast_existing_to_pos,
+    "MoInflAffixTemplate": _cast_existing_to_template,
+    "MoInflAffixSlot": _cast_existing_to_slot,
+    "PhEnvironment": _cast_existing_to_environment,
+    "LexEntry": _cast_existing_to_lexentry,
+    "LexSense": _cast_existing_to_lexsense,
+}
+
+
+def _idempotency_existing_classname_label(existing) -> str:
+    try:
+        return existing.ClassName
+    except Exception:
+        return "?"
+
+
+def _idempotency_reuse_existing_object(existing, src_guid, expected_classname,
+                                       report_sink):
+    """Same-class reuse for an object already found by GUID (#949).
+
+    Returns ``(True, existing)`` or ``(True, None)`` when decided; ``None`` when
+    the caller should treat this as a known class mismatch."""
+    classname = None
+    read_err = None
+    try:
+        classname = existing.ClassName
+    except Exception as exc:  # noqa: BLE001 -- unreadable != absent
+        read_err = exc
+    if classname == expected_classname:
+        return (True, existing)
+    if read_err is None:
+        return None
+    caster = _IDEMPOTENCY_CASTERS.get(expected_classname)
+    if caster is None:
+        report_sink.Warning(
+            f"  [IDEMPOTENCY] GUID {src_guid[:8]}... ClassName could not be "
+            f"read ({type(read_err).__name__}: {read_err}); skipping Create "
+            "to avoid duplicating it")
+        return (True, None)
+    try:
+        caster(existing)
+    except TypeError:
+        return None
+    except Exception as exc:  # noqa: BLE001 -- cast/read failure
+        report_sink.Warning(
+            f"  [IDEMPOTENCY] GUID {src_guid[:8]}... could not be verified "
+            f"for reuse ({type(exc).__name__}: {exc}); skipping Create to "
+            "avoid duplicating it")
+        return (True, None)
+    report_sink.Warning(
+        f"  [IDEMPOTENCY] GUID {src_guid[:8]}... ClassName could not be read "
+        f"({type(read_err).__name__}: {read_err}); reusing object after "
+        f"successful {expected_classname!r} interface cast")
+    return (True, existing)
 
 
 def _create_pos_with_guid(target, src_guid: str, src_props, tag: ImportResidueTag,

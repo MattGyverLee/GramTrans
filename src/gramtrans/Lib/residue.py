@@ -522,9 +522,13 @@ def apply_residue(obj, ws, tag: ImportResidueTag, class_name: Optional[str] = No
     in LCM). Carrier-A classes use LiftResidue; everything else falls through
     to Carrier B (Description-append).
     """
-    if class_name is None:
-        class_name = getattr(obj, "ClassName", None)
-    if class_name is None:
+    if not class_name:
+        try:
+            class_name = getattr(obj, "ClassName", None) or getattr(
+                obj, "class_name", None)
+        except Exception:  # noqa: BLE001 -- unreadable; loud path below
+            class_name = None
+    if not class_name:
         # Only a live LCM object needs the cast. Reading `obj.ClassName` first
         # (as the docstring always promised) keeps a duck-typed object off a
         # cast that can only raise for it: `from SIL.LCModel import` succeeds in

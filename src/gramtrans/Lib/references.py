@@ -1188,6 +1188,30 @@ def _wrap_plain_text(text, ops, target_ws_by_id: dict) -> dict:
     return {chosen: text}
 
 
+def _anc_class_name(obj):
+    """ClassName via the ICmObject ladder, None when unreadable.
+
+    ``apply_residue`` dispatches Carrier A vs B on this; a raw static read
+    on a live wrapper that hides ``ClassName`` silently chose Carrier B.
+    None keeps apply_residue's own loud ICmObject path as the last resort."""
+    try:
+        from SIL.LCModel import ICmObject  # lazy; absent headless
+
+        name = ICmObject(obj).ClassName
+        if isinstance(name, str) and name:
+            return name
+    except Exception:  # noqa: BLE001 -- fall through to the fake ladder
+        pass
+    for attr in ("ClassName", "class_name"):
+        try:
+            name = getattr(obj, attr, None)
+        except Exception:  # noqa: BLE001 -- unreadable, not absent
+            return None
+        if isinstance(name, str) and name:
+            return name
+    return None
+
+
 def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cache: dict, tag,
                      ws_map=None, source=None, dropped=None,
                      owner_guid="", owner_label=""):
@@ -1794,7 +1818,7 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                         append_dropped_once(dropped, rec)
                     for rec in item_relocations:
                         append_dropped_once(dropped, rec)
-                apply_residue(new_obj, ws, tag, class_name=getattr(anc, "ClassName", None))
+                apply_residue(new_obj, ws, tag, class_name=_anc_class_name(anc))
                 cache[anc_guid] = new_obj
                 created_item = new_obj
             parent_target_item = created_item

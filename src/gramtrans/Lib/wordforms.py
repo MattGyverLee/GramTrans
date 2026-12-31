@@ -1239,9 +1239,29 @@ def _resolve_by_guid(target, guid_str, expect_class="WfiAnalysis",
     def _typed(obj):
         if obj is None or not expect_class:
             return obj
-        actual = getattr(obj, "ClassName", None)
-        if actual is None:                      # duck fake without ClassName
-            return obj
+        try:
+            actual = getattr(obj, "ClassName", None)
+        except Exception as exc:  # noqa: BLE001 -- unreadable != duck fake
+            _log.warning(
+                "_resolve_by_guid: could not read ClassName for %s (%s: %s); "
+                "treating as non-match",
+                guid_str, type(exc).__name__, exc)
+            return None
+        if not isinstance(actual, str) or not actual:
+            if _is_dotnet_object(obj):
+                try:
+                    from SIL.LCModel import ICmObject  # noqa: PLC0415
+                    actual = ICmObject(obj).ClassName
+                except Exception:  # noqa: BLE001 -- refusal below
+                    actual = None
+                if isinstance(actual, str) and actual:
+                    return obj if actual == expect_class else None
+                _log.warning(
+                    "_resolve_by_guid: live object has no string ClassName "
+                    "(%r) for %s; treating as non-match",
+                    actual, guid_str)
+                return None
+            return obj  # offline duck fake without ClassName
         return obj if actual == expect_class else None
 
     getter = getattr(target, "get_object_by_guid", None)
@@ -2078,7 +2098,10 @@ def _classify_token_live_fallback(token):
 def _classify_token(source, token, *, dropped=None, ctx=None,
                    segment_guid=None):
     """Classify one AnalysesRS token → AlignmentTokenKind."""
-    class_name = getattr(token, "ClassName", None)
+    try:
+        class_name = getattr(token, "ClassName", None)
+    except Exception:  # noqa: BLE001 -- unreadable; ICmObject path below
+        class_name = None
     read_err = None
     if class_name is None and _is_dotnet_object(token):
         try:

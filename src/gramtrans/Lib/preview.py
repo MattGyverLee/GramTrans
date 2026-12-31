@@ -118,10 +118,19 @@ def _safe_class_name(obj, icm_object=None) -> str:
     """
     if icm_object is not None:
         try:
-            return str(icm_object(obj).ClassName or "")
+            name = icm_object(obj).ClassName
+            if isinstance(name, str) and name:
+                return name
+        except Exception:  # noqa: BLE001 -- try the fake ladder below
+            pass
+    for attr in ("ClassName", "class_name"):
+        try:
+            name = getattr(obj, attr, None)
         except Exception:  # noqa: BLE001 -- unreadable class is the answer
             return ""
-    return str(getattr(obj, "ClassName", "") or "")
+        if isinstance(name, str) and name:
+            return name
+    return ""
 
 
 def _guid_or_report(icm_object, obj, dropped, context, *,

@@ -2062,6 +2062,28 @@ def _grammar_scalar_meta(keys: list[str]) -> dict[str, Any]:
 # guarded so headless fakes and edge objects never raise.
 
 
+def _class_name(obj: Any) -> str:
+    """ClassName via the ICmObject ladder, "" when unreadable (#947-#979
+    ratchet): a live wrapper may hide the static ``ClassName``, and a raw
+    read silently rendered the object as the wrong subclass."""
+    try:
+        from SIL.LCModel import ICmObject  # lazy; absent headless
+
+        name = ICmObject(obj).ClassName
+        if isinstance(name, str) and name:
+            return name
+    except Exception:  # noqa: BLE001 -- fall through to the fake ladder
+        pass
+    for attr in ("ClassName", "class_name"):
+        try:
+            name = getattr(obj, attr, None)
+        except Exception:  # noqa: BLE001 -- unreadable, not absent
+            return ""
+        if isinstance(name, str) and name:
+            return name
+    return ""
+
+
 def _lcm_cast(obj: Any, iface_name: str) -> Any:
     """Best-effort cast of an LCM object to an interface by name.
 
@@ -2197,11 +2219,8 @@ def _is_complex_value(spec: Any) -> bool:
     fakes without ``ClassName`` are recognised by carrying ``ValueOA`` (an
     owned nested feature structure) rather than ``ValueRA``.
     """
-    try:
-        cls = getattr(spec, "ClassName", None)
-    except Exception:
-        cls = None
-    if isinstance(cls, str) and cls:
+    cls = _class_name(spec)
+    if cls:
         return cls == "FsComplexValue"
     try:
         return hasattr(spec, "ValueOA") and not hasattr(spec, "ValueRA")
@@ -2688,7 +2707,7 @@ def _read_adhoc_compound_rule(handle: Any, guid: str, owner_guid: str = "") -> d
                 f"showing {len(bounded)} of {len(refs)} referenced elements"
             )
     if not result:
-        cls = str(getattr(rule, "ClassName", "") or "")
+        cls = _class_name(rule)
         if cls:
             result["Type"] = cls  # last-resort identity so the pane is never blank
     return result or None
@@ -2940,7 +2959,7 @@ def _render_feature_struct(fs: Any) -> str:
     specs_out: list[str] = []
     try:
         for spec in getattr(fs, "FeatureSpecsOC", None) or []:
-            if getattr(spec, "ClassName", "") == "FsClosedValue":
+            if _class_name(spec) == "FsClosedValue":
                 cv = _lcm_cast(spec, "IFsClosedValue")
                 f = (_best_analysis_text(getattr(getattr(cv, "FeatureRA", None), "Abbreviation", None))
                      or _best_analysis_text(getattr(getattr(cv, "FeatureRA", None), "Name", None)))
@@ -2988,7 +3007,7 @@ def _render_nc_context(sc: Any, nc: Any, var_map: dict | None) -> str:
     feature constraints (PlusConstrRS / MinusConstrRS on the context)."""
     parts: list[str] = []
     # Fixed features from a feature-based NC.
-    if getattr(nc, "ClassName", "") == "PhNCFeatures":
+    if _class_name(nc) == "PhNCFeatures":
         fs = getattr(_lcm_cast(nc, "IPhNCFeatures"), "FeaturesOA", None)
         if fs is not None:
             inner = _render_feature_struct(fs)
@@ -3015,7 +3034,7 @@ def _render_phon_ctx(ctx: Any, depth: int = 0, var_map: dict | None = None) -> s
     rule render so α-variables match between the change and its environment."""
     if ctx is None or depth > 6:
         return ""
-    cls = getattr(ctx, "ClassName", "")
+    cls = _class_name(ctx)
     try:
         if cls == "PhSimpleContextSeg":
             tu = getattr(_lcm_cast(ctx, "IPhSimpleContextSeg"), "FeatureStructureRA", None)
@@ -3040,7 +3059,7 @@ def _render_phon_ctx(ctx: Any, depth: int = 0, var_map: dict | None = None) -> s
             if meaningful:
                 return f"[{meaningful}]"
             # Segment-based NC with no useful name: list its member segments.
-            if getattr(nc, "ClassName", "") == "PhNCSegments":
+            if _class_name(nc) == "PhNCSegments":
                 try:
                     segs = list(getattr(_lcm_cast(nc, "IPhNCSegments"), "SegmentsRC", None) or [])
                     syms = [_phon_seg_symbol(s) for s in segs[:8]]
