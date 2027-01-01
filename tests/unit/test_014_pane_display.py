@@ -53,7 +53,7 @@ class _StubService:
         self._html = html_content
         self._calls: list = []
 
-    def preview_for(self, category, source_guid, target_guid, status, mode, owner_guid=""):
+    def preview_for(self, category, source_guid, target_guid, status, mode, owner_guid="", explicit_mode=False):
         self._calls.append((category, source_guid, target_guid, status, mode))
         return _StubPreview(self._html)
 

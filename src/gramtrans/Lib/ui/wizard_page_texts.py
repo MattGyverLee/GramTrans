@@ -22,7 +22,8 @@ if __package__:
     from ..models import GrammarCategory
     from ..selection import build_text_inventory
     from ..ws_fonts import WsFontRegistry
-    from .merge_preview_pane import MergePreviewPane, PreviewRequest
+    from .merge_preview_pane import (
+        MergePreviewPane, PreviewRequest, preview_service_for_page)
     from .wizard_page_base import _FlowPage, _ProjectHandlesMixin
     from .wizard_roles import _GUID_ROLE, _ITEM_CAT_ROLE, _ITEM_STATUS_ROLE
     from .wizard_widgets import (
@@ -34,7 +35,8 @@ if __package__:
     )
 else:
     from merge_preview import NEW, OVERWRITE, MergePreviewService  # type: ignore
-    from merge_preview_pane import MergePreviewPane, PreviewRequest  # type: ignore
+    from merge_preview_pane import (  # type: ignore
+        MergePreviewPane, PreviewRequest, preview_service_for_page)
     from models import GrammarCategory  # type: ignore
     from selection import build_text_inventory  # type: ignore
     from wizard_page_base import _FlowPage, _ProjectHandlesMixin  # type: ignore
@@ -139,7 +141,7 @@ class _PageTexts(_ProjectHandlesMixin, _FlowPage):
         _carry_full_values_in_tooltips(self._text_tree)   # T026 / FR-029b
 
         # Feature 032 US1: per-text preview pane (texts reader -> Title/Baseline).
-        self._preview_service = MergePreviewService(source, target)
+        self._preview_service = preview_service_for_page(self, source, target)
         self._pane.set_context(
             self._preview_service, WsFontRegistry.from_project(source), []
         )

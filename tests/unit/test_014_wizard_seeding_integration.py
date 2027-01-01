@@ -47,7 +47,7 @@ class _StubPreview:
 
 
 class _StubService:
-    def preview_for(self, category, source_guid, target_guid, status, mode, owner_guid=""):
+    def preview_for(self, category, source_guid, target_guid, status, mode, owner_guid="", explicit_mode=False):
         return _StubPreview()
 
     def invalidate(self):

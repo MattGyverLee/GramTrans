@@ -58,6 +58,7 @@ if __package__:
         find_target_entry_by_guid as _conflict_find_entry,
         find_target_sense_by_guid as _conflict_find_sense,
         is_empty_value as _writer_is_empty,
+        unwritable_props_keys as _unwritable_props_keys,
         _obj_guid as _conflict_obj_guid,
     )
 else:
@@ -73,6 +74,7 @@ else:
         find_target_entry_by_guid as _conflict_find_entry,
         find_target_sense_by_guid as _conflict_find_sense,
         is_empty_value as _writer_is_empty,
+        unwritable_props_keys as _unwritable_props_keys,
         _obj_guid as _conflict_obj_guid,
     )
 
@@ -179,6 +181,10 @@ LINK_ONLY = "link_only"
 OVERWRITE = "overwrite"
 """Source wins on every differing value.  (FR-004)"""
 
+UPDATE = "update"
+"""Real Merge (ConflictMode.UPDATE, #22 Part 1): source wins where diverged
+and fills empty target slots; never blanks. Distinct from MERGE_KEEP."""
+
 MERGE_KEEP = "merge_keep"
 """Target-preserving fill-gaps: source fills only empty target slots.  (FR-004a)
 
@@ -196,7 +202,31 @@ _PANE_MODE_TO_WRITE_MODE = {
     LINK_ONLY: _MergeWriteMode.LINK,
     OVERWRITE: _MergeWriteMode.OVERWRITE,
     MERGE_KEEP: _MergeWriteMode.FILL_GAPS,
+    UPDATE: _MergeWriteMode.UPDATE,
 }
+
+#: ConflictMode value -> pane display mode for an in-target item (#289).
+#: ADD_NEW creates a fresh copy, so it renders as NEW against no target.
+_CONFLICT_MODE_TO_PANE_MODE = {
+    "add_new": NEW,
+    "link": LINK_ONLY,
+    "update": UPDATE,
+    "overwrite": OVERWRITE,
+}
+
+
+def pane_mode_for_conflict(conflict_mode, *, in_target=True) -> str:
+    """Pane mode for a category's ConflictMode (issue #289).
+
+    The wizard pages historically hardcoded OVERWRITE for every in-target
+    item while the writer default is UPDATE (LINK for custom fields), so
+    the pane promised blankings the write never performs. This is the one
+    translation; SIMILAR-resolution explicit actions keep their own
+    mapping in the pane widget and never pass through here."""
+    if not in_target:
+        return NEW
+    key = str(getattr(conflict_mode, "value", conflict_mode) or "").lower()
+    return _CONFLICT_MODE_TO_PANE_MODE.get(key, LINK_ONLY)
 
 
 # ============================================================================
@@ -277,7 +307,7 @@ def _segments_for_decided_ms(
         tgt_ws = ws_map.get(src_ws, src_ws) if ws_map else src_ws
         tgt_text = tgt_ms.get(tgt_ws)
         if src_ws in write_delta:
-            if (mode == OVERWRITE and tgt_ws in tgt_ms
+            if (mode in (OVERWRITE, UPDATE) and tgt_ws in tgt_ms
                     and not _writer_is_empty(tgt_text)
                     and tgt_text != src_text):
                 segs.append(DiffSegment(
@@ -386,19 +416,22 @@ def _segments_for_value(
             write_delta=write_delta if _is_ms_dict(write_delta) else None,
             deletions=deletions, ws_map=ws_map)
 
-    # -- sequence: member-level union display (see docstring) ------------------
+    # -- sequence: member-level display from the decision (#289) -----------
     if isinstance(src_val, _SET_TYPES) or isinstance(tgt_val, _SET_TYPES):
         src_seq = list(src_val) if src_val is not None else []
         tgt_seq = list(tgt_val) if tgt_val is not None else []
         removed = {str(getattr(d, "member_guid", "")).lower()
                    for d in deletions
                    if getattr(d, "kind", "") == "member"}
-        return _segments_for_sequence(src_seq, tgt_seq, removed=removed)
+        return _segments_for_sequence(
+            src_seq, tgt_seq, mode=mode, has_write=has_write,
+            write_delta=write_delta, deletions=deletions,
+            removed=removed)
 
     # -- scalar / plain str / other object --------------------------------------
     if has_write:
         segs: list[DiffSegment] = []
-        if mode == OVERWRITE and tgt_val is not None and tgt_val != src_val:
+        if mode in (OVERWRITE, UPDATE) and tgt_val is not None and tgt_val != src_val:
             tgt_text = tgt_val if isinstance(tgt_val, str) else repr(tgt_val)
             segs.append(DiffSegment(
                 text=tgt_text, kind=SegmentKind.REMOVED, ws_role=None))
@@ -461,41 +494,64 @@ def _added_segments(val: Any, ws_role_of: Callable[[str], WsRole | None]) -> lis
 
 
 def _segments_for_sequence(src_seq: list[Any], tgt_seq: list[Any],
+                           mode: str = UPDATE, has_write: bool = False,
+                           write_delta: Any = None,
+                           deletions: tuple = (),
                            removed: set | None = None) -> list[DiffSegment]:
-    """Union of two sequences: common unchanged, src-only added, tgt-only
-    unchanged -- or REMOVED when the writer decision blanks that member
-    (issue #22 reference-collection reconciliation).
+    """Member-level sequence display, decided by the writer mode
+    (#289); a member named in ``removed`` renders REMOVED (issue
+    #22 reference-collection reconciliation).
 
-    Members render with ``str(item)`` -- see ``_added_segments`` for why ``repr``
-    is wrong for a language form (FR-033, FR-034).  An empty union is reported
-    explicitly rather than as a blank field (FR-036).
-    """
-    segs: list[DiffSegment] = []
-    # Determine membership using hashability check with linear fallback.
-    try:
-        src_set = set(src_seq)
-        tgt_set = set(tgt_seq)
-        hashable = True
-    except TypeError:
-        hashable = False
+    - NEW / a decided write of the whole sequence (UPDATE/OVERWRITE source
+      wins, CONCAT union): common unchanged, source-only added, target-only
+      REMOVED under OVERWRITE (the write replaces the sequence) and
+      unchanged under UPDATE (Merge never removes) -- under CONCAT the
+      write delta IS the union, so target-only members are in it.
+    - No decided write (LINK, FILL_GAPS -- flexicon's fill-gaps loop skips
+      sequences, unwritable keys): target members unchanged, source-only
+      members a not-applied note, never a promised addition.
+    - A decided whole-field deletion: every target member REMOVED.
+    Empty renders the explicit-empty note (FR-036)."""
+    def _member(item, kind):
+        return DiffSegment(text=str(item), kind=kind, ws_role=None)
 
-    # Emit common (in left/src order), then src-only, then tgt-only
-    for item in src_seq:
-        in_tgt = item in tgt_set if hashable else item in tgt_seq
-        kind = SegmentKind.UNCHANGED if in_tgt else SegmentKind.ADDED
-        segs.append(DiffSegment(text=str(item), kind=kind, ws_role=None))
+    def _contains(seq, item):
+        try:
+            return item in set(seq)
+        except TypeError:
+            return item in seq
 
-    for item in tgt_seq:
-        in_src = item in src_set if hashable else item in src_seq
-        if not in_src:
-            kind = (SegmentKind.REMOVED
+    whole_field_deleted = any(
+        getattr(d, "kind", "") != "member" for d in deletions)
+    if whole_field_deleted and not has_write:
+        segs = [_member(item, SegmentKind.REMOVED) for item in tgt_seq]
+        return segs or _empty_list_segments()
+    if mode == NEW or has_write:
+        written = (list(write_delta)
+                   if isinstance(write_delta, _SET_TYPES) else src_seq)
+        segs = []
+        for item in src_seq:
+            kind = (SegmentKind.UNCHANGED if _contains(tgt_seq, item)
+                    else SegmentKind.ADDED)
+            segs.append(_member(item, kind))
+        for item in tgt_seq:
+            if _contains(src_seq, item):
+                continue
+            if (removed and str(item).lower() in removed) or (
+                    mode == OVERWRITE and not _contains(written, item)):
+                segs.append(_member(item, SegmentKind.REMOVED))
+            else:
+                segs.append(_member(item, SegmentKind.UNCHANGED))
+        return segs or _empty_list_segments()
+    segs = [_member(item, SegmentKind.REMOVED
                     if removed and str(item).lower() in removed
-                    else SegmentKind.UNCHANGED)
-            segs.append(DiffSegment(text=str(item), kind=kind, ws_role=None))
-
-    if not segs:
-        return _empty_list_segments()              # FR-036: both sides empty
-    return segs
+                    else SegmentKind.UNCHANGED) for item in tgt_seq]
+    for item in src_seq:
+        if not _contains(tgt_seq, item):
+            segs.append(DiffSegment(
+                text=f"(source member not applied: {item})",
+                kind=SegmentKind.NOTE, ws_role=None))
+    return segs or _empty_list_segments()
 
 
 # ============================================================================
@@ -515,6 +571,7 @@ def diff_props(
     skipped_ws: tuple = (),
     keep_fields: tuple = (),
     decision: Any = None,
+    category: str = "",
 ) -> MergePreview:
     """Render the writer decision for source vs target properties.
 
@@ -608,13 +665,18 @@ def diff_props(
         field_diffs = _sort_field_diffs(field_diffs)
         return MergePreview(status=status, fields=tuple(field_diffs), notes=tuple(notes))
 
-    if mode in (OVERWRITE, MERGE_KEEP):
+    if mode in (OVERWRITE, MERGE_KEEP, UPDATE):
         # Issue #289: render the one writer decision; derive nothing.
         if decision is None:
+            # Issue #289 unwritable-key projection: keys the writer cannot
+            # carry for this category (conflict.UNWRITABLE_PROPS_KEYS) are
+            # kept out of the decision, so the pane never promises a write
+            # Move strips (PhonemeGuids / Questions).
             decision = _decide_merge_write(
                 src_props, tgt_props, _PANE_MODE_TO_WRITE_MODE[mode],
                 ws_map=ws_map, skipped_ws=skipped_ws,
-                keep_fields=keep_fields)
+                keep_fields=tuple(keep_fields)
+                + _unwritable_props_keys(category))
         write_map = decision.write_map()
         for key in sorted(set(src_props) | set(tgt_props)):
             src_val = src_props.get(key)
@@ -3767,6 +3829,7 @@ class MergePreviewService:
         ws_map: dict[str, str] | None = None,
         skipped_ws: tuple = (),
         keep_fields: tuple = (),
+        conflict_modes: dict | None = None,
     ) -> None:
         """Initialise the service.
 
@@ -3782,9 +3845,11 @@ class MergePreviewService:
         ``conflict.decide_merge_write`` under the same writing-system
         mapping and SKIP set the writer will use.  Callers that do not
         supply them get the identity mapping (the historical pane
-        behaviour); wiring the wizard's live WS choices into every page's
-        service is the named remainder (it needs the ConflictMode/WS
-        pages visible to the pane -- SC-008 territory).
+        behaviour). The wizard pages wire their live WS choices plus
+        ``conflict_modes`` (category value -> ConflictMode) through
+        ``merge_preview_pane.preview_service_for_page`` (#289); no
+        conflict-mode control is added to any page (SC-008 preserved --
+        the mode is read, never offered).
         """
         self._source = source_handle
         self._target = target_handle
@@ -3795,6 +3860,9 @@ class MergePreviewService:
         self._ws_map = dict(ws_map) if ws_map else None
         self._skipped_ws = tuple(skipped_ws or ())
         self._keep_fields = tuple(keep_fields or ())
+        self._conflict_modes = {
+            str(getattr(k, "value", k)): v
+            for k, v in (conflict_modes or {}).items()}
         # Preview cache: (category, source_guid, target_guid, mode) -> MergePreview
         self._preview_cache: dict[tuple[str, str, str, str], MergePreview] = {}
         # Props-dict cache: (side, category, guid, owner_guid) -> Optional[dict]
@@ -3812,6 +3880,7 @@ class MergePreviewService:
         status: str,
         mode: str,
         owner_guid: str = "",
+        explicit_mode: bool = False,
     ) -> MergePreview:
         """Compute or return cached preview for the given 4-tuple key (A1).
 
@@ -3821,6 +3890,13 @@ class MergePreviewService:
 
         Caches property dicts, never LCM objects (FR-012).
         """
+        # Issue #289: a page's generic in-target OVERWRITE is translated
+        # through the category's live ConflictMode (UPDATE/LINK/...),
+        # unless the mode is an explicit user resolution (SIMILAR pane).
+        if not explicit_mode and mode == OVERWRITE and target_guid:
+            conflict_mode = self._conflict_modes.get(category)
+            if conflict_mode is not None:
+                mode = pane_mode_for_conflict(conflict_mode)
         key: tuple[str, str, str, str] = (category, source_guid, target_guid, mode)
         if key in self._preview_cache:
             return self._preview_cache[key]
@@ -3864,6 +3940,7 @@ class MergePreviewService:
             ws_map=self._ws_map,
             skipped_ws=self._skipped_ws,
             keep_fields=self._keep_fields,
+            category=category,
         )
         if read_notes:
             preview = MergePreview(

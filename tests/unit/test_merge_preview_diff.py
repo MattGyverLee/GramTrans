@@ -369,9 +369,13 @@ class TestPlainStrAndSequences:
         )
         assert any(s.kind == SegmentKind.ADDED for s in a_segs), "'a' is source-only → ADDED"
         assert any(s.kind == SegmentKind.UNCHANGED for s in b_segs), "'b' is common → UNCHANGED"
+        # Issue #289: sequence display follows the decision. OVERWRITE
+        # writes the whole source sequence, replacing the target's, so a
+        # target-only member is REMOVED (the old union display promised
+        # it survived). UPDATE keeps it UNCHANGED (Merge never removes).
         assert any(
-            s.kind == SegmentKind.UNCHANGED for s in d_segs
-        ), "'d' is target-only → UNCHANGED"
+            s.kind == SegmentKind.REMOVED for s in d_segs
+        ), "'d' is target-only → REMOVED under OVERWRITE (#289)"
 
     def test_set_union_merge_keep(self):
         """Set union in MERGE-KEEP: source-only items added (fill gaps)."""
