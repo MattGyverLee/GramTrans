@@ -337,6 +337,52 @@ def _decide_reversal_category(src_entry, entry_guid: str, target_index_ref, form
         getattr(target_index_ref, "PartsOfSpeechOA", None)
         if target_index_ref is not None else None
     )
+    # Issue #287: Move's re-plan applies Preview's planned record when the
+    # run context carries one -- refusal verbatim (even if a category list
+    # has since appeared), LINK/UPDATE rebound by GUID, absent target =
+    # stale-plan REPORT_DROPPED, never re-decided into CREATE. No record
+    # (Preview itself / entry Preview never saw) decides fresh below.
+    planned = references.planned_record_for(
+        ctx, entry_guid, "PartOfSpeechRA", src_pos)
+    if planned is not None:
+        spec = REVERSAL_FIELD_MAP["PartOfSpeechRA"].reference_spec
+        if target_list is not None:
+            decision = references.decide_or_planned(
+                src_pos, target_index_ref, spec, resolver_cache, source=None,
+                owner_guid=entry_guid, owner_label=owner_label,
+                dropped=dropped, context=ctx)
+            if (
+                decision is not None
+                and decision.action == ReferenceAction.REPORT_DROPPED
+                and decision.dropped is not None
+                and dropped is None
+            ):
+                _report_reversal_drop(None, ctx, decision.dropped)
+            return decision
+        # Planned decision exists but the target index/list is absent at
+        # Move: a planned refusal stands verbatim; anything else is a
+        # stale plan (Preview saw a list Move no longer has).
+        if planned.action == ReferenceAction.REPORT_DROPPED:
+            reason = (getattr(planned, "reason", "")
+                      or "target reversal category list absent")
+        else:
+            reason = (
+                f"planned {planned.action.value} target absent at Move "
+                "time; not re-decided (stale plan -- re-run Preview)")
+        record = DroppedItemRecord(
+            owner_kind="ReversalIndexEntry",
+            owner_guid=entry_guid,
+            owner_label=owner_label,
+            field_name="PartOfSpeechRA",
+            item_name=references._item_label(src_pos),
+            item_guid=references._guid_str(src_pos),
+            reason=reason,
+        )
+        _report_reversal_drop(dropped, ctx, record)
+        return ReferenceDecision(
+            action=ReferenceAction.REPORT_DROPPED, source_item=src_pos,
+            dropped=record,
+        )
     if target_list is None:
         record = DroppedItemRecord(
             owner_kind="ReversalIndexEntry",
@@ -444,6 +490,15 @@ def _build_entry_decision(src_entry, target_ws_id: str, target_index_ref, src_pr
         dropped_sense_members=dropped_members,
         reversal_form_alts=form_alts,
         sub_entry_decisions=sub_decisions,
+        # Issue #287: flat record of the PartOfSpeechRA decision, indexed
+        # by transfer.execute so Move's re-plan applies Preview's decision
+        # instead of re-deciding it.
+        reference_decisions=(
+            (references.reference_decision_record(
+                "ReversalIndexEntry", entry_guid,
+                REVERSAL_FIELD_MAP["PartOfSpeechRA"].reference_spec,
+                pos_decision),)
+            if pos_decision is not None else ()),
     )
 
 

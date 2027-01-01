@@ -715,6 +715,14 @@ def plan_analyses(segment, source, target, ctx, resolver_cache, dropped) -> List
                 morph_bundles=morph_bundles,
                 glosses=glosses,
                 needs_review=needs_review,
+                # Issue #287: flat record of the POST-downgrade category
+                # decision (CREATE already suppressed to REPORT_DROPPED /
+                # planned LINK), owner = analysis GUID as stamped at decide.
+                reference_decisions=(
+                    (_references.reference_decision_record(
+                        "WfiAnalysis", _guid_str(analysis) or "?",
+                        _pos_spec(), category_decision),)
+                    if category_decision is not None else ()),
             ))
     return plans
 
@@ -1549,6 +1557,38 @@ def _apply_category(plan, target, analysis_obj, wa_ops, resolver_cache, tag, ws_
     decision = plan.category_decision
     if decision is None or decision.action == ReferenceAction.REPORT_DROPPED:
         return  # already reported; leave category unset (FR-011)
+    # Issue #287: apply Preview's planned record when the run context
+    # carries one -- planned LINK (POS created this run) rebinds by GUID,
+    # absent target is a stale-plan REPORT_DROPPED, never re-decided into
+    # a CREATE or a fresh verdict. No record (hand-built plan) keeps the
+    # stored-decision path below, including the #146/#166 rebind.
+    _src_item = getattr(decision, "source_item", None)
+    if _references.planned_record_for(
+            ctx, plan.source_guid or "?", "CategoryRA", _src_item) is not None:
+        try:
+            decision = _references.decide_or_planned(
+                _src_item, target, _pos_spec(), resolver_cache,
+                source=source, owner_guid=plan.source_guid or "?",
+                owner_label="", dropped=dropped, context=ctx)
+        except Exception as exc:  # noqa: BLE001 -- reported; category unset
+            _log.warning(
+                "apply_analyses: planned category apply failed for "
+                "analysis %s: %s: %s", plan.source_guid,
+                type(exc).__name__, exc)
+            _report_category_drop(dropped, DroppedItemRecord(
+                owner_kind="WfiAnalysis",
+                owner_guid=plan.source_guid or "?",
+                owner_label="",
+                field_name="CategoryRA",
+                item_name=(_references._item_label(_src_item)
+                           if _src_item is not None else ""),
+                item_guid=_guid_str(_src_item) if _src_item is not None else "",
+                reason="planned category decision could not be applied "
+                       "(category left unset)",
+            ), ctx)
+            return
+        if decision is None or decision.action == ReferenceAction.REPORT_DROPPED:
+            return  # stale-plan drop already emitted by reconstruction
     target_item = getattr(decision, "target_item", None)
     if target_item is None and decision.action == ReferenceAction.CREATE:
         # Should not happen (resolve_or_report suppresses CREATE); defensive
