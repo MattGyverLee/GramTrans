@@ -4495,6 +4495,12 @@ class ReferenceDecisionRecord:
     # `decide_reference` is GUID-keyed.
     target_guid: str = ""
     reason: str = ""
+    # Issue #283: member wiring a CREATE record carries when the created
+    # object's references are decided with it -- APR records carry
+    # `(field_name, member_guid)` pairs (FirstAllomorphRA / RestOfAllosRS /
+    # AllomorphsRS) so Move wires exactly the members Preview decided,
+    # once every one is in the copy set. Empty for every other record.
+    members: tuple = ()  # tuple[tuple[str, str], ...]
 
 
 # ============================================================================

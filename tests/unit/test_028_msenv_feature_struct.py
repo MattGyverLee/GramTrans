@@ -328,7 +328,9 @@ def test_msenv_features_empty_specs_source_noop():
 def test_msenv_features_preview_move_parity():
     """Preview twin's decisions/drops match the Move outcome for the same
     inputs (G6/INV-6): resolvable -> a LINK decision for MsEnvFeaturesOA;
-    unresolvable -> a drop record (no decision); empty source -> neither."""
+    unresolvable -> a drop record AND a REPORT_DROPPED decision record
+    keyed by spec GUID (issue #283: Move applies it, refusal never
+    reopens); empty source -> neither."""
     # Resolvable -> LINK decision, nothing dropped.
     target, _f, _v = _target_with_closed("pf", "pv")
     src_fs = _FakeFeatStruc("pfs", specs=[_src_spec("pcv", "pf", "pv")])
@@ -341,14 +343,17 @@ def test_msenv_features_preview_move_parity():
     assert feat_recs[0].action == ReferenceAction.LINK
     assert not [r for r in dropped if r.field_name == "MsEnvFeaturesOA"]
 
-    # Unresolvable -> a drop, no decision.
+    # Unresolvable -> a drop + REPORT_DROPPED record (issue #283).
     target2 = _FakeTarget(features=[])
     src_fs2 = _FakeFeatStruc("pfs2", specs=[_src_spec("pcv2", "pf2", "pv2")])
     dropped2: list = []
     recs2 = owned._plan_moaffix_msenv_decisions(
         _FakeAffixAllomorph("pb", msenv_features=src_fs2),
         _FakeCtx(target2), {}, dropped2)
-    assert not [r for r in recs2 if r.field_name == "MsEnvFeaturesOA"]
+    feat_recs2 = [r for r in recs2 if r.field_name == "MsEnvFeaturesOA"]
+    assert len(feat_recs2) == 1
+    assert feat_recs2[0].action == ReferenceAction.REPORT_DROPPED
+    assert feat_recs2[0].item_guid == "pcv2"  # spec GUID, not value GUID
     assert any(r.field_name == "MsEnvFeaturesOA" for r in dropped2)
 
     # Empty source -> no decision, no drop.

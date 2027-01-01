@@ -1104,6 +1104,14 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
         post_pass_failures=_leaf_execution_failures,
     )
 
+    # Issue #283: settle planned-CREATE APRs deferred by the growing copy
+    # set -- copy set is settled now; missing members report, never vanish.
+    if __package__:
+        from .owned import flush_pending_aprs as _flush_pending_aprs
+    else:
+        from owned import flush_pending_aprs as _flush_pending_aprs  # type: ignore
+    _flush_pending_aprs(exec_ctx, tag, _resolver_cache, _dropped)
+
     # Residual 17.1 hook (prod-restrict only after #291). Latch still shared
     # with the AFFIX_TEMPLATES tail (not a Deferred Link).
     _ensure_171_subpass(

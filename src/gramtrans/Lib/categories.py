@@ -8588,6 +8588,34 @@ def target_has_pos_create_infra(target) -> bool:
     return _get_pos_factory(target) is not None
 
 
+def can_create_target_pos(target, src_pos, *, source_handle=None) -> bool:
+    """The ONE POS create predicate (#283 categories predicate twin):
+    True iff `resolve_or_create_target_pos` would succeed for `src_pos`
+    -- already present (identity/natural key), or factory obtainable AND
+    every ancestor POS present-or-creatable. The factory-only predicate
+    above answered CREATE for a POS whose ancestor chain the executor
+    then failed on; Preview and Move now share this ancestor-aware
+    decision. Read-only; cycle-guarded."""
+    seen: set = set()
+    node = src_pos
+    while node is not None:
+        guid = _guid_str_from(node)
+        if not guid or guid in seen:
+            return False
+        seen.add(guid)
+        if _resolve_target_pos(
+                target, guid, src_pos=node,
+                source_handle=source_handle) is not None:
+            return True
+        if not target_has_pos_create_infra(target):
+            return False
+        owner = getattr(node, "Owner", None)
+        if not _owner_is_pos(owner):
+            return True
+        node = owner
+    return False
+
+
 def stash_feature_links_for_creatable_pos(context, src_pos, _seen=None) -> None:
     """Issue #172, Preview twin of the stash in `resolve_or_create_target_pos`
     (G6): record the source InflectableFeatsRC links of `src_pos` AND of every

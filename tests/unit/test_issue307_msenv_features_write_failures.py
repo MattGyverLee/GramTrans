@@ -125,7 +125,11 @@ def test_unobtainable_factory_same_drop_in_preview_and_move(missing, how):
 
     _assert_field_drop(move_dropped, owned._MSENV_FEATSTRUC_UNCREATABLE_REASON)
     assert preview_dropped == move_dropped
-    assert records == []  # no LINK for a value that cannot arrive
+    # Issue #283: no LINK for a value that cannot arrive -- one field
+    # REPORT_DROPPED record Move applies verbatim instead.
+    assert len(records) == 1
+    assert records[0].action == ReferenceAction.REPORT_DROPPED
+    assert records[0].reason == owned._MSENV_FEATSTRUC_UNCREATABLE_REASON
     assert new_allo.MsEnvFeaturesOA is None
 
 

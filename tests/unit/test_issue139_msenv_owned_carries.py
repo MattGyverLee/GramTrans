@@ -83,7 +83,7 @@ def test_owned_leg_carries_complex_closed_and_types_no_drops():
     assert complex_.ValueOA.TypeRA is tgt_nested_type
     assert [s.ValueRA.guid for s in complex_.ValueOA.FeatureSpecsOC] == ["val-1"]
     # Preview parity: LINK per top-level spec, no drops.
-    assert _preview_drops(target, src) == (["agr", "val-1"], [])
+    assert _preview_drops(target, src) == (["cx", "cv-1"], [])  # spec GUIDs (#283)
 
 
 def test_complex_feature_unresolved_reports_once_closed_still_lands():
@@ -100,7 +100,7 @@ def test_complex_feature_unresolved_reports_once_closed_still_lands():
     # separately reported (no duplicate), the closed spec landed.
     assert [d.item_guid for d in dropped] == ["missing-feat"]
     assert [s.guid for s in new.MsEnvFeaturesOA.FeatureSpecsOC] == ["cv-1"]
-    assert _preview_drops(target, src) == (["val-1"], ["missing-feat"])
+    assert _preview_drops(target, src) == (["cx", "cv-1"], ["missing-feat"])  # cx REPORT (#283)
 
 
 def test_nested_unresolved_carried_partial_one_drop_preview_parity():
@@ -111,7 +111,7 @@ def test_nested_unresolved_carried_partial_one_drop_preview_parity():
     assert [d.item_guid for d in dropped] == ["gone"]
     cx = list(new.MsEnvFeaturesOA.FeatureSpecsOC)[0]
     assert [s.ValueRA.guid for s in cx.ValueOA.FeatureSpecsOC] == ["val-1"]
-    assert _preview_drops(target, src) == (["agr"], ["gone"])
+    assert _preview_drops(target, src) == (["n-2", "cx"], ["gone"])  # spec GUIDs (#283)
 
 
 def test_type_unresolved_specs_land_type_reported_once():
@@ -121,7 +121,7 @@ def test_type_unresolved_specs_land_type_reported_once():
     assert [d.item_guid for d in dropped] == ["type-x"]
     assert len(new.MsEnvFeaturesOA.FeatureSpecsOC) == 1
     assert new.MsEnvFeaturesOA.TypeRA is None
-    assert _preview_drops(target, src) == (["val-1"], ["type-x"])
+    assert _preview_drops(target, src) == (["cv-1"], ["type-x"])  # spec GUID (#283)
 
 
 def test_nothing_resolves_no_structure_each_loss_once():
@@ -130,7 +130,7 @@ def test_nothing_resolves_no_structure_each_loss_once():
     dropped = _move(target, src, new)
     assert new.MsEnvFeaturesOA is None
     assert [d.item_guid for d in dropped] == ["gone", "type-x"]
-    assert _preview_drops(target, src) == ([], ["gone", "type-x"])
+    assert _preview_drops(target, src) == (["cv-1"], ["gone", "type-x"])  # REPORT record (#283)
 
 
 def test_create_path_never_applies_msenv_props_via_flexicon(monkeypatch):

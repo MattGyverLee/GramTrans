@@ -124,10 +124,10 @@ def _preview(specs):
 def test_preview_links_a_complex_value_present_in_the_target():
     ok = _FakeComplexValue("cx", "agr", [_src_spec("n-1", "feat", "val-1")])
     bad = _FakeComplexValue("cx", "agr", [_src_spec("n-1", "feat", "gone")])
-    assert _preview([ok]) == (["agr"], [])
-    # Issue #139 partial fidelity: the complex spec is carried (LINK)
-    # and its one unresolvable nested endpoint drops once.
-    assert _preview([bad]) == (["agr"], ["gone"])
+    # Issue #283: records keyed by SPEC guid; #139 partial fidelity:
+    # complex spec carried (LINK "cx"), nested endpoint REPORT ("n-1").
+    assert _preview([ok]) == (["cx"], [])
+    assert _preview([bad]) == (["n-1", "cx"], ["gone"])
 
 
 def test_flexicon_refusal_does_not_abort_the_entry():
@@ -209,7 +209,7 @@ def test_nested_structure_is_read_through_its_cast(monkeypatch):
         return spec
 
     good, gone = _src_spec("n-1", "feat", "val-1"), _src_spec("n-2", "feat", "gone")
-    assert _preview([_cx(good)]) == (["agr"], [])
+    assert _preview([_cx(good)]) == (["cx"], [])  # spec GUID (#283)
     _t, _new, dropped = _move(
         [_cx(good, gone)], _FakeFeatStruc("fs", specs=[_cx(good)]),
         [_FakeClosedFeature("agr"), _feature()])
