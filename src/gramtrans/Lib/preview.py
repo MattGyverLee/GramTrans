@@ -2587,12 +2587,16 @@ def render_ref_repoints(plan: RunPlan) -> Tuple[str, ...]:
     for row in rows:
         g, label, outcome = row[0], row[1], row[2]
         field = row[5] if len(row) > 5 else _cats._REPOINT_FIELD
+        action = row[6] if len(row) > 6 else _cats.REPOINT_ACTION_SET
+        kind = row[7] if len(row) > 7 else "allomorph"
+        suffix = ("" if action == _cats.REPOINT_ACTION_SET
+                  else f" ({action} member)")
         if outcome == _cats.REPOINT:
-            lines.append(f"    Re-point  {field} on allomorph "
-                         f"{label or g} ({g})")
+            lines.append(f"    Re-point  {field} on {kind} "
+                         f"{label or g} ({g}){suffix}")
         else:
             lines.append(f"    SKIP ({_cats.REPOINT_REASONS[outcome]})  "
-                         f"{field} on allomorph {label or g} ({g})")
+                         f"{field} on {kind} {label or g} ({g}){suffix}")
     return tuple(lines) if len(lines) > 1 else ()
 
 

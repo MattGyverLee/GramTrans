@@ -660,6 +660,69 @@ class Selection:
             self, category_conflict_modes=category_conflict_modes
         )
 
+    def to_saved_dict(self) -> dict:
+        """JSON-safe saved-selection dict (issue #15: the opt-in
+        `repoint_stale_refs` flag must survive save/load like every
+        other selection choice, defaulting OFF for dicts saved before
+        it existed). Covers categories, scopes, conflict modes, picks
+        and the scalar flags. `ws_mapping_choices` and
+        `similar_resolutions` are deliberately NOT persisted here:
+        they are per-run decisions against a specific source/target
+        pair (WS inventory, similar-entry fingerprints), and silently
+        replaying them against a different pair would be a wrong
+        decision presented as the user's."""
+        return {
+            "categories": {GrammarCategory(c).value: bool(on)
+                           for c, on in self.categories.items()},
+            "include_closure": bool(self.include_closure),
+            "template_picks": sorted(self.template_picks),
+            "pos_picks": sorted(self.pos_picks),
+            "text_picks": sorted(self.text_picks),
+            "enable_overwrite": bool(self.enable_overwrite),
+            "repoint_stale_refs": bool(self.repoint_stale_refs),
+            "interactive_merge": bool(self.interactive_merge),
+            "category_scopes": {
+                GrammarCategory(c).value: CategoryScope(v).value
+                for c, v in self.category_scopes.items()},
+            "excluded_deps": sorted(self.excluded_deps),
+            "category_conflict_modes": {
+                GrammarCategory(c).value: ConflictMode(m).value
+                for c, m in self.category_conflict_modes.items()},
+            "leaf_item_picks": {
+                GrammarCategory(c).value: sorted(picks)
+                for c, picks in self.leaf_item_picks.items()},
+        }
+
+    @classmethod
+    def from_saved_dict(cls, data: dict) -> "Selection":
+        """Inverse of `to_saved_dict`. Missing keys take the dataclass
+        defaults -- in particular a pre-#15 saved dict has no
+        `repoint_stale_refs` key and loads with the flag OFF, so an old
+        saved selection can never silently enable re-point writes.
+        Unknown category/scope/mode strings raise ValueError (fail
+        loudly, matching `_coerce_conflict_modes`)."""
+        data = dict(data or {})
+        return cls(
+            categories={GrammarCategory(c): bool(on) for c, on in
+                        (data.get("categories") or {}).items()},
+            include_closure=bool(data.get("include_closure", True)),
+            template_picks=frozenset(data.get("template_picks") or ()),
+            pos_picks=frozenset(data.get("pos_picks") or ()),
+            text_picks=frozenset(data.get("text_picks") or ()),
+            enable_overwrite=bool(data.get("enable_overwrite", False)),
+            repoint_stale_refs=bool(data.get("repoint_stale_refs", False)),
+            interactive_merge=bool(data.get("interactive_merge", False)),
+            category_scopes={GrammarCategory(c): CategoryScope(v)
+                             for c, v in
+                             (data.get("category_scopes") or {}).items()},
+            excluded_deps=frozenset(data.get("excluded_deps") or ()),
+            category_conflict_modes=dict(
+                data.get("category_conflict_modes") or {}),
+            leaf_item_picks={GrammarCategory(c): frozenset(picks)
+                             for c, picks in
+                             (data.get("leaf_item_picks") or {}).items()},
+        )
+
 
 # ============================================================================
 # Writing-system mapping (E3)
