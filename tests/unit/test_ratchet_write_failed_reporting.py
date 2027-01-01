@@ -487,6 +487,7 @@ _CAST_ALLOWLIST = {
     ('Lib/categories.py', 'gram_categories_execute_action', 'IPartOfSpeech'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
     ('Lib/categories.py', 'resolve_or_create_target_pos', 'ICmPossibilityList'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
     ('Lib/categories.py', 'stem_names_execute_action', 'ICmObject'): 'probe/fallback ladder: raw-object or downstream-reported path (2026-12-29 audit)',
+    ('Lib/census.py', '_census_class_name', 'ICmObject'): 'class-name probe with raw-attribute fallback ladder; None -> CensusError / OWNING_LIST_UNRESOLVED upstream (#1000)',
     ('Lib/census.py', '_owning_field_label', 'ICmObject'): 'preview/selection/census display read; no transfer corruption',
     ('Lib/census.py', 'metadata_cache', 'IFwMetaDataCacheManaged'): 'preview/selection/census display read; no transfer corruption',
     ('Lib/census.py', 'owning_list_label', 'ICmObject'): 'preview/selection/census display read; no transfer corruption',
