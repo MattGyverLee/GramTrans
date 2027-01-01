@@ -397,7 +397,11 @@ def _build_from_plan(cls, plan: RunPlan, mode: RunMode,
     # WS. Partition them out BEFORE the merge so they land in their own
     # `relocated_items` section and never share (or skew) the dropped bucket.
     # Done here, the one build point every Preview/Move/UI caller goes
-    # through, so no executor build site has to change.
+    # through, so no executor build site has to change. Issue #286
+    # (2027-01-01, Matthew's "Resolve those 11"): the records are now also
+    # DECIDED at plan time (`references.predict_create_relocations`, same
+    # classification as the writer), superseding the #169-era consequence
+    # that Preview never showed relocations; this partition is unchanged.
     relocated_items_all = tuple(
         d for d in extra_dropped_items if is_relocated_record(d))
     dropped_items_all = merge_dropped_records(
@@ -2254,8 +2258,9 @@ def render_relocated_lines(report) -> tuple:
     """The relocations section as standalone lines (issues #169/#286):
     text kept but written in a different writing system, apart from the
     dropped bucket so loss triage does not wade through kept text.
-    Relocation is classified when the report is built (#169 ruling);
-    this only renders `report.relocated_items`. Empty -> no section."""
+    Records are partitioned when the report is built (#169 ruling) and
+    decided at plan time for Preview / write time for Move (#286); this
+    only renders `report.relocated_items`. Empty -> no section."""
     relocated = tuple(getattr(report, "relocated_items", ()) or ())
     if not relocated:
         return ()

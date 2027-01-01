@@ -91,3 +91,107 @@ def test_narrate_empty_is_empty():
     assert n.summary_lines == n.extra_lines == ()
     assert n.dropped_lines == n.relocated_lines == ()
     assert n.warning == ""
+
+
+# --- #286 remainder: Preview predicts relocations; Move extra sections ---
+
+def _relocation_fixture():
+    """Source item whose Name exists only in 'de' (absent in target, whose
+    default analysis WS is 'en'): the CREATE arm relocates it."""
+    import types
+
+    from test_issue129_create_arm_multistring import _Ops, _Src, _Target, _WS
+    from test_reference_create_paths import _FakeTypedTargetList
+
+    from gramtrans.Lib.models import ReferenceCardinality, ReferenceFieldSpec
+
+    ops = _Ops()
+    src = _Src("f" * 8 + "-6666-6666-6666-" + "6" * 12, Name={1: "Hallo"})
+    ws = types.SimpleNamespace(
+        GetAll=lambda: [_WS("de", 1), _WS("qaa", 2)],
+        GetVernacular=lambda: [_WS("qaa", 2)])
+    source = types.SimpleNamespace(WritingSystems=ws)
+    spec = ReferenceFieldSpec(
+        owner_class="LexSense", field_name="ThesaurusItemsRC",
+        cardinality=ReferenceCardinality.COLLECTION,
+        target_list_path=lambda t: _FakeTypedTargetList(7), hierarchical=True)
+    return ops, src, source, spec, _Target(ops)
+
+
+def test_preview_decide_predicts_relocation_writer_emits(monkeypatch):
+    """Planning-cache decide appends the relocated record; the writer emits
+    the identical record (same classification, #286)."""
+    from gramtrans.Lib import references
+    from gramtrans.Lib.models import ReferenceAction
+    from test_issue129_create_arm_multistring import _Owner, _run
+
+    ops, src, source, spec, target = _relocation_fixture()
+    cache = references.mark_planning_cache({})
+    dropped = []
+    decision = references.decide_reference(
+        src, target, spec, cache, source=source,
+        owner_guid=_Owner.Guid.lower(), owner_label="owner-name",
+        dropped=dropped)
+    assert decision.action is ReferenceAction.CREATE
+    assert len(dropped) == 1 and dropped[0].relocated
+    assert dropped[0].reason.startswith("relocated:")
+
+    # Writer parity: identical record from apply_reference.
+    ops2, src2, source2, _spec2, _t2 = _relocation_fixture()
+    written = _run(monkeypatch, src2, ops2, source=source2, owner=_Owner())
+    assert written == dropped
+
+    # Move (unmarked cache) decide predicts nothing -- writer owns it.
+    dropped_move = []
+    references.decide_reference(
+        src, target, spec, {}, source=source, dropped=dropped_move)
+    assert dropped_move == []
+
+
+def test_predicted_relocation_partitions_into_preview_report():
+    """Report build (#169 classification) routes the predicted record to
+    relocated_items, and narration renders it in Preview."""
+    from gramtrans.Lib import references
+    from gramtrans.Lib.models import RunMode
+
+    _ops, src, source, spec, target = _relocation_fixture()
+    dropped = []
+    references.decide_reference(
+        src, target, spec, references.mark_planning_cache({}),
+        source=source, owner_guid="o" * 8, owner_label="owner",
+        dropped=dropped)
+    report = RunReport.build_from_plan(
+        _plan(), RunMode.PREVIEW, extra_dropped_items=tuple(dropped))
+    assert len(report.relocated_items) == 1
+    assert report.dropped_items == ()
+    n = narration.narrate(report=report)
+    assert any("relocated:" in ln and "'de'" in ln
+               for ln in n.relocated_lines)
+
+
+def test_move_extra_lines_exclude_live_classified_sections():
+    """Move narration shows plan-record sections only (#286 decision):
+    overwrite blanking / re-points / custom planned fills excluded."""
+    import dataclasses
+
+    plan = _plan()
+    # A plan-record section: one other-reference decision summary row.
+    from gramtrans.Lib.models import (
+        PlannedAction, ReferenceAction, ReferenceDecisionRecord, GrammarCategory,
+    )
+    action = PlannedAction(
+        category=GrammarCategory.SENSE, source_guid="a" * 8,
+        intended_target_guid="a" * 8, summary="s",
+        reference_decisions=(ReferenceDecisionRecord(
+            owner_kind="LexSense", owner_guid="a" * 8,
+            field_name="SenseTypeRA", action=ReferenceAction.CREATE,
+            item_name="Water", item_guid="b" * 8),))
+    plan = dataclasses.replace(plan, actions=(action,))
+    move_lines = preview.render_move_extra_lines(plan)
+    assert any("Other reference decisions" in ln for ln in move_lines)
+    assert not any("Overwrite blanking" in ln for ln in move_lines)
+    assert not any("Custom fields" in ln for ln in move_lines)
+    # Narration seam selects it via extra_kind="move".
+    n = narration.narrate(plan=plan, extra_kind="move")
+    assert n.extra_lines == move_lines
+    assert n.detail_lines == n.preview_detail_lines

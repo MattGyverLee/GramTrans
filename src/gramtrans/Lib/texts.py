@@ -617,7 +617,8 @@ def _decide_segment_tags(tags, source, target, resolver_cache, dropped, ctx=None
         try:
             decision = _references.decide_reference(
                 poss, target, spec, resolver_cache, source=source,
-                owner_guid=tag_guid, owner_label="", dropped=dropped)
+                owner_guid=tag_guid, owner_label="", dropped=dropped,
+                context=ctx)  # #286: ws_map for relocation prediction
         except Exception as e:
             _log.warning(
                 "texts.plan: segment tag %s could not be decided: %s: %s",
@@ -882,7 +883,8 @@ def _decide_genres(source_text, source, target, resolver_cache, dropped, ctx=Non
         try:
             decision = _references.decide_reference(
                 g, target, spec, resolver_cache, source=source,
-                owner_guid=text_guid, owner_label="", dropped=dropped)
+                owner_guid=text_guid, owner_label="", dropped=dropped,
+                context=ctx)  # #286: ws_map for relocation prediction
         except Exception as e:
             _log.warning("texts.plan: genre %s of text %s could not be decided: %s: %s",
                          _guid_str(g), text_guid, type(e).__name__, e)

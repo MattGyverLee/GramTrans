@@ -3210,6 +3210,35 @@ def render_preview_extra_lines(plan: RunPlan) -> Tuple[str, ...]:
     )
 
 
+def render_move_extra_lines(plan: RunPlan) -> Tuple[str, ...]:
+    """Issue #286 decision: Move shows the Preview extra sections that are
+    computable post-run from plan records alone -- the decisions as
+    previewed (reversals, config views, reference/lexical/entry-ref
+    decisions, Deferred Links). Sections classified against the LIVE
+    target are excluded, because after Move they would recompute against
+    the written project and misstate what was previewed: overwrite
+    blanking, stale-reference re-points, feature->category links,
+    complex-feature TypeRA and struct-type FeaturesRS classification.
+    Planned custom-field fill counts are excluded too -- the Move report
+    carries the measured counts (`render_custom_field_fills(moved=True)`).
+    """
+    if __package__:
+        from . import deferred_links as _deferred_links
+    else:
+        import deferred_links as _deferred_links  # type: ignore
+    return (
+        tuple(render_reversal_decisions(plan))
+        + tuple(render_config_view_records(plan))
+        + tuple(render_sense_list_reference_decisions(plan))
+        + tuple(render_other_reference_decisions(plan))
+        + tuple(render_reversal_and_text_decisions(plan))
+        + tuple(render_lexical_relation_decisions(plan))
+        + tuple(render_entryref_update_decisions(plan))
+        + tuple(_deferred_links.preview_lines(
+            getattr(plan, "deferred_links", ()) or ()))
+    )
+
+
 
 def safe_preview_extra_lines(plan: RunPlan, render=None) -> Tuple[Tuple[str, ...], str]:
     """Issue #164 safe wrapper, now owned by the narration seam (#286):

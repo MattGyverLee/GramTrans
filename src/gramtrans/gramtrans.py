@@ -417,8 +417,18 @@ def _headless_phase0(project, report, modifyAllowed):
             run_report = execute(plan, source, project, report, tag)
 
             report.Blank()
-            for line in _narrate(report=run_report).summary_lines:
+            # Issue #286: Move narration = summary + the Preview extra
+            # sections computable post-run from plan records.
+            _move_narration = _narrate(plan=plan, report=run_report,
+                                       extra_kind="move")
+            for line in _move_narration.summary_lines:
                 report.Info(line)
+            if _move_narration.extra_lines:
+                report.Info("  Plan detail (decisions as previewed):")
+                for line in _move_narration.extra_lines:
+                    report.Info(line)
+            if _move_narration.warning:
+                report.Warning(_move_narration.warning)
 
         finally:
             source.CloseProject()
@@ -637,8 +647,17 @@ def phase2_interactive_move(
         elapsed = time.time() - t0
         report.Blank()
         report.Info(f"[Phase 2] Move done in {elapsed:.3f}s")
-        for line in _narrate(report=run_report).summary_lines:
+        # Issue #286: Move narration, as in the Phase 0 path above.
+        _move_narration = _narrate(plan=plan, report=run_report,
+                                   extra_kind="move")
+        for line in _move_narration.summary_lines:
             report.Info(line)
+        if _move_narration.extra_lines:
+            report.Info("[Phase 2] Plan detail (decisions as previewed):")
+            for line in _move_narration.extra_lines:
+                report.Info(f"[Phase 2] {line}")
+        if _move_narration.warning:
+            report.Warning(f"[Phase 2] {_move_narration.warning}")
         return run_report
     finally:
         source.CloseProject()
