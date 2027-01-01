@@ -505,7 +505,7 @@ def artifact_self_record(artifact, *, exclusion_decision_recorded: bool,
     return record
 
 
-def out_of_scope_predicate(floor) -> Callable:
+def out_of_scope_predicate(floor, kind_dispositions=None) -> Callable:
     """R7 / issue #308: the ``out_of_scope(class_name, source_id)`` hook, built
     from the coverage floor's roster.
 
@@ -519,16 +519,41 @@ def out_of_scope_predicate(floor) -> Callable:
     that contradiction into a verdict on the project path (it lowers only the
     coverage block's ``reports_clean``), so bucketing the class as out of scope
     would let an unrostered class pass silently. It must fail instead.
+
+    #312 kind scope: ``kind_dispositions`` is ``{class: {guid: classified
+    row}}`` from the source gather's per-instance classification. For a
+    kind-scoped class, a ruled-out kind returns its classification reason
+    (bucketed ``out_of_scope``, never unaccounted loss); an in-scope kind
+    returns None and is judged whole. An instance MISSING from a supplied
+    classification is collected and ``check()`` raises naming it -- the
+    walk must never guess whether an unclassified annotation is loss or
+    ruled out. ``kind_dispositions=None`` (no gather / gather error) keeps
+    the whole-class behaviour; the coverage plane then reports the class
+    NOT-EVALUATED (kind-classification-not-supplied), so the run cannot
+    report clean on it either way.
     """
     in_scope = frozenset(floor.in_scope_classes)
+    kind_scoped = getattr(floor, "kind_scoped", {}) or {}
     lists = (("excluded_present_unmeasured", floor.excluded_present_unmeasured),
              ("excluded_not_measurable", floor.excluded_not_measurable),
              # T073: measured by a natural key elsewhere, never by payload_equal.
              ("excluded_template_furniture_natural_key", floor.template_furniture))
     unlisted: dict = {}
+    unclassified: dict = {}
 
     def _out_of_scope(class_name: str, source_id: str):
         if class_name in in_scope:
+            if class_name in kind_scoped and kind_dispositions is not None:
+                rows = kind_dispositions.get(class_name) or {}
+                row = rows.get(str(source_id).lower())
+                if row is None:
+                    unclassified[class_name] = (
+                        unclassified.get(class_name, 0) + 1)
+                    return ("UNCLASSIFIED KIND (run fails: %s instance was "
+                            "not in the kind classification)" % class_name)
+                if row.get("disposition") != "in_scope":
+                    return "kind scope (#312): %s" % (
+                        row.get("reason") or "ruled-out kind")
             return None
         for list_name, members in lists:
             if class_name in members:
@@ -541,13 +566,58 @@ def out_of_scope_predicate(floor) -> Callable:
         return "UNLISTED (run fails: class is on no floor list)"
 
     def check() -> None:
-        """Raise ONE HarnessError naming every unlisted class seen."""
+        """Raise ONE HarnessError naming every unlisted/unclassified class."""
+        if unclassified:
+            named = ", ".join(
+                "%s (%d)" % (c, unclassified[c]) for c in sorted(unclassified))
+            raise HarnessError(
+                "[#312] kind-scoped instance(s) reached the object plane "
+                "with no kind classification: %s. Bucketing them either "
+                "way would guess -- as loss it punishes ruled-out kinds, "
+                "as out-of-scope it excuses in-scope loss. Fix the gather "
+                "classification and re-run." % named)
         if unlisted:
             raise HarnessError(unlisted_classes_message(unlisted))
 
     _out_of_scope.unlisted = unlisted
+    _out_of_scope.unclassified = unclassified
     _out_of_scope.check = check
     return _out_of_scope
+
+
+def kind_dispositions_from_side(side, floor):
+    """``{kind-scoped class: {guid: row}}`` from a gathered source side, or
+    None when no usable classification exists (#312).
+
+    None -- not an empty dict -- when the side is absent, carries no
+    classification, or carries the gather's ``__error__``: the predicate
+    and the coverage plane both treat None as "not kind-measured" and
+    neither reports the class clean."""
+    kinds = getattr(side, "annotation_kinds", None)
+    if not isinstance(kinds, dict) or "__error__" in kinds:
+        return None
+    out = {}
+    for cls in (getattr(floor, "kind_scoped", {}) or {}):
+        # Today the one kind measure is annotation_kind, whose rows the
+        # gather stores on the side; a future measure must add its own
+        # extraction rather than silently reusing these rows.
+        if floor.kind_scoped[cls].measure == "annotation_kind":
+            out[cls] = kinds
+    return out or None
+
+
+def kind_counts_from_dispositions(dispositions):
+    """``{class: {in_scope, out_of_scope, total}}`` for classify_coverage."""
+    if not dispositions:
+        return None
+    out = {}
+    for cls, rows in dispositions.items():
+        in_scope = sum(1 for r in rows.values()
+                       if r.get("disposition") == "in_scope")
+        out[cls] = {"in_scope": in_scope,
+                    "out_of_scope": len(rows) - in_scope,
+                    "total": len(rows)}
+    return out
 
 
 def failure_reason(idem, findings) -> str:
@@ -586,7 +656,11 @@ def annotate_out_of_scope_reasons(accounting_block: dict, floor) -> dict:
     reasons = {**dict(floor.excluded_not_measurable),
                **dict(floor.excluded_present_unmeasured),
                # T073's fourth OUT list holds TemplateFurniture rows, not strings.
-               **{c: t.reason for c, t in floor.template_furniture.items()}}
+               **{c: t.reason for c, t in floor.template_furniture.items()},
+               # #312: a kind-scoped class in the split holds its ruled-out
+               # kinds; the floor's kind-scope reason says which and why.
+               **{c: k.reason for c, k in
+                  (getattr(floor, "kind_scoped", {}) or {}).items()}}
     for cls, row in (accounting_block.get("out_of_scope") or {}).items():
         row["reason"] = reasons.get(cls, "")
     return accounting_block
@@ -856,6 +930,16 @@ def record_plane_2_measurements(
     performed, objects_compared = comparator.class_counters()
     known = set(cmap.class_names)
     source_objects = {c: len(v) for c, v in (source_inventory or {}).items()}
+    floor = load_coverage_floor(Path(contracts_dir) / COVERAGE_FLOOR_NAME)
+    # #312: the category projection's denominator for a kind-scoped class
+    # is its in-scope kinds -- ruled-out kinds were never the category's
+    # to carry. The coverage survey below keeps the whole-class count;
+    # classify_coverage reconciles it against the kind total.
+    kind_counts = kind_counts_from_dispositions(
+        kind_dispositions_from_side(comparator.source_side, floor))
+    projection_source_objects = dict(source_objects)
+    for cls, counts in (kind_counts or {}).items():
+        projection_source_objects[cls] = counts["in_scope"]
 
     # A class the run measured that the tracked join does not map cannot be
     # attributed to a category -- and ``project_comparisons_to_categories``
@@ -865,7 +949,8 @@ def record_plane_2_measurements(
     outside = sorted(set(performed) - known)
     projection = project_comparisons_to_categories(
         cmap,
-        source_objects={c: n for c, n in source_objects.items() if c in known},
+        source_objects={c: n for c, n in projection_source_objects.items()
+                        if c in known},
         comparisons_performed={c: n for c, n in performed.items() if c in known},
         objects_compared={c: n for c, n in objects_compared.items() if c in known},
     )
@@ -897,7 +982,6 @@ def record_plane_2_measurements(
     comparisons["per_category"] = projection["comparisons"]
     comparisons["classes_outside_class_category_map"] = outside
 
-    floor = load_coverage_floor(Path(contracts_dir) / COVERAGE_FLOOR_NAME)
     coverage_survey, out_survey_measured = survey_for_coverage(
         artifact, floor, source_objects,
         projects_root=projects_root, source_name=source_name)
@@ -914,6 +998,10 @@ def record_plane_2_measurements(
         reachable_only_through_excluded=categories_reachable_only_through_excluded(
             cmap, [r.get("category") for r in (excluded_records or ()) if r.get("category")]),
         project=artifact.project,
+        # #312: per-instance kind classification split; None when the
+        # gather could not classify, and the class then stays
+        # NOT-EVALUATED rather than being judged whole.
+        kind_counts=kind_counts,
     )
 
     census = census_block(
@@ -1403,7 +1491,14 @@ def run_one_project(
             # plane 1 alone) still wins: substituting ours over the top would
             # make the parameter a lie.
             payload_equal = comparator.payload_equal
-        out_of_scope = out_of_scope_predicate(coverage_floor)
+        # #312: ruled-out annotation kinds bucket out_of_scope per object
+        # from the source gather's classification; absent classification
+        # (field plane failed) keeps whole-class judging and the coverage
+        # plane reports the class NOT-EVALUATED.
+        out_of_scope = out_of_scope_predicate(
+            coverage_floor,
+            kind_dispositions=kind_dispositions_from_side(
+                getattr(comparator, "source_side", None), coverage_floor))
         # T077: the IDENTITY-SUBSTITUTION bucket reads the SAME record the
         # field plane was built with. The lookup only READS it -- it never
         # matches anything itself (record_substitution is idempotent).

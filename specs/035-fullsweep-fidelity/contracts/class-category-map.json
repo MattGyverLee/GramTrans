@@ -113,6 +113,19 @@
       "qualifier": "Lib/references.py:1119, typed by ItemClsid 26. Created on demand by whichever category is dispatching when LexSense.AnthroCodesRC is resolved; it has no category of its own."
     },
     {
+      "class": "CmBaseAnnotation",
+      "owning_feature_system": null,
+      "categories": [
+        "texts"
+      ],
+      "also_created_via": [],
+      "unmapped_reason": null,
+      "inventory_tables": [
+        1
+      ],
+      "qualifier": "Issue #312 kind-scoped: TEXTS-gated post-pass (Lib/annotations.py transfer_text_annotations) creates only text/interlinear annotation kinds (BeginObjectRA class in Text/StText/StTxtPara/Segment/WfiWordform/WfiAnalysis/WfiGloss/WfiMorphBundle, or a reply to one), GUID preserved. Scripture/chart/general/unclassifiable kinds are ruled out per instance (floor kind_scoped_classes): bucketed out_of_scope, never loss, and excluded from this category's source-object denominator. CmIndirectAnnotation classify-and-report only."
+    },
+    {
       "class": "CmFile",
       "owning_feature_system": null,
       "categories": [

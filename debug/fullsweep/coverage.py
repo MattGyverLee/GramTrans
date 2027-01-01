@@ -114,6 +114,10 @@ REASON_SURVEY_NOT_MEASURED = "corpus-survey-not-measured"
 REASON_NOT_IN_SURVEY = "class-missing-from-corpus-survey"
 REASON_REACHABLE_ONLY_THROUGH_EXCLUDED = "reachable-only-through-excluded-category"
 REASON_PRESENT_BUT_NEVER_COMPARED = "present-corpus-wide-but-zero-comparisons-performed"
+#: #312: a kind-scoped class present in the survey whose per-instance kind
+#: classification was not supplied. Judging it whole would bucket ruled-out
+#: kinds as loss, so it is NOT-EVALUATED until classified.
+REASON_KIND_CLASSIFICATION_NOT_SUPPLIED = "kind-classification-not-supplied"
 
 #: FR-132: a pinned expectation the measurement contradicts is a finding, never
 #: a silent tolerance. Recorded, and the class stays NOT-EVALUATED until the
@@ -151,6 +155,20 @@ STATUS_NATURAL_KEY_MEASURED = "NATURAL_KEY_MEASURED"
 
 #: The floor's name for the fourth disposition.
 TEMPLATE_FURNITURE_LIST = "excluded_template_furniture_natural_key"
+
+#: #312: the floor's kind-scope qualifier list. A kind-scoped class IS in
+#: ``in_scope_classes`` (measured, compared, census-required) but only some
+#: KINDS of it are loss-eligible -- for ``CmBaseAnnotation``, text/interlinear
+#: annotations transfer and Scripture/chart/general annotations are ruled
+#: out. The qualifier is what stops the ruled-out kinds being bucketed as
+#: unaccounted loss by class-level accounting. It is a qualifier on an
+#: in-scope class, never a fifth disposition list: a kind-scoped class on
+#: any OUT list, or absent from ``in_scope_classes``, is a floor error.
+KIND_SCOPED_LIST = "kind_scoped_classes"
+
+#: Known kind measures. ``annotation_kind`` is Lib/annotations.py's
+#: owner/begin-object/type classification (#312).
+KIND_MEASURES = frozenset({"annotation_kind"})
 
 
 class CoverageFloorError(HarnessError):
@@ -210,6 +228,24 @@ class TemplateFurniture:
 
 
 @dataclass(frozen=True)
+class KindScopedClass:
+    """One ``kind_scoped_classes`` row (#312).
+
+    ``measure`` names the per-instance kind classification the accounting
+    surfaces apply before judging loss (``KIND_MEASURES``); ``reason``
+    records which kinds are in and which are ruled out, so the qualifier
+    can never silently widen or narrow scope."""
+
+    class_name: str
+    measure: str
+    reason: str
+
+    def as_dict(self) -> dict:
+        return {"class": self.class_name, "measure": self.measure,
+                "reason": self.reason}
+
+
+@dataclass(frozen=True)
 class CoverageFloor:
     """``contracts/coverage-floor.json``, parsed.
 
@@ -242,6 +278,11 @@ class CoverageFloor:
     #: (listed, NOT compared). Declared after ``path`` so a positional
     #: construction of the older shape keeps working.
     template_furniture: Mapping = field(default_factory=dict)
+    #: #312: ``{class: KindScopedClass}`` -- in-scope classes whose
+    #: loss-eligible population is a KIND subset (CmBaseAnnotation:
+    #: text/interlinear annotations only). Declared last, like
+    #: ``template_furniture``, for positional-construction compatibility.
+    kind_scoped: Mapping = field(default_factory=dict)
 
     @property
     def known_absent_names(self) -> frozenset:
@@ -283,6 +324,9 @@ class CoverageFloor:
             ],
             TEMPLATE_FURNITURE_LIST: [
                 t.as_dict() for _, t in sorted(self.template_furniture.items())
+            ],
+            KIND_SCOPED_LIST: [
+                k.as_dict() for _, k in sorted(self.kind_scoped.items())
             ],
             "known_absent_corpus_wide": [a.as_dict() for a in self.known_absent_corpus_wide],
         }
@@ -381,6 +425,31 @@ def load_coverage_floor(path: Optional[Path] = None) -> CoverageFloor:
             class_name=name, measure=measure, reason=reason,
             owner_class=row.get("owner_class"), owning_field=row.get("owning_field"))
 
+    kind_scoped: dict = {}
+    for row in raw.get(KIND_SCOPED_LIST) or ():
+        name = row.get("class")
+        reason = (row.get("reason") or "").strip()
+        measure = row.get("measure")
+        if not name:
+            raise CoverageFloorError(
+                "[FR-136] a %s row has no class name" % KIND_SCOPED_LIST)
+        if not reason:
+            raise CoverageFloorError(
+                "[FR-136] %r is on %s with no recorded reason. A kind scope "
+                "with no stated rule could excuse any loss." % (name, KIND_SCOPED_LIST))
+        if measure not in KIND_MEASURES:
+            raise CoverageFloorError(
+                "[FR-136] %r is on %s with measure %r, which is not one of %r. "
+                "A kind-scoped class whose measure is unknown would have its "
+                "ruled-out kinds excused by nothing."
+                % (name, KIND_SCOPED_LIST, measure, sorted(KIND_MEASURES)))
+        if name in kind_scoped:
+            raise CoverageFloorError(
+                "[FR-136] coverage floor %s lists %r more than once in %s"
+                % (p, name, KIND_SCOPED_LIST))
+        kind_scoped[name] = KindScopedClass(
+            class_name=name, measure=measure, reason=reason)
+
     absent = []
     for row in raw.get("known_absent_corpus_wide") or ():
         name = row.get("class")
@@ -397,7 +466,7 @@ def load_coverage_floor(path: Optional[Path] = None) -> CoverageFloor:
         schema_version=version, in_scope_classes=in_scope,
         known_absent_corpus_wide=tuple(absent), excluded_not_measurable=excluded,
         excluded_present_unmeasured=unmeasured, path=p,
-        template_furniture=template,
+        template_furniture=template, kind_scoped=kind_scoped,
     )
 
     # Self-consistency: an absence recorded for a class the roster does not
@@ -424,12 +493,25 @@ def load_coverage_floor(path: Optional[Path] = None) -> CoverageFloor:
         ("template-furniture and in-scope", set(template), set(in_scope)),
         ("template-furniture and not-measurable", set(template), set(excluded)),
         ("template-furniture and present-unmeasured", set(template), set(unmeasured)),
+        # #312: kind scope qualifies an IN-scope class; it is never an OUT
+        # disposition, so it cannot coexist with any OUT list.
+        ("kind-scoped and present-unmeasured", set(kind_scoped), set(unmeasured)),
+        ("kind-scoped and not-measurable", set(kind_scoped), set(excluded)),
+        ("kind-scoped and template-furniture", set(kind_scoped), set(template)),
     ):
         both = sorted(a & b)
         if both:
             raise CoverageFloorError(
                 "[FR-136] coverage floor %s lists %r as BOTH %s" % (p, both, label)
             )
+    not_in_scope = sorted(set(kind_scoped) - set(in_scope))
+    if not_in_scope:
+        raise CoverageFloorError(
+            "[FR-136] coverage floor %s kind-scopes %r but does not list them "
+            "among in_scope_classes -- kind scope narrows WHICH instances of a "
+            "measured class are loss-eligible; it never takes a class off the "
+            "roster" % (p, not_in_scope)
+        )
     return floor
 
 
@@ -542,6 +624,12 @@ class ClassCoverage:
     source_instances: Optional[int] = None
     comparisons_performed: Optional[int] = None
     findings: int = 0
+    #: #312 kind-scoped classes only: ``{measure, in_scope, out_of_scope,
+    #: total}`` from this run's per-instance kind classification.
+    #: ``source_instances`` is then the IN-SCOPE kind count (the
+    #: loss-eligible population); the whole-class total lives here, so a
+    #: ruled-out kind is visible and counted, never loss and never hidden.
+    kind_scope: Optional[Mapping] = None
 
     def __post_init__(self) -> None:
         if self.bucket not in COVERAGE_BUCKETS:
@@ -573,9 +661,19 @@ class ClassCoverage:
         """True only if this run PERFORMED at least one comparison on the class.
         Evidence, not capability: an attempted bucket with
         ``comparisons_performed`` None (nothing was said about comparisons) is
-        not compared."""
-        return (self.evaluated and self.comparisons_performed is not None
-                and self.comparisons_performed >= 1)
+        not compared.
+
+        #312: a kind-scoped class whose every instance was classified and
+        none is loss-eligible was MEASURED by that classification -- there
+        is no payload left to compare, and calling it "listed, not
+        compared" would report a measured class as unmeasured. The
+        classification counts ride in ``kind_scope`` either way."""
+        if (self.evaluated and self.comparisons_performed is not None
+                and self.comparisons_performed >= 1):
+            return True
+        return bool(self.evaluated and self.kind_scope
+                    and self.kind_scope.get("in_scope") == 0
+                    and (self.kind_scope.get("total") or 0) >= 1)
 
     @property
     def coverage_claim(self) -> str:
@@ -586,7 +684,7 @@ class ClassCoverage:
         return FIELD_LOSS_MEASURED if self.compared else FIELD_LOSS_CLAIM
 
     def as_dict(self) -> dict:
-        return {
+        out = {
             "class": self.class_name,
             "coverage_claim": self.coverage_claim,
             "field_loss": self.field_loss,
@@ -598,6 +696,9 @@ class ClassCoverage:
             "comparisons_performed": self.comparisons_performed,
             "findings": self.findings,
         }
+        if self.kind_scope is not None:
+            out["kind_scope"] = dict(self.kind_scope)
+        return out
 
 
 @dataclass
@@ -748,6 +849,12 @@ class CoverageReport:
             "present_unmeasured": [dict(x) for x in self.present_unmeasured],
             "excluded_survey_measured": self.excluded_survey_measured,
             "template_furniture": [dict(b) for b in self.template_furniture],
+            # #312: kind-scoped classes' classification split, per class.
+            # Ruled-out kinds are counted here -- visible, never loss.
+            "kind_scoped": [
+                dict({"class": c.class_name}, **dict(c.kind_scope))
+                for c in self.classes if c.kind_scope is not None
+            ],
             "per_class": [c.as_dict() for c in self.classes],
         }
 
@@ -762,6 +869,7 @@ def classify_coverage(
     project: str = "",
     excluded_survey_measured: bool = True,
     template_furniture_results: Optional[Mapping] = None,
+    kind_counts: Optional[Mapping] = None,
 ) -> CoverageReport:
     """Intersect the tracked floor with the MEASURED survey (FR-133..FR-137).
 
@@ -790,6 +898,18 @@ def classify_coverage(
     or a class's entry) means the natural-key check was not supplied: that class
     is NOT-EVALUATED and ``reports_clean`` is False -- never inferred from
     silence.
+
+    ``kind_counts`` (#312): ``{class: {"in_scope": n, "out_of_scope": n,
+    "total": n}}`` from this run's per-instance kind classification, for the
+    floor's ``kind_scoped_classes``. The survey count for such a class is
+    whole-class; the loss-eligible population is the in-scope kinds, so
+    ``source_instances`` reports that and the whole-class split rides in
+    ``kind_scope``. A kind-scoped class present in the survey with NO kind
+    counts supplied was not kind-measured: it stays ``never_attempted``
+    (``kind-classification-not-supplied``) rather than being judged whole --
+    judging it whole is exactly the ruled-out-kinds-as-loss defect. Counts
+    for a class the floor does not kind-scope, or counts that do not sum,
+    raise: a classification nobody can reconcile must not excuse anything.
     """
     instances: Optional[Mapping]
     if survey is None:
@@ -807,6 +927,35 @@ def classify_coverage(
             "but are not on the coverage floor" % (unknown_reach,)
         )
 
+    # #312 kind counts: validate before any row is judged by them.
+    kind_by_class: dict = {}
+    for cls, counts in (kind_counts or {}).items():
+        if cls not in floor.kind_scoped:
+            raise CoverageFloorError(
+                "[FR-136] kind counts supplied for %r, which the floor does "
+                "not kind-scope -- a classification the floor never asked for "
+                "must not narrow a class's loss-eligible population" % (cls,))
+        if not isinstance(counts, Mapping):
+            raise CoverageFloorError(
+                "[FR-136] kind counts for %r are not a mapping" % (cls,))
+        block = {
+            "measure": floor.kind_scoped[cls].measure,
+            "in_scope": int(counts.get("in_scope") or 0),
+            "out_of_scope": int(counts.get("out_of_scope") or 0),
+            "total": int(counts.get("total") or 0),
+        }
+        if block["in_scope"] + block["out_of_scope"] != block["total"]:
+            raise CoverageFloorError(
+                "[FR-136] kind counts for %r do not sum: %r" % (cls, block))
+        if instances is not None and block["total"] != int(
+                instances.get(cls, 0) or 0):
+            raise CoverageFloorError(
+                "[FR-136] kind counts for %r classify %d instance(s) but the "
+                "survey counts %d -- a partial classification cannot excuse "
+                "the unclassified remainder"
+                % (cls, block["total"], int(instances.get(cls, 0) or 0)))
+        kind_by_class[cls] = block
+
     contradictions: list = []
     rows: list = []
     present_unmeasured: list = []
@@ -814,6 +963,7 @@ def classify_coverage(
     for cls in floor.in_scope_classes:
         absent_pin = floor.absent_entry(cls)
         n = None if instances is None else int(instances.get(cls, 0) or 0)
+        kind_block = kind_by_class.get(cls)
 
         # FR-132: the pinned absence and the measurement disagree. Recorded,
         # and the class STAYS not-evaluated until the floor is deliberately
@@ -842,8 +992,40 @@ def classify_coverage(
                 class_name=cls, bucket=BUCKET_NEVER_ATTEMPTED,
                 status=STATUS_NOT_EVALUATED, guards=GUARDS_NOT_EVALUATED,
                 reason=REASON_SURVEY_NOT_MEASURED, source_instances=None,
+                kind_scope=kind_block,
             ))
             continue
+
+        # #312: a kind-scoped class is judged on its in-scope kinds only.
+        if cls in floor.kind_scoped and n:
+            if kind_block is None:
+                rows.append(ClassCoverage(
+                    class_name=cls, bucket=BUCKET_NEVER_ATTEMPTED,
+                    status=STATUS_NOT_EVALUATED, guards=GUARDS_NOT_EVALUATED,
+                    reason=REASON_KIND_CLASSIFICATION_NOT_SUPPLIED,
+                    source_instances=n,
+                ))
+                continue
+            if kind_block["in_scope"] == 0:
+                # Every instance classified, none loss-eligible: measured
+                # by classification. Findings (there should be none -- no
+                # payload was compared) still demote it if supplied.
+                found = (0 if findings_by_class is None else int(
+                    findings_by_class.get(cls, 0) or 0))
+                performed = (None if comparisons is None else int(
+                    comparisons.get(cls, 0) or 0))
+                rows.append(ClassCoverage(
+                    class_name=cls,
+                    bucket=(BUCKET_ATTEMPTED_WITH_FINDINGS if found
+                            else BUCKET_ATTEMPTED_AND_CLEAN),
+                    status=STATUS_DIVERGED if found else STATUS_CLEAN,
+                    guards=GUARDS_FAIL if found else GUARDS_PASS,
+                    reason="", source_instances=0,
+                    comparisons_performed=performed, findings=found,
+                    kind_scope=kind_block,
+                ))
+                continue
+            n = kind_block["in_scope"]
 
         if absent_pin is not None or n == 0:
             reason = REASON_ABSENT_CORPUS_WIDE if absent_pin is not None else (
@@ -852,7 +1034,7 @@ def classify_coverage(
             rows.append(ClassCoverage(
                 class_name=cls, bucket=BUCKET_NEVER_ATTEMPTED,
                 status=STATUS_NOT_EVALUATED, guards=GUARDS_NOT_EVALUATED,
-                reason=reason, source_instances=n,
+                reason=reason, source_instances=n, kind_scope=kind_block,
             ))
             continue
 
@@ -863,6 +1045,7 @@ def classify_coverage(
                 status=STATUS_NOT_EVALUATED, guards=GUARDS_NOT_EVALUATED,
                 reason=REASON_PRESENT_BUT_NEVER_COMPARED,
                 source_instances=n, comparisons_performed=0,
+                kind_scope=kind_block,
             ))
             continue
 
@@ -873,6 +1056,7 @@ def classify_coverage(
             status=STATUS_DIVERGED if found else STATUS_CLEAN,
             guards=GUARDS_FAIL if found else GUARDS_PASS,
             reason="", source_instances=n, comparisons_performed=performed, findings=found,
+            kind_scope=kind_block,
         ))
 
     if instances is not None:

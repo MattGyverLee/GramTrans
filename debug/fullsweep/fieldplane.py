@@ -1346,6 +1346,14 @@ class FieldPlaneSide:
     #: gather always sets a dict. Not in ``as_dict`` (one entry per question).
     template_furniture: Optional[dict] = None
     template_furniture_stats: dict = _dc_field(default_factory=dict)
+    #: #312. ``{guid: classified kind row}`` for EVERY CmBaseAnnotation in
+    #: the project (Lib/annotations.classify_annotation_rows shape), or
+    #: ``{"__error__": text}`` when the kind inputs could not be read, or
+    #: None on a hand-built side. Uncapped, like the owner index: a capped
+    #: classification would leave the remainder unclassified and the object
+    #: plane would have to guess whether they are loss. Not in ``as_dict``
+    #: (one entry per annotation; counts are in ``cost``).
+    annotation_kinds: Optional[dict] = None
 
     def source_object_counts(self) -> dict:
         return {c: len(v) for c, v in self.objects_by_class.items()}
@@ -1518,6 +1526,72 @@ def _writing_systems(proj) -> tuple:
     return tuple(tags), handle_to_tag, def_vern, def_anal
 
 
+def annotation_kind_rows(annotation_fields, owner_index, defn_names) -> dict:
+    """``{guid: classified row}`` from already-read kind inputs (#312).
+
+    ``annotation_fields``: ``{guid: {"BeginObjectRA": guid|None,
+    "AnnotationTypeRA": guid|None}}``; ``owner_index`` the T072 index
+    (owner + begin-object classes are read off it -- structure, not
+    payload); ``defn_names``: ``{CmAnnotationDefn guid: type name}``.
+    Classification itself is Lib/annotations' one rule, imported lazily
+    so this module's import graph stays flat.
+    """
+    from gramtrans.Lib.annotations import classify_annotation_rows  # noqa: PLC0415
+
+    index = owner_index or {}
+    rows = []
+    for guid in sorted(annotation_fields or {}):
+        fields = annotation_fields[guid] or {}
+        begin_guid = str(fields.get("BeginObjectRA") or "").lower()
+        type_guid = str(fields.get("AnnotationTypeRA") or "").lower()
+        owner_guid = (index.get(str(guid).lower()) or {}).get("owner")
+        rows.append({
+            "guid": str(guid).lower(),
+            "owner_class": (index.get(owner_guid) or {}).get("class")
+                           if owner_guid else "",
+            "begin_class": (index.get(begin_guid) or {}).get("class")
+                           if begin_guid else "",
+            "begin_guid": begin_guid,
+            "type_name": (defn_names or {}).get(type_guid, ""),
+        })
+    return {row["guid"]: row for row in classify_annotation_rows(rows)}
+
+
+def extract_annotation_kinds(reader, objects_by_class, owner_index) -> dict:
+    """Read every CmBaseAnnotation's kind inputs in the gather's open.
+
+    Uncapped (see ``FieldPlaneSide.annotation_kinds``). A failure returns
+    ``{"__error__": text}``: the class then reports NOT-EVALUATED at the
+    coverage plane and the object plane gets no kind dispositions --
+    never a partial classification presented as whole. Reading
+    ``CmAnnotationDefn.Name`` is the one OUT-class payload read, for the
+    Scripture-type arm of the classification; it is a type NAME, read
+    only to classify, never compared (template-furniture precedent).
+    """
+    guids = list((objects_by_class or {}).get("CmBaseAnnotation") or ())
+    if not guids:
+        return {}
+    read = getattr(reader, "read_fields", None)
+    if read is None:
+        return {"__error__": "the reader offers no read_fields(cls, guid, names)"}
+    try:
+        fields = {
+            guid: read("CmBaseAnnotation", guid,
+                       ("BeginObjectRA", "AnnotationTypeRA"))
+            for guid in guids
+        }
+        defn_names = {}
+        for guid in (objects_by_class or {}).get("CmAnnotationDefn") or ():
+            name = read("CmAnnotationDefn", guid, ("Name",)).get("Name")
+            if isinstance(name, dict):
+                name = next((v for v in name.values() if v), "")
+            if name:
+                defn_names[str(guid).lower()] = str(name)
+        return annotation_kind_rows(fields, owner_index, defn_names)
+    except Exception as exc:  # noqa: BLE001 -- recorded, never partial
+        return {"__error__": "%s: %s" % (type(exc).__name__, str(exc)[:400])}
+
+
 def gather_field_plane_side(
     project_name: str,
     *,
@@ -1623,7 +1697,18 @@ def gather_field_plane_side(
                 c: {"__error__": "the reader offers no read_fields(cls, guid, names)"}
                 for c in ("CmDomainQ", "CmPerson")}
         template_reads = int(getattr(reader, "reads", 0)) - reads_before_template
+        # #312: annotation kind classification, same open, uncapped. An
+        # error dict is recorded, never a partial classification.
+        side.annotation_kinds = extract_annotation_kinds(
+            reader, objects_by_class, owner_index)
+        kind_rows = [r for r in side.annotation_kinds.values()
+                     if isinstance(r, dict) and "disposition" in r]
         side.cost = {
+            "annotation_kinds_classified": len(kind_rows),
+            "annotation_kinds_in_scope": sum(
+                1 for r in kind_rows if r["disposition"] == "in_scope"),
+            "annotation_kinds_error": side.annotation_kinds.get(
+                "__error__", ""),
             "template_furniture_reads": template_reads,
             "template_furniture_errors": sum(
                 1 for v in side.template_furniture.values()

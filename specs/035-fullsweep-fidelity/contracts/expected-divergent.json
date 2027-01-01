@@ -129,6 +129,48 @@
       "basis": "enumerated-per-class-from-live-lcm-metadata"
     },
     {
+      "class": "CmBaseAnnotation",
+      "field": "ClassID",
+      "rationale": "Raw internal schema class-identifier integer; liable to differ across host builds with no semantic content. The CLASS of the object is already the key plane 2 is organised by, and plane 1 matches within a class.",
+      "fr": "FR-060",
+      "basis": "base-and-time-fields-by-construction-312-not-live-enumerated"
+    },
+    {
+      "class": "CmBaseAnnotation",
+      "field": "DateCreated",
+      "rationale": "Creation timestamp. Transfer copies it (Lib/annotations.py), but the target host stamps creation time on Create and may restamp on write; FR-055 excludes timestamps rather than judging provenance the tool cannot preserve exactly. Added #312 by construction (CmBaseAnnotation carries DateCreated/DateModified on the verified flexicon NoteOperations surface), not live-enumerated.",
+      "fr": "FR-055",
+      "basis": "base-and-time-fields-by-construction-312-not-live-enumerated"
+    },
+    {
+      "class": "CmBaseAnnotation",
+      "field": "DateModified",
+      "rationale": "Modification timestamp; same FR-055 ground as DateCreated. The transfer's own writes legitimately move it.",
+      "fr": "FR-055",
+      "basis": "base-and-time-fields-by-construction-312-not-live-enumerated"
+    },
+    {
+      "class": "CmBaseAnnotation",
+      "field": "Guid",
+      "rationale": "The object's own primary identifier. It is plane 1's join key (the object was matched BY it), so a plane-2 comparison of it is a tautology that would count as a performed comparison on every class and make a class read 'compared' on the strength of its own identity. Identity faithfulness is measured by plane 1 (compare.reconcile_objects), not here.",
+      "fr": "FR-058",
+      "basis": "base-and-time-fields-by-construction-312-not-live-enumerated"
+    },
+    {
+      "class": "CmBaseAnnotation",
+      "field": "OwnOrd",
+      "rationale": "Owning-sequence position bookkeeping value. Sequence faithfulness is expressed by comparing the ordered sequence itself (E.4), never by this per-item position number.",
+      "fr": "FR-059",
+      "basis": "base-and-time-fields-by-construction-312-not-live-enumerated"
+    },
+    {
+      "class": "CmBaseAnnotation",
+      "field": "OwningFlid",
+      "rationale": "Raw internal schema field-identifier integer; liable to differ across host builds with no semantic content. The identity of the owning object it names IS still compared.",
+      "fr": "FR-060",
+      "basis": "base-and-time-fields-by-construction-312-not-live-enumerated"
+    },
+    {
       "class": "CmAnthroItem",
       "field": "ClassID",
       "rationale": "Raw internal schema class-identifier integer; liable to differ across host builds with no semantic content. The CLASS of the object is already the key plane 2 is organised by, and plane 1 matches within a class.",
