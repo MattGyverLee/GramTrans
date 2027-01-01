@@ -317,7 +317,7 @@ NOT_EVALUATED_CLASS_REASONS: dict = {
     "CmAnthroItem": "OUT_OF_SCOPE_CLASS",
 }
 
-#: CP-1's arithmetic: `in_scope_classes` (81) + `census_additions` (0). Held as
+#: CP-1's arithmetic: `in_scope_classes` (82) + `census_additions` (0). Held as
 #: a constant so a change in either truth source has to be a deliberate edit
 #: here as well as there.
 #:
@@ -326,7 +326,10 @@ NOT_EVALUATED_CLASS_REASONS: dict = {
 #: classes in the floor and emptied the 3-entry additions ledger:
 #: 69 + 11 + 0; 79 since #309 (`FsOpenFeature` promoted); 80 since #310
 #: (`VirtualOrdering` promoted); 81 since #311 phase 2 (`StStyle` promoted,
-#: name-keyed comparator in `Lib/styles.py`); 78 since T073 moved
+#: name-keyed comparator in `Lib/styles.py`); 82 since #312
+#: (`CmBaseAnnotation` promoted KIND-SCOPED: text/interlinear annotation
+#: kinds are measured and loss-eligible, Scripture/chart/general kinds are
+#: ruled out per instance -- see `KIND_SCOPED_MEASURES`); 78 since T073 moved
 #: `CmPerson` and `CmDomainQ`
 #: to the floor's `excluded_template_furniture_natural_key` list -- stock template
 #: furniture the engine has no create site for, measured by a natural key by the
@@ -338,7 +341,7 @@ NOT_EVALUATED_CLASS_REASONS: dict = {
 #: they got in. The artifact's `required_class_count` is therefore emitted as
 #: the ROW count (invariant 1 is `len(classes) == required_class_count` and is
 #: what the validator enforces); `REQUIRED_CLASS_COUNT` stays the CP-1 figure.
-REQUIRED_CLASS_COUNT: int = 81
+REQUIRED_CLASS_COUNT: int = 82
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +482,23 @@ def load_coverage_floor(path: Path) -> dict:
             "template-furniture class is not census-required",
             both,
         )
+    # #312: kind scope qualifies an IN-scope class (only some kinds are
+    # loss-eligible); it never takes a class off the roster. Optional
+    # (absent = empty) so an older floor still loads; `derive_class_list`
+    # proves the rows equal `KIND_SCOPED_MEASURES`.
+    kind_scoped = tuple(
+        row.get("class") for row in data.get("kind_scoped_classes") or ()
+    )
+    stray = tuple(sorted(
+        c for c in set(kind_scoped) if c not in set(data["in_scope_classes"])))
+    if stray:
+        raise CoverageIncomplete(
+            "these classes are on coverage-floor.json kind_scoped_classes "
+            "but not on in_scope_classes: " + ", ".join(stray)
+            + " -- kind scope narrows which instances of a measured class "
+            "are loss-eligible (#312); it is not an OUT disposition",
+            stray,
+        )
     return data
 
 
@@ -573,6 +593,11 @@ class ClassList:
     entries: tuple
     derivation_check: dict
     provenance: dict
+    #: #312: ``((class, measure), ...)`` kind-scoped rows proven against
+    #: the floor in `derive_class_list`. Internal (the artifact schema's
+    #: provenance block is additionalProperties:false); the floor digest
+    #: in provenance pins the rows themselves.
+    kind_scoped: tuple = ()
 
     def __post_init__(self) -> None:
         seen = set()
@@ -690,6 +715,25 @@ def derive_class_list(
     floor = load_coverage_floor(floor_path)
 
     in_scope = tuple(floor["in_scope_classes"])
+    # #312: the floor's kind-scope rows and this census's kind counters
+    # must be the same set, or one instrument would judge a class whole
+    # while the other narrows it. Drift fails by name, both directions.
+    kind_scoped = tuple(sorted(
+        (row.get("class"), row.get("measure"))
+        for row in floor.get("kind_scoped_classes") or ()
+    ))
+    if dict(kind_scoped) != KIND_SCOPED_MEASURES:
+        raise CoverageIncomplete(
+            "coverage-floor.json kind_scoped_classes "
+            + repr(dict(kind_scoped))
+            + " does not equal census KIND_SCOPED_MEASURES "
+            + repr(KIND_SCOPED_MEASURES)
+            + " -- a kind-scoped class with no census kind counter would "
+            "be counted whole (ruled-out kinds as shortfall), and a "
+            "counter with no floor row would narrow a class nobody "
+            "ruled kind-scoped (#312)",
+            tuple(sorted(set(dict(kind_scoped)) ^ set(KIND_SCOPED_MEASURES))),
+        )
     excluded = tuple(
         (e["class"], e.get("reason", "")) for e in floor["excluded_not_measurable"]
     )
@@ -807,6 +851,7 @@ def derive_class_list(
         entries=tuple(entries),
         derivation_check=derivation_check,
         provenance=provenance,
+        kind_scoped=kind_scoped,
     )
 
 
@@ -1011,6 +1056,20 @@ COUNT_BASIS_SUBTRACTION = "repository_subtraction"
 #: when the metadata cache cannot be reached, and always recorded when it is.
 COUNT_BASIS_ENUMERATION = "enumerated_class_filter"
 
+#: `count_basis` value (#312): the class is KIND-SCOPED on the coverage
+#: floor, so its count is the in-scope-kind population, obtained by
+#: enumerating the exact class and classifying every instance. The
+#: whole-class split is kept in `ClassCounts.kind_counts`; ruled-out
+#: kinds are neither in the count (they are not loss) nor invisible.
+COUNT_BASIS_KIND_ENUMERATION = "kind_scoped_enumeration"
+
+#: Kind-scoped classes this census knows how to count, class -> measure.
+#: `derive_class_list` proves this equals the floor's
+#: ``kind_scoped_classes`` rows, so the two instruments cannot drift:
+#: a floor row with no counter here, or a counter with no floor row,
+#: fails derivation by name.
+KIND_SCOPED_MEASURES: dict = {"CmBaseAnnotation": "annotation_kind"}
+
 
 @dataclass(frozen=True)
 class ClassCounts:
@@ -1045,6 +1104,11 @@ class ClassCounts:
     #: (O(n) walk, the metadata-cache fallback). Emitted nowhere; it exists so
     #: a run that quietly got slow can SAY so instead of being guessed at.
     count_basis: Optional[dict] = None
+    #: #312 `{class: {"in_scope", "out_of_scope", "total"}}` for kind-scoped
+    #: classes: `counts[class]` is the in-scope-kind population, and this
+    #: is the whole-class split it came from. Ruled-out kinds stay visible
+    #: here; they are not in the count and not loss.
+    kind_counts: Optional[dict] = None
 
     def __post_init__(self) -> None:
         if self.unresolved_accessors is None:
@@ -1053,6 +1117,8 @@ class ClassCounts:
             object.__setattr__(self, "cumulative_counts", {})
         if self.count_basis is None:
             object.__setattr__(self, "count_basis", {})
+        if self.kind_counts is None:
+            object.__setattr__(self, "kind_counts", {})
         missing = tuple(
             name for name in self.unmeasurable
             if name not in self.unresolved_accessors
@@ -1105,7 +1171,8 @@ class ClassCounts:
         """
         return tuple(sorted(
             name for name, basis in (self.count_basis or {}).items()
-            if basis == COUNT_BASIS_ENUMERATION
+            if basis in (COUNT_BASIS_ENUMERATION,
+                         COUNT_BASIS_KIND_ENUMERATION)
         ))
 
     @property
@@ -1230,6 +1297,26 @@ def cumulative_count(handle, object_class: str) -> tuple:
         )
 
 
+def kind_classified_rows(handle, object_class: str) -> list:
+    """Classified kind rows for every exact instance of a kind-scoped
+    class (#312). Raises ``CensusError`` when enumeration fails -- a
+    kind count that could not classify every instance must be
+    unmeasurable, never a whole-class count in disguise."""
+    if KIND_SCOPED_MEASURES.get(object_class) != "annotation_kind":
+        raise CensusError(
+            "no kind counter for " + repr(object_class)
+            + " (KIND_SCOPED_MEASURES: "
+            + repr(sorted(KIND_SCOPED_MEASURES)) + ")",
+            (object_class,),
+        )
+    objects = objects_in_class(handle, object_class)
+    if __package__:
+        from .annotations import classified_rows_from_objects
+    else:
+        from annotations import classified_rows_from_objects  # type: ignore
+    return classified_rows_from_objects(objects)
+
+
 def count_classes(handle, class_names, *, project_name: str = "") -> ClassCounts:
     """Count each class ONCE against an open, read-only project handle.
 
@@ -1274,11 +1361,39 @@ def count_classes(handle, class_names, *, project_name: str = "") -> ClassCounts
     counts: dict = {}
     basis: dict = {}
     unresolved: dict = {}
+    kind_counts: dict = {}
 
     for name in requested:
         total = cumulative_for(name)
         if total is None:
             unresolved[name] = reasons[name]
+            continue
+
+        if name in KIND_SCOPED_MEASURES:
+            # #312: the row counts in-scope KINDS only. Enumerate the
+            # exact class and classify every instance; the whole-class
+            # split rides in kind_counts. Enumeration failure is
+            # unmeasurable -- publishing the whole-class total would
+            # bucket ruled-out kinds as shortfall.
+            try:
+                rows = kind_classified_rows(handle, name)
+            except CensusError as exc:
+                unresolved[name] = (
+                    "kind-scoped count for " + name + " could not classify "
+                    "every instance: " + str(exc) + " -- the whole-class "
+                    "total (" + str(total) + ") is not a substitute, "
+                    "because ruled-out kinds are not loss (#312)"
+                )
+                continue
+            in_scope = sum(1 for r in rows
+                           if r["disposition"] == "in_scope")
+            kind_counts[name] = {
+                "in_scope": in_scope,
+                "out_of_scope": len(rows) - in_scope,
+                "total": len(rows),
+            }
+            counts[name] = in_scope
+            basis[name] = COUNT_BASIS_KIND_ENUMERATION
             continue
 
         subclasses = None if mdc is None else direct_subclass_names(mdc, name)
@@ -1349,6 +1464,7 @@ def count_classes(handle, class_names, *, project_name: str = "") -> ClassCounts
             if value is not None
         },
         count_basis=basis,
+        kind_counts=kind_counts,
     )
 
 
@@ -2305,8 +2421,24 @@ def guid_sets_for(handle, class_names, *, objects_for=None) -> tuple:
     unreadable: dict = {}
     for name in dict.fromkeys(class_names):
         try:
+            objects = list(enumerate_objects(handle, name))
+            if name in KIND_SCOPED_MEASURES:
+                # #312: identity audit over in-scope kinds only, matching
+                # the kind-scoped count -- a ruled-out kind in the
+                # destination set would overstate starter matching for a
+                # population the row does not count.
+                if __package__:
+                    from .annotations import classified_rows_from_objects
+                else:
+                    from annotations import (  # type: ignore
+                        classified_rows_from_objects)
+                keep = {r["guid"] for r in
+                        classified_rows_from_objects(objects)
+                        if r["disposition"] == "in_scope"}
+                objects = [o for o in objects
+                           if _guid_str(o) in keep]
             found = set()
-            for obj in enumerate_objects(handle, name):
+            for obj in objects:
                 guid = _guid_str(obj)
                 if not guid:
                     raise CensusError(
@@ -2481,6 +2613,7 @@ def split_feature_system_entries(class_list: ClassList) -> ClassList:
         entries=tuple(entries),
         derivation_check=dict(class_list.derivation_check),
         provenance=dict(class_list.provenance),
+        kind_scoped=tuple(class_list.kind_scoped),
     )
 
 

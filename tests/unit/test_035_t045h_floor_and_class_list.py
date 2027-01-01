@@ -36,7 +36,7 @@ IN_SET = {
 # Cycle 20: the 45 present classes that were on no floor list (byte scan of 197
 # projects). All are excluded_present_unmeasured; none is in_scope.
 CYCLE20_UNLISTED = frozenset({
-    "ChkRef", "ChkRendering", "CmBaseAnnotation", "CmCell", "CmFilter",
+    "ChkRef", "ChkRendering", "CmCell", "CmFilter",
     "CmIndirectAnnotation", "CmMediaURI", "CmOverlay", "CmResource", "CmRow",
     "ConstChartClauseMarker", "ConstChartMovedTextMarker", "ConstChartRow",
     "ConstChartTag", "ConstChartWordGroup", "DsConstChart", "DsDiscourseData",
@@ -47,7 +47,7 @@ CYCLE20_UNLISTED = frozenset({
     "ScrImportP6Project", "ScrImportSFFiles", "ScrImportSet", "ScrMarkerMapping",
     "ScrRefSystem", "ScrScriptureNote", "ScrSection", "Scripture",
 })
-assert len(CYCLE20_UNLISTED) == 42  # #310/#311: VirtualOrdering/StStyle promoted out
+assert len(CYCLE20_UNLISTED) == 41  # #310/#311/#312: VirtualOrdering/StStyle/CmBaseAnnotation promoted out
 
 CORPUS_JSON = FLOOR_JSON.parent / "class-presence-corpus.json"
 
@@ -66,18 +66,21 @@ def _write(tmp_path, doc) -> Path:
 # ---- derive_class_list: CP-1, CP-4 and the count -------------------------
 
 
-def test_derive_class_list_measures_exactly_81_required_classes():
+def test_derive_class_list_measures_exactly_82_required_classes():
     """T073: 80 -> 78 (CmPerson/CmDomainQ out); #309: 78 -> 79 (FsOpenFeature
-    in); #310: 79 -> 80 (VirtualOrdering in); #311: 80 -> 81 (StStyle in)."""
+    in); #310: 79 -> 80 (VirtualOrdering in); #311: 80 -> 81 (StStyle in);
+    #312: 81 -> 82 (CmBaseAnnotation in, kind-scoped)."""
     cl = census.derive_class_list()
     assert cl.derivation_check["result"] == "match"       # CP-1
-    assert len(cl.required_classes) == 81
-    assert census.REQUIRED_CLASS_COUNT == 81
+    assert len(cl.required_classes) == 82
+    assert census.REQUIRED_CLASS_COUNT == 82
+    assert cl.kind_scoped == (("CmBaseAnnotation", "annotation_kind"),)
     # 69 original floor classes + 9 T045h classes still in scope + 0 additions
-    # + FsOpenFeature (#309) + VirtualOrdering (#310) + StStyle (#311).
-    assert len(cl.required_classes) == 69 + len(IN_SET) + len(census.CENSUS_ADDITIONS) + 3
+    # + FsOpenFeature (#309) + VirtualOrdering (#310) + StStyle (#311)
+    # + CmBaseAnnotation (#312, kind-scoped).
+    assert len(cl.required_classes) == 69 + len(IN_SET) + len(census.CENSUS_ADDITIONS) + 4
     # Row count = required + the two abstract excluded_not_measurable rows.
-    assert cl.required_class_count == 83
+    assert cl.required_class_count == 84
     # The two moved classes get no census row at all (advisory inventory only).
     assert not ({"CmPerson", "CmDomainQ"} & set(cl.classes))
 
@@ -121,12 +124,15 @@ def test_shipped_floor_in_set_and_out_set():
     floor = C.load_coverage_floor()
     assert IN_SET <= set(floor.in_scope_classes)
     # T073: 80 -> 78. CmDomainQ/CmPerson are now on the fourth list instead.
-    # #309/#310/#311 promoted FsOpenFeature/VirtualOrdering/StStyle to 81.
-    assert len(floor.in_scope_classes) == 81
+    # #309/#310/#311 promoted FsOpenFeature/VirtualOrdering/StStyle to 81;
+    # #312 promoted CmBaseAnnotation kind-scoped to 82.
+    assert len(floor.in_scope_classes) == 82
+    assert set(floor.kind_scoped) == {"CmBaseAnnotation"}
+    assert floor.kind_scoped["CmBaseAnnotation"].measure == "annotation_kind"
     assert "CmDomainQ" not in floor.in_scope_classes
     assert set(floor.template_furniture) == {"CmDomainQ", "CmPerson"}
     out = floor.excluded_present_unmeasured
-    assert len(out) == 34 + len(CYCLE20_UNLISTED) == 76
+    assert len(out) == 34 + len(CYCLE20_UNLISTED) == 75
     assert CYCLE20_UNLISTED <= set(out)                 # pinned to the class set
     assert not (CYCLE20_UNLISTED & set(floor.in_scope_classes))
     assert all(reason.strip() for reason in out.values())
@@ -289,8 +295,11 @@ def test_every_present_class_in_the_committed_corpus_is_on_exactly_one_floor_lis
 
 
 def test_unmeasured_candidates_are_never_worded_as_furniture():
+    # #312: CmBaseAnnotation was the last UNMEASURED CANDIDATE; it is now
+    # promoted kind-scoped, so no excluded row may carry the wording and
+    # the class must be in scope with its kind qualifier instead.
     floor = C.load_coverage_floor()
-    for name in ("CmBaseAnnotation",):
-        reason = floor.excluded_present_unmeasured[name]
-        assert reason.startswith("UNMEASURED CANDIDATE"), name
-        assert "never reported clean" in reason
+    assert "CmBaseAnnotation" in floor.in_scope_classes
+    assert "CmBaseAnnotation" not in floor.excluded_present_unmeasured
+    assert not any(r.startswith("UNMEASURED CANDIDATE")
+                   for r in floor.excluded_present_unmeasured.values())

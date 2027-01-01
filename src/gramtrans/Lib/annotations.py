@@ -56,18 +56,24 @@ unverified; transferring it on the ``CmBaseAnnotation`` shape would be
 inventing fields. Every instance is enumerated and reported as a drop
 with that reason until a live probe verifies its shape.
 
-CENSUS PROMOTION: held, deliberately. The 035 field plane compares any
-``in_scope_classes`` class generically by GUID identity (``payload_equal``
-over the census fields; Comment/BeginObjectRA/AnnotationTypeRA/SourceRA
-are ordinary multistring/link fields), so a comparator path exists --
-``compare_annotations_by_guid`` below is its in-process twin. But the
-coverage floor is class-level while the ruling is kind-level: only
-text/interlinear annotations transfer, so promoting the whole class would
-bucket every ruled-out Scripture/chart/general annotation as unaccounted
-loss (the loss allowlist is empty and no honest cap exists without the
-corpus classification), conflating out-of-scope with dropped. Promotion
-also needs the live check that ``Create(Guid)`` really preserves identity
-for this factory. Both are named remainders; the floor reason says so.
+CENSUS PROMOTION: landed kind-level (#312, maintainer directive
+2027-01-01). ``CmBaseAnnotation`` is in ``in_scope_classes`` (81 -> 82)
+AND on the floor's ``kind_scoped_classes`` list: the class is measured,
+but only the in-scope KINDS above are loss-eligible. Every accounting
+surface classifies each instance first -- the 035 object plane buckets a
+ruled-out kind ``out_of_scope`` per object (never unaccounted loss), the
+035 coverage report counts only in-scope kinds as the class's source
+instances (a project whose annotations are all ruled out is measured by
+classification, not never-attempted), and the 038 census counts only
+in-scope kinds on both sides (``Lib/census.py`` kind enumeration), so a
+Scripture/chart/general annotation can neither inflate a shortfall nor
+mask one. An instance the classifier cannot place is OUT with its reason
+reported, exactly as in transfer; an instance missing from a supplied
+classification is a harness error, never silently excused. The live
+check that ``Create(Guid)`` really preserves identity for this factory,
+and the corpus owner/type census (``debug/survey_annotation_kinds.py``,
+read-only ``.fwdata`` scan), remain named remainders on #312 -- neither
+blocks the accounting, which is correct for every disposition mix.
 """
 from __future__ import annotations
 
@@ -106,6 +112,13 @@ TEXT_BEGIN_CLASSES = frozenset({
 IN_SCOPE = "in_scope"
 OUT_OF_SCOPE = "out_of_scope"
 REPLY = "reply"
+
+#: The kind-scoped census class (#312): measured as a class, loss-eligible
+#: only for the in-scope kinds. The floor's ``kind_scoped_classes`` row
+#: names this class; the accounting surfaces read that row, and this
+#: constant is the one place the engine spells it.
+KIND_SCOPED_CLASS = "CmBaseAnnotation"
+KIND_MEASURE = "annotation_kind"
 
 
 def classify_annotation(owner_class, begin_class, type_name=None,
@@ -154,6 +167,68 @@ def classify_annotation(owner_class, begin_class, type_name=None,
         "transfer (#312)" % begin)
 
 
+def _row_get(row, name):
+    if isinstance(row, dict):
+        return row.get(name)
+    return getattr(row, name, None)
+
+
+def classify_annotation_rows(rows) -> list:
+    """Every row classified: ``[{guid, owner_class, begin_class,
+    begin_guid, type_name, disposition, reason}]``, replies resolved
+    through ``begin_guid`` when the parent row is present (a reply whose
+    parent is absent or cyclic is OUT, with that reason -- never guessed
+    in). This is the ONE kind classification every accounting surface
+    (035 object/coverage planes, 038 census, corpus evidence) consumes,
+    so the surfaces cannot disagree about which kinds are loss-eligible.
+    """
+    rows = list(rows or ())
+    by_guid = {}
+    for row in rows:
+        guid = str(_row_get(row, "guid") or "").lower()
+        if guid:
+            by_guid[guid] = row
+
+    def _resolve(row, seen):
+        owner = _row_get(row, "owner_class")
+        begin = _row_get(row, "begin_class")
+        type_name = _row_get(row, "type_name")
+        disposition, reason = classify_annotation(owner, begin, type_name)
+        if disposition != REPLY:
+            return disposition, reason
+        parent_guid = str(_row_get(row, "begin_guid") or "").lower()
+        parent = by_guid.get(parent_guid)
+        if parent is None or parent_guid in seen:
+            return OUT_OF_SCOPE, (
+                "reply whose parent annotation is not in the enumeration; "
+                "cannot classify as a text annotation (#312)")
+        parent_disp, _ = _resolve(parent, seen | {parent_guid})
+        return classify_annotation(
+            owner, begin, type_name, parent_disposition=parent_disp)
+
+    out = []
+    for row in rows:
+        disposition, reason = _resolve(row, frozenset())
+        out.append({
+            "guid": str(_row_get(row, "guid") or "").lower(),
+            "owner_class": str(_row_get(row, "owner_class") or ""),
+            "begin_class": str(_row_get(row, "begin_class") or ""),
+            "begin_guid": str(_row_get(row, "begin_guid") or "").lower(),
+            "type_name": str(_row_get(row, "type_name") or ""),
+            "disposition": disposition,
+            "reason": reason,
+        })
+    return out
+
+
+def kind_counts(classified) -> dict:
+    """``{in_scope, out_of_scope, total}`` over classified rows."""
+    rows = list(classified or ())
+    in_scope = sum(1 for r in rows if r["disposition"] == IN_SCOPE)
+    return {"in_scope": in_scope, "out_of_scope": len(rows) - in_scope,
+            "total": len(rows)}
+
+
 def classify_corpus_annotations(rows) -> dict:
     """Read-only classification evidence over annotation rows.
 
@@ -164,43 +239,113 @@ def classify_corpus_annotations(rows) -> dict:
     ``"_total"`` -- the table the corpus census on #312 records. Replies
     resolve through ``begin_guid`` when the parent row is present.
     """
-    rows = list(rows or ())
-
-    def _get(row, name):
-        if isinstance(row, dict):
-            return row.get(name)
-        return getattr(row, name, None)
-
-    by_guid = {}
-    for row in rows:
-        guid = str(_get(row, "guid") or "").lower()
-        if guid:
-            by_guid[guid] = row
-
-    def _disposition(row, seen):
-        owner = _get(row, "owner_class")
-        begin = _get(row, "begin_class")
-        type_name = _get(row, "type_name")
-        disposition, _reason = classify_annotation(owner, begin, type_name)
-        if disposition != REPLY:
-            return disposition
-        parent_guid = str(_get(row, "begin_guid") or "").lower()
-        parent = by_guid.get(parent_guid)
-        if parent is None or parent_guid in seen:
-            return OUT_OF_SCOPE
-        parent_disp = _disposition(parent, seen | {parent_guid})
-        return classify_annotation(
-            owner, begin, type_name, parent_disposition=parent_disp)[0]
-
+    classified = classify_annotation_rows(rows)
     counts: dict = {}
-    for row in rows:
-        key = (str(_get(row, "owner_class") or ""),
-               str(_get(row, "begin_class") or ""),
-               str(_get(row, "type_name") or ""),
-               _disposition(row, frozenset()))
+    for row in classified:
+        key = (row["owner_class"], row["begin_class"], row["type_name"],
+               row["disposition"])
         counts[key] = counts.get(key, 0) + 1
-    counts["_total"] = len(rows)
+    counts["_total"] = len(classified)
     return counts
+
+
+#: Schema token for the corpus evidence document (JSON + markdown twin).
+CORPUS_EVIDENCE_SCHEMA = "312-annotation-kind-census-1"
+
+
+def corpus_evidence_report(per_project_rows, *, indirect_counts=None) -> dict:
+    """The #312 corpus evidence document, JSON-able and deterministic.
+
+    ``per_project_rows``: ``{project: [annotation rows]}`` (the
+    ``classify_annotation_rows`` input shape). ``indirect_counts``:
+    optional ``{project: n}`` of ``CmIndirectAnnotation`` instances --
+    reported, never classified into a disposition (classify-and-report
+    only stands; see module docstring). Per project and in total: kind
+    counts plus the owner/begin/type/disposition table. A project with
+    zero annotations is recorded with zeros, not omitted: an omitted
+    project and a measured-empty one must not read the same.
+    """
+    indirect_counts = dict(indirect_counts or {})
+    projects = {}
+    totals = {"in_scope": 0, "out_of_scope": 0, "total": 0,
+              "cm_indirect_annotation": 0, "projects_scanned": 0,
+              "projects_with_annotations": 0}
+    table_totals: dict = {}
+    for project in sorted(per_project_rows or {}):
+        classified = classify_annotation_rows(per_project_rows[project])
+        counts = kind_counts(classified)
+        table: dict = {}
+        for row in classified:
+            key = (row["owner_class"], row["begin_class"],
+                   row["type_name"], row["disposition"])
+            table[key] = table.get(key, 0) + 1
+            table_totals[key] = table_totals.get(key, 0) + 1
+        indirect = int(indirect_counts.get(project, 0) or 0)
+        projects[project] = {
+            **counts,
+            "cm_indirect_annotation": indirect,
+            "by_owner_begin_type": [
+                {"owner_class": k[0], "begin_class": k[1],
+                 "type_name": k[2], "disposition": k[3], "count": n}
+                for k, n in sorted(table.items())],
+        }
+        totals["projects_scanned"] += 1
+        if counts["total"]:
+            totals["projects_with_annotations"] += 1
+        for key in ("in_scope", "out_of_scope", "total"):
+            totals[key] += counts[key]
+        totals["cm_indirect_annotation"] += indirect
+    return {
+        "schema": CORPUS_EVIDENCE_SCHEMA,
+        "class": KIND_SCOPED_CLASS,
+        "rule": ("in scope iff BeginObjectRA class in "
+                 + "/".join(sorted(TEXT_BEGIN_CLASSES))
+                 + " or a reply to an in-scope annotation; Scripture, "
+                   "discourse-chart, general and unclassifiable "
+                   "annotations are out (#312)"),
+        "totals": totals,
+        "by_owner_begin_type": [
+            {"owner_class": k[0], "begin_class": k[1], "type_name": k[2],
+             "disposition": k[3], "count": n}
+            for k, n in sorted(table_totals.items())],
+        "projects": projects,
+    }
+
+
+def format_corpus_evidence_markdown(report) -> str:
+    """The evidence document as markdown -- the tracked-evidence twin a
+    reviewer reads without parsing JSON."""
+    totals = report["totals"]
+    lines = [
+        "# CmBaseAnnotation kind census (#312)",
+        "",
+        "Schema: `%s`. Rule: %s." % (report["schema"], report["rule"]),
+        "",
+        "Projects scanned: %d (%d with annotations). Annotations: %d "
+        "(in scope %d, out of scope %d). CmIndirectAnnotation "
+        "(classify-and-report only): %d." % (
+            totals["projects_scanned"],
+            totals["projects_with_annotations"], totals["total"],
+            totals["in_scope"], totals["out_of_scope"],
+            totals["cm_indirect_annotation"]),
+        "",
+        "| Owner | Annotates | Type | Disposition | Count |",
+        "|---|---|---|---|---|",
+    ]
+    for row in report["by_owner_begin_type"]:
+        lines.append("| %s | %s | %s | %s | %d |" % (
+            row["owner_class"] or "(unknown)",
+            row["begin_class"] or "(none)",
+            row["type_name"] or "(none)",
+            row["disposition"], row["count"]))
+    lines += ["", "| Project | Total | In scope | Out | Indirect |",
+              "|---|---|---|---|---|"]
+    for project in sorted(report["projects"]):
+        row = report["projects"][project]
+        lines.append("| %s | %d | %d | %d | %d |" % (
+            project, row["total"], row["in_scope"], row["out_of_scope"],
+            row["cm_indirect_annotation"]))
+    return "\n".join(lines) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -287,50 +432,43 @@ def _enumerate_annotations(source, class_name: str, errors: list) -> list:
         return []
 
 
+def classified_rows_from_objects(annotations) -> list:
+    """Classified kind rows for live (or duck-typed) annotation objects.
+
+    The 038 census enumerates the class and calls this; transfer calls
+    it through ``_annotation_rows``. One classification, every surface.
+    """
+    rows = []
+    for annotation in annotations or ():
+        begin = getattr(annotation, "BeginObjectRA", None)
+        rows.append({
+            "guid": _references._guid_str(annotation),
+            "owner_class": _owner_class(annotation),
+            "begin_class": _class_name(begin),
+            "begin_guid": _references._guid_str(begin),
+            "type_name": _type_name(annotation),
+        })
+    return classify_annotation_rows(rows)
+
+
 def _annotation_rows(source, errors: list) -> list:
     """``[{annotation, guid, owner_class, begin, begin_class, type_name,
     disposition, reason}]`` for every source CmBaseAnnotation, replies
     resolved against their parents within the same enumeration."""
     annotations = _enumerate_annotations(source, "CmBaseAnnotation", errors)
+    classified = classified_rows_from_objects(annotations)
     rows = []
-    by_guid = {}
-    for annotation in annotations:
-        begin = getattr(annotation, "BeginObjectRA", None)
-        row = {
+    for annotation, kind in zip(annotations, classified):
+        rows.append({
             "annotation": annotation,
-            "guid": _references._guid_str(annotation),
-            "owner_class": _owner_class(annotation),
-            "begin": begin,
-            "begin_class": _class_name(begin),
-            "type_name": _type_name(annotation),
-        }
-        rows.append(row)
-        if row["guid"]:
-            by_guid[row["guid"]] = row
-
-    def _resolve(row, seen):
-        if "disposition" in row:
-            return row["disposition"]
-        disposition, reason = classify_annotation(
-            row["owner_class"], row["begin_class"], row["type_name"])
-        if disposition == REPLY:
-            parent_guid = _references._guid_str(row["begin"])
-            parent = by_guid.get(parent_guid)
-            if parent is None or parent_guid in seen:
-                disposition, reason = OUT_OF_SCOPE, (
-                    "reply whose parent annotation is not in the source "
-                    "enumeration; cannot classify (#312)")
-            else:
-                parent_disp = _resolve(parent, seen | {parent_guid})
-                disposition, reason = classify_annotation(
-                    row["owner_class"], row["begin_class"], row["type_name"],
-                    parent_disposition=parent_disp)
-        row["disposition"] = disposition
-        row["reason"] = reason
-        return disposition
-
-    for row in rows:
-        _resolve(row, frozenset())
+            "guid": kind["guid"],
+            "owner_class": kind["owner_class"] or None,
+            "begin": getattr(annotation, "BeginObjectRA", None),
+            "begin_class": kind["begin_class"] or None,
+            "type_name": kind["type_name"],
+            "disposition": kind["disposition"],
+            "reason": kind["reason"],
+        })
     return rows
 
 

@@ -267,7 +267,7 @@ def _write(tmp_path, d) -> Path:
 
 def test_shipped_floor_carries_the_template_list():
     floor = C.load_coverage_floor()
-    assert len(floor.in_scope_classes) == 81
+    assert len(floor.in_scope_classes) == 82
     tf = floor.template_furniture
     assert set(tf) == {"CmDomainQ", "CmPerson"}
     assert tf["CmDomainQ"].measure == "per_owner_ordered_natural_key"
@@ -428,6 +428,9 @@ def test_measured_clean_reports_natural_key_measured_and_reports_clean_stays_gat
     full = C.classify_coverage(
         floor, survey=_all_clean_survey(floor), excluded_survey_measured=True,
         comparisons={c: 1 for c in floor.in_scope_classes},
+        # #312: the one surveyed CmBaseAnnotation is an in-scope kind.
+        kind_counts={"CmBaseAnnotation": {
+            "in_scope": 1, "out_of_scope": 0, "total": 1}},
         template_furniture_results=_results(CLEAN_IN, CLEAN_IN))
     assert {c.class_name for c in full.not_evaluated} == set(floor.known_absent_names)
     assert full.template_furniture_clean is True
@@ -469,10 +472,10 @@ def test_report_only_no_verdict_reads_reports_clean():
 # ===========================================================================
 
 
-def test_census_pinned_to_81():
-    assert census.REQUIRED_CLASS_COUNT == 81
+def test_census_pinned_to_82():
+    assert census.REQUIRED_CLASS_COUNT == 82
     cl = census.derive_class_list()
-    assert len(cl.required_classes) == 81
+    assert len(cl.required_classes) == 82
     assert "CmDomainQ" not in cl.classes and "CmPerson" not in cl.classes
 
 

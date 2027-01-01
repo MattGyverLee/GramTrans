@@ -135,7 +135,9 @@ Sorted by GrammarCategory, then class. "GUID preserved?" cites the create call.
 | PhPhonRuleFeat | Rule feature (phonological) | PHONOLOGICAL_RULES | `Lib/categories.py:17835-17837` `_create_rule_feat` (`IPhPhonRuleFeatFactory`) | not probed by T045h (create site only) | Added by T045h. |
 | StStyle | Paragraph/character style | (pre-pass, no category) | `Lib/styles.py` `transfer_user_styles` -> flexicon `StStyles.CopyFromStyle` (`IStStyleFactory`) | yes -- source GUID preserved; failure -> DroppedItemRecord | #311 phase 2: user-created styles (`IsBuiltIn` false) only, matched by NAME; stock styles link to the same-name target style, never duplicated; BasedOn/Next rewired by name. |
 
-**Distinct LCM classes in TABLE 1: 77** (65 plus the nine T045h/T069 additions plus FsOpenFeature #309 plus VirtualOrdering #310 plus StStyle #311; 82 rows; `FsFeatStrucType`, `FsClosedFeature`,
+| CmBaseAnnotation | Text/interlinear annotation (kind-scoped) | TEXTS (post-pass) | `Lib/annotations.py` `transfer_text_annotations` (`ICmBaseAnnotationFactory.Create(Guid)`) | yes -- source GUID preserved; unavailable Create(Guid) -> WRITE_FAILED drop, no minted fallback | #312: KIND-SCOPED -- only annotations on Text/StText/StTxtPara/Segment/Wfi* (or replies to one) transfer; Scripture/chart/general/unclassifiable kinds are ruled out per instance, reported as drops, and bucketed out_of_scope by kind-level census accounting (floor kind_scoped_classes), never unaccounted loss. CmIndirectAnnotation classify-and-report only. |
+
+**Distinct LCM classes in TABLE 1: 78** (65 plus the nine T045h/T069 additions plus FsOpenFeature #309 plus VirtualOrdering #310 plus StStyle #311 plus CmBaseAnnotation #312 kind-scoped; 83 rows; `FsFeatStrucType`, `FsClosedFeature`,
 `LexEntryType`, `CmSemanticDomain`, `PartOfSpeech`, `MoStemMsa`, `LexExampleSentence`,
 `ReversalIndexEntry` each appear more than once because they are created at more than one
 site or under more than one category.)

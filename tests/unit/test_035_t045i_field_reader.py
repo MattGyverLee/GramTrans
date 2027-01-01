@@ -519,13 +519,13 @@ def _floor():
     return C.load_coverage_floor()
 
 
-def test_base_fields_are_excluded_on_all_81_in_scope_classes():
+def test_base_fields_are_excluded_on_all_82_in_scope_classes():
     # T073: 80 -> 78 (CmPerson/CmDomainQ left in_scope_classes); #309:
-    # +FsOpenFeature; #310: +VirtualOrdering; #311: +StStyle.
+    # +FsOpenFeature; #310: +VirtualOrdering; #311: +StStyle; #312: +CmBaseAnnotation.
     # rows are RETAINED (see CONTRACT_CLASS_COUNT in test_035_compare.py).
     roster = CE.load_expected_divergent()
     floor = _floor()
-    assert len(floor.in_scope_classes) == 81
+    assert len(floor.in_scope_classes) == 82
     for cls in floor.in_scope_classes:
         for f in FR.BASE_FIELDS:
             assert roster.is_roster_excluded(cls, f), (cls, f)

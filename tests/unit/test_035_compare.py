@@ -101,7 +101,7 @@ CONTRACT_MEASURED_PRESENCE = {
 #: of coverage-floor.json PLUS the original-measurement classes that are not
 #: among the 80 (their entries are retained). Measured: 97 classes carry
 #: entries. Exact, never "at least".
-CONTRACT_CLASS_COUNT = 99
+CONTRACT_CLASS_COUNT = 100  # +CmBaseAnnotation (#312)
 
 
 @pytest.fixture(scope="module")

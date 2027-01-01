@@ -26,8 +26,8 @@ def test_ststyle_on_coverage_floor_in_scope_only():
     floor = C.load_coverage_floor()
     assert "StStyle" in floor.in_scope_classes
     assert "StStyle" not in floor.excluded_present_unmeasured
-    assert len(floor.in_scope_classes) == 81
-    assert census.REQUIRED_CLASS_COUNT == 81
+    assert len(floor.in_scope_classes) == 82  # + CmBaseAnnotation (#312)
+    assert census.REQUIRED_CLASS_COUNT == 82
 
 
 def test_ststyle_has_no_category_and_says_why():
