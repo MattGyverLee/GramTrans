@@ -26821,9 +26821,14 @@ def _try_wire_ref_repoint(tgt_form, referent, ref_guid, *, owner_guid,
             if action == REPOINT_ACTION_ADD:
                 if any(_guid_str_from(m) == ref_guid for m in coll):
                     return True  # already a member: idempotent no-op
-                add = getattr(coll, "Add", None)
-                if callable(add):
-                    add(referent)
+                if hasattr(coll, "Add"):
+                    # Verified write (ratchet): Add + membership read-back.
+                    _ok, _detail = _verified_add(
+                        coll, referent, item_guid=ref_guid, label=field,
+                        catch=(Exception,), skip_if_present=True, log=log)
+                    if _ok:
+                        return True
+                    raise RuntimeError(_detail or "Add not confirmed")
                 elif hasattr(coll, "append"):
                     coll.append(referent)
                 else:

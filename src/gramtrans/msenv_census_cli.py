@@ -29,8 +29,18 @@ def _guid(obj) -> str:
 
 
 def _class_name(obj) -> str:
-    val = getattr(obj, "ClassName", None)
-    return val if isinstance(val, str) else ""
+    # Route through the shared ClassName ladder (ClassName-unreadable
+    # ratchet): unreadable live class reads degrade to "" here, which
+    # the census counts as a closed spec -- a read-only report whose
+    # gap diff still surfaces the owner, never a write decision.
+    try:
+        if __package__:
+            from .Lib.categories import _class_name_of
+        else:
+            from Lib.categories import _class_name_of  # type: ignore
+        return _class_name_of(obj) or ""
+    except Exception:  # noqa: BLE001 -- census must not die on a read
+        return ""
 
 
 def _cast(obj, iface_name):
