@@ -3110,17 +3110,42 @@ def render_overwrite_deletions(plan: RunPlan) -> Tuple[str, ...]:
     if source is None or target is None:
         return ()
     if __package__:
-        from .conflict import MergeWriteMode, decide_merge_write
-        from .merge_preview import props_for
+        from .conflict import MergeWriteMode, decide_merge_write, overwrite_collection_props
+        from .merge_preview import object_for, props_for
         from .residue import strip_residue_props
     else:
-        from conflict import MergeWriteMode, decide_merge_write  # type: ignore
-        from merge_preview import props_for  # type: ignore
+        from conflict import MergeWriteMode, decide_merge_write, overwrite_collection_props  # type: ignore
+        from merge_preview import object_for, props_for  # type: ignore
         from residue import strip_residue_props  # type: ignore
     selection = getattr(plan, "selection", None)
     choices = getattr(selection, "ws_mapping_choices", ()) if selection else ()
     ws_map = to_ws_map_dict(getattr(plan, "ws_mapping", None), choices)
     skipped = operator_skipped_ws_tags(choices)
+    # Issue #22 remainder: custom-field blanking rows come from the
+    # selected-fields value filler (the same plan Move applies).
+    # Reuse the run's preview filler when build_run_plan attached one.
+    custom_filler = getattr(ctx, "_custom_values", None)
+    custom_error = ""
+    if custom_filler is None and not hasattr(ctx, "_custom_values"):
+        try:
+            if selection is not None and getattr(
+                    selection, "is_on", None) is not None and selection.is_on(
+                    GrammarCategory.CUSTOM_FIELDS):
+                if __package__:
+                    from . import custom_values as _custom_values
+                else:  # pragma: no cover
+                    import custom_values as _custom_values  # type: ignore
+                custom_filler = _custom_values.build(
+                    source, target, selection, ws_map, write=False)
+        except Exception as exc:  # noqa: BLE001 -- REPORT row below
+            custom_error = "%s: %s" % (type(exc).__name__, exc)
+    _CUSTOM_OWNERS = {
+        GrammarCategory.ENTRY: "LexEntry",
+        GrammarCategory.AFFIXES: "LexEntry",
+        GrammarCategory.STEMS: "LexEntry",
+        GrammarCategory.SENSE: "LexSense",
+        GrammarCategory.ALLOMORPH: "MoForm",
+    }
     lines: List[str] = ["  Overwrite blanking (true Overwrite deletions):"]
     for ow in overwrites:
         label = (getattr(ow, "summary", "") or "").strip() or ow.source_guid
@@ -3146,14 +3171,58 @@ def render_overwrite_deletions(plan: RunPlan) -> Tuple[str, ...]:
         elif ow.category in (GrammarCategory.ENTRY, GrammarCategory.AFFIXES,
                              GrammarCategory.STEMS):
             keep = tuple(_OVERWRITE_ENTRY_REF_FIELDS)
+        # Shapes props dicts do not carry (reference collections beyond
+        # the resolver subset, template slot sequences) enter the same
+        # decision as synthetic GUID sets read off the objects.
+        owner_guid = getattr(ow, "owner_guid", "") or ""
+        src_obj = object_for(source, ow.category.value, ow.source_guid,
+                             owner_guid)
+        tgt_obj = object_for(target, ow.category.value, ow.target_guid,
+                             owner_guid)
+        src_all, tgt_all = dict(src_props), strip_residue_props(tgt_props)
+        if src_obj is not None and tgt_obj is not None:
+            src_synth, tgt_synth, errors = overwrite_collection_props(
+                src_obj, tgt_obj, ow.category.value)
+            src_all.update(src_synth)
+            tgt_all.update(tgt_synth)
+            for field_name, reason in errors:
+                lines.append(
+                    f"    REPORT (could not classify)  "
+                    f"{ow.category.value} {label}: {field_name} ({reason})")
+        elif ow.category in (GrammarCategory.POS,
+                             GrammarCategory.AFFIX_TEMPLATES,
+                             GrammarCategory.ENTRY, GrammarCategory.AFFIXES,
+                             GrammarCategory.STEMS, GrammarCategory.SENSE,
+                             GrammarCategory.ALLOMORPH):
+            lines.append(
+                f"    REPORT (could not classify)  {ow.category.value} "
+                f"{label}: collection/custom blanking (object not located)")
         for d in decide_merge_write(
-                src_props, strip_residue_props(tgt_props),
+                src_all, tgt_all,
                 MergeWriteMode.OVERWRITE, ws_map=ws_map,
                 skipped_ws=skipped, keep_fields=keep).deletions:
             field = f"{d.field}[{d.ws_id}]" if d.ws_id else d.field
             lines.append(
                 f"    Blank  {ow.category.value} {label}: {field} "
                 f"(removes {d.target_value!r})")
+        owner_class = _CUSTOM_OWNERS.get(ow.category)
+        if owner_class and custom_error:
+            lines.append(
+                f"    REPORT (could not classify)  {ow.category.value} "
+                f"{label}: custom-field blanking ({custom_error})")
+        elif owner_class and custom_filler is not None \
+                and src_obj is not None and tgt_obj is not None:
+            for d in custom_filler.overwrite_plan(
+                    owner_class, src_obj, tgt_obj, skipped_ws=skipped):
+                field = f"{d.field}[{d.ws_id}]" if d.ws_id else d.field
+                if d.kind == "held":
+                    lines.append(
+                        f"    REPORT (not blanked)  {ow.category.value} "
+                        f"{label}: {field} ({d.source_value})")
+                else:
+                    lines.append(
+                        f"    Blank  {ow.category.value} {label}: {field} "
+                        f"(removes {d.target_value!r})")
     return tuple(lines) if len(lines) > 1 else ()
 
 

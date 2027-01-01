@@ -295,6 +295,8 @@ _BROAD_ALLOWLIST = {
     ('Lib/merge_preview.py', '_find_gap_object', 'GetAll'),
     ('Lib/merge_preview.py', '_find_text_by_guid', 'GetAll'),
     ('Lib/merge_preview.py', '_ms_to_dict', '_safe_ws_id'),
+    # object_for: Preview caller renders a REPORT row when it returns None (#22)
+    ('Lib/merge_preview.py', 'object_for', '_find_gap_object'),
     ('Lib/merge_preview.py', '_read_custom_field', '_enumerate_custom_fields'),
     ('Lib/merge_preview.py', '_read_custom_fields', 'GetValue'),
     ('Lib/merge_preview.py', '_read_text', 'GetName'),
@@ -498,6 +500,7 @@ _CAST_ALLOWLIST = {
     ('Lib/merge_preview.py', '_ms_to_dict', 'ITsString'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
     ('Lib/merge_preview.py', '_natural_class_members', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
     ('Lib/conflict.py', '_obj_guid', 'ICmObject'): 'DESIGN residual: GUID-identity/preview posture, ruling owed (moved from merge_preview by #289 shared lookup)',
+    ('Lib/conflict.py', 'apply_overwrite_deletions', '_cast_lcm'): 'probe/fallback ladder: cast failure leaves collection None, blanking failure recorded on dropped sink below (#22)',
     ('Lib/merge_preview.py', '_phon_feature_system', 'ILangProject'): 'DESIGN residual: GUID-identity/preview posture, ruling owed',
     ('Lib/merge_preview.py', '_read_inflection_feature', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
     ('Lib/merge_preview.py', '_render_feature_struct', '_lcm_cast'): 'preview/selection/census display read; no transfer corruption',
