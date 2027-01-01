@@ -17,8 +17,13 @@ classify below as:
 
 * ``ladder`` -- reads through ``ICmObject`` (the interface that declares
   ``ClassName``) with a fake fallback, or cast-verifies when unreadable;
-* ``explicit`` -- unreadable reaches a named refuse/report/degrade path
-  in the same function (marker checked in source);
+* ``explicit`` -- the ICmObject ladder is tried first (checked in
+  source), then unreadable reaches a named refuse/report/degrade path
+  in the same function (marker checked in source). Ladder-first is
+  load-bearing: census (#1000) was classified explicit on its loud
+  CensusError alone, but a hidden static ``ClassName`` is readable
+  through ``ICmObject``, so the loud failure was spurious -- explicit
+  without the ladder is how that slice escaped this fence;
 * ``label`` -- the read only names a report row; no identity decision
   branches on it (marker checked in source).
 
@@ -71,12 +76,12 @@ _CLASSIFIED = {
         ("explicit", "on_error",
          "ICmObject ladder; unreadable reported via on_error"),
     # --- census: unreadable is a loud CensusError / named unresolved ---
-    ("Lib/census.py", "_exact_class_name"):
-        ("explicit", "will not say",
-         "None makes objects_in_class raise CensusError, never skip"),
-    ("Lib/census.py", "owning_list_label"):
-        ("explicit", "OWNING_LIST_UNRESOLVED",
-         "unreadable walks owners to the named unresolved label"),
+    ("Lib/census.py", "_census_class_name"):
+        ("ladder", "ICmObject",
+         "census shared ladder (#1000); None -> CensusError / UNRESOLVED upstream"),
+    ("Lib/annotations.py", "_class_name"):
+        ("ladder", "_anc_class_name",
+         "references ladder first, fake attr fallback after (#1000 audit)"),
     # --- cast-verified dispatch ---
     ("Lib/custom_values.py", "_is_st_text"):
         ("ladder", "IStText", "live objects cast-verified, not name-trusted"),
@@ -160,7 +165,15 @@ def _sites():
                 and len(node.args) >= 2
                 and isinstance(node.args[1], ast.Constant)
                 and node.args[1].value == "ClassName")
-            if is_attr or is_getattr:
+            # Dynamic ladder: ``for attr in ("ClassName", "class_name")``
+            # + ``getattr(obj, attr)`` hides the read from the two shapes
+            # above (annotations._class_name escaped enumeration until
+            # the #1000 audit). A tuple/list naming ClassName is a read.
+            is_attr_tuple = (
+                isinstance(node, (ast.Tuple, ast.List))
+                and any(isinstance(e, ast.Constant)
+                        and e.value == "ClassName" for e in node.elts))
+            if is_attr or is_getattr or is_attr_tuple:
                 rel = path.relative_to(_SRC).as_posix()  # Windows CI too
                 rows.setdefault((rel, enclosing(node.lineno)),
                                 []).append(node.lineno)
@@ -193,6 +206,17 @@ def test_every_classname_read_site_is_classified(row):
     kind, marker, _reason = _CLASSIFIED[row]
     assert kind in ("ladder", "explicit", "label")
     source = _function_source(*row)
+    if kind == "explicit":
+        # Ladder first, loud path second (#1000): an explicit-only
+        # classification must still try ICmObject (or a ladder helper /
+        # cast verification), else a readable-but-hidden ClassName
+        # takes the refuse path spuriously.
+        assert any(m in source for m in (
+            "ICmObject", "_class_name_of", "_IDEMPOTENCY_CASTERS")), (
+            f"{row[0]}:{row[1]} classified explicit without the "
+            "ICmObject ladder -- route the read through the ladder "
+            "first, then keep the named refuse/report path for "
+            "genuinely unreadable objects (#1000).")
     assert marker in source, (
         f"{row[0]}:{row[1]} classified {kind} on marker {marker!r}, but "
         "the marker is gone -- the classification is stale or the "
