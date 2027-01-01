@@ -105,7 +105,11 @@ def test_half_copied_complex_spec_is_not_mistaken_for_a_full_copy():
         [_FakeComplexValue("cx", "agr", nested)], existing,
         [_FakeClosedFeature("agr"), _feature()])
     assert new_allo.MsEnvFeaturesOA is existing
-    assert [d.item_guid for d in dropped] == ["agr"]
+    # Issue #139: the owned leg completes the complex spec itself; the
+    # one lost nested endpoint is reported once, by its own identity.
+    assert [d.item_guid for d in dropped] == ["gone"]
+    cx_specs = list(existing.FeatureSpecsOC)
+    assert len(cx_specs) == 1  # completed in place, never duplicated
 
 
 def _preview(specs):
@@ -121,7 +125,9 @@ def test_preview_links_a_complex_value_present_in_the_target():
     ok = _FakeComplexValue("cx", "agr", [_src_spec("n-1", "feat", "val-1")])
     bad = _FakeComplexValue("cx", "agr", [_src_spec("n-1", "feat", "gone")])
     assert _preview([ok]) == (["agr"], [])
-    assert _preview([bad]) == ([], ["agr"])
+    # Issue #139 partial fidelity: the complex spec is carried (LINK)
+    # and its one unresolvable nested endpoint drops once.
+    assert _preview([bad]) == (["agr"], ["gone"])
 
 
 def test_flexicon_refusal_does_not_abort_the_entry():
@@ -207,11 +213,11 @@ def test_nested_structure_is_read_through_its_cast(monkeypatch):
     _t, _new, dropped = _move(
         [_cx(good, gone)], _FakeFeatStruc("fs", specs=[_cx(good)]),
         [_FakeClosedFeature("agr"), _feature()])
-    assert [d.item_guid for d in dropped] == ["agr"]
+    assert [d.item_guid for d in dropped] == ["gone"]
 
 
 def test_lost_structure_type_is_reported():
-    """flexicon refuses the write on an unknown type; the specs still land."""
+    """Type absent from target TypesOC: specs land, type reported once."""
     target = _FakeTarget(features=[_feature()])
     fs = _FakeFeatStruc("fs", specs=[_src_spec("cv-1", "feat", "val-1")])
     fs.TypeRA = _FakeClosedFeature("type")

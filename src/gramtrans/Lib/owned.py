@@ -2594,8 +2594,8 @@ def _plan_inflection_classes_rc(src_allo, ctx, dropped, resolver_cache=None) -> 
 # ---- US3 (T011) -- MsEnvFeaturesOA (owned atomic IFsFeatStruc) -------------
 
 _MSENV_FEATSTRUC_UNRESOLVABLE_REASON = (
-    "MsEnv feature value not present in target feature system, or its feature "
-    "is complex/open (non-closed -- out of scope): resolve-only, never created"
+    "MsEnv feature value not present in target feature system: "
+    "resolve-only, never created"
 )
 _MSENV_FEATSTRUC_UNCREATABLE_REASON = (
     "target feature-structure factory not obtainable -- MsEnvFeaturesOA could "
@@ -2678,12 +2678,33 @@ def _nested_specs(complex_value) -> list:
     return list(_cast_ifs_feat_struc(nested).FeatureSpecsOC)
 
 
+def _resolve_msenv_type(target, src_type):
+    """Target `IFsFeatStrucType` for `src_type` by GUID from
+    `MsFeatureSystemOA.TypesOC`, or None. Issue #139: the owned create
+    leg wires TypeRA itself now, so flexicon's create-path write (the
+    leg that used to carry it) can be deleted."""
+    type_guid = _references._guid_str(src_type)
+    if not type_guid:
+        return None
+    try:
+        types = target.Cache.LangProject.MsFeatureSystemOA.TypesOC
+    except (AttributeError, TypeError):
+        return None
+    for tgt_type in types or []:
+        if _references._guid_str(tgt_type) == type_guid:
+            return tgt_type
+    return None
+
+
 def _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label,
                             ctx=None) -> None:
-    """Report a structure type that did not arrive: flexicon refuses the whole
-    write when the target lacks the type, and this leg sets specs only."""
+    """Report a structure type that did not arrive (unresolvable in the
+    target, or no structure landed to carry it)."""
     src_type = getattr(src_fs, "TypeRA", None)
-    if src_type is None or getattr(new_fs, "TypeRA", None) is not None:
+    if src_type is None:
+        return
+    if new_fs is not None and _references._guid_str(
+            getattr(new_fs, "TypeRA", None)) == _references._guid_str(src_type):
         return
     _append_msenv_drop(dropped, DroppedItemRecord(
         owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
@@ -2691,6 +2712,34 @@ def _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label,
         item_name=_references._item_label(src_type),
         item_guid=_references._guid_str(src_type),
         reason="feature structure copied without its type"), ctx)
+
+
+def _wire_msenv_type(new_fs, src_fs, target, dropped, owner_guid,
+                     owner_label, ctx=None) -> None:
+    """Issue #139: set `new_fs.TypeRA` from the source structure's type,
+    resolved by GUID in the target. Already-correct is a no-op; an
+    unresolvable or unwritable type is REPORT_DROPPED exactly once
+    (never silent, never duplicated by a second writer)."""
+    src_type = getattr(src_fs, "TypeRA", None)
+    if src_type is None or new_fs is None:
+        return
+    if _references._guid_str(getattr(new_fs, "TypeRA", None)) == \
+            _references._guid_str(src_type):
+        return
+    tgt_type = _resolve_msenv_type(target, src_type)
+    if tgt_type is None:
+        _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid,
+                                owner_label, ctx=ctx)
+        return
+    ok, detail = _verified_write.verified_setattr(
+        _cast_ifs_feat_struc(new_fs), "TypeRA", tgt_type,
+        catch=(Exception,), log=_log)
+    if not ok:
+        _log.warning(
+            "owned._wire_msenv_type: TypeRA write failed for allomorph %s: %s",
+            owner_guid, detail)
+        _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid,
+                                owner_label, ctx=ctx)
 
 
 def _existing_msenv_struct(new_allo):
@@ -2709,8 +2758,9 @@ def _existing_msenv_struct(new_allo):
 
 def _complex_spec_resolves(target, spec) -> bool:
     """True when complex `spec`'s feature and everything nested under it exist
-    in the target, i.e. flexicon's write will carry it. Preview-only: Move looks
-    at what actually arrived instead."""
+    in the target. Retained as the all-or-nothing predicate; the partition
+    below is partial-fidelity (a resolvable complex spec is carried and each
+    unresolvable nested endpoint reported once)."""
     if _owner_class_name(spec) != "FsComplexValue":
         return False
     cx = _cast_ifs_complex_value(spec)
@@ -2783,20 +2833,62 @@ def _read_msenv_feature_specs(src_fs):
         return None
 
 
-def _partition_msenv_specs(specs, target):
-    """Partition feature-value `specs` into resolvable and unresolvable against
-    `target`'s feature system. Returns `(resolved, unresolved)` where
-    `resolved` is `[(src_spec, target_feat, target_val), ...]` and `unresolved`
-    is `[(src_feat, src_val), ...]` (the source feature/value to report).
-    Complex/open specs (no `ValueRA`) and values absent from the target land in
-    `unresolved`."""
+def _resolve_msenv_feature(target, src_feat):
+    """Target feature for `src_feat` by GUID from
+    `MsFeatureSystemOA.FeaturesOC`, or None (issue #139 complex specs)."""
+    feat_guid = _references._guid_str(src_feat)
+    if not feat_guid:
+        return None
+    try:
+        features = target.Cache.LangProject.MsFeatureSystemOA.FeaturesOC
+    except (AttributeError, TypeError):
+        return None
+    for feat in features or []:
+        if _references._guid_str(feat) == feat_guid:
+            return feat
+    return None
+
+
+#: Nesting cap for complex MsEnv specs, matching the tail writer's
+#: `_FEAT_STRUC_MAX_DEPTH` so both legs refuse the same structures.
+_MSENV_MAX_DEPTH = 8
+
+
+def _partition_msenv_specs(specs, target, _depth=0):
+    """Partition feature-value `specs` against `target`'s feature system.
+
+    Returns `(resolved, resolved_complex, unresolved)`:
+    `resolved` is `[(src_spec, target_feat, target_val), ...]` (closed);
+    `resolved_complex` is `[(src_spec, target_feat, nested_partition), ...]`
+    where `nested_partition` is this function's triple for the nested
+    structure (issue #139: the owned create leg carries complex specs
+    itself, recursively, so flexicon's create-path leg can go);
+    `unresolved` is `[(src_feat, src_val), ...]`, one entry per lost
+    endpoint -- a complex spec whose feature does not resolve reports
+    once (its nested endpoints are not separately reported: no
+    duplicate), while a carried complex spec's unresolvable nested
+    endpoints each report once (no lost report). Partial fidelity
+    throughout, matching the closed-spec posture."""
     resolved: list = []
+    resolved_complex: list = []
     unresolved: list = []
     for spec in specs:
+        if _owner_class_name(spec) == "FsComplexValue":
+            cx = _cast_ifs_complex_value(spec)
+            src_feat = getattr(cx, "FeatureRA", None)
+            target_feat = _resolve_msenv_feature(target, src_feat)
+            if target_feat is None or _depth >= _MSENV_MAX_DEPTH:
+                unresolved.append((src_feat, None))
+                continue
+            nested = _partition_msenv_specs(
+                _nested_specs(cx), target, _depth + 1)
+            resolved_complex.append((spec, target_feat, nested))
+            unresolved.extend(nested[2])
+            continue
         cv = _cast_ifs_closed_value(spec)
         src_feat = getattr(cv, "FeatureRA", None)
         src_val = getattr(cv, "ValueRA", None)
-        if src_val is None:  # complex/open spec (no closed value) -- report
+        if src_val is None:  # open/other spec (no closed value) -- report
             unresolved.append((src_feat, src_val))
             continue
         target_feat, target_val = _resolve_msenv_closed_value(
@@ -2805,20 +2897,27 @@ def _partition_msenv_specs(specs, target):
             resolved.append((spec, target_feat, target_val))
         else:
             unresolved.append((src_feat, src_val))
-    return resolved, unresolved
+    return resolved, resolved_complex, unresolved
 
 
-def _msenv_feature_factories(target):
-    """`(structure_factory, closed_value_factory)`, or `None` when either is
-    unobtainable. Shared by Move and Preview so both make the same check
-    (#307). `_get_owned_factory` RAISES on a failed lookup, so a raise counts
-    as unobtainable just as a `None` does. Read-only: never calls `Create`."""
+def _msenv_feature_factories(target, need_complex=False):
+    """`(structure_factory, closed_value_factory, complex_value_factory)`,
+    or `None` when a needed factory is unobtainable. The complex factory
+    (issue #139) is only requested when complex specs will be written,
+    so a host/fake without it does not break the closed-only leg.
+    Shared by Move and Preview so both make the same check (#307).
+    `_get_owned_factory` RAISES on a failed lookup, so a raise counts
+    as unobtainable just as a `None` does. Read-only: never calls
+    `Create`."""
     try:
-        factories = (_get_owned_factory(target, "IFsFeatStrucFactory"),
-                     _get_owned_factory(target, "IFsClosedValueFactory"))
+        factories = [_get_owned_factory(target, "IFsFeatStrucFactory"),
+                     _get_owned_factory(target, "IFsClosedValueFactory"),
+                     _get_owned_factory(target, "IFsComplexValueFactory")
+                     if need_complex else None]
     except Exception:  # noqa: BLE001 -- caller reports the field drop
         return None
-    return None if any(f is None for f in factories) else factories
+    needed = factories if need_complex else factories[:2]
+    return None if any(f is None for f in needed) else tuple(factories)
 
 
 def _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
@@ -2852,23 +2951,169 @@ def _drop_msenv_field(dropped, owner_guid, owner_label, src_fs, reason,
     ), ctx)
 
 
+def _write_msenv_specs(new_fs, partition, factories, target, dropped,
+                       owner_guid, owner_label, ctx=None) -> bool:
+    """Write one partition triple onto `new_fs` (issue #139 recursive
+    writer). Closed specs are created GUID-preserved and verified-added;
+    complex specs create/reuse an `IFsComplexValue` plus its owned
+    nested structure (completed in place when a half-copied one is
+    already present -- never a duplicate), recurse, and wire the nested
+    TypeRA. Returns True when at least one spec landed on `new_fs`.
+    Every failed spec is REPORT_DROPPED once."""
+    resolved, resolved_complex, _unresolved = partition
+    fs_factory, cv_factory, cx_factory = factories
+    landed = False
+    for src_spec, target_feat, target_val in resolved:
+        new_cv = _create_owned_via_factory(
+            cv_factory, _references._guid_str(src_spec))
+        try:
+            if new_cv is None:
+                raise ValueError("closed-value factory created nothing")
+            _verified_write.verified_setattr_or_raise(
+                new_cv, "FeatureRA", target_feat, log=_log)
+            _verified_write.verified_setattr_or_raise(
+                new_cv, "ValueRA", target_val, log=_log)
+            specs_coll = new_fs.FeatureSpecsOC
+        except Exception as exc:  # noqa: BLE001 -- reported, never silent
+            _log.warning(
+                "owned._write_msenv_specs: feature spec write failed "
+                "for allomorph %s: %s", owner_guid, exc, exc_info=True)
+            _drop_msenv_spec(dropped, owner_guid, owner_label,
+                             target_feat, target_val,
+                             _MSENV_FEATSPEC_WRITE_FAILED_REASON, ctx=ctx)
+            continue
+        # R6 verified write (#869): only a read-back-confirmed spec counts
+        # as landed; a silent Add no-op drops like a raised write.
+        ok, detail = _verified_write.verified_add(
+            specs_coll, new_cv, item_guid=_references._guid_str(new_cv),
+            label="FeatureSpecsOC", catch=(Exception,), log=_log)
+        if ok:
+            landed = True
+            continue
+        if "returned normally" in detail:
+            detail = ("FeatureSpecsOC.Add returned normally but closed "
+                      "value absent on read-back")
+        _log.warning(
+            "owned._write_msenv_specs: feature spec Add failed "
+            "for allomorph %s: %s", owner_guid, detail)
+        _drop_msenv_spec(
+            dropped, owner_guid, owner_label, target_feat, target_val,
+            f"{_MSENV_FEATSPEC_WRITE_FAILED_REASON} ({detail})", ctx=ctx)
+    for src_spec, target_feat, nested_partition in resolved_complex:
+        cx = _cast_ifs_complex_value(src_spec)
+        src_nested_fs = getattr(cx, "ValueOA", None)
+        # Complete a half-copied complex spec in place (#317): an
+        # existing FsComplexValue for the same feature is reused, its
+        # nested structure filled with only the specs it lacks.
+        existing_cx = None
+        for sp in list(getattr(new_fs, "FeatureSpecsOC", None) or []):
+            if _owner_class_name(sp) != "FsComplexValue":
+                continue
+            if _references._guid_str(getattr(
+                    _cast_ifs_complex_value(sp), "FeatureRA", None)) == \
+                    _references._guid_str(target_feat):
+                existing_cx = _cast_ifs_complex_value(sp)
+                break
+        if existing_cx is not None:
+            nested_fs = getattr(existing_cx, "ValueOA", None)
+            if nested_fs is None:
+                nested_fs = _create_owned_via_factory(
+                    fs_factory, _references._guid_str(src_nested_fs))
+                try:
+                    if nested_fs is None:
+                        raise ValueError(
+                            "feature-structure factory created nothing")
+                    _verified_write.verified_setattr_or_raise(
+                        existing_cx, "ValueOA", nested_fs, log=_log)
+                except Exception as exc:  # noqa: BLE001 -- reported
+                    _log.warning(
+                        "owned._write_msenv_specs: nested structure "
+                        "assign failed for allomorph %s: %s",
+                        owner_guid, exc, exc_info=True)
+                    _drop_msenv_spec(
+                        dropped, owner_guid, owner_label, target_feat, None,
+                        _MSENV_FEATSPEC_WRITE_FAILED_REASON, ctx=ctx)
+                    continue
+            nested_fs = _cast_ifs_feat_struc(nested_fs)
+            have_nested = {_msenv_spec_key(sp) for sp in
+                           getattr(nested_fs, "FeatureSpecsOC", None) or []}
+            nested_partition = (
+                [r for r in nested_partition[0]
+                 if _msenv_spec_key(r[0]) not in have_nested],
+                [r for r in nested_partition[1]
+                 if _msenv_spec_key(r[0]) not in have_nested],
+                nested_partition[2])
+            if _write_msenv_specs(nested_fs, nested_partition, factories,
+                                  target, dropped, owner_guid,
+                                  owner_label, ctx=ctx):
+                landed = True
+            elif have_nested:
+                landed = True  # already carried (partially) before us
+            if src_nested_fs is not None:
+                _wire_msenv_type(nested_fs, src_nested_fs, target, dropped,
+                                 owner_guid, owner_label, ctx=ctx)
+            continue
+        new_cx = _create_owned_via_factory(
+            cx_factory, _references._guid_str(src_spec))
+        nested_fs = _create_owned_via_factory(
+            fs_factory, _references._guid_str(src_nested_fs))
+        try:
+            if new_cx is None or nested_fs is None:
+                raise ValueError("complex-value/structure factory "
+                                 "created nothing")
+            new_cx = _cast_ifs_complex_value(new_cx)
+            _verified_write.verified_setattr_or_raise(
+                new_cx, "FeatureRA", target_feat, log=_log)
+            _verified_write.verified_setattr_or_raise(
+                new_cx, "ValueOA", nested_fs, log=_log)
+            specs_coll = new_fs.FeatureSpecsOC
+        except Exception as exc:  # noqa: BLE001 -- reported, never silent
+            _log.warning(
+                "owned._write_msenv_specs: complex spec write failed "
+                "for allomorph %s: %s", owner_guid, exc, exc_info=True)
+            _drop_msenv_spec(dropped, owner_guid, owner_label,
+                             target_feat, None,
+                             _MSENV_FEATSPEC_WRITE_FAILED_REASON, ctx=ctx)
+            continue
+        ok, detail = _verified_write.verified_add(
+            specs_coll, new_cx, item_guid=_references._guid_str(new_cx),
+            label="FeatureSpecsOC", catch=(Exception,), log=_log)
+        if not ok:
+            _log.warning(
+                "owned._write_msenv_specs: complex spec Add failed "
+                "for allomorph %s: %s", owner_guid, detail)
+            _drop_msenv_spec(
+                dropped, owner_guid, owner_label, target_feat, None,
+                f"{_MSENV_FEATSPEC_WRITE_FAILED_REASON} ({detail})", ctx=ctx)
+            continue
+        landed = True
+        nested_fs = _cast_ifs_feat_struc(nested_fs)
+        _write_msenv_specs(nested_fs, nested_partition, factories, target,
+                           dropped, owner_guid, owner_label, ctx=ctx)
+        if src_nested_fs is not None:
+            _wire_msenv_type(nested_fs, src_nested_fs, target, dropped,
+                             owner_guid, owner_label, ctx=ctx)
+    return landed
+
+
 def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
                                  dropped) -> None:
-    """Move leg for `MsEnvFeaturesOA` (US3, R3). Empty/absent source (None, or
-    no `FeatureSpecsOC`) -> no-op: never create an empty structure, never blank
-    a populated target field (FR-005/G2/INV-2).
+    """Move leg for `MsEnvFeaturesOA` (US3, R3; sole create-path writer
+    since issue #139). Empty/absent source (None, or no
+    `FeatureSpecsOC`) -> no-op: never create an empty structure, never
+    blank a populated target field (FR-005/G2/INV-2).
 
-    Present -> deep-copy the owned `IFsFeatStruc` into the new allomorph's
-    `MsEnvFeaturesOA`. Each feature-value spec is resolved/linked against the
-    target feature system BY GUID (feature 031's closed-feature machinery --
-    the feature/value already exist there; this leg links, never creates a
-    feature). A resolvable spec is reproduced; an unresolvable value or a
-    complex/open (non-closed) feature is REPORT_DROPPED while the resolvable
-    remainder is STILL reproduced (partial fidelity, never silent -- G1/INV-3).
-    When NOTHING resolves, no structure is created (never empty). Never raises:
-    every failed create/assign is caught and REPORTED (#307) -- the catches are
-    broad because a live LCM failure surfaces as a .NET exception, not as
-    `AttributeError`/`TypeError`."""
+    Present -> deep-copy the owned `IFsFeatStruc` into the new
+    allomorph's `MsEnvFeaturesOA`, including complex specs (recursively)
+    and the structure TypeRA -- the parts flexicon's create-path write
+    used to carry, which is why that leg could be deleted. Each spec is
+    resolved/linked against the target feature system BY GUID; this leg
+    links, never creates a feature. A resolvable spec is reproduced; an
+    unresolvable endpoint is REPORT_DROPPED exactly once while the
+    resolvable remainder is STILL reproduced (partial fidelity, never
+    silent -- G1/INV-3). When NOTHING resolves, no structure is created
+    (never empty) and a present TypeRA is reported lost. Never raises:
+    every failed create/assign is caught and REPORTED (#307)."""
     src_fs = getattr(_cast_moaffix_allomorph(src_allo), "MsEnvFeaturesOA", None)
     if src_fs is None:
         return
@@ -2882,21 +3127,31 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
         return
     if not specs:  # genuinely empty structure -> no-op (never create empty)
         return
-    # flexicon wrote first: only what it did not carry is left to do, and its
-    # structure (source GUID intact) is completed, never replaced (#317).
+    # A structure already present (re-run / partial copy) is completed
+    # in place, never replaced (#317).
     new_fs, have = _existing_msenv_struct(new_allo)
     missing = [sp for sp in specs if _msenv_spec_key(sp) not in have]
     if not missing:
+        _wire_msenv_type(new_fs, src_fs, target, dropped, owner_guid,
+                         owner_label, ctx=ctx)
         return
-    resolved, unresolved = _partition_msenv_specs(missing, target)
+    partition = _partition_msenv_specs(missing, target)
+    resolved, resolved_complex, unresolved = partition
     for src_feat, src_val in unresolved:
         _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
                          ctx=ctx)
-    if not resolved:  # nothing resolvable -> never an empty struct
+    if not resolved and not resolved_complex:
+        # Nothing resolvable -> never an empty struct; the type, if any,
+        # is lost with it and reported once.
         if new_fs is not None and not have:
             _clear_msenv_struct(new_allo)
+            new_fs = None
+        if not have:
+            _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid,
+                                    owner_label, ctx=ctx)
         return
-    factories = _msenv_feature_factories(target)
+    factories = _msenv_feature_factories(
+        target, need_complex=bool(resolved_complex))
     if factories is None:
         if new_fs is not None and not have:
             _clear_msenv_struct(new_allo)
@@ -2905,7 +3160,7 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
                           _MSENV_FEATSTRUC_UNCREATABLE_REASON, ctx=ctx)
         return
-    fs_factory, cv_factory = factories
+    fs_factory = factories[0]
     if new_fs is None:
         new_fs = _create_owned_via_factory(fs_factory, _references._guid_str(src_fs))
         try:
@@ -2921,49 +3176,15 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
             _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
                               _MSENV_FEATSTRUC_WRITE_FAILED_REASON, ctx=ctx)
             return
-    landed = False
-    for src_spec, target_feat, target_val in resolved:
-        new_cv = _create_owned_via_factory(
-            cv_factory, _references._guid_str(src_spec))
-        try:
-            if new_cv is None:
-                raise ValueError("closed-value factory created nothing")
-            _verified_write.verified_setattr_or_raise(
-                new_cv, "FeatureRA", target_feat, log=_log)
-            _verified_write.verified_setattr_or_raise(
-                new_cv, "ValueRA", target_val, log=_log)
-            specs_coll = new_fs.FeatureSpecsOC
-        except Exception as exc:  # noqa: BLE001 -- reported, never silent
-            _log.warning(
-                "owned._reproduce_msenv_features_oa: feature spec write failed "
-                "for allomorph %s: %s", owner_guid, exc, exc_info=True)
-            _drop_msenv_spec(dropped, owner_guid, owner_label,
-                             target_feat, target_val,
-                             _MSENV_FEATSPEC_WRITE_FAILED_REASON, ctx=ctx)
-            continue
-        # R6 verified write (#869): only a read-back-confirmed spec counts
-        # as landed; a silent Add no-op drops like a raised write, with
-        # the detail appended to the WRITE_FAILED reason.
-        ok, detail = _verified_write.verified_add(
-            specs_coll, new_cv, item_guid=_references._guid_str(new_cv),
-            label="FeatureSpecsOC", catch=(Exception,), log=_log)
-        if ok:
-            landed = True
-            continue
-        if "returned normally" in detail:
-            detail = ("FeatureSpecsOC.Add returned normally but closed "
-                      "value absent on read-back")
-        _log.warning(
-            "owned._reproduce_msenv_features_oa: feature spec Add failed "
-            "for allomorph %s: %s", owner_guid, detail)
-        _drop_msenv_spec(
-            dropped, owner_guid, owner_label, target_feat, target_val,
-            f"{_MSENV_FEATSPEC_WRITE_FAILED_REASON} ({detail})", ctx=ctx)
+    landed = _write_msenv_specs(new_fs, partition, factories, target,
+                                dropped, owner_guid, owner_label, ctx=ctx)
     if not landed and not have:  # every spec failed (each reported)
         _clear_msenv_struct(new_allo)
+        _report_lost_msenv_type(None, src_fs, dropped, owner_guid,
+                                owner_label, ctx=ctx)
         return
-    _report_lost_msenv_type(new_fs, src_fs, dropped, owner_guid, owner_label,
-                            ctx=ctx)
+    _wire_msenv_type(new_fs, src_fs, target, dropped, owner_guid,
+                     owner_label, ctx=ctx)
 
 
 def _clear_msenv_struct(new_allo) -> None:
@@ -3012,11 +3233,13 @@ def _log_guid_fallback(kind, guid, exc):
 
 def _plan_msenv_features_oa(src_allo, ctx, dropped) -> list:
     """Preview twin of `_reproduce_msenv_features_oa` (G6/INV-6): one LINK
-    `ReferenceDecisionRecord` per resolvable feature-value spec (the leg links
-    the existing target feature/value -- it never creates one), plus identical
-    `DroppedItemRecord`s for unresolvable/complex specs and for an unobtainable
-    factory (#307). A create/assign that fails only when attempted cannot be
-    foreseen here; Move reports that one. Empty/absent source -> nothing.
+    `ReferenceDecisionRecord` per resolvable top-level spec (closed value
+    or complex feature -- the leg links existing target endpoints, it
+    never creates one), plus identical `DroppedItemRecord`s for
+    unresolvable endpoints (nested included, each once), an
+    unresolvable structure TypeRA, and an unobtainable factory (#307).
+    A create/assign that fails only when attempted cannot be foreseen
+    here; Move reports that one. Empty/absent source -> nothing.
     Writes nothing."""
     src_fs = getattr(_cast_moaffix_allomorph(src_allo), "MsEnvFeaturesOA", None)
     if src_fs is None:
@@ -3030,25 +3253,31 @@ def _plan_msenv_features_oa(src_allo, ctx, dropped) -> list:
         return []
     if not specs:  # genuinely empty structure -> no-op
         return []
-    # A complex spec flexicon will carry whole is a LINK, not a loss (#317).
-    carried = [sp for sp in specs if _complex_spec_resolves(ctx.target_handle, sp)]
-    resolved, unresolved = _partition_msenv_specs(
-        [sp for sp in specs if sp not in carried], ctx.target_handle)
+    resolved, resolved_complex, unresolved = _partition_msenv_specs(
+        specs, ctx.target_handle)
     for src_feat, src_val in unresolved:
         _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
                          ctx=ctx)
-    if resolved and _msenv_feature_factories(ctx.target_handle) is None:
+    if (resolved or resolved_complex) and _msenv_feature_factories(
+            ctx.target_handle, need_complex=bool(resolved_complex)) is None:
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
                           _MSENV_FEATSTRUC_UNCREATABLE_REASON, ctx=ctx)
         return []
+    # TypeRA parity with Move: an unresolvable type (or a type whose
+    # structure cannot land at all) is reported once, here as there.
+    src_type = getattr(src_fs, "TypeRA", None)
+    if src_type is not None and (
+            not (resolved or resolved_complex)
+            or _resolve_msenv_type(ctx.target_handle, src_type) is None):
+        _report_lost_msenv_type(None, src_fs, dropped, owner_guid,
+                                owner_label, ctx=ctx)
     records: list = []
-    for spec in carried:
-        src_feat = _cast_ifs_complex_value(spec).FeatureRA
+    for _src_spec, target_feat, _nested in resolved_complex:
         records.append(ReferenceDecisionRecord(
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
             field_name="MsEnvFeaturesOA", action=ReferenceAction.LINK,
-            item_name=_references._item_label(src_feat),
-            item_guid=_references._guid_str(src_feat)))
+            item_name=_references._item_label(target_feat),
+            item_guid=_references._guid_str(target_feat)))
     for _src_spec, target_feat, target_val in resolved:
         records.append(ReferenceDecisionRecord(
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,

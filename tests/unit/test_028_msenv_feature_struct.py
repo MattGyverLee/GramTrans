@@ -92,9 +92,10 @@ class _FakeClosedValue(_FakeGuid):
 class _FakeFeatStruc(_FakeGuid):
     ClassName = "FsFeatStruc"
 
-    def __init__(self, guid, specs=()):
+    def __init__(self, guid, specs=(), type_ra=None):
         super().__init__(guid)
         self.FeatureSpecsOC = _FakeAddList(specs)
+        self.TypeRA = type_ra
 
 
 class _FakeFeatStrucFactory:
@@ -115,9 +116,32 @@ class _FakeClosedValueFactory:
         return _FakeClosedValue(str(guid) if guid is not None else "new-cv")
 
 
+class _FakeComplexValue(_FakeGuid):
+    ClassName = "FsComplexValue"
+
+    def __init__(self, guid, feature=None, nested=None):
+        super().__init__(guid)
+        self.FeatureRA = feature
+        self.ValueOA = nested
+
+
+class _FakeComplexValueFactory:
+    def __init__(self):
+        self.create_calls = []
+
+    def Create(self, guid=None):
+        self.create_calls.append(str(guid) if guid is not None else None)
+        return _FakeComplexValue(str(guid) if guid is not None else "new-cx")
+
+
+class _FakeFeatStrucType(_FakeGuid):
+    ClassName = "FsFeatStrucType"
+
+
 class _FakeFeatureSystem:
-    def __init__(self, features=()):
+    def __init__(self, features=(), types=()):
         self.FeaturesOC = _FakeAddList(features)
+        self.TypesOC = _FakeAddList(types)
 
 
 class _FakeLangProject:
@@ -132,12 +156,13 @@ class _FakeCache:
 
 
 class _FakeTarget:
-    def __init__(self, features=(), with_factories=True):
-        self.Cache = _FakeCache(_FakeFeatureSystem(features))
+    def __init__(self, features=(), with_factories=True, types=()):
+        self.Cache = _FakeCache(_FakeFeatureSystem(features, types))
         self._factories: dict = {}
         if with_factories:
             self._factories["IFsFeatStrucFactory"] = _FakeFeatStrucFactory()
             self._factories["IFsClosedValueFactory"] = _FakeClosedValueFactory()
+            self._factories["IFsComplexValueFactory"] = _FakeComplexValueFactory()
 
     def GetService(self, name):
         key = name if isinstance(name, str) else getattr(name, "__name__", str(name))

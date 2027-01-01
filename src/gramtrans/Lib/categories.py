@@ -14263,8 +14263,9 @@ def _apply_msenv_struct(target, new_allo, msenv_props, src_guid) -> None:
     """flexicon's `MsEnvFeaturesOA` write, on its own so its refusal stays
     local. It raises `FP_ParameterError` for a feature/value the target lacks;
     uncaught, that aborted the whole entry before its senses were copied
-    (#317). Not reported here: `owned._reproduce_msenv_features_oa` runs next,
-    completes what it can and records each value that did not arrive."""
+    (#317). CREATE path no longer calls this (issue #139: the owned leg is
+    the sole create-path writer/reporter); the remaining callers are the
+    overwrite and Layer-3 paths, where the T119 tail completes/reports."""
     try:
         target.Allomorphs.ApplySyncableProperties(new_allo, msenv_props)
     except Exception as exc:  # noqa: BLE001 -- FP_ParameterError or .NET
@@ -14424,11 +14425,14 @@ def _walk_entry_allomorphs(src_entry, new_entry, context, tag, identity_remap, d
             pass
         try:
             aprops = _read_syncable_props(context.source_handle.Allomorphs, src_allo, ws_map)
-            msenv_props = {k: aprops.pop(k) for k in _MSENV_STRUCT_PROPS
-                           if k in aprops}
+            # Issue #139 single writer: MsEnv props are stripped and NOT
+            # applied here. `owned._reproduce_msenv_features_oa` (hung-data
+            # leg below) is the sole create-path writer -- it now carries
+            # complex specs + TypeRA, the parts flexicon's write used to
+            # carry -- and the sole reporter of what did not arrive.
+            for k in _MSENV_STRUCT_PROPS:
+                aprops.pop(k, None)
             target.Allomorphs.ApplySyncableProperties(new_allo, aprops, ws_map=ws_map)
-            if msenv_props:
-                _apply_msenv_struct(target, new_allo, msenv_props, src_g)
         except Exception as exc:  # noqa: BLE001 -- reported, never silent (#376)
             _report_dropped_allomorph_sync_failure(
                 dropped, src_allo, exc, context)
@@ -15786,23 +15790,28 @@ def _wire_owner_feat_strucs(context, target, plan):
     writes/reports the field per allomorph, by how the allomorph arrived:
 
     * Created this run via `_walk_entry_allomorphs` (owner in
-      `context._copy_set`): flexicon's syncable-props write carries what it
-      can (complex specs + TypeRA + structure GUID), then feature 028's
-      `owned._reproduce_msenv_features_oa` completes the closed specs and
-      REPORT_DROPPEDs each value that did not arrive. This pass SKIPS the
-      binding -- running it would double-report the same loss as a Skip and
-      could fight the owned deep-copy. Removing flexicon's leg instead is
-      NOT safe offline: owned alone drops complex specs and the type.
+      `context._copy_set`): feature 028's
+      `owned._reproduce_msenv_features_oa` is the SOLE writer and
+      reporter -- since issue #139 it carries complex specs (recursively,
+      nested TypeRA included) and the structure TypeRA itself, so
+      flexicon's create-path syncable-props leg was deleted (the props
+      are stripped in `_walk_entry_allomorphs`, never applied). This
+      pass SKIPS the binding -- running it would double-report the same
+      loss as a Skip and could fight the owned deep-copy.
     * Pre-existing / matched / overwritten / Layer-3-created (owner NOT in
       `_copy_set`): this pass is the writer -- it fills hollow structures,
       completes a partial flexicon write idempotently (existing pairs are
       not duplicated), and reports unresolved endpoints as Skips.
+      (Overwrite/Layer-3 still apply flexicon's MsEnv props first; the
+      tail completing/reporting after them is this partition's other
+      half, unchanged.)
 
     The partition is pinned by
     `tests/unit/test_issue139_msenv_single_writer.py`. What remains open on
-    #139 is the live census confirming owned-only REPORT_DROPPED on the
-    created path matches what the tail Skip used to say; no live FLEx is
-    available in the VM, so that confirmation is Matthew's.
+    #139 is the live census (see the census script named there)
+    confirming owned-only REPORT_DROPPED on the created path matches
+    what the tail Skip used to say; no live FLEx is available in the
+    VM, so that confirmation is Matthew's.
 
     Returns a list of Skip.
     """
@@ -26820,9 +26829,14 @@ def _try_wire_ref_repoint(tgt_form, referent, ref_guid, *, owner_guid,
             if action == REPOINT_ACTION_ADD:
                 if any(_guid_str_from(m) == ref_guid for m in coll):
                     return True  # already a member: idempotent no-op
-                add = getattr(coll, "Add", None)
-                if callable(add):
-                    add(referent)
+                if hasattr(coll, "Add"):
+                    # Verified write (ratchet): Add + membership read-back.
+                    _ok, _detail = _verified_add(
+                        coll, referent, item_guid=ref_guid, label=field,
+                        catch=(Exception,), skip_if_present=True, log=log)
+                    if _ok:
+                        return True
+                    raise RuntimeError(_detail or "Add not confirmed")
                 elif hasattr(coll, "append"):
                     coll.append(referent)
                 else:
