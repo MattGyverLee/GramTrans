@@ -516,6 +516,25 @@ class _PageFinish(_FlowPage):
             )
             warn.setWordWrap(True)
             layout.addWidget(warn)
+        # Issue #15 / spec 041: opt-in stale-reference re-point. Default
+        # OFF (LINK stays write-nothing); the dry run below is where its
+        # rows are previewed, so the checkbox lives with the dry-run /
+        # Move controls it affects. Toggling it invalidates any cached
+        # plan exactly like re-entering the page: the previewed plan no
+        # longer describes the current selections.
+        self._repoint_cb = QtWidgets.QCheckBox(
+            "Repair stale references on existing items "
+            "(re-point provably stale links; off by default)", self)
+        self._repoint_cb.setChecked(False)
+        self._repoint_cb.setToolTip(
+            "When on, items already present in the target whose "
+            "allow-listed reference is provably stale (missing, or "
+            "pointing at the wrong kind of object) are re-pointed to "
+            "the source's referent. Valid references that merely "
+            "differ are never changed. Preview lists every repair "
+            "before Move writes it.")
+        self._repoint_cb.toggled.connect(self._on_repoint_toggled)
+        layout.addWidget(self._repoint_cb)
         self._dry_run_btn = QtWidgets.QPushButton(self._DRY_RUN_TEXT, self)
         self._dry_run_btn.clicked.connect(self._on_dry_run)
         layout.addWidget(self._dry_run_btn)
@@ -608,6 +627,20 @@ class _PageFinish(_FlowPage):
     def _refresh_execute_state(self) -> None:
         """Re-derive both halves from the current guard state."""
         self._set_execute_enabled(self._may_execute())
+
+    def repoint_stale_refs(self) -> bool:
+        """Issue #15: the opt-in checkbox state `_compute_wizard_plan`
+        stamps onto the Selection."""
+        return bool(self._repoint_cb.isChecked())
+
+    def _on_repoint_toggled(self, _checked: bool) -> None:
+        # Same invalidation as initializePage: a plan previewed under
+        # the other checkbox state must not arm Move.
+        if self._cached_plan is not None:
+            self._dry_run_btn.setText(self._DRY_RUN_CLEARED_TEXT)
+        self._cached_plan = None
+        self._stats.clear()
+        self._refresh_execute_state()
 
     def _on_dry_run(self) -> None:
         """DR-5, G1, FR-006: compute the plan and show report; enable Move on success."""

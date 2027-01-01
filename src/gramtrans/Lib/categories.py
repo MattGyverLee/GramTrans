@@ -26324,38 +26324,44 @@ def _run_late_rule_ref_repair_pass(context, target, tag=None):
 # fixed list of fields on every run; this pass is the OPT-IN, ref-only,
 # allow-listed counterpart (`Selection.repoint_stale_refs`, default OFF).
 #
-# P1 slice: ONE single-valued RA -- `IMoAffixAllomorph.MsEnvPartOfSpeechRA`
-# (allomorph -> category). Chosen because no #134 pass touches it.
-# Generalization (issue #15 remainder): a second single-valued RA on the
-# SAME owner/cast/gating seam -- `IMoAffixAllomorph.MorphTypeRA`
-# (allomorph -> morph type, `LexDbOA.MorphTypesOA`, GUID-stable across
-# projects). Create-time-only wiring (`_walk_entry_allomorphs` generic
-# resolver / transfer morph-type re-wire); no #134 pass touches it, and a
-# null MorphTypeRA on a MoAffixAllomorph is inconsistent (the class itself
-# is an affix form), so the structural staleness predicate stays
-# unambiguous. Evaluated and EXCLUDED (see spec 041 tasks.md): MSA
-# PartOfSpeechRA/From/To (null POS is a legal "<Not Sure>" state; compound
-# MSA PartOfSpeechRA already #134 add-only), StemNameRA/PhoneEnvRC/
-# PositionRS/StratumRA/template slot seqs/adhoc First*RA (already #134),
-# affix->slot + LexEntryRef + InflectionClassesRC (collections/sequences,
-# no clean add-missing semantics here), LexSense SenseTypeRA/StatusRA and
-# CmTranslation.TypeRA / LexExtendedNote.ExtendedNoteTypeRA (owner closure
-# spans AFFIXES+STEMS, so the governing category/mode is a scope ruling,
-# not this seam), MsEnvFeaturesOA (owning atomic, not a reference).
+# Allow-list (all present-by-GUID owners, opt-in, default OFF):
+#   atomic: IMoAffixAllomorph.MsEnvPartOfSpeechRA / .MorphTypeRA,
+#     LexSense.SenseTypeRA / .StatusRA, CmTranslation.TypeRA,
+#     LexExtendedNote.ExtendedNoteTypeRA;
+#   collection/sequence: IMoAffixForm.InflectionClassesRC,
+#     IMoInflAffMsa.SlotsRC (affix -> slot), ILexEntryRef
+#     VariantEntryTypesRS / ComplexEntryTypesRS / ComponentLexemesRS /
+#     PrimaryLexemesRS.
+# Governing category/mode (decision record, spec 041 tasks.md): the
+# ENTRY that owns the field governs -- AFFIXES for an entry carrying an
+# affix allomorph/MSA, STEMS otherwise -- and that category must be
+# selected, in LINK mode, with the entry picked when picks exist. The
+# referent list's schema category governs creating referents, not
+# repairing a pointer on a present owner, so it does not gate here.
+# Evaluated and EXCLUDED: MSA PartOfSpeechRA/From/To (null POS is a
+# legal "<Not Sure>" state; compound MSA PartOfSpeechRA already #134
+# add-only), StemNameRA/PhoneEnvRC/PositionRS/StratumRA/template slot
+# seqs/adhoc First*RA (already #134), and MsEnvFeaturesOA -- an OWNING
+# atomic (IFsFeatStruc), not a reference: "re-pointing" it would mean
+# deleting/replacing an owned structure, which this pass must never do
+# (its dual-writer consolidation is issue #139, a separate seam).
 #
-# "Provably stale" (spec 041 s3c) = the target ref is NULL, or resolves to an
-# object whose class differs from the source referent's class. (LCM referential
-# integrity nulls a ref when its referent is deleted, so "dangling" collapses to
-# null in practice; typed RAs make "different class" effectively unreachable
-# live -- the predicate is still total over it.) A non-null ref to a valid
-# same-class object that merely differs is NEVER touched (that is UPDATE's job).
-# The source referent must have exactly one GUID-matched counterpart in the
-# target (GUID lookup is unique by construction) of the SAME class.
+# "Provably stale" (spec 041 s3c), atomic: the target ref is NULL, or
+# resolves to an object whose class differs from the source referent's
+# class. Collection: a source member missing from the target (LCM
+# referential integrity drops a deleted referent from the collection,
+# so absence is the stale shape), or a target member whose readable
+# class differs from every source member's class (removal). A valid
+# same-class ref/member that merely differs from source is NEVER
+# touched or removed (that is UPDATE's job); it is reported
+# SKIP_NOT_STALE. The source referent must have a GUID-matched
+# counterpart in the target of the SAME class, else SKIP_UNRESOLVED.
 #
 # One function, `compute_ref_repoints`, is consumed by Preview
-# (`preview.render_ref_repoints`) and Move (`_run_ref_repoint_pass`), so the
-# two agree by construction. Only runs under conflict mode LINK for AFFIXES
-# (never ADD_NEW; UPDATE/OVERWRITE already have their own write paths).
+# (`preview.render_ref_repoints`) and Move (`_run_ref_repoint_pass`), so
+# the two agree by construction. Only runs under the governing
+# category's LINK mode (never ADD_NEW; UPDATE/OVERWRITE already have
+# their own write paths).
 
 REPOINT = "repoint"
 REPOINT_NOOP = "noop"
@@ -26366,6 +26372,12 @@ REPOINT_REASONS = {
     REPOINT_SKIP_NOT_STALE: "reference differs, not provably stale",
     REPOINT_SKIP_UNRESOLVED: "intended referent not resolvable in target",
 }
+
+#: Write action a REPOINT row performs: set an atomic RA, add a missing
+#: collection member, or remove a provably-stale collection member.
+REPOINT_ACTION_SET = "set"
+REPOINT_ACTION_ADD = "add"
+REPOINT_ACTION_REMOVE = "remove"
 
 _REPOINT_FIELD = "MsEnvPartOfSpeechRA"
 #: Allow-listed single-valued RAs on a present-by-GUID MoAffixAllomorph,
@@ -26427,26 +26439,205 @@ def classify_ref_repoint(src_ref, tgt_ref, tgt_by_guid):
     return REPOINT, referent
 
 
+def _repoint_pool_from_possibility_list(target, owner_class, field):
+    """GUID -> object pool for a possibility-list referent, via the ONE
+    `references.REFERENCE_FIELD_MAP` row for (owner_class, field) so the
+    home-list accessor cannot drift from the resolver's. Empty on any
+    unreadable/missing list (fakes without the list, live read failure):
+    members then classify SKIP_UNRESOLVED, never a guessed write."""
+    try:
+        if __package__:
+            from . import references as _refs
+        else:
+            import references as _refs  # type: ignore
+        for spec in _refs.REFERENCE_FIELD_MAP:
+            if spec.owner_class == owner_class and spec.field_name == field:
+                lst = spec.target_list_path(target)
+                items = list(getattr(lst, "PossibilitiesOS", None) or [])
+                pool = {}
+                for item in _recurse_pos(items):
+                    g = _guid_str_from(item)
+                    if g and g not in pool:
+                        pool[g] = item
+                return pool
+    except (AttributeError, TypeError):
+        pass
+    return {}
+
+
+def _repoint_entry_category(entry):
+    """Governing category for an entry-owned re-point owner (decision
+    record, spec 041): an entry carrying an affix allomorph or an affix
+    MSA is governed by AFFIXES; every other entry by STEMS. The field
+    write lands on an object the ENTRY owns (sense, example translation,
+    extended note, entry-ref, MSA, allomorph), so the entry's category
+    and its LINK mode/picks govern -- not the referent list's schema
+    category (sense types, variant types, ...), which governs creating
+    referents, not repairing a pointer on a present-by-GUID owner."""
+    forms = list(getattr(entry, "AlternateFormsOS", None) or [])
+    lf = getattr(entry, "LexemeFormOA", None)
+    if lf is not None:
+        forms.append(lf)
+    for form in forms:
+        if _is_mo_affix_allomorph_form(form):
+            return GrammarCategory.AFFIXES
+    for msa in getattr(entry, "MorphoSyntaxAnalysesOC", None) or []:
+        if _class_name_of(msa) in ("MoInflAffMsa", "MoDerivAffMsa"):
+            return GrammarCategory.AFFIXES
+    return GrammarCategory.STEMS
+
+
+def _repoint_senses_recursive(senses):
+    for sense in senses or []:
+        yield sense
+        yield from _repoint_senses_recursive(
+            getattr(sense, "SensesOS", None) or [])
+
+
+def _repoint_entry_owners(entry):
+    """Yield (owner, owner_kind, field_specs) for every allow-listed
+    re-point owner in one entry's closure. field_specs entries are
+    (field, cardinality, pool_key, cast_interface)."""
+    forms = list(getattr(entry, "AlternateFormsOS", None) or [])
+    lf = getattr(entry, "LexemeFormOA", None)
+    if lf is not None:
+        forms.append(lf)
+    for form in forms:
+        if _is_mo_affix_allomorph_form(form):
+            yield form, "allomorph", (
+                (_REPOINT_FIELD, "atomic", "pos", "IMoAffixAllomorph"),
+                ("MorphTypeRA", "atomic", "morph_types",
+                 "IMoAffixAllomorph"),
+                ("InflectionClassesRC", "collection", "infl_classes",
+                 "IMoAffixForm"),
+            )
+    for msa in getattr(entry, "MorphoSyntaxAnalysesOC", None) or []:
+        if _class_name_of(msa) == "MoInflAffMsa":
+            yield msa, "affix MSA", (
+                ("SlotsRC", "collection", "slots", "IMoInflAffMsa"),
+            )
+    for ref in getattr(entry, "EntryRefsOS", None) or []:
+        yield ref, "entry-ref", (
+            ("VariantEntryTypesRS", "collection", "variant_types",
+             "ILexEntryRef"),
+            ("ComplexEntryTypesRS", "collection", "complex_types",
+             "ILexEntryRef"),
+            ("ComponentLexemesRS", "collection", "lexemes",
+             "ILexEntryRef"),
+            ("PrimaryLexemesRS", "collection", "lexemes",
+             "ILexEntryRef"),
+        )
+    for sense in _repoint_senses_recursive(
+            getattr(entry, "SensesOS", None) or []):
+        yield sense, "sense", (
+            ("SenseTypeRA", "atomic", "sense_types", "ILexSense"),
+            ("StatusRA", "atomic", "statuses", "ILexSense"),
+        )
+        examples = list(getattr(sense, "ExamplesOS", None) or [])
+        notes = list(getattr(sense, "ExtendedNoteOS", None) or [])
+        for note in notes:
+            yield note, "extended note", (
+                ("ExtendedNoteTypeRA", "atomic", "extended_note_types",
+                 "ILexExtendedNote"),
+            )
+            examples.extend(getattr(note, "ExamplesOS", None) or [])
+        for example in examples:
+            for trans in getattr(example, "TranslationsOC", None) or []:
+                yield trans, "translation", (
+                    ("TypeRA", "atomic", "translation_types",
+                     "ICmTranslation"),
+                )
+
+
+def classify_collection_repoint(src_members, tgt_members, tgt_by_guid):
+    """Pure predicate for a collection/sequence reference field.
+    Returns [(outcome, member, action)] in decision order; NOOP members
+    omitted. Decision record (spec 041): a source member missing from
+    the target is ADDed when its GUID-matched same-class referent
+    resolves in the target pool, else SKIP_UNRESOLVED. A target member
+    absent from the source is REMOVEd only when provably stale (its
+    readable class differs from every source member's class -- typed
+    LCM collections make this effectively unreachable live, the
+    predicate is still total over it); a valid same-class extra member
+    is a deliberate local addition and is NEVER removed
+    (SKIP_NOT_STALE, reported). An empty source collection yields no
+    rows: there is nothing to repair toward, and removing every local
+    member would be OVERWRITE semantics, not re-point."""
+    src = []
+    seen = set()
+    for m in src_members or []:
+        g = _guid_str_from(m)
+        if g and g not in seen:
+            seen.add(g)
+            src.append((g, m))
+    if not src:
+        return []
+    tgt = []
+    tgt_guids = set()
+    for m in tgt_members or []:
+        g = _guid_str_from(m)
+        if g and g not in tgt_guids:
+            tgt_guids.add(g)
+            tgt.append((g, m))
+    src_guids = {g for g, _m in src}
+    src_classes = {_class_name_of(m) for _g, m in src}
+    src_classes.discard(None)
+    rows = []
+    for g, m in src:
+        if g in tgt_guids:
+            continue
+        referent = tgt_by_guid.get(g)
+        if referent is None or not _ref_repoint_referent_class_ok(
+                referent, _class_name_of(m)):
+            rows.append((REPOINT_SKIP_UNRESOLVED, None,
+                         REPOINT_ACTION_ADD))
+        else:
+            rows.append((REPOINT, referent, REPOINT_ACTION_ADD))
+    for g, m in tgt:
+        if g in src_guids:
+            continue
+        cls = _class_name_of(m)
+        if cls is not None and src_classes and cls not in src_classes:
+            rows.append((REPOINT, m, REPOINT_ACTION_REMOVE))
+        elif cls is None and _is_dotnet(m):
+            rows.append((REPOINT_SKIP_UNRESOLVED, None,
+                         REPOINT_ACTION_REMOVE))
+        else:
+            rows.append((REPOINT_SKIP_NOT_STALE, None,
+                         REPOINT_ACTION_REMOVE))
+    return rows
+
+
 def compute_ref_repoints(source, target, selection):
-    """Read-only: `[(owner_guid, owner_label, outcome, referent, tgt_allo,
-    field)]` for every in-scope present-by-GUID affix allomorph with a
-    source referent on an allow-listed field (`REPOINT_FIELDS`). NOOP rows
-    are omitted. Empty unless the flag is on, AFFIXES is selected, and its
-    conflict mode is LINK."""
+    """Read-only re-point decision rows, shared by Preview and Move.
+
+    Row: (owner_guid, owner_label, outcome, referent, tgt_owner, field,
+    action, owner_kind, category). The first six positions keep the
+    P1/generalization shape existing consumers index; action is
+    set/add/remove, owner_kind names the owner in narration, category
+    is the governing GrammarCategory (see `_repoint_entry_category`).
+    NOOP rows are omitted. Empty unless the opt-in flag is on; each
+    entry is then gated by its governing category being selected, in
+    LINK mode, and (when picks exist) picked."""
     if selection is None or not getattr(selection, "repoint_stale_refs", False):
         return []
     if __package__:
         from .models import ConflictMode as _CM
     else:
         from models import ConflictMode as _CM  # type: ignore
-    try:
-        if not selection.is_on(GrammarCategory.AFFIXES):
-            return []
-        if selection.conflict_mode_for(GrammarCategory.AFFIXES) != _CM.LINK:
-            return []
-        picks = selection.leaf_picks_for(GrammarCategory.AFFIXES)
-    except (AttributeError, TypeError):
+    gates = {}
+    for cat in (GrammarCategory.AFFIXES, GrammarCategory.STEMS):
+        try:
+            gates[cat] = (
+                selection.is_on(cat)
+                and selection.conflict_mode_for(cat) == _CM.LINK,
+                selection.leaf_picks_for(cat))
+        except (AttributeError, TypeError):
+            gates[cat] = (False, None)
+    if not any(on for on, _p in gates.values()):
         return []
+
+    # --- referent pools (target side, GUID-keyed) ---
     tgt_pos = {}
     for pos in _iter_all_pos(target):
         g = _guid_str_from(pos)
@@ -26462,50 +26653,115 @@ def compute_ref_repoints(source, target, selection):
         g = _guid_str_from(mt)
         if g and g not in tgt_morph_types:
             tgt_morph_types[g] = mt
-    pools = {_REPOINT_FIELD: tgt_pos, "MorphTypeRA": tgt_morph_types}
-    tgt_allos = {}
-    for a in _iter_all_allomorphs(target):
-        g = _guid_str_from(a)
-        if g and g not in tgt_allos:
-            tgt_allos[g] = a
-    if __package__:
-        from .owned import _cast_moaffix_allomorph
-    else:
-        from owned import _cast_moaffix_allomorph  # type: ignore
+    tgt_slots = {}
+    tgt_infl_classes = {}
+    for pos in _iter_all_pos(target):
+        pos_c = _as_pos(pos)
+        for slot in getattr(pos_c, "AffixSlotsOC", None) or []:
+            g = _guid_str_from(slot)
+            if g and g not in tgt_slots:
+                tgt_slots[g] = slot
+        stack = list(getattr(pos_c, "InflectionClassesOC", None) or [])
+        while stack:
+            ic = stack.pop()
+            g = _guid_str_from(ic)
+            if g and g not in tgt_infl_classes:
+                tgt_infl_classes[g] = ic
+            stack.extend(getattr(ic, "SubclassesOC", None) or [])
+    # Target owner index + lexeme pool (entries and senses are the
+    # ComponentLexemesRS/PrimaryLexemesRS referent kinds).
+    tgt_owners = {}
+    tgt_lexemes = {}
+    try:
+        tgt_entries = list(target.Cache.LangProject.LexDbOA.Entries)
+    except (AttributeError, TypeError):
+        tgt_entries = []
+    for entry in tgt_entries:
+        g = _guid_str_from(entry)
+        if g:
+            tgt_owners.setdefault(g, entry)
+            tgt_lexemes.setdefault(g, entry)
+        for owner, _kind, _specs in _repoint_entry_owners(entry):
+            og = _guid_str_from(owner)
+            if og:
+                tgt_owners.setdefault(og, owner)
+        for sense in _repoint_senses_recursive(
+                getattr(entry, "SensesOS", None) or []):
+            sg = _guid_str_from(sense)
+            if sg:
+                tgt_lexemes.setdefault(sg, sense)
+    pools = {
+        "pos": tgt_pos,
+        "morph_types": tgt_morph_types,
+        "slots": tgt_slots,
+        "infl_classes": tgt_infl_classes,
+        "lexemes": tgt_lexemes,
+        "variant_types": _repoint_pool_from_possibility_list(
+            target, "LexEntryRef", "VariantEntryTypesRS"),
+        "complex_types": _repoint_pool_from_possibility_list(
+            target, "LexEntryRef", "ComplexEntryTypesRS"),
+        "sense_types": _repoint_pool_from_possibility_list(
+            target, "LexSense", "SenseTypeRA"),
+        "statuses": _repoint_pool_from_possibility_list(
+            target, "LexSense", "StatusRA"),
+        "translation_types": _repoint_pool_from_possibility_list(
+            target, "CmTranslation", "TypeRA"),
+        "extended_note_types": _repoint_pool_from_possibility_list(
+            target, "LexExtendedNote", "ExtendedNoteTypeRA"),
+    }
+
     rows = []
-    for entry in list(source.Cache.LangProject.LexDbOA.Entries):
+    try:
+        src_entries = list(source.Cache.LangProject.LexDbOA.Entries)
+    except (AttributeError, TypeError):
+        return []
+    for entry in src_entries:
+        cat = _repoint_entry_category(entry)
+        on, picks = gates[cat]
+        if not on:
+            continue
         if picks is not None and _guid_str_from(entry) not in picks:
             continue
-        forms = list(getattr(entry, "AlternateFormsOS", None) or [])
-        lf = getattr(entry, "LexemeFormOA", None)
-        if lf is not None:
-            forms.append(lf)
-        for src_form in forms:
-            g = _guid_str_from(src_form)
-            tgt_form = tgt_allos.get(g)
-            if tgt_form is None or not _is_mo_affix_allomorph_form(src_form):
+        for owner, kind, specs in _repoint_entry_owners(entry):
+            g = _guid_str_from(owner)
+            tgt_owner = tgt_owners.get(g)
+            if not g or tgt_owner is None:
                 continue
-            src_cast = _cast_moaffix_allomorph(src_form)
-            tgt_cast = _cast_moaffix_allomorph(tgt_form)
-            for field in REPOINT_FIELDS:
-                src_ref = getattr(src_cast, field, None)
-                tgt_ref = getattr(tgt_cast, field, None)
-                outcome, referent = classify_ref_repoint(
-                    src_ref, tgt_ref, pools[field])
-                if outcome == REPOINT_NOOP:
-                    continue
-                rows.append((g, _owner_label_for("MoForm", src_form),
-                             outcome, referent, tgt_form, field))
+            label = _owner_label_for(
+                "MoForm" if kind == "allomorph"
+                else "LexSense" if kind == "sense" else "", owner)
+            for field, cardinality, pool_key, iface in specs:
+                src_cast = _cast_lcm(owner, iface)
+                tgt_cast = _cast_lcm(tgt_owner, iface)
+                if cardinality == "atomic":
+                    outcome, referent = classify_ref_repoint(
+                        getattr(src_cast, field, None),
+                        getattr(tgt_cast, field, None),
+                        pools[pool_key])
+                    if outcome == REPOINT_NOOP:
+                        continue
+                    rows.append((g, label, outcome, referent, tgt_owner,
+                                 field, REPOINT_ACTION_SET, kind, cat))
+                else:
+                    decisions = classify_collection_repoint(
+                        list(getattr(src_cast, field, None) or []),
+                        list(getattr(tgt_cast, field, None) or []),
+                        pools[pool_key])
+                    for outcome, referent, action in decisions:
+                        rows.append((g, label, outcome, referent,
+                                     tgt_owner, field, action, kind, cat))
     return rows
 
 
 def _report_ref_repoint_write_fail(skips, *, owner_guid, owner_label, reason,
-                                   ctx=None, field=_REPOINT_FIELD):
+                                   ctx=None, field=_REPOINT_FIELD,
+                                   owner_kind="allomorph",
+                                   category=GrammarCategory.AFFIXES):
     """Issue #833: failed re-point assign must surface on skips / exec_skips."""
-    detail = (f"{field} on allomorph {owner_label or owner_guid}: "
+    detail = (f"{field} on {owner_kind} {owner_label or owner_guid}: "
               f"{reason}")
     skips.append(Skip(
-        category=GrammarCategory.AFFIXES,
+        category=category,
         source_guid=owner_guid,
         reason=SkipReason.DEPENDENCY_UNRESOLVED,
         detail=detail,
@@ -26513,7 +26769,7 @@ def _report_ref_repoint_write_fail(skips, *, owner_guid, owner_label, reason,
     exec_skips = getattr(ctx, "_exec_skips", None) if ctx is not None else None
     if exec_skips is not None:
         exec_skips.append(Skip(
-            category=GrammarCategory.AFFIXES,
+            category=category,
             source_guid=owner_guid,
             reason=SkipReason.DEPENDENCY_UNRESOLVED,
             detail=detail,
@@ -26522,30 +26778,73 @@ def _report_ref_repoint_write_fail(skips, *, owner_guid, owner_label, reason,
 
 def _try_wire_ref_repoint(tgt_form, referent, ref_guid, *, owner_guid,
                           owner_label, skips, ctx=None,
-                          field=_REPOINT_FIELD):
-    """Issue #833: read-back the re-pointed RA before counting a write."""
-    if __package__:
-        from .owned import _cast_moaffix_allomorph
-    else:
-        from owned import _cast_moaffix_allomorph  # type: ignore
+                          field=_REPOINT_FIELD, owner_kind="allomorph",
+                          category=GrammarCategory.AFFIXES,
+                          action=REPOINT_ACTION_SET, iface=None):
+    """Issue #833: read-back the re-pointed field before counting a write.
+    Atomic: verified setattr. Collection add/remove: mutate then verify
+    membership on read-back; a raising or no-op mutation reports
+    WRITE_FAILED, never a silent count."""
     import logging as _logging
     log = _logging.getLogger("gramtrans.Lib.categories")
-    allo = _cast_moaffix_allomorph(tgt_form)
-    _ok, _detail = verified_setattr(
-        allo, field, referent, catch=Exception, log=log)
-    if _ok:
-        return True
+    if action == REPOINT_ACTION_SET:
+        if iface is not None:
+            owner = _cast_lcm(tgt_form, iface)
+        elif field in REPOINT_FIELDS:
+            if __package__:
+                from .owned import _cast_moaffix_allomorph
+            else:
+                from owned import _cast_moaffix_allomorph  # type: ignore
+            owner = _cast_moaffix_allomorph(tgt_form)
+        else:
+            owner = tgt_form
+        _ok, _detail = verified_setattr(
+            owner, field, referent, catch=Exception, log=log)
+        if _ok:
+            return True
+    else:
+        owner = _cast_lcm(tgt_form, iface) if iface else tgt_form
+        coll = getattr(owner, field, None)
+        _detail = ""
+        try:
+            if coll is None:
+                raise AttributeError(f"{field} collection unreadable")
+            if action == REPOINT_ACTION_ADD:
+                if any(_guid_str_from(m) == ref_guid for m in coll):
+                    return True  # already a member: idempotent no-op
+                add = getattr(coll, "Add", None)
+                if callable(add):
+                    add(referent)
+                elif hasattr(coll, "append"):
+                    coll.append(referent)
+                else:
+                    raise TypeError(f"{field} has no Add/append")
+            else:  # remove the provably-stale member (referent is it)
+                remove = getattr(coll, "Remove", None)
+                if callable(remove):
+                    remove(referent)
+                elif hasattr(coll, "remove"):
+                    coll.remove(referent)
+                else:
+                    raise TypeError(f"{field} has no Remove/remove")
+            present = any(
+                _guid_str_from(m) == ref_guid
+                for m in (getattr(owner, field, None) or []))
+            if present == (action == REPOINT_ACTION_ADD):
+                return True
+            _detail = "membership unchanged on read-back"
+        except Exception as exc:  # noqa: BLE001 -- reported, not swallowed
+            _detail = f"{type(exc).__name__}: {exc}"
     log.warning(
-        "ref repoint: allomorph %s %s assignment failed for referent %s: %s",
-        owner_guid, field, ref_guid, _detail,
+        "ref repoint: %s %s %s %s failed for referent %s: %s",
+        owner_kind, owner_guid, field, action, ref_guid, _detail,
     )
-    fail_detail = _detail
     _report_ref_repoint_write_fail(
         skips,
         owner_guid=owner_guid,
         owner_label=owner_label,
-        reason=f"WRITE_FAILED: {fail_detail}",
-        ctx=ctx, field=field,
+        reason=f"WRITE_FAILED: {_detail}",
+        ctx=ctx, field=field, owner_kind=owner_kind, category=category,
     )
     return False
 
@@ -26553,28 +26852,51 @@ def _try_wire_ref_repoint(tgt_form, referent, ref_guid, *, owner_guid,
 # Back-compat alias (P1 name).
 _try_wire_ref_repoint_msenv = _try_wire_ref_repoint
 
+#: Cast interface per allow-listed field, for the Move leg. Fields not
+#: listed need no cast beyond the P1 allomorph seam.
+_REPOINT_FIELD_IFACE = {
+    "InflectionClassesRC": "IMoAffixForm",
+    "SlotsRC": "IMoInflAffMsa",
+    "VariantEntryTypesRS": "ILexEntryRef",
+    "ComplexEntryTypesRS": "ILexEntryRef",
+    "ComponentLexemesRS": "ILexEntryRef",
+    "PrimaryLexemesRS": "ILexEntryRef",
+    "SenseTypeRA": "ILexSense",
+    "StatusRA": "ILexSense",
+    "TypeRA": "ICmTranslation",
+    "ExtendedNoteTypeRA": "ILexExtendedNote",
+}
+
 
 def _run_ref_repoint_pass(context, target):
     """Move: apply `compute_ref_repoints`. Returns Skips (one per non-REPOINT
     row); write count is left on `context._ref_repoint_writes`. Idempotent: a
-    repointed ref classifies NOOP on the next run."""
+    repointed ref / repaired collection classifies NOOP (or, for a valid
+    local extra member, the same reported SKIP) on the next run, with
+    zero further writes."""
     plan = getattr(context, "_run_plan", None)
     selection = getattr(plan, "selection", None)
     skips = []
     writes = 0
-    for g, label, outcome, referent, tgt_form, field in compute_ref_repoints(
+    for row in compute_ref_repoints(
             context.source_handle, target, selection):
+        g, label, outcome, referent, tgt_owner, field = row[:6]
+        action = row[6] if len(row) > 6 else REPOINT_ACTION_SET
+        kind = row[7] if len(row) > 7 else "allomorph"
+        cat = row[8] if len(row) > 8 else GrammarCategory.AFFIXES
         if outcome != REPOINT:
             skips.append(Skip(
-                category=GrammarCategory.AFFIXES, source_guid=g,
+                category=cat, source_guid=g,
                 reason=SkipReason.NEEDS_MANUAL,
-                detail=(f"{field} on allomorph {label or g}: "
+                detail=(f"{field} on {kind} {label or g}: "
                         f"{REPOINT_REASONS[outcome]}")))
             continue
         ref_g = _guid_str_from(referent)
         if _try_wire_ref_repoint(
-                tgt_form, referent, ref_g, owner_guid=g, owner_label=label,
-                skips=skips, ctx=context, field=field):
+                tgt_owner, referent, ref_g, owner_guid=g,
+                owner_label=label, skips=skips, ctx=context, field=field,
+                owner_kind=kind, category=cat, action=action,
+                iface=_REPOINT_FIELD_IFACE.get(field)):
             writes += 1
     try:
         object.__setattr__(context, "_ref_repoint_writes", writes)

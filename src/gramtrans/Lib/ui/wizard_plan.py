@@ -438,6 +438,19 @@ def _compute_wizard_plan(wizard) -> tuple:
             excluded_deps=frozenset(g.lower() for g in _deselected),
         )
 
+    # Step 5i: issue #15 opt-in stale-reference re-point, from the
+    # Finish page checkbox (default OFF). Stamped here, in the one plan
+    # assembly, so Preview rows and the Move pass read the same flag
+    # off the same Selection. Fake wizards without the page/method keep
+    # the default OFF.
+    finish_page = wizard.page_finish() if hasattr(wizard, "page_finish") else None
+    if finish_page is not None and hasattr(finish_page, "repoint_stale_refs"):
+        selection = dataclasses.replace(
+            selection,
+            # `is True`, not bool(): a Mock page must never enable writes.
+            repoint_stale_refs=finish_page.repoint_stale_refs() is True,
+        )
+
     # Step 6: WS mapping -- from the writing-systems page, which owns it since
     # the FR-006 split. `page_project_ws()` no longer answers for the mapping,
     # and the hasattr guards keep the fake wizards in the unit suite (which
