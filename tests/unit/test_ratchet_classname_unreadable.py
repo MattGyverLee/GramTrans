@@ -71,12 +71,9 @@ _CLASSIFIED = {
         ("explicit", "on_error",
          "ICmObject ladder; unreadable reported via on_error"),
     # --- census: unreadable is a loud CensusError / named unresolved ---
-    ("Lib/census.py", "_exact_class_name"):
-        ("explicit", "will not say",
-         "None makes objects_in_class raise CensusError, never skip"),
-    ("Lib/census.py", "owning_list_label"):
-        ("explicit", "OWNING_LIST_UNRESOLVED",
-         "unreadable walks owners to the named unresolved label"),
+    ("Lib/census.py", "_census_class_name"):
+        ("ladder", "ICmObject",
+         "census shared ladder (#1000); None -> CensusError / UNRESOLVED upstream"),
     # --- cast-verified dispatch ---
     ("Lib/custom_values.py", "_is_st_text"):
         ("ladder", "IStText", "live objects cast-verified, not name-trusted"),

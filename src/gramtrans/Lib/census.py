@@ -1468,6 +1468,32 @@ def count_classes(handle, class_names, *, project_name: str = "") -> ClassCounts
     )
 
 
+def _census_class_name(obj) -> Optional[str]:
+    """Best-effort LCM ``ClassName``, or None when unreadable.
+
+    ClassName-unreadable ratchet tail (#947-#1000): live static pythonnet
+    wrappers may hide ``ClassName``; read through ``ICmObject`` first, then
+    fake ``ClassName``/``class_name`` attributes (same ladder as
+    ``owned._owner_class_name`` / ``categories._class_name_of``).
+    """
+    try:
+        import SIL.LCModel as lcm  # noqa: PLC0415
+
+        name = lcm.ICmObject(obj).ClassName
+        if isinstance(name, str) and name:
+            return name
+    except Exception:  # noqa: BLE001 -- fall through to the fake ladder
+        pass
+    for attr in ("ClassName", "class_name"):
+        try:
+            name = getattr(obj, attr, None)
+        except Exception:  # noqa: BLE001 -- unreadable, not absent
+            return None
+        if isinstance(name, str) and name:
+            return name
+    return None
+
+
 def _exact_class_name(obj) -> Optional[str]:
     """`obj.ClassName`, or None when the object will not say what it is.
 
@@ -1477,7 +1503,7 @@ def _exact_class_name(obj) -> Optional[str]:
     `ICmPossibilityRepository` still answers `"PartOfSpeech"`. That is what
     makes it a usable exact-class discriminator.
     """
-    name = getattr(obj, "ClassName", None)
+    name = _census_class_name(obj)
     return None if name is None else str(name)
 
 
@@ -2761,7 +2787,7 @@ def owning_list_label(obj, mdc) -> str:
     for _ in range(_OWNING_LIST_MAX_HOPS):
         if current is None:
             return OWNING_LIST_UNRESOLVED
-        if getattr(current, "ClassName", None) == "CmPossibilityList":
+        if _census_class_name(current) == "CmPossibilityList":
             return _owning_field_label(current, mdc) or OWNING_LIST_UNRESOLVED
         try:
             import SIL.LCModel as lcm  # noqa: PLC0415
