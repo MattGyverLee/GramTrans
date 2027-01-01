@@ -913,7 +913,28 @@ def _reproduce_one_picture_inner(src_pic, src_sense, new_sense, ctx, tag,
             new_sense, _source_fingerprint(src_pic, source_path, ctx), ctx):
         return
 
+    # Issue #283: apply Preview's planned record. A planned refusal
+    # stands verbatim even if the source file has since become readable;
+    # a planned CREATE/LINK whose source is now unreadable is a stale
+    # plan. Asset collision/rename naming remains Move-time filesystem
+    # execution (content), as with every other leg.
+    planned = _references.planned_record_for(
+        ctx, _guid_str(src_sense), _FIELD_NAME, src_pic)
     status = _source_status(source_path)
+    if planned is not None and planned.action == ReferenceAction.REPORT_DROPPED:
+        _report_picture_dropped(
+            dropped, src_sense, src_pic,
+            planned.reason or _unreadable_reason(source_path), ctx)
+        return
+    if (planned is not None
+            and planned.action in (ReferenceAction.CREATE, ReferenceAction.LINK)
+            and status in ("unreadable", "unresolved")):
+        _report_picture_dropped(
+            dropped, src_sense, src_pic,
+            f"planned {planned.action.value} source unreadable at Move "
+            f"time; not created (stale plan -- re-run Preview): "
+            f"{_unreadable_reason(source_path)}", ctx)
+        return
 
     if status == "missing":
         # US4 (R5): reproduce the object graph + wire a `CmFile` at the intended
@@ -989,14 +1010,48 @@ def _reproduce_one_picture_inner(src_pic, src_sense, new_sense, ctx, tag,
 # Preview twin -- read-only (T005 skeleton; grown by US1-US5).
 # ============================================================================
 
-def plan_sense_picture_decisions(src_sense, ctx, resolver_cache, dropped) -> list:
-    """Read-only Preview twin of `reproduce_sense_pictures` (Principle III):
-    emit the ADD/LINK `ReferenceDecisionRecord` the Move leg will act on for
-    each source picture, plus the identical `DroppedItemRecord` set -- by
-    construction, computed without writing anything or copying any file.
+def _decide_picture(src_pic, ctx, seen_hashes):
+    """The ONE picture decision (#283), shared by both twins.
 
-    T005 skeleton: empty/absent source `PicturesOS` returns []. Never writes;
-    never raises."""
+    Returns `(action, reason, source_path)`: CREATE (copy asset, or
+    missing-binary object graph), LINK (asset already planned/copied this
+    run or byte-identical in target folder), or REPORT_DROPPED
+    (unreadable/unresolved source -- no picture). `reason` is the drop
+    reason Preview records and Move re-emits (missing-binary / rename /
+    unreadable); "" for a plain CREATE/LINK. `seen_hashes` is the
+    run-wide planned/copied asset set; a CREATE registers its hash."""
+    src_file = getattr(src_pic, "PictureFileRA", None)
+    source_path = _source_image_path(src_file, _source_handle(ctx))
+    status = _source_status(source_path)
+    if status == "missing":
+        intended = _intended_internal_path(src_file, source_path)
+        return ReferenceAction.CREATE, _missing_reason(intended), source_path
+    if status in ("unreadable", "unresolved"):
+        return (ReferenceAction.REPORT_DROPPED,
+                _unreadable_reason(source_path), source_path)
+    source_hash = _content_hash(source_path)
+    if source_hash and source_hash in seen_hashes:
+        return ReferenceAction.LINK, "", source_path
+    target_folder = _target_pictures_dir(ctx)
+    col_action, name, _existing = _resolve_target_collision(
+        source_path, target_folder)
+    if col_action == "reuse":
+        return ReferenceAction.LINK, "", source_path
+    if source_hash:
+        seen_hashes.add(source_hash)
+    reason = (_rename_reason(os.path.basename(source_path), name)
+              if col_action == "rename" else "")
+    return ReferenceAction.CREATE, reason, source_path
+
+
+def plan_sense_picture_decisions(src_sense, ctx, resolver_cache, dropped) -> list:
+    """Read-only Preview leg of `reproduce_sense_pictures` (#283): record
+    the ONE `_decide_picture` decision per picture (CREATE/LINK/
+    REPORT_DROPPED with reason) plus the identical drop set. Move applies
+    these records. NOTE (US5): Preview plans from the SOURCE sense only,
+    so it cannot consult the target sense's existing pictures for the
+    idempotency SKIP the Move leg applies on re-run; Move's fingerprint
+    skip is the re-run no-op. Never writes; never raises."""
     records: list = []
     try:
         src_pictures = list(getattr(src_sense, _FIELD_NAME, None) or [])
@@ -1005,61 +1060,17 @@ def plan_sense_picture_decisions(src_sense, ctx, resolver_cache, dropped) -> lis
     if not src_pictures:
         return records
     owner_guid = _guid_str(src_sense)
-    # Issue #146: Move's asset cache (`_asset_cache(ctx)`) spans the whole run,
-    # so an image shared by pictures on DIFFERENT senses is copied once. The
-    # planned-copy set must span the same scope: it lives in the run's
-    # (Preview-only) resolver cache, not in this per-sense call.
+    # Issue #146: Move's asset cache spans the whole run, so an image
+    # shared by pictures on DIFFERENT senses is copied once; the planned
+    # set lives in the run's (Preview-only) resolver cache.
     seen_hashes = _planned_asset_hashes(resolver_cache)
     for src_pic in src_pictures:
         try:
-            src_file = getattr(src_pic, "PictureFileRA", None)
-            source_path = _source_image_path(src_file, _source_handle(ctx))
-            # NOTE (US5): the Preview twin plans from the SOURCE sense only (its
-            # signature carries no target sense), so it cannot consult the
-            # target sense's existing pictures for the idempotency SKIP the Move
-            # leg applies on re-run. Preview therefore plans CREATE/LINK for
-            # every source picture (what WOULD be added to a fresh target);
-            # Move's fingerprint skip is the re-run no-op. This mirrors the
-            # 024/028 Preview twins, which likewise plan from source.
-            status = _source_status(source_path)
-            if status == "missing":
-                # US4 parity: Move still CREATEs the picture (CmFile at the
-                # intended path, no bytes) and reports -- mirror both here.
-                intended = _intended_internal_path(src_file, source_path)
+            action, reason, _source_path = _decide_picture(
+                src_pic, ctx, seen_hashes)
+            if reason:
                 _report_picture_dropped(
-                    dropped, src_sense, src_pic, _missing_reason(intended), ctx)
-                action = ReferenceAction.CREATE
-            elif status in ("unreadable", "unresolved"):
-                # US4 parity: Move reproduces no picture -> emit only the drop,
-                # no decision.
-                _report_picture_dropped(
-                    dropped, src_sense, src_pic,
-                    _unreadable_reason(source_path), ctx)
-                continue
-            else:  # status == "ok"
-                source_hash = _content_hash(source_path)
-                # US2/US3 LINK-vs-ADD (read-only): an asset already planned this
-                # run OR byte-identical in the target folder is reused (LINK);
-                # a same-name/different-content clash plans a renamed CREATE
-                # (with the identical rename note the Move leg reports, so the
-                # drop set stays identical); otherwise a plain CREATE.
-                if source_hash and source_hash in seen_hashes:
-                    action = ReferenceAction.LINK
-                else:
-                    target_folder = _target_pictures_dir(ctx)
-                    col_action, name, _existing = _resolve_target_collision(
-                        source_path, target_folder)
-                    if col_action == "reuse":
-                        action = ReferenceAction.LINK
-                    else:
-                        action = ReferenceAction.CREATE
-                        if source_hash:
-                            seen_hashes.add(source_hash)
-                        if col_action == "rename":
-                            _report_picture_dropped(
-                                dropped, src_sense, src_pic,
-                                _rename_reason(
-                                    os.path.basename(source_path), name), ctx)
+                    dropped, src_sense, src_pic, reason, ctx)
             records.append(ReferenceDecisionRecord(
                 owner_kind=_OWNER_KIND,
                 owner_guid=owner_guid,
@@ -1067,6 +1078,7 @@ def plan_sense_picture_decisions(src_sense, ctx, resolver_cache, dropped) -> lis
                 action=action,
                 item_name=_picture_label(src_pic, ctx),
                 item_guid=_guid_str(src_pic),
+                reason=reason,
             ))
         except Exception:  # noqa: BLE001 -- read-only twin; never raise
             _report_picture_dropped(

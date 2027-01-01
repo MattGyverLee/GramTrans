@@ -372,6 +372,24 @@ def _matches_owner_class(spec, src_owner) -> bool:
     return hasattr(src_owner, spec.owning_field)
 
 
+def _iter_owned_child_specs(src_owner, owning_fields=None):
+    """The ONE owned-child dispatcher (#283): `(spec, src_children)` for
+    every `OWNED_OBJECT_MAP` row applicable to `src_owner`, in map order.
+    `walk_owned_children` (Move) and `plan_owned_object_decisions`
+    (Preview) both consume this -- the traversal/filter decision exists
+    once, so the twins cannot drift on which children exist."""
+    for spec in OWNED_OBJECT_MAP:
+        if owning_fields is not None and spec.owning_field not in owning_fields:
+            continue
+        if not _matches_owner_class(spec, src_owner):
+            continue
+        try:
+            src_children = list(getattr(src_owner, spec.owning_field) or [])
+        except TypeError:
+            continue
+        yield spec, src_children
+
+
 def _dropped_key(record) -> tuple:
     """Same dedup identity key as `categories._dropped_key` / issue #169
     relocation-aware `dropped_dedup_key`."""
@@ -1319,15 +1337,8 @@ def walk_owned_children(src_owner, new_owner, ctx, tag, resolver_cache, dropped,
     if owner_guid:
         visited.add(owner_guid)
     try:
-        for spec in OWNED_OBJECT_MAP:
-            if owning_fields is not None and spec.owning_field not in owning_fields:
-                continue
-            if not _matches_owner_class(spec, src_owner):
-                continue
-            try:
-                src_children = list(getattr(src_owner, spec.owning_field) or [])
-            except TypeError:
-                continue
+        for spec, src_children in _iter_owned_child_specs(
+                src_owner, owning_fields):
             for src_child in src_children:
                 child_guid = _references._guid_str(src_child)
                 if child_guid and child_guid in visited:
@@ -1339,6 +1350,27 @@ def walk_owned_children(src_owner, new_owner, ctx, tag, resolver_cache, dropped,
                         item_name=_references._item_label(src_child),
                         item_guid=child_guid,
                         reason="cyclic owned-object reference",
+                    ), ctx)
+                    continue
+                # Issue #283: apply Preview's owned-child decision. A
+                # planned REPORT_DROPPED (cyclic, or OWNER_PLUS_TYPE with
+                # no translation type available) stands verbatim; CREATE
+                # (or no record -- child Preview never saw) creates.
+                planned_child = _planned_hung_record(
+                    ctx, owner_guid, spec.owning_field, child_guid)
+                if (planned_child is not None
+                        and planned_child.action
+                        == ReferenceAction.REPORT_DROPPED):
+                    _report_owned_child_ref_drop(dropped, DroppedItemRecord(
+                        owner_kind=spec.owner_class,
+                        owner_guid=owner_guid,
+                        owner_label=_references._item_label(src_owner),
+                        field_name=spec.owning_field,
+                        item_name=_references._item_label(src_child),
+                        item_guid=child_guid,
+                        reason=(planned_child.reason
+                                or "planned REPORT_DROPPED: Preview refusal "
+                                   "preserved on Move"),
                     ), ctx)
                     continue
                 if spec.owner_class == "LexSense":
@@ -1375,6 +1407,39 @@ def walk_owned_children(src_owner, new_owner, ctx, tag, resolver_cache, dropped,
 # that WOULD be created (as a `ReferenceAction.CREATE` decision keyed by
 # the owning field, e.g. "ExamplesOS") plus that child's own reference-field
 # decisions (LINK/CREATE/UPDATE/REPORT_DROPPED) -- BEFORE Move ever writes.
+
+def _decide_owned_child_create(spec, src_child, ctx, child_ref_records):
+    """The ONE owned-child CREATE decision (#283): ``(action, reason)``.
+
+    Every owned child is CREATE except OWNER_PLUS_TYPE (CmTranslation),
+    whose factory needs a resolved type BEFORE create: type resolves ->
+    CREATE; type unresolved but a fallback type exists in target ->
+    CREATE with the substitution named (Move's FIX-2 policy, decided
+    here once); no type available at all -> REPORT_DROPPED, and Move
+    skips the child applying this record instead of re-deciding."""
+    if spec.create_kind != OwnedCreateKind.OWNER_PLUS_TYPE or not spec.type_ref_field:
+        return ReferenceAction.CREATE, ""
+    type_spec = next(
+        (r for r in spec.child_refs if r.field_name == spec.type_ref_field),
+        None)
+    source_type_item = (
+        getattr(src_child, spec.type_ref_field, None)
+        if type_spec is not None else None)
+    if source_type_item is not None:
+        type_records = [r for r in child_ref_records
+                        if r.field_name == spec.type_ref_field]
+        if type_records and type_records[0].action != ReferenceAction.REPORT_DROPPED:
+            return ReferenceAction.CREATE, ""
+    fallback = _first_available_item(
+        type_spec.target_list_path(ctx.target_handle)
+        if type_spec is not None else None)
+    if fallback is not None:
+        return (ReferenceAction.CREATE,
+                "translation type unresolved; substituted "
+                f"{_references._item_label(fallback) or repr(fallback)}")
+    return (ReferenceAction.REPORT_DROPPED,
+            "no translation type available in target")
+
 
 def _plan_child_ref_decisions(child_refs, src_child, ctx, resolver_cache, dropped) -> list:
     """Read-only twin of `_apply_child_refs`: `decide_reference` ONLY (never
@@ -1506,15 +1571,8 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
     if owner_guid:
         visited.add(owner_guid)
     try:
-        for spec in OWNED_OBJECT_MAP:
-            if owning_fields is not None and spec.owning_field not in owning_fields:
-                continue
-            if not _matches_owner_class(spec, src_owner):
-                continue
-            try:
-                src_children = list(getattr(src_owner, spec.owning_field) or [])
-            except TypeError:
-                continue
+        for spec, src_children in _iter_owned_child_specs(
+                src_owner, owning_fields):
             for src_child in src_children:
                 child_guid = _references._guid_str(src_child)
                 if child_guid and child_guid in visited:
@@ -1527,6 +1585,15 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
                         item_guid=child_guid,
                         reason="cyclic owned-object reference",
                     ), ctx)
+                    records.append(ReferenceDecisionRecord(
+                        owner_kind=spec.owner_class,
+                        owner_guid=owner_guid,
+                        field_name=spec.owning_field,
+                        action=ReferenceAction.REPORT_DROPPED,
+                        item_name=_references._item_label(src_child),
+                        item_guid=child_guid,
+                        reason="cyclic owned-object reference",
+                    ))
                     continue
                 if spec.owner_class == "LexSense":
                     if __package__:
@@ -1535,21 +1602,25 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
                         import virtual_ordering as _virtual_ordering  # type: ignore
                     _virtual_ordering.queue_virtual_orderings(
                         "LexSense", src_child, ctx, dropped)
+                child_ref_records = _plan_child_ref_decisions(
+                    spec.child_refs, src_child, ctx, resolver_cache, dropped)
+                child_action, child_reason = _decide_owned_child_create(
+                    spec, src_child, ctx, child_ref_records)
                 records.append(ReferenceDecisionRecord(
                     owner_kind=spec.owner_class,
                     owner_guid=owner_guid,
                     field_name=spec.owning_field,
-                    action=ReferenceAction.CREATE,
+                    action=child_action,
                     item_name=_references._item_label(src_child),
                     item_guid=child_guid,
+                    reason=child_reason,
                 ))
                 _custom_values().fill(
                     ctx, _child_class_name(spec.factory), src_child, None,
                     dropped, child_guid, _references._item_label(src_child))
                 _report_missing_translation_types(
                     src_child, ctx.target_handle, dropped, ctx)
-                records.extend(_plan_child_ref_decisions(
-                    spec.child_refs, src_child, ctx, resolver_cache, dropped))
+                records.extend(child_ref_records)
                 if spec.recurse:
                     records.extend(_plan_full_sense_reference_decisions(
                         _child_class_name(spec.factory), src_child, ctx,
@@ -1616,6 +1687,7 @@ def plan_owned_object_decisions(src_owner, ctx, resolver_cache, dropped,
 
 _APR_REPRODUCED_KEY = "__owned_apr_reproduced_guids__"
 _APR_PLANNED_KEY = "__owned_apr_planned_guids__"
+_APR_PENDING_KEY = "__owned_apr_pending_planned__"
 
 
 def _get_copy_set(ctx) -> dict:
@@ -2009,6 +2081,30 @@ def _reproduce_aprs_for_allomorph(src_allo, ctx, tag, resolver_cache, dropped) -
         member_fields = _apr_member_fields(src_apr)
         if not any(_references._guid_str(m) == src_guid for _, m in member_fields):
             continue
+        planned = _planned_hung_record(
+            ctx, apr_guid, "AdhocCoProhibitionsOC", apr_guid)
+        if planned is not None and planned.action == ReferenceAction.CREATE:
+            # Issue #283: apply Preview's decision. Wire exactly the
+            # recorded members; defer (no drop yet) until the growing
+            # copy set contains every one -- flush_pending_aprs settles
+            # it after the leaf walk.
+            by_guid = {_references._guid_str(m): m for _, m in member_fields}
+            decided = [
+                (field_name, by_guid[member_guid])
+                for field_name, member_guid in (planned.members or ())
+                if member_guid in by_guid]
+            missing_guids = [
+                member_guid for _f, member_guid in (planned.members or ())
+                if member_guid not in by_guid
+                or member_guid not in copy_set]
+            if missing_guids:
+                pending = resolver_cache.setdefault(_APR_PENDING_KEY, {})
+                pending[apr_guid] = (src_apr, decided, tuple(planned.members or ()))
+                continue
+            _reproduce_one_apr(
+                src_apr, apr_guid, decided, ctx, tag, copy_set, dropped,
+                reproduced_guids)
+            continue
         _reproduce_one_apr(
             src_apr, apr_guid, member_fields, ctx, tag, copy_set, dropped,
             reproduced_guids)
@@ -2047,12 +2143,12 @@ def _decide_apr_members(member_fields, copy_set):
     members deduped by GUID, first field wins. Both the Preview twin and
     the Move leg call this; they differ only in how they report/apply.
 
-    NOTE (#283 remainder): the gate reads a copy set that GROWS during
-    the run, so Move cannot simply apply Preview's CREATE record -- an
-    APR refused early in Preview may become reproducible once a later
-    allomorph is copied, and vice versa the record carries no members.
-    The decision LOGIC is single-sourced here; applying the planned
-    record wholesale awaits Deferred Links (triage suggestion)."""
+    Issue #283: the gate reads a copy set that GROWS during the run, so
+    a planned CREATE is DEFERRED until every recorded member is copied
+    (`_reproduce_aprs_for_allomorph` registers it pending;
+    `flush_pending_aprs` settles it after the leaf walk, reporting any
+    member that never arrived). The record carries its members, so the
+    gate at flush time checks Preview's member set, not a re-walk."""
     missing = []
     missing_seen: set = set()
     all_present = True
@@ -2138,7 +2234,9 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
         ), ctx)
         return
 
-    first = getattr(src_apr, "FirstAllomorphRA", None)
+    # Issue #283: wire exactly the decided member set (`member_fields` --
+    # Preview's recorded members on the planned path), not a source re-walk.
+    first = next((m for f, m in member_fields if f == "FirstAllomorphRA"), None)
     if first is not None:
         try:
             _verified_write.verified_setattr_or_raise(
@@ -2149,14 +2247,14 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
                 dropped, exc, first, owner_kind="MoAlloAdhocProhib",
                 owner_guid=apr_guid, owner_label="", field_name="FirstAllomorphRA",
                 ctx=ctx)
-    for m in getattr(src_apr, "RestOfAllosRS", None) or []:
+    for m in [m for f, m in member_fields if f == "RestOfAllosRS"]:
         copied = copy_set.get(_references._guid_str(m))
         if copied is not None:
             _link_resolved_item(
                 dropped, getattr(new_apr, "RestOfAllosRS", None), copied, m,
                 owner_kind="MoAlloAdhocProhib", owner_guid=apr_guid, owner_label="",
                 field_name="RestOfAllosRS", ctx=ctx)
-    for m in getattr(src_apr, "AllomorphsRS", None) or []:
+    for m in [m for f, m in member_fields if f == "AllomorphsRS"]:
         copied = copy_set.get(_references._guid_str(m))
         if copied is not None:
             _link_resolved_item(
@@ -2175,6 +2273,49 @@ def _reproduce_one_apr(src_apr, apr_guid, member_fields, ctx, tag, copy_set,
         pass
 
     reproduced_guids.add(apr_guid)
+
+
+def flush_pending_aprs(ctx, tag, resolver_cache, dropped) -> None:
+    """Settle planned-CREATE APRs deferred by the growing copy set (#283).
+
+    Called once after the leaf walk (`transfer.execute`, copy set settled):
+    a pending APR whose recorded members are now all copied is created and
+    wired with exactly those members; one with a member that never arrived
+    reports each missing member ("member not in copy set") and creates
+    nothing -- the planned decision is applied, never silently dropped
+    and never re-decided against a changed source member set."""
+    pending = resolver_cache.pop(_APR_PENDING_KEY, None) if isinstance(
+        resolver_cache, dict) else None
+    if not pending:
+        return
+    reproduced_guids = resolver_cache.setdefault(_APR_REPRODUCED_KEY, set())
+    copy_set = _get_copy_set(ctx)
+    for apr_guid, (src_apr, decided, members) in list(pending.items()):
+        if apr_guid in reproduced_guids:
+            continue
+        by_guid = {_references._guid_str(m): m for _f, m in decided}
+        missing = [(field_name, member_guid)
+                   for field_name, member_guid in members
+                   if member_guid not in by_guid
+                   or member_guid not in copy_set]
+        if missing:
+            _wipe_stale_apr_dropped_records(dropped, apr_guid)
+            for field_name, member_guid in missing:
+                member = by_guid.get(member_guid)
+                _append_owned_drop(dropped, DroppedItemRecord(
+                    owner_kind="MoAlloAdhocProhib",
+                    owner_guid=apr_guid,
+                    owner_label="",
+                    field_name=field_name,
+                    item_name=(_references._item_label(member)
+                               if member is not None else ""),
+                    item_guid=member_guid,
+                    reason="member not in copy set",
+                ), ctx)
+            continue
+        _reproduce_one_apr(
+            src_apr, apr_guid, decided, ctx, tag, copy_set, dropped,
+            reproduced_guids)
 
 
 # ----------------------------------------------------------------------------
@@ -2347,7 +2488,9 @@ def _decide_msenv_pos_ra(src_allo, ctx, planned_guids=()):
         return src_pos, ReferenceAction.LINK, target_pos
     if pos_guid and pos_guid in planned_guids:
         return src_pos, ReferenceAction.LINK, None
-    if _categories().target_has_pos_create_infra(getattr(ctx, "target_handle", None)):
+    if _categories().can_create_target_pos(
+            getattr(ctx, "target_handle", None), src_pos,
+            source_handle=getattr(ctx, "source_handle", None)):
         return src_pos, ReferenceAction.CREATE, None
     return src_pos, ReferenceAction.REPORT_DROPPED, None
 
@@ -2863,7 +3006,9 @@ def _partition_msenv_specs(specs, target, _depth=0):
     where `nested_partition` is this function's triple for the nested
     structure (issue #139: the owned create leg carries complex specs
     itself, recursively, so flexicon's create-path leg can go);
-    `unresolved` is `[(src_feat, src_val), ...]`, one entry per lost
+    `unresolved` is `[(src_spec, src_feat, src_val), ...]` (issue #283:
+    the spec rides along so its planned record keys by spec GUID),
+    one entry per lost
     endpoint -- a complex spec whose feature does not resolve reports
     once (its nested endpoints are not separately reported: no
     duplicate), while a carried complex spec's unresolvable nested
@@ -2878,7 +3023,7 @@ def _partition_msenv_specs(specs, target, _depth=0):
             src_feat = getattr(cx, "FeatureRA", None)
             target_feat = _resolve_msenv_feature(target, src_feat)
             if target_feat is None or _depth >= _MSENV_MAX_DEPTH:
-                unresolved.append((src_feat, None))
+                unresolved.append((spec, src_feat, None))
                 continue
             nested = _partition_msenv_specs(
                 _nested_specs(cx), target, _depth + 1)
@@ -2888,15 +3033,15 @@ def _partition_msenv_specs(specs, target, _depth=0):
         cv = _cast_ifs_closed_value(spec)
         src_feat = getattr(cv, "FeatureRA", None)
         src_val = getattr(cv, "ValueRA", None)
-        if src_val is None:  # open/other spec (no closed value) -- report
-            unresolved.append((src_feat, src_val))
+        if src_val is None:  # complex/open spec (no closed value) -- report
+            unresolved.append((spec, src_feat, src_val))
             continue
         target_feat, target_val = _resolve_msenv_closed_value(
             target, src_feat, src_val)
         if target_feat is not None and target_val is not None:
             resolved.append((spec, target_feat, target_val))
         else:
-            unresolved.append((src_feat, src_val))
+            unresolved.append((spec, src_feat, src_val))
     return resolved, resolved_complex, unresolved
 
 
@@ -2919,6 +3064,41 @@ def _msenv_feature_factories(target, need_complex=False):
     needed = factories if need_complex else factories[:2]
     return None if any(f is None for f in needed) else tuple(factories)
 
+
+def _decide_msenv_features_oa(src_allo, ctx):
+    """The ONE MsEnvFeaturesOA decision (#283), shared by both twins.
+
+    Returns a dict: `state` absent|empty|unreadable|present, `src_fs`,
+    `specs`, `resolved` / `resolved_complex` / `unresolved` (the
+    `_partition_msenv_specs` triple, unresolved entries carrying their
+    spec), `factories_ok`. Preview records one decision per spec keyed
+    by SPEC guid (the identity Move needs -- previously records were
+    keyed by target value GUID, which Move could not match back to the
+    spec it was about to write); Move applies those records and only
+    re-partitions the specs not already present on the target structure.
+    """
+    src_fs = getattr(_cast_moaffix_allomorph(src_allo), "MsEnvFeaturesOA", None)
+    decision = {"state": "absent", "src_fs": src_fs, "specs": [],
+                "resolved": [], "resolved_complex": [], "unresolved": [],
+                "factories_ok": True}
+    if src_fs is None:
+        return decision
+    specs = _read_msenv_feature_specs(src_fs)
+    if specs is None:
+        decision["state"] = "unreadable"
+        return decision
+    if not specs:
+        decision["state"] = "empty"
+        return decision
+    target = getattr(ctx, "target_handle", None)
+    resolved, resolved_complex, unresolved = _partition_msenv_specs(
+        specs, target)
+    decision.update(
+        state="present", specs=specs, resolved=resolved,
+        resolved_complex=resolved_complex, unresolved=unresolved,
+        factories_ok=_msenv_feature_factories(
+            target, need_complex=bool(resolved_complex)) is not None)
+    return decision
 
 def _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
                      reason=_MSENV_FEATSTRUC_UNRESOLVABLE_REASON, ctx=None):
@@ -3099,50 +3279,89 @@ def _write_msenv_specs(new_fs, partition, factories, target, dropped,
 def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
                                  dropped) -> None:
     """Move leg for `MsEnvFeaturesOA` (US3, R3; sole create-path writer
-    since issue #139). Empty/absent source (None, or no
-    `FeatureSpecsOC`) -> no-op: never create an empty structure, never
-    blank a populated target field (FR-005/G2/INV-2).
+    since issue #139). Empty/absent source -> no-op: never create an
+    empty structure, never blank a populated target field (FR-005/G2).
 
-    Present -> deep-copy the owned `IFsFeatStruc` into the new
-    allomorph's `MsEnvFeaturesOA`, including complex specs (recursively)
-    and the structure TypeRA -- the parts flexicon's create-path write
-    used to carry, which is why that leg could be deleted. Each spec is
-    resolved/linked against the target feature system BY GUID; this leg
-    links, never creates a feature. A resolvable spec is reproduced; an
-    unresolvable endpoint is REPORT_DROPPED exactly once while the
-    resolvable remainder is STILL reproduced (partial fidelity, never
-    silent -- G1/INV-3). When NOTHING resolves, no structure is created
-    (never empty) and a present TypeRA is reported lost. Never raises:
-    every failed create/assign is caught and REPORTED (#307)."""
-    src_fs = getattr(_cast_moaffix_allomorph(src_allo), "MsEnvFeaturesOA", None)
-    if src_fs is None:
+    Present -> deep-copy the owned `IFsFeatStruc`, including complex
+    specs (recursively) and the structure TypeRA. Each spec resolves
+    BY GUID; this leg links, never creates a feature. Unresolvable
+    endpoints REPORT_DROPPED once, resolvable remainder still lands.
+    Issue #283: Preview's planned records (keyed by spec GUID) bind
+    Move -- a planned refusal is never reopened by a value that has
+    since appeared, a planned LINK whose endpoint vanished is a stale
+    plan. Never raises: failed create/assign caught and REPORTED."""
+    decision = _decide_msenv_features_oa(src_allo, ctx)
+    if decision["state"] in ("absent", "empty"):
         return
+    src_fs = decision["src_fs"]
     owner_guid = _references._guid_str(src_allo)
     owner_label = _references._item_label(src_allo)
     target = ctx.target_handle
-    specs = _read_msenv_feature_specs(src_fs)
-    if specs is None:  # present but unreadable -> never-silent field drop
+    field_planned = _planned_hung_record(
+        ctx, owner_guid, "MsEnvFeaturesOA", _references._guid_str(src_fs))
+    if decision["state"] == "unreadable":
+        reason = _MSENV_FEATSTRUC_UNREADABLE_REASON
+        if (field_planned is not None
+                and field_planned.action == ReferenceAction.REPORT_DROPPED
+                and field_planned.reason):
+            reason = field_planned.reason
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
-                          _MSENV_FEATSTRUC_UNREADABLE_REASON, ctx=ctx)
-        return
-    if not specs:  # genuinely empty structure -> no-op (never create empty)
+                          reason, ctx=ctx)
         return
     # A structure already present (re-run / partial copy) is completed
     # in place, never replaced (#317).
     new_fs, have = _existing_msenv_struct(new_allo)
-    missing = [sp for sp in specs if _msenv_spec_key(sp) not in have]
+    missing = [sp for sp in decision["specs"]
+               if _msenv_spec_key(sp) not in have]
     if not missing:
         _wire_msenv_type(new_fs, src_fs, target, dropped, owner_guid,
                          owner_label, ctx=ctx)
         return
-    partition = _partition_msenv_specs(missing, target)
-    resolved, resolved_complex, unresolved = partition
-    for src_feat, src_val in unresolved:
+    if (field_planned is not None
+            and field_planned.action == ReferenceAction.REPORT_DROPPED):
+        if new_fs is not None and not have:
+            _clear_msenv_struct(new_allo)
+        _drop_msenv_field(
+            dropped, owner_guid, owner_label, src_fs,
+            field_planned.reason or _MSENV_FEATSTRUC_UNCREATABLE_REASON,
+            ctx=ctx)
+        return
+    resolved, resolved_complex, unresolved = _partition_msenv_specs(
+        missing, target)
+    for spec, src_feat, src_val in unresolved:
+        planned = _planned_hung_record(
+            ctx, owner_guid, "MsEnvFeaturesOA", _references._guid_str(spec))
+        if planned is not None and planned.action == ReferenceAction.REPORT_DROPPED:
+            reason = planned.reason or _MSENV_FEATSTRUC_UNRESOLVABLE_REASON
+        elif planned is not None and planned.action == ReferenceAction.LINK:
+            reason = ("planned LINK target absent at Move time; not "
+                      "created (stale plan -- re-run Preview)")
+        else:
+            reason = _MSENV_FEATSTRUC_UNRESOLVABLE_REASON
         _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
-                         ctx=ctx)
+                         reason=reason, ctx=ctx)
+    # A spec Preview refused that resolves now stays refused.
+    def _kept(entries, label_of):
+        kept = []
+        for entry in entries:
+            planned = _planned_hung_record(
+                ctx, owner_guid, "MsEnvFeaturesOA",
+                _references._guid_str(entry[0]))
+            if (planned is not None
+                    and planned.action == ReferenceAction.REPORT_DROPPED):
+                _drop_msenv_spec(
+                    dropped, owner_guid, owner_label, *label_of(entry),
+                    reason=(planned.reason
+                            or _MSENV_FEATSTRUC_UNRESOLVABLE_REASON),
+                    ctx=ctx)
+                continue
+            kept.append(entry)
+        return kept
+
+    resolved = _kept(resolved, lambda e: (e[1], e[2]))
+    resolved_complex = _kept(resolved_complex, lambda e: (e[1], None))
+    partition = (resolved, resolved_complex, unresolved)
     if not resolved and not resolved_complex:
-        # Nothing resolvable -> never an empty struct; the type, if any,
-        # is lost with it and reported once.
         if new_fs is not None and not have:
             _clear_msenv_struct(new_allo)
             new_fs = None
@@ -3155,8 +3374,6 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
     if factories is None:
         if new_fs is not None and not have:
             _clear_msenv_struct(new_allo)
-        # Every resolvable spec is lost with the (uncreatable) structure -- report
-        # the field once rather than silently drop (never-silent, G1).
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
                           _MSENV_FEATSTRUC_UNCREATABLE_REASON, ctx=ctx)
         return
@@ -3178,14 +3395,13 @@ def _reproduce_msenv_features_oa(src_allo, new_allo, ctx, tag, resolver_cache,
             return
     landed = _write_msenv_specs(new_fs, partition, factories, target,
                                 dropped, owner_guid, owner_label, ctx=ctx)
-    if not landed and not have:  # every spec failed (each reported)
+    if not landed and not have:
         _clear_msenv_struct(new_allo)
         _report_lost_msenv_type(None, src_fs, dropped, owner_guid,
                                 owner_label, ctx=ctx)
         return
     _wire_msenv_type(new_fs, src_fs, target, dropped, owner_guid,
                      owner_label, ctx=ctx)
-
 
 def _clear_msenv_struct(new_allo) -> None:
     """Never leave an empty structure behind (INV-2). Best-effort: the caller
@@ -3232,60 +3448,77 @@ def _log_guid_fallback(kind, guid, exc):
 
 
 def _plan_msenv_features_oa(src_allo, ctx, dropped) -> list:
-    """Preview twin of `_reproduce_msenv_features_oa` (G6/INV-6): one LINK
-    `ReferenceDecisionRecord` per resolvable top-level spec (closed value
-    or complex feature -- the leg links existing target endpoints, it
-    never creates one), plus identical `DroppedItemRecord`s for
-    unresolvable endpoints (nested included, each once), an
-    unresolvable structure TypeRA, and an unobtainable factory (#307).
-    A create/assign that fails only when attempted cannot be foreseen
-    here; Move reports that one. Empty/absent source -> nothing.
-    Writes nothing."""
-    src_fs = getattr(_cast_moaffix_allomorph(src_allo), "MsEnvFeaturesOA", None)
-    if src_fs is None:
+    """Preview leg of MsEnvFeaturesOA (#283): record the ONE
+    `_decide_msenv_features_oa` decision -- one record per spec keyed by
+    SPEC guid (LINK for resolved closed/complex, REPORT_DROPPED with
+    reason for unresolved endpoints, nested included), a field-level
+    REPORT_DROPPED record for unreadable specs / unobtainable factory,
+    plus TypeRA loss parity with Move (#139). Move applies these
+    records; refusals never reopen. Writes nothing."""
+    decision = _decide_msenv_features_oa(src_allo, ctx)
+    if decision["state"] in ("absent", "empty"):
         return []
     owner_guid = _references._guid_str(src_allo)
     owner_label = _references._item_label(src_allo)
-    specs = _read_msenv_feature_specs(src_fs)
-    if specs is None:  # present but unreadable -> parity with Move's field drop
+    src_fs = decision["src_fs"]
+    if decision["state"] == "unreadable":
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
                           _MSENV_FEATSTRUC_UNREADABLE_REASON, ctx=ctx)
-        return []
-    if not specs:  # genuinely empty structure -> no-op
-        return []
-    resolved, resolved_complex, unresolved = _partition_msenv_specs(
-        specs, ctx.target_handle)
-    for src_feat, src_val in unresolved:
+        return [ReferenceDecisionRecord(
+            owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
+            field_name="MsEnvFeaturesOA",
+            action=ReferenceAction.REPORT_DROPPED,
+            item_name=_references._item_label(src_fs),
+            item_guid=_references._guid_str(src_fs),
+            reason=_MSENV_FEATSTRUC_UNREADABLE_REASON)]
+    records: list = []
+    for spec, src_feat, src_val in decision["unresolved"]:
         _drop_msenv_spec(dropped, owner_guid, owner_label, src_feat, src_val,
                          ctx=ctx)
-    if (resolved or resolved_complex) and _msenv_feature_factories(
-            ctx.target_handle, need_complex=bool(resolved_complex)) is None:
+        records.append(ReferenceDecisionRecord(
+            owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
+            field_name="MsEnvFeaturesOA",
+            action=ReferenceAction.REPORT_DROPPED,
+            item_name=_references._item_label(
+                src_val if src_val is not None else src_feat),
+            item_guid=_references._guid_str(spec),
+            target_guid=_references._guid_str(
+                src_val if src_val is not None else src_feat),
+            reason=_MSENV_FEATSTRUC_UNRESOLVABLE_REASON))
+    resolved = decision["resolved"]
+    resolved_complex = decision["resolved_complex"]
+    if (resolved or resolved_complex) and not decision["factories_ok"]:
         _drop_msenv_field(dropped, owner_guid, owner_label, src_fs,
                           _MSENV_FEATSTRUC_UNCREATABLE_REASON, ctx=ctx)
-        return []
-    # TypeRA parity with Move: an unresolvable type (or a type whose
-    # structure cannot land at all) is reported once, here as there.
+        records.append(ReferenceDecisionRecord(
+            owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
+            field_name="MsEnvFeaturesOA",
+            action=ReferenceAction.REPORT_DROPPED,
+            item_name=_references._item_label(src_fs),
+            item_guid=_references._guid_str(src_fs),
+            reason=_MSENV_FEATSTRUC_UNCREATABLE_REASON))
+        return records
     src_type = getattr(src_fs, "TypeRA", None)
     if src_type is not None and (
             not (resolved or resolved_complex)
             or _resolve_msenv_type(ctx.target_handle, src_type) is None):
         _report_lost_msenv_type(None, src_fs, dropped, owner_guid,
                                 owner_label, ctx=ctx)
-    records: list = []
-    for _src_spec, target_feat, _nested in resolved_complex:
+    for src_spec, target_feat, _nested in resolved_complex:
         records.append(ReferenceDecisionRecord(
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
             field_name="MsEnvFeaturesOA", action=ReferenceAction.LINK,
             item_name=_references._item_label(target_feat),
-            item_guid=_references._guid_str(target_feat)))
-    for _src_spec, target_feat, target_val in resolved:
+            item_guid=_references._guid_str(src_spec),
+            target_guid=_references._guid_str(target_feat)))
+    for src_spec, _target_feat, target_val in resolved:
         records.append(ReferenceDecisionRecord(
             owner_kind="MoAffixAllomorph", owner_guid=owner_guid,
             field_name="MsEnvFeaturesOA", action=ReferenceAction.LINK,
             item_name=_references._item_label(target_val),
-            item_guid=_references._guid_str(target_val)))
+            item_guid=_references._guid_str(src_spec),
+            target_guid=_references._guid_str(target_val)))
     return records
-
 
 # ---- US4 (T013) -- PositionRS (ordered infix-position env references) ------
 
@@ -3514,6 +3747,13 @@ def _plan_aprs_for_allomorph_decisions(src_allo, ctx, resolver_cache, dropped) -
             owner_kind="MoAlloAdhocProhib", owner_guid=apr_guid,
             field_name="AdhocCoProhibitionsOC", action=ReferenceAction.CREATE,
             item_name="", item_guid=apr_guid,
+            # Issue #283: the record carries its members so Move wires
+            # exactly what Preview decided, once the growing copy set
+            # contains every one (deferred, then flushed -- see
+            # flush_pending_aprs).
+            members=tuple(
+                (field_name, _references._guid_str(member))
+                for field_name, member in member_fields),
         ))
     return records
 
