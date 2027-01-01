@@ -1188,13 +1188,23 @@ def _phoneme_env_field_diff_enabled() -> bool:
 #
 # Scope, deliberately: only shapes whose "source is blank" is unambiguous
 # from the props dicts -- multistring alternatives, plain-string scalars,
-# and atomic references (``*RA`` GUID strings, only when the source key is
-# present-and-empty). Bool/int scalars (a stored False/0 is a real choice
-# and an absent key cannot be told from a default), reference collections
-# (``*RC`` -- the overwrite resolver already clear-and-rebuilds the routed
-# ones), nested structures, custom fields (the #306 value filler owns
-# them), and owned-collection reconciliation (template slots etc.) are NOT
-# mirrored here; they remain the named flexicon/upstream remainder of #22.
+# atomic references (``*RA`` GUID strings, only when the source key is
+# present-and-empty), bool/int scalars (only on an EXPLICIT source
+# False/0/None: flexicon emits those defaults unconditionally for the
+# fields it syncs, e.g. ``IsAbstract``/``HomographNumber``/``Disabled``,
+# while an ABSENT key may mean "not syncable" and never blanks), and
+# reference-collection/sequence members (``*RC``/``*RS``/``PublishIn``
+# GUID sets, only when the source key is present -- an explicit empty
+# set clears, a present set removes target-only members). The
+# resolver-routed reference fields stay FR-007 through ``keep_fields``
+# (their empty source is a resolver no-op, never a clear), and owning
+# ``*OC``/``*OS`` collections are never member-removed here: removing an
+# owned child deletes it, which is not safe to decide from GUID sets
+# alone offline. Template slot sequences are ``*RS`` references, so
+# reconciling them removes the reference and the slot object survives
+# under its POS. Custom fields are decided by the #306 value filler
+# (``custom_values.ValueFiller.overwrite_plan``), the one place that can
+# read them; Preview renders its rows beside these.
 #
 # Writing-system guardrails: an alternative in a writing system the
 # operator SKIPped, or whose source tag is present but unmapped, is never
@@ -1206,10 +1216,26 @@ def _phoneme_env_field_diff_enabled() -> bool:
 import collections as _collections
 
 #: One blanking Move will perform: ``field`` on the target object, at
-#: writing system ``ws_id`` (None for a whole-field scalar/RA clear),
-#: removing ``target_value`` (kept for the Preview line / report).
+#: writing system ``ws_id`` (None for a whole-field clear), removing
+#: ``target_value`` (kept for the Preview line / report). ``kind`` is
+#: ``"blank"`` (multistring alternative / string scalar / ``*RA``),
+#: ``"reset"`` (bool/int back to the explicit source default
+#: ``source_value``), or ``"member"`` (one ``member_guid`` removed from a
+#: reference collection/sequence). Custom-field rows reuse the shape
+#: with ``kind="custom"`` and are applied by the value filler, never by
+#: :func:`apply_overwrite_deletions`.
 OverwriteDeletion = _collections.namedtuple(
-    "OverwriteDeletion", ("field", "ws_id", "target_value"))
+    "OverwriteDeletion",
+    ("field", "ws_id", "target_value", "kind", "member_guid",
+     "source_value"),
+    defaults=("blank", "", None))
+
+
+def _is_ref_collection_field(field) -> bool:
+    """True for reference collection/sequence fields whose members are
+    GUID-identified and whose removal only unlinks (never deletes)."""
+    return (str(field).endswith(("RC", "RS"))
+            or field == "PublishIn")
 
 
 def compute_overwrite_deletions(src_props, tgt_props, ws_map=None,
@@ -1274,11 +1300,166 @@ def compute_overwrite_deletions(src_props, tgt_props, ws_map=None,
                 # clearing a reference on that guess severs graph edges.
                 if field in src_props and _is_empty(src_val):
                     out.append(OverwriteDeletion(field, None, tgt_val))
-            elif field.endswith("RC"):
-                continue
             elif _is_empty(src_val):
                 out.append(OverwriteDeletion(field, None, tgt_val))
+            continue
+        if isinstance(tgt_val, bool):
+            # Explicit source False (or the None empty sentinel) resets a
+            # True target; an absent key never blanks (see scope note).
+            if tgt_val and field in src_props and (
+                    src_val is False or src_val is None):
+                out.append(OverwriteDeletion(
+                    field, None, tgt_val, kind="reset",
+                    source_value=False))
+            continue
+        if isinstance(tgt_val, int):
+            if tgt_val != 0 and field in src_props and (
+                    src_val is None
+                    or (isinstance(src_val, int)
+                        and not isinstance(src_val, bool)
+                        and src_val == 0)):
+                out.append(OverwriteDeletion(
+                    field, None, tgt_val, kind="reset", source_value=0))
+            continue
+        if _is_ref_collection_field(field) and isinstance(
+                tgt_val, (list, tuple, set, frozenset)) and tgt_val:
+            # Present source key only: an explicit empty set / None
+            # sentinel clears every member, a present set removes the
+            # target-only members. Resolver-routed fields arrive in
+            # ``keep_fields`` (FR-007) and never reach here.
+            if field not in src_props:
+                continue
+            if src_val is None:
+                src_guids = set()
+            elif isinstance(src_val, (list, tuple, set, frozenset)) and all(
+                    isinstance(g, str) for g in src_val):
+                src_guids = {g.lower() for g in src_val}
+            else:
+                continue  # unidentifiable source members: never guess
+            for guid in sorted({str(g) for g in tgt_val
+                                if isinstance(g, str) and g}):
+                if guid.lower() not in src_guids:
+                    out.append(OverwriteDeletion(
+                        field, None, guid, kind="member",
+                        member_guid=guid))
     return tuple(out)
+
+
+#: Template slot reference sequences (issue #22 owned-collection
+#: reconciliation): removing a member unlinks the slot from the
+#: template; the slot itself stays owned by its POS.
+TEMPLATE_SLOT_FIELDS = (
+    "PrefixSlotsRS", "SuffixSlotsRS", "EncliticSlotsRS",
+    "ProcliticSlotsRS", "SlotsRS",
+)
+
+#: Overwrite category value -> owner class whose registered reference
+#: fields (``references.REFERENCE_FIELD_MAP``) reconcile beyond the
+#: resolver-routed subset. POS/template rows are not in that map.
+_OVERWRITE_COLLECTION_OWNERS = {
+    "entry": "LexEntry", "affixes": "LexEntry", "stems": "LexEntry",
+    "sense": "LexSense", "allomorph": "MoForm",
+}
+
+
+def overwrite_collection_fields(category_value) -> tuple:
+    """Reference-collection fields true Overwrite reconciles for a category.
+
+    Entry/sense/allomorph rows come from the one reference-field map
+    (COLLECTION/SEQUENCE cardinality only; atomic ``*RA`` blanking is
+    the props decision above). POS reconciles ``InflectableFeatsRC``
+    only -- its owning ``*OC``/``*OS`` collections are held (removing an
+    owned child deletes it; see the scope note). Templates reconcile
+    their slot reference sequences.
+    """
+    category_value = str(getattr(category_value, "value", category_value))
+    if category_value in ("pos", "gram_categories"):
+        return ("InflectableFeatsRC",)
+    if category_value == "affix_templates":
+        return TEMPLATE_SLOT_FIELDS
+    owner = _OVERWRITE_COLLECTION_OWNERS.get(category_value)
+    if owner is None:
+        return ()
+    if __package__:
+        from . import references as _references
+    else:  # pragma: no cover - script-mode import shim
+        import references as _references  # type: ignore
+    return tuple(
+        spec.field_name
+        for spec in _references.field_specs_for(owner)
+        if str(getattr(spec.cardinality, "value", spec.cardinality))
+        in ("collection", "sequence"))
+
+
+def _member_guid(member) -> str:
+    guid = getattr(member, "Guid", None)
+    if guid is None:
+        guid = getattr(member, "guid", None)
+    return str(guid).lower() if guid else ""
+
+
+def _collection_members(obj, field):
+    """``[members]`` for ``field`` on ``obj``, or None when unreadable.
+
+    None (absent attribute, non-iterable, a member with no GUID) is
+    "cannot reconcile", never "empty": the caller omits the field from
+    the decision and reports it, so an unreadable collection is neither
+    silently cleared nor silently kept.
+    """
+    if obj is None:
+        return None
+    raw = getattr(obj, field, None)
+    if raw is None and field == "InflectableFeatsRC":
+        # Declared on IPartOfSpeech; invisible on a base proxy. The
+        # categories seam owns the cast table.
+        try:
+            if __package__:
+                from . import categories as _cats
+            else:  # pragma: no cover
+                import categories as _cats  # type: ignore
+            _spelling, children = _cats._pos_owned_collection(obj, field)
+            raw = children
+        except Exception:  # noqa: BLE001 -- unreadable, reported by caller
+            return None
+    if raw is None:
+        return None
+    try:
+        members = list(raw)
+    except TypeError:
+        return None
+    if any(not _member_guid(m) for m in members):
+        return None
+    return members
+
+
+def overwrite_collection_props(src_obj, tgt_obj, category_value):
+    """Synthetic ``({field: guids}, {field: guids}, errors)`` for a category.
+
+    The GUID sets feed :func:`compute_overwrite_deletions` exactly like
+    props-dict ``*RC`` values, so Preview and Move decide member
+    removals in the one place. A field unreadable on either side is
+    omitted from both dicts (no removal decided) and named in
+    ``errors`` as ``(field, reason)`` for the caller to report.
+    """
+    src_props, tgt_props, errors = {}, {}, []
+    for field in overwrite_collection_fields(category_value):
+        if not hasattr(src_obj, field) and not hasattr(tgt_obj, field) \
+                and field != "InflectableFeatsRC":
+            continue  # not applicable to this concrete class
+        src_members = _collection_members(src_obj, field)
+        tgt_members = _collection_members(tgt_obj, field)
+        if src_members is None and tgt_members is None \
+                and not hasattr(src_obj, field) \
+                and not hasattr(tgt_obj, field):
+            continue  # cast-invisible on both sides: nothing decided
+        if src_members is None or tgt_members is None:
+            side = "source" if src_members is None else "target"
+            errors.append((field, "%s collection unreadable; "
+                           "target members kept" % side))
+            continue
+        src_props[field] = tuple(_member_guid(m) for m in src_members)
+        tgt_props[field] = tuple(_member_guid(m) for m in tgt_members)
+    return src_props, tgt_props, tuple(errors)
 
 
 # ============================================================================
@@ -1448,6 +1629,16 @@ def _overwrite_write_delta(src_val, tgt_val, ws_map=None, skipped=()):
         return None
     if src_val is None:
         return None
+    # Explicit bool/int defaults and empty collections are deletions
+    # (reset/member rows), not added values, when the target holds
+    # something to clear. Against an absent/default target there is
+    # nothing to blank and nothing worth writing either.
+    if src_val is False or (isinstance(src_val, int)
+                            and not isinstance(src_val, bool)
+                            and src_val == 0):
+        return None
+    if isinstance(src_val, (list, tuple, set, frozenset)) and not src_val:
+        return None
     return src_val
 
 
@@ -1559,7 +1750,7 @@ def apply_overwrite_deletions(tgt_obj, deletions, target, *,
     handles = _target_ws_handles(target)
     applied = failures = 0
 
-    def _fail(deletion, reason):
+    def _record_blanking_failure(deletion, reason):
         nonlocal failures
         failures += 1
         _log.warning("overwrite blanking: %s", reason)
@@ -1576,16 +1767,70 @@ def apply_overwrite_deletions(tgt_obj, deletions, target, *,
     for deletion in deletions:
         label = (f"{deletion.field}[{deletion.ws_id}]"
                  if deletion.ws_id else deletion.field)
+        kind = getattr(deletion, "kind", "blank")
+        if kind == "member":
+            guid = str(getattr(deletion, "member_guid", "") or "").lower()
+            coll = getattr(tgt_obj, deletion.field, None)
+            if coll is None and deletion.field == "InflectableFeatsRC":
+                try:
+                    if __package__:
+                        from . import categories as _cats
+                    else:  # pragma: no cover
+                        import categories as _cats  # type: ignore
+                    cast = _cats._cast_lcm(tgt_obj, "IPartOfSpeech")
+                    coll = getattr(cast, deletion.field, None)
+                except Exception:  # noqa: BLE001 -- reported below
+                    coll = None
+            if coll is None:
+                _record_blanking_failure(deletion, f"overwrite blanking of {label} member "
+                                f"{guid} not applied: target object has "
+                                f"no {deletion.field!r}")
+                continue
+            try:
+                members = list(coll)
+            except TypeError as exc:
+                _record_blanking_failure(deletion, f"overwrite blanking of {label} member "
+                                f"{guid} not applied: collection "
+                                f"unreadable ({exc})")
+                continue
+            index = next((i for i, m in enumerate(members)
+                          if _member_guid(m) == guid), None)
+            if index is None:
+                applied += 1  # already gone: idempotent re-run
+                continue
+            try:
+                remove = getattr(coll, "Remove", None)
+                if callable(remove):
+                    remove(members[index])
+                elif callable(getattr(coll, "RemoveAt", None)):
+                    coll.RemoveAt(index)
+                elif isinstance(coll, list):
+                    coll.pop(index)
+                else:
+                    raise TypeError("collection has no Remove/RemoveAt")
+                still = guid in {_member_guid(m) for m in coll}
+            except Exception as exc:  # noqa: BLE001 -- recorded, not raised
+                _record_blanking_failure(deletion, f"overwrite blanking of {label} member "
+                                f"{guid} not applied: "
+                                f"{type(exc).__name__}: {exc}")
+                continue
+            if still:
+                _record_blanking_failure(deletion, f"overwrite blanking of {label} member "
+                                f"{guid} not applied: member still "
+                                f"present on read-back")
+            else:
+                applied += 1
+            continue
         if deletion.ws_id is not None:
             handle = handles.get(deletion.ws_id)
             prop = getattr(tgt_obj, deletion.field, None)
             if handle is None:
-                _fail(deletion, f"overwrite blanking of {label} not applied: "
+                _record_blanking_failure(deletion, f"overwrite blanking of {label} not applied: "
                                 f"no target writing-system handle for "
                                 f"{deletion.ws_id!r}")
                 continue
             if prop is None:
-                _fail(deletion, f"overwrite blanking of {label} not applied: "
+                _record_blanking_failure(deletion, f"overwrite blanking of {label} not applied: "
                                 f"target object has no {deletion.field!r}")
                 continue
             if not hasattr(prop, "set_String"):
@@ -1600,9 +1845,10 @@ def apply_overwrite_deletions(tgt_obj, deletions, target, *,
                     prop, handle, None, text="", label=label,
                     catch=(Exception,))
         else:
-            value = None if deletion.field.endswith("RA") else ""
+            value = (deletion.source_value if kind == "reset"
+                     else None if deletion.field.endswith("RA") else "")
             if not hasattr(tgt_obj, deletion.field):
-                _fail(deletion, f"overwrite blanking of {label} not applied: "
+                _record_blanking_failure(deletion, f"overwrite blanking of {label} not applied: "
                                 f"target object has no {deletion.field!r}")
                 continue
             ok, detail = verified_setattr(
@@ -1611,6 +1857,6 @@ def apply_overwrite_deletions(tgt_obj, deletions, target, *,
         if ok:
             applied += 1
         else:
-            _fail(deletion, f"overwrite blanking of {label} not applied: "
+            _record_blanking_failure(deletion, f"overwrite blanking of {label} not applied: "
                             f"{detail}")
     return applied, failures

@@ -370,8 +370,8 @@ def _segments_for_value(
     Value shapes only choose the rendering; whether anything is written
     or blanked was decided by ``conflict.decide_merge_write`` and arrives
     as ``has_write``/``write_delta``/``deletions``.  Sequences keep their
-    member-level union display: nested collections are not syncable-props
-    fields, so no props decision covers their members (named remainder).
+    member-level union display; a target-only member the decision
+    removes (``kind="member"``) renders REMOVED.
     """
     # -- NEW: tgt is None, everything is added ---------------------------------
     if tgt_val is None and mode == NEW:
@@ -390,7 +390,10 @@ def _segments_for_value(
     if isinstance(src_val, _SET_TYPES) or isinstance(tgt_val, _SET_TYPES):
         src_seq = list(src_val) if src_val is not None else []
         tgt_seq = list(tgt_val) if tgt_val is not None else []
-        return _segments_for_sequence(src_seq, tgt_seq)
+        removed = {str(getattr(d, "member_guid", "")).lower()
+                   for d in deletions
+                   if getattr(d, "kind", "") == "member"}
+        return _segments_for_sequence(src_seq, tgt_seq, removed=removed)
 
     # -- scalar / plain str / other object --------------------------------------
     if has_write:
@@ -457,8 +460,11 @@ def _added_segments(val: Any, ws_role_of: Callable[[str], WsRole | None]) -> lis
     return [DiffSegment(text=repr(val), kind=SegmentKind.ADDED, ws_role=None)]
 
 
-def _segments_for_sequence(src_seq: list[Any], tgt_seq: list[Any]) -> list[DiffSegment]:
-    """Union of two sequences: common unchanged, src-only added, tgt-only unchanged.
+def _segments_for_sequence(src_seq: list[Any], tgt_seq: list[Any],
+                           removed: set | None = None) -> list[DiffSegment]:
+    """Union of two sequences: common unchanged, src-only added, tgt-only
+    unchanged -- or REMOVED when the writer decision blanks that member
+    (issue #22 reference-collection reconciliation).
 
     Members render with ``str(item)`` -- see ``_added_segments`` for why ``repr``
     is wrong for a language form (FR-033, FR-034).  An empty union is reported
@@ -482,7 +488,10 @@ def _segments_for_sequence(src_seq: list[Any], tgt_seq: list[Any]) -> list[DiffS
     for item in tgt_seq:
         in_src = item in src_set if hashable else item in src_seq
         if not in_src:
-            segs.append(DiffSegment(text=str(item), kind=SegmentKind.UNCHANGED, ws_role=None))
+            kind = (SegmentKind.REMOVED
+                    if removed and str(item).lower() in removed
+                    else SegmentKind.UNCHANGED)
+            segs.append(DiffSegment(text=str(item), kind=kind, ws_role=None))
 
     if not segs:
         return _empty_list_segments()              # FR-036: both sides empty
@@ -1476,6 +1485,38 @@ def _report_props_read_failure(meta_out, what, category, guid, exc):
             "incomplete; missing fields must not be treated as empty "
             "or unchanged."
         )
+
+
+def object_for(handle: Any, category: str, guid: str,
+               owner_guid: str = "") -> Any:
+    """The object ``props_for`` would read, or None (issue #22).
+
+    Preview's overwrite-blanking rows need the objects themselves for
+    the shapes props dicts do not carry (reference collections,
+    template slot sequences, custom-field values); this reuses the
+    same finder/gap table so the object located is the one whose
+    props Preview diffed. Never raises.
+    """
+    resolved = _resolve_category_key(category)
+    if resolved is None:
+        return None
+    entry = _PROPS_TABLE.get(resolved)
+    if entry is None:
+        return None
+    _ops_attr, finder_fn, needs_owner, is_gap = entry
+    try:
+        if is_gap:
+            return _find_gap_object(handle, resolved, guid, owner_guid)
+        if needs_owner and owner_guid:
+            found = finder_fn(handle, guid, owner_guid)
+            if found is not None:
+                return found
+            # Owner GUID may be source-side (destination reused under a
+            # different identity); the object's own GUID still locates it.
+            return finder_fn(handle, guid)
+        return finder_fn(handle, guid)
+    except Exception:  # noqa: BLE001 -- caller renders a REPORT row
+        return None
 
 
 def props_for(

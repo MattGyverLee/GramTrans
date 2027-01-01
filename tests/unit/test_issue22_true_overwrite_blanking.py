@@ -60,8 +60,11 @@ def test_scalar_and_ra_blanking_rules():
     tgt = {"Source": "old", "StatusRA": "guid-1", "HomographNumber": 3,
            "DoNotPublishInRC": ["guid-2"], "AbsentRA": "guid-3"}
     # Scalar blanked; RA blanked only on explicit empty source key;
-    # int and RC collections are out of mirror scope.
-    assert _deletions(src, tgt) == [("Source", None), ("StatusRA", None)]
+    # explicit int default resets and explicit empty RC clears
+    # (remainder slice; resolver-routed fields stay keep_fields).
+    assert _deletions(src, tgt) == [
+        ("DoNotPublishInRC", None), ("HomographNumber", None),
+        ("Source", None), ("StatusRA", None)]
 
 
 def test_keep_fields_and_custom_fields_excluded():

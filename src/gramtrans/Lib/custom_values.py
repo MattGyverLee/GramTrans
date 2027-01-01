@@ -18,8 +18,14 @@ Rules:
 
 * Field ids and writing-system handles are per project and never cross over.
 * Only SELECTED fields are touched; a deselected one gets no write and no drop.
-* An empty source value never clears the target; an equal value is not
-  rewritten (idempotent).
+* An empty source value never clears the target -- except under true
+  Overwrite (issue #22), where ``fill(overwrite=True)`` blanks exactly
+  the rows ``overwrite_plan`` decides and Preview renders: empty-source
+  values, target-only multistring alternatives (operator-SKIPped and
+  unmapped-source writing systems protected), and target-only
+  reference members, each verified by read-back. Owning StText and
+  type-mismatched fields are held and reported, never cleared.
+  An equal value is not rewritten (idempotent).
 * Never silent: whatever cannot be written is a ``DroppedItemRecord``.
 * A same-name field of a different type is not filled -- the wizard row says
   "Values will not be transferred into a mismatched field".
@@ -222,11 +228,30 @@ class ValueFiller:
 
     # -- public ------------------------------------------------------------
     def fill(self, owner_class, src_obj, new_obj, dropped, owner_guid="",
-             owner_label=None, only_if_empty=False, ctx=None) -> None:
+             owner_label=None, only_if_empty=False, ctx=None,
+             overwrite=False, skipped_ws=()) -> None:
         """Copy every selected custom field of `owner_class` from `src_obj` to
         `new_obj` (None in Preview). Never raises. `only_if_empty` keeps a
-        target value that is already set (fill-gaps merge)."""
-        for field in self.fields.get(owner_class, ()):
+        target value that is already set (fill-gaps merge). `overwrite`
+        (true Overwrite, issue #22; never with `only_if_empty`) also
+        blanks the pre-fill ``overwrite_plan`` rows on the target --
+        Merge/fill-gaps never blank."""
+        fields = self.fields.get(owner_class, ())
+        # The blanking decision is taken BEFORE any fill write, from the
+        # pre-overwrite target, exactly as Preview took it.
+        plans = {}
+        if overwrite and self.write and new_obj is not None:
+            for field in fields:
+                try:
+                    plans[field.key] = self._overwrite_plan_field(
+                        field, src_obj, new_obj, skipped_ws)
+                except Exception as exc:  # noqa: BLE001 -- reported below
+                    plans[field.key] = [(
+                        field, "held", None, None,
+                        "overwrite blanking not decided: %s: %s"
+                        % (type(exc).__name__, exc))]
+        landed_by_key = {}
+        for field in fields:
             lost = []
 
             def drop(item, reason, item_guid="", relocated=False, _f=field,
@@ -249,10 +274,26 @@ class ValueFiller:
                 drop("value", "value not transferred (%s: %s)"
                      % (type(exc).__name__, exc))
                 landed = False
+            landed_by_key[field.key] = landed
             if landed is not None:
                 field.outcomes[owner_guid] = landed
                 if landed and lost:
                     field.lossy.add(owner_guid)
+        for field in fields:
+            for entry in plans.get(field.key, ()):
+                def drop(item, reason, item_guid="", relocated=False,
+                         _f=field):
+                    _report_custom_field_drop(dropped, DroppedItemRecord(
+                        owner_kind=owner_class, owner_guid=owner_guid,
+                        owner_label=(
+                            _cats()._owner_label_for(owner_class, src_obj)
+                            if owner_label is None else owner_label),
+                        field_name="custom field %s.%s" % _f.key,
+                        item_name=item, item_guid=item_guid, reason=reason,
+                        relocated=relocated), ctx)
+                self._apply_overwrite_entry(
+                    entry, new_obj, drop,
+                    fill_landed=landed_by_key.get(field.key))
 
     def counts(self, planned=None) -> tuple:
         """One `CustomFieldFill` per selected field, empty ones included.
@@ -274,6 +315,271 @@ class ValueFiller:
                     dropped=len(f.outcomes) - landed,
                     partial=len(f.lossy)))
         return tuple(rows)
+
+    # -- true Overwrite blanking (issue #22) --------------------------------
+    def overwrite_plan(self, owner_class, src_obj, tgt_obj, skipped_ws=()):
+        """Blanking rows true Overwrite performs on `tgt_obj`, as
+        ``conflict.OverwriteDeletion`` (``kind="custom"``, or
+        ``kind="held"`` with the reason in ``target_value`` for a shape
+        that must not be cleared). Preview renders these; Move's
+        ``fill(overwrite=True)`` applies the same per-field plan."""
+        if __package__:
+            from .conflict import OverwriteDeletion
+        else:  # pragma: no cover
+            from conflict import OverwriteDeletion  # type: ignore
+        rows = []
+        for field in self.fields.get(owner_class, ()):
+            try:
+                entries = self._overwrite_plan_field(
+                    field, src_obj, tgt_obj, skipped_ws)
+            except Exception as exc:  # noqa: BLE001 -- a REPORT row, not silence
+                entries = [(field, "held", None, None,
+                            "overwrite blanking not decided: %s: %s"
+                            % (type(exc).__name__, exc))]
+            for _f, action, ws_id, target_value, payload in entries:
+                rows.append(OverwriteDeletion(
+                    "custom field %s.%s" % field.key, ws_id,
+                    target_value,
+                    kind="held" if action == "held" else "custom",
+                    source_value=payload if action == "held" else None))
+        return tuple(rows)
+
+    def snapshot(self, owner_class, tgt_obj) -> dict:
+        """Pre-overwrite target values for the residue undo trail."""
+        out, errors = {}, []
+        for field in self.fields.get(owner_class, ()):
+            if field.tgt_flid is None or tgt_obj is None:
+                continue
+            try:
+                value = self._target_value_repr(field, tgt_obj)
+            except Exception as exc:  # noqa: BLE001 -- named in snapshot
+                errors.append("CustomField.%s.%s unreadable: %s: %s"
+                              % (field.key + (type(exc).__name__, exc)))
+                value = None
+            if value is not None:
+                out["CustomField.%s.%s" % field.key] = value
+        if errors:
+            out["_custom_snapshot_errors"] = errors
+        return out
+
+    def _target_value_repr(self, field, tgt_obj):
+        hvo, flid, kind = tgt_obj.Hvo, field.tgt_flid, field.type
+        c = _cats()
+        if kind in _MULTI:
+            alts = _alternatives(self._tgt, hvo, flid)
+            if not alts:
+                return None
+            known = {h: i for i, h in self._tgt_handles.items()}
+            return {_ws_id(self.target, h, known):
+                    c._tss_read_text(t) for h, t in alts.items()}
+        if kind == _STRING:
+            text = c._tss_read_text(self._tgt.get_StringProp(hvo, flid))
+            return text or None
+        if kind in (_INTEGER, _BOOLEAN, _GENDATE):
+            getter = {_INTEGER: "get_IntProp", _BOOLEAN: "get_BooleanProp",
+                      _GENDATE: "get_GenDateProp"}[kind]
+            value = getattr(self._tgt, getter)(hvo, flid)
+            empty = value.IsEmpty if kind == _GENDATE else not value
+            return None if empty else repr(value)
+        if kind == _REF_ATOMIC or kind in _REF_VECTOR:
+            items = self._items(self._tgt, kind, hvo, flid)
+            return [self._hvo_guid(i) for i in items] or None
+        if kind == _OWNING_ATOMIC:
+            tgt_hvo = self._tgt.get_ObjectProp(hvo, flid)
+            if not tgt_hvo:
+                return None
+            obj = self._object(self.target, int(tgt_hvo))
+            return self._st_text_paragraph_texts(obj) or None
+        return None
+
+    def _hvo_guid(self, hvo) -> str:
+        try:
+            return str(self._object(self.target, int(hvo)).Guid).lower()
+        except Exception:  # noqa: BLE001 -- hvo still identifies it locally
+            return "hvo:%s" % hvo
+
+    def _overwrite_plan_field(self, field, src_obj, tgt_obj, skipped_ws):
+        """``[(field, action, ws_id, target_value, payload)]`` for one field.
+
+        Actions: ``multi_alt`` (payload target WS handle), ``string``,
+        ``scalar`` (payload clear value), ``ref_atomic``, ``ref_member``
+        (payload target hvo), ``held`` (payload reason; reported, never
+        cleared). Empty when nothing would be blanked.
+        """
+        if field.tgt_flid is None or tgt_obj is None:
+            return []
+        c = _cats()
+        src_hvo, tgt_hvo = src_obj.Hvo, tgt_obj.Hvo
+        kind = field.type
+        skipped = {str(t) for t in (skipped_ws or ())}
+
+        def held(reason, target_value=None):
+            return [(field, "held", None, target_value, reason)]
+
+        if kind in _MULTI:
+            source = _alternatives(self._src, src_hvo, field.src_flid)
+            target = _alternatives(self._tgt, tgt_hvo, field.tgt_flid)
+            if not target:
+                return []
+            src_text_ids = {_ws_id(self.source, h, self._src_ids)
+                            for h in source}
+            mapped_ids = {self.ws_map.get(i, i) for i in src_text_ids
+                          if i not in skipped}
+            known = {h: i for i, h in self._tgt_handles.items()}
+            entries = []
+            for handle, tss in target.items():
+                tgt_id = _ws_id(self.target, handle, known)
+                if tgt_id in mapped_ids or tgt_id in skipped:
+                    continue
+                if tgt_id in src_text_ids:
+                    continue  # unmapped source text protects this alt
+                entries.append((field, "multi_alt", tgt_id,
+                                c._tss_read_text(tss), handle))
+            if entries and field.blocked:
+                return held(field.blocked,
+                            [e[3] for e in entries])
+            return entries
+        if kind == _STRING:
+            src_text = c._tss_read_text(
+                self._src.get_StringProp(src_hvo, field.src_flid))
+            tgt_text = c._tss_read_text(
+                self._tgt.get_StringProp(tgt_hvo, field.tgt_flid))
+            if src_text or not tgt_text:
+                return []
+            if field.blocked:
+                return held(field.blocked, tgt_text)
+            return [(field, "string", None, tgt_text, None)]
+        if kind in (_INTEGER, _BOOLEAN, _GENDATE):
+            getter = {_INTEGER: "get_IntProp", _BOOLEAN: "get_BooleanProp",
+                      _GENDATE: "get_GenDateProp"}[kind]
+
+            def is_empty(v):
+                return v.IsEmpty if kind == _GENDATE else not v
+            src_value = getattr(self._src, getter)(src_hvo, field.src_flid)
+            tgt_value = getattr(self._tgt, getter)(tgt_hvo, field.tgt_flid)
+            if not is_empty(src_value) or is_empty(tgt_value):
+                return []
+            if field.blocked:
+                return held(field.blocked, repr(tgt_value))
+            clear = src_value if kind == _GENDATE else (
+                False if kind == _BOOLEAN else 0)
+            return [(field, "scalar", None, repr(tgt_value), clear)]
+        if kind == _REF_ATOMIC or kind in _REF_VECTOR:
+            src_items = self._items(self._src, kind, src_hvo, field.src_flid)
+            tgt_items = self._items(self._tgt, kind, tgt_hvo, field.tgt_flid)
+            if not tgt_items:
+                return []
+            src_guids = set()
+            for item in src_items:
+                try:
+                    src_guids.add(str(self._object(
+                        self.source, item).Guid).lower())
+                except Exception:  # noqa: BLE001 -- unidentifiable: hold all
+                    return held("source reference member unreadable; "
+                                "target members kept")
+            entries = []
+            for item in tgt_items:
+                guid = self._hvo_guid(item)
+                if guid not in src_guids:
+                    entries.append((field,
+                                    "ref_atomic" if kind == _REF_ATOMIC
+                                    else "ref_member",
+                                    None, guid, item))
+            if entries and field.blocked:
+                return held(field.blocked, [e[3] for e in entries])
+            return entries
+        if kind == _OWNING_ATOMIC:
+            if self._src.get_ObjectProp(src_hvo, field.src_flid):
+                return []  # fill replaces the paragraphs wholesale
+            tgt_st_hvo = self._tgt.get_ObjectProp(tgt_hvo, field.tgt_flid)
+            if not tgt_st_hvo:
+                return []
+            obj = self._object(self.target, int(tgt_st_hvo))
+            texts = self._st_text_paragraph_texts(obj)
+            if not texts:
+                return []
+            return held("owning StText custom field is not blanked "
+                        "(deleting owned text is held for live "
+                        "verification)", texts)
+        if kind in _OWNING_VECTOR:
+            if self._src.get_VecSize(src_hvo, field.src_flid):
+                return []
+            if self._tgt.get_VecSize(tgt_hvo, field.tgt_flid):
+                return held("owning-collection custom field is not "
+                            "blanked (deleting owned children is held "
+                            "for live verification)")
+        return []
+
+    def _apply_overwrite_entry(self, entry, tgt_obj, _drop, fill_landed):
+        field, action, ws_id, target_value, payload = entry
+        item = ws_id or "value"
+        if action == "held":
+            _drop(item, "overwrite blanking not applied: %s" % payload)
+            return
+        if action == "ref_member" and fill_landed is False:
+            # The source members did not land; removing target-only
+            # members now would leave the field emptier than either side.
+            _drop(item, "overwrite blanking not applied: source value "
+                        "did not land, target member kept",
+                  item_guid=str(target_value))
+            return
+        c = _cats()
+        hvo, flid = tgt_obj.Hvo, field.tgt_flid
+        try:
+            if action == "multi_alt":
+                self._tgt.SetMultiStringAlt(
+                    hvo, flid, payload, c._tss_make_string("", payload))
+                ok = payload not in _alternatives(self._tgt, hvo, flid)
+            elif action == "string":
+                self._tgt.SetString(
+                    hvo, flid, c._tss_make_string(
+                        "", getattr(self.target.Cache,
+                                    "DefaultAnalWs", None)))
+                ok = not c._tss_read_text(
+                    self._tgt.get_StringProp(hvo, flid))
+            elif action == "scalar":
+                setter = {_INTEGER: "SetInt", _BOOLEAN: "SetBoolean",
+                          _GENDATE: "SetGenDate"}[field.type]
+                getter = {_INTEGER: "get_IntProp",
+                          _BOOLEAN: "get_BooleanProp",
+                          _GENDATE: "get_GenDateProp"}[field.type]
+                getattr(self._tgt, setter)(hvo, flid, payload)
+                got = getattr(self._tgt, getter)(hvo, flid)
+                ok = got.IsEmpty if field.type == _GENDATE else not got
+            elif action == "ref_atomic":
+                ok, _detail = verified_write(
+                    lambda: self._tgt.SetObjProp(hvo, flid, 0),
+                    lambda: not self._tgt.get_ObjectProp(hvo, flid),
+                    label="custom field SetObjProp", catch=(Exception,))
+            elif action == "ref_member":
+                current = self._items(self._tgt, field.type, hvo, flid)
+                if payload in current:
+                    wanted = [i for i in current if i != payload]
+                    values = wanted
+                    if c._is_dotnet(self._tgt):
+                        from System import Array, Int32
+                        values = Array[Int32](wanted)
+                    ok, _detail = verified_write(
+                        lambda: self._tgt.Replace(
+                            hvo, flid, 0, len(current), values, len(wanted)),
+                        lambda: payload not in self._items(
+                            self._tgt, field.type, hvo, flid),
+                        label="custom field Replace", catch=(Exception,))
+                else:
+                    ok = True  # already gone: idempotent re-run
+            else:  # pragma: no cover - plan actions are closed above
+                ok = False
+        except Exception as exc:  # noqa: BLE001 -- recorded, never silent
+            _drop(item, "overwrite blanking not applied: %s: %s"
+                  % (type(exc).__name__, exc),
+                  item_guid=str(target_value) if action.startswith("ref")
+                  else "")
+            return
+        if not ok:
+            _drop(item, "overwrite blanking not applied: value still "
+                        "present on read-back",
+                  item_guid=str(target_value) if action.startswith("ref")
+                  else "")
 
     # -- one value ---------------------------------------------------------
     def _fill_one(self, field, src_obj, new_obj, drop, only_if_empty):
