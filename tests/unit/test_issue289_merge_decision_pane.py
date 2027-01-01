@@ -227,3 +227,116 @@ def test_conflict_lookup_contract_stays_owner_required():
     # Writer side never widens to a whole-lexicon scan without an owner.
     assert conflict._find_target_sense_by_guid(target, "sense-1") is None
     assert conflict._find_target_allo_by_guid(target, "allo-1") is None
+
+
+# --- #289 remainder: executors consume the decision; wizard context ------
+
+def test_concat_decision_is_interactive_merge_semantics():
+    d = decide_merge_write({"Note": "src"}, {"Note": "tgt"},
+                           MergeWriteMode.CONCAT, run_id="GT-1")
+    assert d.writes == (("Note", "tgt\n--- merged GT-1 ---\nsrc"),)
+    # Scalar pair falls back to TAKE_SOURCE (R4), inside the decision.
+    d2 = decide_merge_write({"Count": 3}, {"Count": 1},
+                            MergeWriteMode.CONCAT, run_id="GT-1")
+    assert d2.writes == (("Count", 3),)
+    # Sequence union.
+    d3 = decide_merge_write({"Tags": ["a", "b"]}, {"Tags": ["b", "c"]},
+                            MergeWriteMode.CONCAT, run_id="GT-1")
+    assert d3.writes == (("Tags", ["b", "c", "a"]),)
+
+
+def test_apply_fill_gaps_semantic_writes_only_decided():
+    calls = []
+
+    class _Ops:
+        def ApplySyncableProperties(self, obj, props, ws_map=None):
+            calls.append(dict(props))
+
+        def GetSyncableProperties(self, obj):
+            return {"Name": {"en": "filled"}, "Note": "target"}
+
+    written = conflict.apply_fill_gaps_semantic(
+        {"Name": {"en": "filled", "fr": "rempli"}, "Note": "source"},
+        {"Name": {"fr": "deja"}, "Note": "target"},
+        _Ops(), object(), dropped=[])
+    # fr target wins (fill-gaps), Note diverged target wins: only en fills.
+    assert calls == [{"Name": {"en": "filled"}}]
+    assert written == 1
+
+
+def test_pane_mode_for_conflict_and_link_preview():
+    from gramtrans.Lib.models import ConflictMode
+    assert merge_preview.pane_mode_for_conflict(
+        ConflictMode.UPDATE) == merge_preview.UPDATE
+    assert merge_preview.pane_mode_for_conflict(
+        ConflictMode.LINK) == merge_preview.LINK_ONLY
+    assert merge_preview.pane_mode_for_conflict(
+        ConflictMode.OVERWRITE) == OVERWRITE
+    assert merge_preview.pane_mode_for_conflict(
+        ConflictMode.ADD_NEW) == merge_preview.NEW
+    assert merge_preview.pane_mode_for_conflict(
+        ConflictMode.UPDATE, in_target=False) == merge_preview.NEW
+    # LINK preview: target unchanged, source-only noted, nothing added.
+    result = diff_props({"Name": {"en": "src"}, "Extra": "x"},
+                        {"Name": {"en": "tgt"}},
+                        merge_preview.LINK_ONLY, _no_role)
+    kinds = [k for _t, k in _kinds(result, "Name")]
+    assert SegmentKind.ADDED not in kinds
+    assert any(k is SegmentKind.NOTE for _t, k in _kinds(result, "Extra"))
+
+
+def test_update_pane_mode_renders_update_decision():
+    result = diff_props({"Name": {"en": "src", "fr": "nouveau"}},
+                        {"Name": {"en": "tgt", "de": "ziel"}},
+                        merge_preview.UPDATE, _no_role)
+    kinds = _kinds(result, "Name")
+    assert any(k is SegmentKind.ADDED and "src" in t for t, k in kinds)
+    assert any(k is SegmentKind.REMOVED and "tgt" in t for t, k in kinds)
+    # Target-only de alternative survives Merge: unchanged, never removed.
+    assert any(k is SegmentKind.UNCHANGED and "ziel" in t for t, k in kinds)
+    assert not any(k is SegmentKind.REMOVED and "ziel" in t
+                   for t, k in kinds)
+
+
+def test_sequence_member_display_follows_decision():
+    src, tgt = {"Tags": ["a", "b"]}, {"Tags": ["b", "c"]}
+    # FILL_GAPS writes no sequence: source-only member is a note.
+    kinds = _kinds(diff_props(src, tgt, MERGE_KEEP, _no_role), "Tags")
+    assert not any(k is SegmentKind.ADDED for _t, k in kinds)
+    assert any(k is SegmentKind.NOTE and "not applied: a" in t for t, k in kinds)
+    # OVERWRITE replaces: a added, c removed.
+    kinds = _kinds(diff_props(src, tgt, OVERWRITE, _no_role), "Tags")
+    assert ("a", SegmentKind.ADDED) in kinds
+    assert ("c", SegmentKind.REMOVED) in kinds
+    # UPDATE writes source sequence, never removes target-only member.
+    kinds = _kinds(diff_props(src, tgt, merge_preview.UPDATE, _no_role),
+                   "Tags")
+    assert ("a", SegmentKind.ADDED) in kinds
+    assert ("c", SegmentKind.UNCHANGED) in kinds
+
+
+def test_unwritable_key_projection_shared_with_writer():
+    assert conflict.unwritable_props_keys("natural_classes") == (
+        "PhonemeGuids",)
+    result = diff_props({"PhonemeGuids": ["g1", "g2"]},
+                        {"PhonemeGuids": ["g2"]},
+                        merge_preview.UPDATE, _no_role,
+                        category="natural_classes")
+    kinds = _kinds(result, "PhonemeGuids")
+    assert not any(k is SegmentKind.ADDED for _t, k in kinds)
+    assert any(k is SegmentKind.NOTE for _t, k in kinds)
+
+
+def test_service_translates_generic_overwrite_via_conflict_mode():
+    from gramtrans.Lib.models import ConflictMode
+    svc = merge_preview.MergePreviewService(
+        None, None, conflict_modes={"pos": ConflictMode.UPDATE})
+    # No props fetch possible offline; translation is observable via the
+    # cache key the preview is stored under.
+    svc.preview_for("pos", "s" * 8, "t" * 8, "in_target", OVERWRITE)
+    assert ("pos", "s" * 8, "t" * 8, merge_preview.UPDATE) in (
+        svc._preview_cache)
+    # Explicit SIMILAR resolution stays OVERWRITE.
+    svc.preview_for("pos", "s" * 8, "t" * 8, "similar", OVERWRITE,
+                    explicit_mode=True)
+    assert ("pos", "s" * 8, "t" * 8, OVERWRITE) in svc._preview_cache

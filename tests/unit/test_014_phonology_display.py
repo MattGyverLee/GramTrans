@@ -41,7 +41,7 @@ class _StubService:
     def __init__(self):
         self._calls: list = []
 
-    def preview_for(self, category, source_guid, target_guid, status, mode, owner_guid=""):
+    def preview_for(self, category, source_guid, target_guid, status, mode, owner_guid="", explicit_mode=False):
         self._calls.append((category, source_guid, target_guid, status, mode))
         return _StubPreview()
 

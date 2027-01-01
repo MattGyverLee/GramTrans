@@ -55,8 +55,9 @@ else:
 class PreviewRequest:
     """UI-layer carrier built from a selected tree row.
 
-    ``mode`` MUST be one of OVERWRITE, MERGE_KEEP, NEW (never LINK_ONLY in
-    014 pane context — see module docstring).
+    ``mode`` is OVERWRITE / MERGE_KEEP / NEW from the page, or the
+    service's ConflictMode translation of a generic in-target OVERWRITE
+    (UPDATE / LINK_ONLY, issue #289) for non-resolvable rows.
     """
     category: str
     source_guid: str
@@ -89,6 +90,58 @@ def _action_to_mode(action: str) -> str:
         return _ACTION_TO_MODE[action]
     except KeyError:
         raise ValueError("unknown action: %r" % action)
+
+
+def preview_service_for_page(page, source, target):
+    """Build a page's MergePreviewService with live run context (#289).
+
+    Reads the wizard's Writing Systems page (``ws_mapping()`` +
+    ``ws_skip_choices()``) so the pane decides under the same WS mapping
+    and SKIP set the writer will use, and the per-category ConflictMode
+    defaults the plan assembly applies (``wizard_plan`` stamps
+    ``_DEFAULT_CONFLICT_MODES``), so an in-target item previews as
+    UPDATE/LINK rather than a hardcoded OVERWRITE. Read-only: no
+    conflict-mode control is added to any page (SC-008 preserved).
+    Standalone pages (no wizard / no WS page yet) get the identity
+    context, exactly the historical behaviour."""
+    ws_map = None
+    skipped_ws: tuple = ()
+    try:
+        wizard = page.wizard() if page is not None else None
+        ws_page = (wizard.page_writing_systems()
+                   if wizard is not None
+                   and hasattr(wizard, "page_writing_systems") else None)
+        if ws_page is not None and hasattr(ws_page, "ws_mapping"):
+            if __package__:
+                from ..ws_mapping import (
+                    operator_skipped_ws_tags, to_ws_map_dict)
+            else:
+                from ws_mapping import (  # type: ignore
+                    operator_skipped_ws_tags, to_ws_map_dict)
+            choices = (ws_page.ws_skip_choices()
+                       if hasattr(ws_page, "ws_skip_choices") else ())
+            ws_map = to_ws_map_dict(ws_page.ws_mapping(), choices) or None
+            skipped_ws = tuple(operator_skipped_ws_tags(choices))
+    except Exception:  # noqa: BLE001 -- pane context is best-effort
+        _log.debug("preview_service_for_page: WS context unavailable",
+                   exc_info=True)
+        ws_map, skipped_ws = None, ()
+    conflict_modes = {}
+    try:
+        if __package__:
+            from ..models import GrammarCategory, Selection
+        else:
+            from models import GrammarCategory, Selection  # type: ignore
+        selection = Selection(categories={})
+        conflict_modes = {
+            cat.value: selection.conflict_mode_for(cat)
+            for cat in GrammarCategory}
+    except Exception:  # noqa: BLE001 -- defaults are best-effort here
+        _log.debug("preview_service_for_page: conflict modes unavailable",
+                   exc_info=True)
+    return MergePreviewService(
+        source, target, ws_map=ws_map, skipped_ws=skipped_ws,
+        conflict_modes=conflict_modes)
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +310,7 @@ if _QT_AVAILABLE:
                 request.status,
                 request.mode,
                 request.owner_guid,
+                explicit_mode=request.resolvable,
             )
 
         # ------------------------------------------------------------------
@@ -293,6 +347,7 @@ if _QT_AVAILABLE:
                 request.status,
                 mode,
                 request.owner_guid,
+                explicit_mode=request.resolvable,
             )
 
         # ------------------------------------------------------------------
@@ -377,6 +432,7 @@ if _QT_AVAILABLE:
                 request.status,
                 new_mode,
                 request.owner_guid,
+                explicit_mode=True,  # user-chosen SIMILAR resolution
             )
 
         # ------------------------------------------------------------------
@@ -388,6 +444,7 @@ if _QT_AVAILABLE:
             status: str,
             mode: str,
             owner_guid: str = "",
+            explicit_mode: bool = False,
         ) -> None:
             """Call service.preview_for and set HTML on the browser."""
             if self._service is None:
@@ -395,7 +452,8 @@ if _QT_AVAILABLE:
                 return
             try:
                 preview = self._service.preview_for(
-                    category, source_guid, target_guid, status, mode, owner_guid
+                    category, source_guid, target_guid, status, mode,
+                    owner_guid, explicit_mode=explicit_mode
                 )
                 registry = self._registry
                 html_str = to_html(preview, registry)

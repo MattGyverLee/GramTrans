@@ -43,7 +43,8 @@ if __package__:
         build_rules_inventory,
     )
     from ..ws_fonts import WsFontRegistry
-    from .merge_preview_pane import MergePreviewPane, PreviewRequest
+    from .merge_preview_pane import (
+        MergePreviewPane, PreviewRequest, preview_service_for_page)
     from .wizard_page_base import _BlockPage, _ProjectHandlesMixin
     from .wizard_roles import (
         _CF_GUID_ROLE,
@@ -75,7 +76,8 @@ if __package__:
     from .ws_font_delegate import attach_ws_font_delegate, set_ws_runs
 else:
     from merge_preview import NEW, OVERWRITE, MergePreviewService  # type: ignore
-    from merge_preview_pane import MergePreviewPane, PreviewRequest  # type: ignore
+    from merge_preview_pane import (  # type: ignore
+        MergePreviewPane, PreviewRequest, preview_service_for_page)
     from models import GrammarCategory  # type: ignore
     from selection import (  # type: ignore
         build_entry_types_inventory,
@@ -185,7 +187,7 @@ class _PageCustomFields(_ProjectHandlesMixin, _BlockPage):
         source = self._get_source()
         if source is not None:
             target = self._get_target()
-            self._preview_service = MergePreviewService(source, target)
+            self._preview_service = preview_service_for_page(self, source, target)
             self._pane.set_context(
                 self._preview_service, WsFontRegistry.from_project(source), []
             )
@@ -519,7 +521,7 @@ class _PageRules(_ProjectHandlesMixin, _BlockPage):
         self._refresh_whole_block()
 
         # Feature 032 US1: per-rule preview pane (adhoc_compound_rules reader).
-        self._preview_service = MergePreviewService(source, target)
+        self._preview_service = preview_service_for_page(self, source, target)
         self._pane.set_context(
             self._preview_service, WsFontRegistry.from_project(source), []
         )
@@ -798,7 +800,7 @@ class _PagePhonology(_ProjectHandlesMixin, _BlockPage):
         self._refresh_whole_block()
 
         # T012: construct service and set pane context (FR-006)
-        self._preview_service = MergePreviewService(source, target)
+        self._preview_service = preview_service_for_page(self, source, target)
         self._pane.set_context(
             self._preview_service,
             WsFontRegistry.from_project(source),
@@ -1092,7 +1094,7 @@ class _PageEntryTypes(_ProjectHandlesMixin, _BlockPage):
         self._tree.itemChanged.connect(self._on_item_changed)
         self._refresh_whole_block()
 
-        self._preview_service = MergePreviewService(source, target)
+        self._preview_service = preview_service_for_page(self, source, target)
         self._pane.set_context(
             self._preview_service,
             WsFontRegistry.from_project(source),

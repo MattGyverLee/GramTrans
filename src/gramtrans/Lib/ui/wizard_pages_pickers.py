@@ -42,7 +42,9 @@ if __package__:
         mirror_check_state,
     )
     from ..ws_fonts import WsFontRegistry, WsRole
-    from .merge_preview_pane import MergePreviewPane, PreviewRequest, _action_to_mode
+    from .merge_preview_pane import (
+        MergePreviewPane, PreviewRequest, _action_to_mode,
+        preview_service_for_page)
     from .wizard_page_base import _FlowPage, _ProjectHandlesMixin
     from .wizard_roles import (
         _GUID_ROLE,
@@ -68,6 +70,7 @@ else:
         MergePreviewPane,
         PreviewRequest,
         _action_to_mode,
+        preview_service_for_page,
     )
     from models import GrammarCategory, Selection, SimilarResolution  # type: ignore
     from selection import (  # type: ignore
@@ -254,7 +257,7 @@ class _PageItemPicker(_ProjectHandlesMixin, _FlowPage):
             self._update_target_column(entry_guid, resolution)
 
         # T009: construct service and set pane context (FR-006)
-        self._preview_service = MergePreviewService(source, target)
+        self._preview_service = preview_service_for_page(self, source, target)
         candidates = self._candidate_list()
         self._pane.set_context(
             self._preview_service,
@@ -739,7 +742,7 @@ class _PageStemPicker(_ProjectHandlesMixin, _FlowPage):
             _carry_full_values_in_tooltips(self._stem_tree)   # T026 / FR-029b
         # Own preview service; stems carry no SIMILAR resolution combo (R5),
         # so the candidate list stays empty.  set_context() also clears.
-        self._preview_service = MergePreviewService(source, target)
+        self._preview_service = preview_service_for_page(self, source, target)
         self._stem_pane.set_context(self._preview_service, registry, [])
         self._stem_pane.clear()
         if self._stem_tree.receivers(self._stem_tree.currentItemChanged) == 0:

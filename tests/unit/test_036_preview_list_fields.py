@@ -268,7 +268,9 @@ class TestSequenceMemberText:
 
     def test_merge_keep_sequence_uses_str(self):
         pv = diff_props({"Members": ["p", "t"]}, {"Members": ["p"]}, MERGE_KEEP, _roles_of)
-        assert _texts(pv, "Members") == ["p", "t"]
+        # Issue #289: fill-gaps writes no sequence, so the source-only
+        # member is a not-applied note (member still rendered via str()).
+        assert _texts(pv, "Members") == ["p", "(source member not applied: t)"]
 
     def test_no_quote_characters_added_around_entries(self):
         for mode, tgt in ((NEW, None), (OVERWRITE, {"Members": ["z"]})):
@@ -306,7 +308,9 @@ class TestSequenceMemberText:
         )
         for mode, tgt in cases:
             pv = diff_props({"Members": [form]}, tgt, mode, _roles_of)
-            assert form in _texts(pv, "Members"), mode
+            # MERGE_KEEP renders the member inside the #289 not-applied
+            # note; every path must carry the form verbatim (str()).
+            assert any(form in text for text in _texts(pv, "Members")), mode
 
     def test_non_sequence_object_still_repred(self):
         """FR-045: only *sequence members* change.  A bare object on a scalar

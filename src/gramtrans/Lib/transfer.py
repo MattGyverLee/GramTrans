@@ -46,9 +46,9 @@ if __package__:
         strip_residue_props, residue_lines, restore_residue_history,
     )
     from .conflict import (
-        _deterministic_merge,
-        _MergeNotEligible,
+        apply_fill_gaps_semantic,
         apply_update_semantic,
+        unwritable_props_keys as _unwritable_props_keys,
         compute_disposition,
         ItemDisposition,
         _phoneme_env_field_diff_enabled,
@@ -94,9 +94,9 @@ else:
         strip_residue_props, residue_lines, restore_residue_history,
     )
     from conflict import (  # type: ignore
-        _deterministic_merge,
-        _MergeNotEligible,
+        apply_fill_gaps_semantic,
         apply_update_semantic,
+        unwritable_props_keys as _unwritable_props_keys,
         compute_disposition,
         ItemDisposition,
         _phoneme_env_field_diff_enabled,
@@ -397,23 +397,13 @@ def _ensure_171_subpass(exec_ctx, target, tag, exec_skips, post_pass_failures=No
             pass
 
 
-#: Issue #54: syncable keys `_execute_update_semantic` must not hand to the
-#: per-field `ApplySyncableProperties` write. `PhonemeGuids` is a list of
-#: SOURCE phoneme GUIDs; flexicon's base loop writes only multistring dicts
-#: and plain strings, so the "write" was a silent no-op that still counted as
-#: one field written on every run (measured live: `Vowels` reported
-#: "UPDATE applied (1 field(s) written)" on run 2 and never changed). Even a
-#: working write would be wrong here: a source GUID does not name a starter
-#: phoneme matched by natural key. Membership is wired by Deferred Links
-#: (``MATCHED_NC_SEGMENTS`` / ``deferred_links.apply``), which resolves each
-#: member properly.
+#: Issue #54/#289: the unwritable-keys table lives in conflict.py
+#: (`UNWRITABLE_PROPS_KEYS`) so writer and pane share it; this alias keeps
+#: the historical name for tests/callers. Keyed by GrammarCategory value.
 _UPDATE_UNWRITABLE_KEYS: dict = {
-    GrammarCategory.NATURAL_CLASSES: ("PhonemeGuids",),
-    # Issue #22: `Questions` is an aggregate read of QuestionsOS (owned
-    # ICmDomainQ objects). The base `ApplySyncableProperties` has no
-    # `item.Questions` to write, so leaving it in would force an UPDATE on
-    # every re-run and then be reported as a partial apply.
-    GrammarCategory.SEMANTIC_DOMAINS: ("Questions",),
+    _cat: _unwritable_props_keys(_cat)
+    for _cat in GrammarCategory
+    if _unwritable_props_keys(_cat)
 }
 
 
@@ -2489,7 +2479,7 @@ def _apply_merge_decisions(src_props, decisions, tgt_pre_props, run_id, category
 
     - TAKE_SOURCE: leave src_props[k] unchanged (Phase 1 default).
     - KEEP_TARGET: drop src_props[k] entirely (target's value survives).
-    - MERGE: replace src_props[k] with _deterministic_merge(tgt, src).
+    - MERGE: replace src_props[k] with the CONCAT decision value.
       On scalar values (_MergeNotEligible), fall back to TAKE_SOURCE +
       log a warning via the returned Skip-but-not-really mechanism
       (caller renders it via report_sink).
@@ -2519,13 +2509,13 @@ def _apply_merge_decisions(src_props, decisions, tgt_pre_props, run_id, category
             out.pop(k, None)
             continue
         if d.resolution == MergeResolution.MERGE:
+            # Issue #289: interactive MERGE is the CONCAT decision; scalar
+            # fallback to TAKE_SOURCE is inside decide_merge_write (R4).
             left = tgt_pre_props.get(k) if isinstance(tgt_pre_props, dict) else None
-            right = out.get(k)
-            try:
-                out[k] = _deterministic_merge(left, right, run_id)
-            except _MergeNotEligible:
-                # Scalar -- silently fall back to TAKE_SOURCE per R4.
-                pass
+            decision = decide_merge_write(
+                {k: out.get(k)}, {k: left}, MergeWriteMode.CONCAT,
+                run_id=run_id)
+            out[k] = decision.write_for(k, out.get(k))
             continue
         if d.resolution == MergeResolution.SKIP:
             out.pop(k, None)
@@ -2889,10 +2879,22 @@ def _execute_overwrite_identity_remap(
     tgt_pre_props = strip_residue_props(target.LexEntry.GetSyncableProperties(tgt_entry))
     _ws_map = getattr(context, "_ws_map", None)
     src_props = _read_syncable_props(source.LexEntry, src_entry, _ws_map)
-    target.LexEntry.ApplySyncableProperties(
-        tgt_entry, src_props,
-        fill_gaps=fill_gaps, ws_map=_ws_map,
-    )
+    if fill_gaps:
+        # Issue #289: SIMILAR merge applies the FILL_GAPS decision the pane
+        # renders, not flexicon fill_gaps=True re-deciding.
+        apply_fill_gaps_semantic(
+            src_props, tgt_pre_props, target.LexEntry, tgt_entry,
+            ws_map=_ws_map, report_sink=report_sink,
+            label=f"[similar-merge] guid={src_guid[:8]}",
+            dropped=dropped, context=context,
+            category=overwrite.category, owner_kind="LexEntry",
+            owner_guid=src_guid,
+            owner_label=(getattr(overwrite, "summary", "") or "").strip()
+            or src_guid)
+    else:
+        target.LexEntry.ApplySyncableProperties(
+            tgt_entry, src_props, ws_map=_ws_map,
+        )
     cache = target.Cache
     apply_residue(tgt_entry, cache.DefaultAnalWs, tag.with_snapshot(tgt_pre_props))
     report_sink.Info(f"  LexEntry identity-remap overwritten  guid={src_guid}")
@@ -4970,7 +4972,7 @@ def _execute_update_semantic(overwrite, source, target, report_sink, tag: Import
         _write_ws_map = ws_map
         # Issue #54: drop keys the per-field writer cannot carry, so they
         # neither force an UPDATE nor count as "written" on every run.
-        for _key in _UPDATE_UNWRITABLE_KEYS.get(cat, ()):
+        for _key in _unwritable_props_keys(cat):
             src_props.pop(_key, None)
             tgt_props.pop(_key, None)
         if cat in _UPDATE_TARGET_SPACE_CATEGORIES:
@@ -5738,10 +5740,20 @@ def _execute_overwrite(overwrite, source, target, report_sink, tag: ImportResidu
             src_props, tgt_pre_props, tag, log,
             cat, overwrite.target_guid, tag.run_id,
         )
-        target.LexEntry.ApplySyncableProperties(
-            tgt_entry, src_props, ws_map=ws_map,
-            fill_gaps=(getattr(overwrite, "write_mode", "overwrite") == "merge"),
-        )
+        if getattr(overwrite, "write_mode", "overwrite") == "merge":
+            # Issue #289: FILL_GAPS decision, not flexicon fill_gaps=True.
+            apply_fill_gaps_semantic(
+                src_props, tgt_pre_props, target.LexEntry, tgt_entry,
+                ws_map=ws_map, report_sink=report_sink,
+                label=f"[merge] guid={src_guid[:8]}",
+                dropped=dropped, context=context, category=cat,
+                owner_kind="LexEntry", owner_guid=src_guid,
+                owner_label=(getattr(overwrite, "summary", "") or "").strip()
+                or src_guid, skipped_ws=skipped_ws)
+        else:
+            target.LexEntry.ApplySyncableProperties(
+                tgt_entry, src_props, ws_map=ws_map,
+            )
         # Route the stripped fields through the SAME generic resolver the
         # ADD/closure path uses (LINK/CREATE+ancestors/UPDATE/REPORT_DROPPED)
         # -- an empty/unset source value is a documented no-op there
@@ -6435,7 +6447,14 @@ def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
     _unresolved = object()
     tsu = _unresolved
 
-    filled_count = 0
+    # Issue #289: read every slot first, decide once with
+    # decide_merge_write(FILL_GAPS) -- the decision the pane renders --
+    # then write exactly the decided alternatives. The one empty
+    # definition now governs here too: a whitespace/"***" target slot is
+    # empty and fills; a whitespace source slot never writes.
+    _src_props: dict = {}
+    _tgt_props: dict = {}
+    _slot_handles: dict = {}  # (field, src_ws_id) -> (tgt_ms, tgt_handle)
     for field_name in ("Name", "Abbreviation", "Description"):
         src_ms = getattr(src_obj, field_name, None)
         tgt_ms = getattr(tgt_obj, field_name, None)
@@ -6465,10 +6484,23 @@ def _execute_gold_reserved_merge(overwrite, source, target, report_sink,
                       f"({type(exc).__name__}: {exc}); slot treated "
                       "as empty for the merge fill")
                 tgt_text = None
-            if tgt_text:
-                # Non-empty target slot: conflict (already reported at plan time).
-                continue
-            # Empty target slot -> fill it.
+            _src_props.setdefault(field_name, {})[_ws_id] = src_text
+            _tgt_props.setdefault(field_name, {})[
+                ws_map.get(_ws_id, _ws_id)] = tgt_text
+            _slot_handles[(field_name, _ws_id)] = (tgt_ms, tgt_handle)
+
+    _decision = decide_merge_write(
+        _src_props, _tgt_props, MergeWriteMode.FILL_GAPS, ws_map=ws_map)
+    filled_count = 0
+    # Preserve the historical Name/Abbreviation/Description write order;
+    # the decision's writes are field-name sorted.
+    _decided = dict(_decision.writes)
+    for field_name in ("Name", "Abbreviation", "Description"):
+        _delta = _decided.get(field_name)
+        if not _delta:
+            continue
+        for _ws_id, src_text in (_delta or {}).items():
+            tgt_ms, tgt_handle = _slot_handles[(field_name, _ws_id)]
             is_live = _is_dotnet_object(tgt_ms)
             if is_live and tsu is _unresolved:
                 try:

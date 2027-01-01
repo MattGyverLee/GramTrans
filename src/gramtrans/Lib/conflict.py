@@ -1002,12 +1002,40 @@ def _unapplied_parts(key, written, readback, ws_map=None):
     return "" if _text_eq(written, got) else "read-back value differs"
 
 
+#: Syncable-props keys the per-field writer cannot carry, by category value
+#: (issue #54/#22; moved here from transfer.py for #289 so the pane's
+#: unwritable-key projection and the writer share one table).
+#: ``PhonemeGuids`` is a list of SOURCE phoneme GUIDs -- flexicon's base loop
+#: cannot write it and a source GUID does not name a natural-key-matched
+#: starter phoneme; membership is wired by Deferred Links. ``Questions`` is
+#: an aggregate read of QuestionsOS with no writable ``item.Questions``.
+#: Keys are GrammarCategory values (strings) so this module needs no
+#: category enum import at table-definition time.
+UNWRITABLE_PROPS_KEYS: dict = {
+    "natural_classes": ("PhonemeGuids",),
+    "semantic_domains": ("Questions",),
+}
+
+
+def unwritable_props_keys(category) -> tuple:
+    """Unwritable props keys for a category (enum, value string, or None)."""
+    key = getattr(category, "value", category)
+    return UNWRITABLE_PROPS_KEYS.get(str(key or ""), ())
+
+
 def apply_update_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
                           ws_map=None, report_sink=None, label: str = "",
                           dropped=None, context=None, exec_skips=None,
                           category=None, owner_kind="", owner_guid="",
-                          owner_label="") -> int:
-    """Apply the real Merge (UPDATE) write semantic (022 FR-003, issue #22).
+                          owner_label="", _mode=None, skipped_ws=(),
+                          keep_fields=()) -> int:
+    """Apply the real Merge (UPDATE) decision (022 FR-003, issue #22).
+
+    Issue #289: ``_mode`` selects another ``MergeWriteMode`` decision to
+    apply through the same per-field write + read-back verification
+    (``apply_fill_gaps_semantic`` is the public FILL_GAPS entry); the
+    decision object is ``decide_merge_write`` either way, so SIMILAR/GOLD
+    executors no longer re-decide via flexicon ``fill_gaps=True``.
 
     Writes exactly :func:`compute_merge_fillable`'s delta, field by field:
     the SOURCE keys drive (a key the target dict omits is an empty target
@@ -1075,7 +1103,9 @@ def apply_update_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
     # Issue #289: the writer applies the same decision object the pane
     # renders, rather than a writer-private derivation of it.
     decision = decide_merge_write(
-        src_props, tgt_props, MergeWriteMode.UPDATE, ws_map=ws_map)
+        src_props, tgt_props,
+        _mode if _mode is not None else MergeWriteMode.UPDATE,
+        ws_map=ws_map, skipped_ws=skipped_ws, keep_fields=keep_fields)
     for key, value in decision.writes:
         try:
             ops.ApplySyncableProperties(tgt_obj, {key: value}, ws_map=ws_map)
@@ -1125,6 +1155,29 @@ def apply_update_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
         else:
             written += 1
     return written
+
+
+def apply_fill_gaps_semantic(src_props: dict, tgt_props: dict, ops, tgt_obj,
+                             ws_map=None, report_sink=None, label: str = "",
+                             dropped=None, context=None, exec_skips=None,
+                             category=None, owner_kind="", owner_guid="",
+                             owner_label="", skipped_ws=(),
+                             keep_fields=()) -> int:
+    """Apply the FILL_GAPS (SIMILAR/GOLD merge) decision (issue #289).
+
+    Same per-field write + read-back verification as
+    :func:`apply_update_semantic`, deciding via
+    ``decide_merge_write(..., MergeWriteMode.FILL_GAPS)`` -- the decision
+    the pane renders for MERGE_KEEP -- instead of handing the whole props
+    dict to flexicon ``ApplySyncableProperties(fill_gaps=True)`` to
+    re-decide with its own empty definition."""
+    return apply_update_semantic(
+        src_props, tgt_props, ops, tgt_obj, ws_map=ws_map,
+        report_sink=report_sink, label=label, dropped=dropped,
+        context=context, exec_skips=exec_skips, category=category,
+        owner_kind=owner_kind, owner_guid=owner_guid,
+        owner_label=owner_label, _mode=MergeWriteMode.FILL_GAPS,
+        skipped_ws=skipped_ws, keep_fields=keep_fields)
 
 
 # ============================================================================
@@ -1499,6 +1552,12 @@ class MergeWriteMode(str, Enum):
     NEW = "new"
     """Create: every non-empty source field is a write."""
 
+    CONCAT = "concat"
+    """Interactive MERGE resolution (research R4): target and source text
+    are concatenated with a run separator (sequences union); a scalar pair
+    falls back to TAKE_SOURCE. Named apart from UPDATE/FILL_GAPS so the
+    bare word "merge" stays rejected."""
+
 
 @dataclass(frozen=True)
 class MergeWriteDecision:
@@ -1542,6 +1601,7 @@ _MERGE_WRITE_MODE_ALIASES = {
     "new": MergeWriteMode.NEW,
     "add_new": MergeWriteMode.NEW,
     "add": MergeWriteMode.NEW,
+    "concat": MergeWriteMode.CONCAT,
 }
 
 
@@ -1643,7 +1703,8 @@ def _overwrite_write_delta(src_val, tgt_val, ws_map=None, skipped=()):
 
 
 def decide_merge_write(src_props, tgt_props, mode, ws_map=None,
-                       skipped_ws=(), keep_fields=()) -> MergeWriteDecision:
+                       skipped_ws=(), keep_fields=(),
+                       run_id="") -> MergeWriteDecision:
     """Decide the field writes + blankings for one source/target props pair.
 
     This is the ONE decision the writer applies and the pane renders
@@ -1664,6 +1725,18 @@ def decide_merge_write(src_props, tgt_props, mode, ws_map=None,
 
     if write_mode is MergeWriteMode.LINK:
         return MergeWriteDecision(mode=write_mode)
+    if write_mode is MergeWriteMode.CONCAT:
+        writes = []
+        for field in sorted(src):
+            if field in keep:
+                continue
+            try:
+                value = _deterministic_merge(tgt.get(field), src[field],
+                                             run_id)
+            except _MergeNotEligible:
+                value = src[field]  # R4 scalar fallback: TAKE_SOURCE
+            writes.append((field, value))
+        return MergeWriteDecision(mode=write_mode, writes=tuple(writes))
     if write_mode is MergeWriteMode.NEW:
         return MergeWriteDecision(
             mode=write_mode,

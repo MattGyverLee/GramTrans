@@ -30,7 +30,8 @@ if __package__:
     from ..models import GrammarCategory
     from ..selection import build_deps_inventory, build_skeleton_inventory
     from ..ws_fonts import WsFontRegistry, WsRole
-    from .merge_preview_pane import MergePreviewPane, PreviewRequest
+    from .merge_preview_pane import (
+        MergePreviewPane, PreviewRequest, preview_service_for_page)
     from .wizard_page_base import _FlowPage, _PickDerivedMixin, _ProjectHandlesMixin
     from .wizard_roles import (
         _DEPS_CAT_ROLE,
@@ -54,7 +55,8 @@ if __package__:
     from .ws_font_delegate import attach_ws_font_delegate, set_ws_runs
 else:
     from merge_preview import NEW, OVERWRITE, MergePreviewService  # type: ignore
-    from merge_preview_pane import MergePreviewPane, PreviewRequest  # type: ignore
+    from merge_preview_pane import (  # type: ignore
+        MergePreviewPane, PreviewRequest, preview_service_for_page)
     from models import GrammarCategory  # type: ignore
     from selection import build_deps_inventory, build_skeleton_inventory  # type: ignore
     from wizard_page_base import _FlowPage, _PickDerivedMixin, _ProjectHandlesMixin  # type: ignore
@@ -197,7 +199,7 @@ class _PageSkeleton(_PickDerivedMixin, _ProjectHandlesMixin, _FlowPage):
         self._tree.itemChanged.connect(self._on_item_changed)
 
         # T013: construct service and set pane context (FR-006)
-        self._preview_service = MergePreviewService(source, target)
+        self._preview_service = preview_service_for_page(self, source, target)
         self._pane.set_context(
             self._preview_service,
             WsFontRegistry.from_project(source),
@@ -708,7 +710,7 @@ class _PageGramDeps(_PickDerivedMixin, _ProjectHandlesMixin, _FlowPage):
             self._tree.resizeColumnToContents(col)
 
         # T014: construct service and set pane context (FR-006)
-        self._preview_service = MergePreviewService(source, target)
+        self._preview_service = preview_service_for_page(self, source, target)
         self._pane.set_context(
             self._preview_service,
             WsFontRegistry.from_project(source),
