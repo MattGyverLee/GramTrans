@@ -549,11 +549,13 @@ def execute(plan: RunPlan, source, target, report_sink, tag: ImportResidueTag,
     # leaf-dispatch/closure walks -- the SAME dict object both places.
     if __package__:
         from .references import index_planned_reference_decisions as _index_planned
+        from .references import planned_record_holders as _planned_holders
     else:
         from references import index_planned_reference_decisions as _index_planned  # type: ignore
-    _planned_reference_decisions = _index_planned(
-        list(getattr(plan, "actions", ()) or ())
-        + list(getattr(plan, "overwrites", ()) or ()))
+        from references import planned_record_holders as _planned_holders  # type: ignore
+    # Issue #287 remainder: holders include the text/wordform plan tree and
+    # reversal decisions, not just actions/overwrites.
+    _planned_reference_decisions = _index_planned(_planned_holders(plan))
     try:
         object.__setattr__(
             plan.context, "_planned_reference_decisions",

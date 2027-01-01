@@ -1047,6 +1047,13 @@ def _walk_paragraphs(source_text, source, target, ctx, ws_map, tgt_ws_ids,
                 alignment=alignment,
                 tag_decisions=tag_decisions,
                 tag_source_guids=tag_source_guids,
+                # Issue #287: flat tag records (owner = ITextTag GUID, as
+                # _decide_segment_tags stamped the decide) for Move to apply.
+                reference_decisions=tuple(
+                    _references.reference_decision_record(
+                        "TextTag", tag_guid, _tag_spec(), decision)
+                    for decision, tag_guid in zip(
+                        tag_decisions, tag_source_guids)),
             ))
         para_plans.append(ParagraphPlan(
             source_guid=para_guid,
@@ -1272,6 +1279,12 @@ def plan_texts(selection, source, target, ctx, resolver_cache, dropped) -> List:
             abbreviation=abbrev,
             source_text=source_text_str,
             is_translated=is_translated,
+            # Issue #287: flat genre records (owner = text GUID, as
+            # _decide_genres stamped the decide) for Move to apply.
+            reference_decisions=tuple(
+                _references.reference_decision_record(
+                    "Text", src_guid or "?", _genre_spec(), decision)
+                for decision in genre_decisions),
         ))
     _log.debug("plan_texts: built %d text plan(s) (picks=%d)", len(plans), len(picks))
     return plans
@@ -1638,14 +1651,26 @@ def _resolve_or_create_text_ex(plan, text_ops, ws_map, tgt_id2h, dropped, ctx=No
 
 def _rebind_or_drop(decision, target, spec, resolver_cache, source, dropped,
                     owner_kind, owner_guid, field_name, ctx=None):
-    """Issue #146: re-decide a Preview-planned LINK against Move's cache.
-    Returns the rebound decision, or None after appending a DroppedItemRecord
-    when the rebind raises or yields nothing -- never a silent fall-back to the
-    target-less placeholder."""
+    """Issue #287: apply Preview's planned record for this decision when
+    the run context carries one (`decide_or_planned` -- refusals verbatim,
+    planned LINK/UPDATE rebound by GUID, absent target = stale-plan
+    REPORT_DROPPED, never re-decided into CREATE). With no record
+    (hand-built plan / planner fail-soft) fall back to the stored
+    decision's issue-#146 rebind. Returns the decision to apply, or None
+    after appending a DroppedItemRecord when resolution raises or yields
+    nothing -- never a silent fall-back to the target-less placeholder."""
+    src_item = getattr(decision, "source_item", None)
     try:
-        rebound = _references.rebind_planned_link(
-            decision, target, spec, resolver_cache, source,
-            owner_guid=owner_guid or "", owner_label="", dropped=dropped)
+        if _references.planned_record_for(
+                ctx, owner_guid or "", spec.field_name, src_item) is not None:
+            rebound = _references.decide_or_planned(
+                src_item, target, spec, resolver_cache, source=source,
+                owner_guid=owner_guid or "", owner_label="",
+                dropped=dropped, context=ctx)
+        else:
+            rebound = _references.rebind_planned_link(
+                decision, target, spec, resolver_cache, source,
+                owner_guid=owner_guid or "", owner_label="", dropped=dropped)
     except Exception as e:
         _log.warning("texts.apply: rebind of planned %s link failed: %s: %s",
                      field_name, type(e).__name__, e)

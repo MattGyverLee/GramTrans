@@ -4537,6 +4537,10 @@ class ReversalDecision:
     dropped_sense_members: tuple = ()
     reversal_form_alts: dict = field(default_factory=dict)
     sub_entry_decisions: tuple = ()
+    # Issue #287: flat record of `pos_decision` (0/1 entries), indexed by
+    # transfer.execute so Move's re-plan applies Preview's decision via
+    # references.decide_or_planned instead of re-deciding PartOfSpeechRA.
+    reference_decisions: tuple = ()  # tuple[ReferenceDecisionRecord, ...]
 
 
 # ============================================================================
@@ -5306,6 +5310,10 @@ class AnalysisPlan:
     morph_bundles: tuple = ()  # tuple[MorphBundlePlan, ...]
     glosses: tuple = ()        # tuple[GlossPlan, ...] — human-evaluated only
     needs_review: bool = False  # True iff an approve lost >=1 morpheme reference
+    # Issue #287: flat record of `category_decision` (0/1 entries; the
+    # POST-downgrade decision, CREATE already suppressed), indexed by
+    # transfer.execute so Move applies it via decide_or_planned.
+    reference_decisions: tuple = ()  # tuple[ReferenceDecisionRecord, ...]
 
 
 @dataclass(frozen=True)
@@ -5345,6 +5353,10 @@ class SegmentPlan:
     # (see specs/033-guid-preservation/TODO.md, "how the worst bug got in").
     # An absent/short entry MINTS rather than falling back to another GUID.
     tag_source_guids: tuple = ()
+    # Issue #287: flat records of `tag_decisions`, parallel in spirit (owner
+    # = source ITextTag GUID, field TagRA), indexed by transfer.execute so
+    # Move applies them via decide_or_planned instead of re-deciding.
+    reference_decisions: tuple = ()  # tuple[ReferenceDecisionRecord, ...]
 
 
 @dataclass(frozen=True)
@@ -5376,6 +5388,10 @@ class TextTransferPlan:
     abbreviation: str = ""
     source_text: str = ""      # IText.Source (renamed to avoid clashing with source_guid)
     is_translated: Optional[bool] = None
+    # Issue #287: flat records of `genre_decisions` (owner = text GUID,
+    # field GenresRC), indexed by transfer.execute so Move applies them
+    # via decide_or_planned instead of re-deciding.
+    reference_decisions: tuple = ()  # tuple[ReferenceDecisionRecord, ...]
 
 
 @dataclass(frozen=True)

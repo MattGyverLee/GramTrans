@@ -30,6 +30,7 @@ if __package__:
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecision,
+        ReferenceDecisionRecord,
         ReferenceFieldSpec,
         dropped_dedup_key,
     )
@@ -45,6 +46,7 @@ else:
         ReferenceAction,
         ReferenceCardinality,
         ReferenceDecision,
+        ReferenceDecisionRecord,
         ReferenceFieldSpec,
         dropped_dedup_key,
     )
@@ -907,11 +909,15 @@ def rebind_planned_link(decision, target, spec, cache, source=None,
 # target changed in between, and vice versa).
 #
 # `transfer.execute` indexes the plan's records onto the run context
-# (`context._planned_reference_decisions`); the Move-side resolver call
-# sites (`categories._apply_reference_fields`, `owned._apply_child_refs`,
-# `owned._create_owner_plus_type_child`) go through `decide_or_planned`,
-# which reconstructs the planned decision instead of re-deciding when a
-# record exists for (owner, field, item).
+# (`context._planned_reference_decisions`, holders via
+# `planned_record_holders`: actions/overwrites + text/wordform plan tree +
+# reversal decisions); every Move-side resolver call site goes through
+# `decide_or_planned` / `planned_record_for` -- categories (reference
+# fields, thesaurus, appendixes), owned child refs, texts genres/tags,
+# wordform CategoryRA, reversal PartOfSpeechRA -- reconstructing the
+# planned decision instead of re-deciding when a record exists for
+# (owner, field, item). Sites that also carry a stored live decision fall
+# back to that stored decision (not a fresh decide) when no record exists.
 #
 # Reconstruction is sound without live objects because `decide_reference`
 # is GUID-keyed: LINK/UPDATE target items are rebound by GUID from the
@@ -964,8 +970,15 @@ def index_planned_reference_decisions(plan_items) -> dict:
     return index
 
 
-def _planned_record_for(context, owner_guid, spec, source_item):
-    """The planned record for this (owner, field, item), or None."""
+def planned_record_for(context, owner_guid, field_name, source_item):
+    """The planned record for this (owner, field, item), or None.
+
+    Public (issue #287 remainder): Move sites that ALSO carry a stored
+    live decision (texts genres/tags, wordform CategoryRA, reversal
+    PartOfSpeechRA) check this first -- a record means Preview decided
+    and Move must apply it; no record means fall back to the stored
+    decision's existing path, never a fresh decide that would discard
+    what the planner already settled."""
     if context is None or source_item is None:
         return None
     index = getattr(context, PLANNED_REFERENCE_DECISIONS_KEY, None)
@@ -973,10 +986,62 @@ def _planned_record_for(context, owner_guid, spec, source_item):
         return None
     key = (
         (owner_guid or "").lower(),
-        spec.field_name,
+        field_name,
         _guid_str(source_item),
     )
     return index.get(key)
+
+
+def _planned_record_for(context, owner_guid, spec, source_item):
+    return planned_record_for(context, owner_guid, spec.field_name, source_item)
+
+
+def reference_decision_record(owner_kind, owner_guid, spec, decision):
+    """Flatten one `ReferenceDecision` into a `ReferenceDecisionRecord`
+    (issue #287: the ONE record builder every planner uses -- categories,
+    texts, wordforms, reversals, thesaurus -- so `target_guid`/`reason`/
+    `planned` are captured identically and Move can apply, not re-decide).
+    No live LCM refs retained."""
+    src_item = getattr(decision, "source_item", None)
+    target_item = getattr(decision, "target_item", None)
+    dropped_rec = getattr(decision, "dropped", None)
+    return ReferenceDecisionRecord(
+        owner_kind=owner_kind,
+        owner_guid=owner_guid,
+        field_name=spec.field_name,
+        action=decision.action,
+        item_name=_item_label(src_item) if src_item is not None else "",
+        item_guid=_guid_str(src_item) if src_item is not None else "",
+        planned=bool(getattr(decision, "planned", False)),
+        target_guid=_guid_str(target_item) if target_item is not None else "",
+        reason=getattr(dropped_rec, "reason", "") or "",
+    )
+
+
+def planned_record_holders(plan) -> list:
+    """Every object on `plan` carrying `reference_decisions` records, for
+    `index_planned_reference_decisions` (issue #287 remainder): actions +
+    overwrites, plus the text/wordform plan tree (genres on the text plan,
+    tags on segment plans, CategoryRA on analysis plans) and the reversal
+    decision tree (PartOfSpeechRA, recursive sub-entries). Duck-typed so
+    hand-built plans without the new fields index exactly as before."""
+    holders = list(getattr(plan, "actions", ()) or ())
+    holders += list(getattr(plan, "overwrites", ()) or ())
+    for text_plan in getattr(plan, "text_plans", ()) or ():
+        holders.append(text_plan)
+        for para in getattr(text_plan, "paragraphs", ()) or ():
+            for seg in getattr(para, "segments", ()) or ():
+                holders.append(seg)
+                holders.extend(getattr(seg, "analyses", ()) or ())
+
+    def _walk_reversal(decision):
+        holders.append(decision)
+        for sub in getattr(decision, "sub_entry_decisions", ()) or ():
+            _walk_reversal(sub)
+
+    for reversal in getattr(plan, "reversal_decisions", ()) or ():
+        _walk_reversal(reversal)
+    return holders
 
 
 def decision_from_planned_record(record, source_item, target, spec, cache,
@@ -2414,9 +2479,29 @@ def resolve_thesaurus_item(src_item, target, cache: dict, source=None,
       the synthetic `spec` (FR-004). Never raises on discovery/mirror.
 
     `owner_guid` / `owner_label` / `dropped` (issue #285): forwarded so every
-    drop is already owned and collected exactly once at the writer."""
+    drop is already owned and collected exactly once at the writer.
+
+    Issue #287 remainder: on Move (`context` carries the planned-record
+    index) Preview's recorded decision is APPLIED via `decide_or_planned`,
+    never re-decided -- including a REPORT_DROPPED for an unmirrorable
+    owning list, which stands verbatim even if the list has since become
+    mirrorable. No record (Preview itself, or an item Preview never saw)
+    decides fresh exactly as before."""
     if src_item is None:
         return None, None
+    record = planned_record_for(context, owner_guid, "ThesaurusItemsRC", src_item)
+    if record is not None and record.action == ReferenceAction.REPORT_DROPPED \
+            and not (getattr(record, "target_guid", "") or ""):
+        # Preview refusal with no spec to reconstruct through (owning list
+        # undiscoverable/unmirrorable, or diverged with no target): re-emit
+        # it verbatim instead of retrying discovery/mirror/create.
+        return _thesaurus_drop(
+            src_item,
+            getattr(record, "reason", "")
+            or "planned REPORT_DROPPED: Preview refusal preserved on Move",
+            owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+            context=context,
+        ), None
     src_list = discover_owning_possibility_list(src_item)
     if src_list is None:
         return _thesaurus_drop(
@@ -2436,7 +2521,7 @@ def resolve_thesaurus_item(src_item, target, cache: dict, source=None,
             context=context,
         ), None
     spec = build_thesaurus_spec(tgt_list)
-    return decide_reference(
+    return decide_or_planned(
         src_item, target, spec, cache, source=source,
         owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
         context=context,

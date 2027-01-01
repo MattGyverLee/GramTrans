@@ -12224,7 +12224,10 @@ def _resolve_sense_appendixes(
     target owns it, REPORT_DROPPED when it does not -- in BOTH modes (issue
     #116). Preview attaches them to `PlannedAction.reference_decisions`, the
     same way `_decide_reference_fields` records the 024 fields, so the user
-    sees each LINK before Move writes (Principle III); Move ignores them.
+    sees each LINK before Move writes (Principle III). Issue #287: Move
+    APPLIES the planned record when the run context carries one -- a planned
+    refusal stands even if the appendix has since appeared in the target,
+    and a planned LINK whose appendix vanished is a stale-plan drop.
     Never raises (fail-soft)."""
     owner_guid = _guid_str_from(src_sense)
     owner_label = _owner_label_for("LexSense", src_sense)
@@ -12234,9 +12237,25 @@ def _resolve_sense_appendixes(
         # `LexAppendix` has no `.Name`; label it by a snippet of its own
         # contents so neither the report nor Preview is GUID-only (issue #42).
         label = _appendix_label(src_ap)
+        # Issue #287: planned record wins over a fresh ownership scan.
+        if __package__:
+            from . import references as _references
+        else:
+            import references as _references  # type: ignore
+        planned = _references.planned_record_for(
+            context, owner_guid, "AppendixesRC", src_ap)
         scan_errors: list = []
         tgt_ap = _target_appendix_by_guid(target, guid, errors=scan_errors)
-        if tgt_ap is None:
+        if planned is not None and (
+                planned.action == ReferenceAction.REPORT_DROPPED
+                or tgt_ap is None):
+            if planned.action == ReferenceAction.REPORT_DROPPED:
+                reason = (getattr(planned, "reason", "")
+                          or _appendix_drop_reason(scan_errors))
+            else:
+                reason = (
+                    f"planned {planned.action.value} target absent at "
+                    "Move time; not re-decided (stale plan -- re-run Preview)")
             _report_entry_closure_create_failure(
                 dropped,
                 DroppedItemRecord(
@@ -12246,7 +12265,7 @@ def _resolve_sense_appendixes(
                     field_name="AppendixesRC",
                     item_name=label,
                     item_guid=guid,
-                    reason=_appendix_drop_reason(scan_errors),
+                    reason=reason,
                 ),
                 context,
             )
@@ -12254,12 +12273,33 @@ def _resolve_sense_appendixes(
                 owner_kind="LexSense", owner_guid=owner_guid,
                 field_name="AppendixesRC",
                 action=ReferenceAction.REPORT_DROPPED,
-                item_name=label, item_guid=guid))
+                item_name=label, item_guid=guid, reason=reason))
+            continue
+        if tgt_ap is None:
+            reason = _appendix_drop_reason(scan_errors)
+            _report_entry_closure_create_failure(
+                dropped,
+                DroppedItemRecord(
+                    owner_kind="LexSense",
+                    owner_guid=owner_guid,
+                    owner_label=owner_label,
+                    field_name="AppendixesRC",
+                    item_name=label,
+                    item_guid=guid,
+                    reason=reason,
+                ),
+                context,
+            )
+            records.append(ReferenceDecisionRecord(
+                owner_kind="LexSense", owner_guid=owner_guid,
+                field_name="AppendixesRC",
+                action=ReferenceAction.REPORT_DROPPED,
+                item_name=label, item_guid=guid, reason=reason))
             continue
         records.append(ReferenceDecisionRecord(
             owner_kind="LexSense", owner_guid=owner_guid,
             field_name="AppendixesRC", action=ReferenceAction.LINK,
-            item_name=label, item_guid=guid))
+            item_name=label, item_guid=guid, target_guid=guid))
         if new_sense is None:
             continue  # Preview: the LINK is recorded above; no write
         coll = getattr(new_sense, "AppendixesRC", None)
@@ -12366,8 +12406,9 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
     ancestors a CREATE will also create in `new_ancestors` -- in BOTH modes
     (issue #116). Preview attaches them to `PlannedAction.reference_decisions`
     so the user sees, before Move, which possibility-list items will be
-    created in their project (Principle III); Move ignores them. Never raises
-    (fail-soft)."""
+    created in their project (Principle III); Move APPLIES them via
+    `resolve_thesaurus_item`'s planned-record path (issue #287). Never
+    raises (fail-soft)."""
     if __package__:
         from . import references as _references
     else:
@@ -12389,7 +12430,11 @@ def _resolve_sense_thesaurus_items(src_sense, new_sense, target, resolver_cache,
                 owner_kind="LexSense", owner_guid=owner_guid,
                 field_name="ThesaurusItemsRC", action=decision.action,
                 item_name=_references._item_label(src_item),
-                item_guid=_guid_str_from(src_item)))
+                item_guid=_guid_str_from(src_item),
+                # Issue #287: Move re-emits this refusal verbatim instead
+                # of retrying discovery/mirror (resolve_thesaurus_item).
+                reason=getattr(getattr(decision, "dropped", None),
+                               "reason", "") or ""))
             continue
         record = _reference_decision_record("LexSense", owner_guid, spec, decision)
         if decision.action == ReferenceAction.CREATE:
