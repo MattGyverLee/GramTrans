@@ -39,10 +39,14 @@ active target writing system that an active-only read-back can see. A
 stored-but-inactive target alternative that no mapping routes to is not
 transfer content and must not force UPDATE dispositions.
 
-Nested structures (e.g. example ``TranslationsOC`` rows) are not filtered:
-only top-level ``{ws_id: text}`` dicts are multistrings at this seam.
-flexicon drops a SKIPped/unmapped nested alternative on apply, and the
-per-writing-system loss record covers the reporting.
+Nested structures (e.g. example ``TranslationsOC`` rows) are filtered
+the same way, recursively: a nested dict is recognised as a multistring
+only when at least one key is a KNOWN writing-system tag (the source
+store's ids, active or stored-inactive). That guard is what keeps
+structural dicts -- ``{"FeatureGuid": ..., "ValueGuid": ...}`` specs,
+whose keys are field names, not tags -- from being mistaken for
+multistrings and emptied. A nested multistring whose every tag is
+unknown to the store is left untouched rather than guessed away.
 """
 from __future__ import annotations
 
@@ -113,6 +117,23 @@ def _active_ws_ids(ops):
     return None
 
 
+def _stored_ws_ids(ops):
+    """Lower-cased ids of every WS in the source store (active +
+    stored-inactive), or None when unreadable. This is the known-tag
+    set nested-multistring recognition keys off (see module docstring):
+    without it, a nested multistring holding ONLY an unmapped inactive
+    alternative could not be told apart from a structural dict."""
+    for attr in ("project", "_project", "_target_project"):
+        proj = getattr(ops, attr, None)
+        if proj is None:
+            continue
+        defs = project_ws_defs(proj, include_stored_inactive=True)
+        ids = {str(w.Id).lower() for w in defs if getattr(w, "Id", None)}
+        if ids:
+            return ids
+    return None
+
+
 def _normalize_ws_map(ws_map):
     """Accept a ``{source: target}`` dict, a WSMapping, or None."""
     if ws_map is None or isinstance(ws_map, dict):
@@ -122,36 +143,62 @@ def _normalize_ws_map(ws_map):
     return None
 
 
-def filter_props_to_carried_ws(props, active_ids, ws_map):
-    """Drop top-level multistring alternatives this run will not carry.
+def filter_props_to_carried_ws(props, active_ids, ws_map, known_ids=None):
+    """Drop multistring alternatives this run will not carry, recursively.
 
     Pure. ``active_ids`` is a set of lower-cased source-active tags (None
     = unknown, no filtering); ``ws_map`` is the run's
     ``{source_ws_id: target_ws_id}`` dict (None = no mapping in scope, no
     filtering). An alternative is kept when its tag is source-active, or
-    when ``ws_map`` routes it to a real target tag. Returns a new dict;
-    non-multistring values pass through untouched.
+    when ``ws_map`` routes it to a real target tag (MAP/CREATE); SKIP and
+    unmapped inactive alternatives are dropped at every nesting level, so
+    Apply/UPDATE read-back cannot flood per-object drops for nested rows
+    either (the per-WS loss record covers reporting).
+
+    ``known_ids`` is the source store's tag set used to recognise nested
+    multistrings (see module docstring); when omitted it defaults to
+    active ∪ mapped tags, which still recognises any nested multistring
+    carrying an active or explicitly routed alternative. Returns a new
+    dict; structural values are rebuilt, never mutated in place.
     """
     if not isinstance(props, dict) or active_ids is None or ws_map is None:
         return props
     mapped = {str(k).lower(): v for k, v in ws_map.items()}
-    out = {}
-    for key, value in props.items():
-        if isinstance(value, dict) and value and all(
-                v is None or isinstance(v, str) for v in value.values()):
-            kept = {}
-            for ws_id, text in value.items():
-                tag = str(ws_id).lower()
-                if tag in active_ids:
-                    kept[ws_id] = text
-                    continue
-                target = mapped.get(tag)
-                if target and target != _SKIPPED_WS_TARGET_ID:
-                    kept[ws_id] = text
-            out[key] = kept
-        else:
-            out[key] = value
-    return out
+    known = ({str(t).lower() for t in known_ids} if known_ids is not None
+             else set(active_ids) | set(mapped))
+
+    def _carried(tag):
+        if tag in active_ids:
+            return True
+        target = mapped.get(tag)
+        return bool(target) and target != _SKIPPED_WS_TARGET_ID
+
+    def _is_multistring(value, top_level):
+        if not isinstance(value, dict) or not value:
+            return False
+        if not all(v is None or isinstance(v, str)
+                   for v in value.values()):
+            return False
+        # Top-level props dicts keep the original recognition (a
+        # {ws: text} field value); nested dicts must prove themselves
+        # with a known tag so structural specs survive untouched.
+        return top_level or any(
+            str(k).lower() in known for k in value)
+
+    def _filter(value, top_level=False):
+        if _is_multistring(value, top_level):
+            return {ws_id: text for ws_id, text in value.items()
+                    if _carried(str(ws_id).lower())}
+        if isinstance(value, dict):
+            return {k: _filter(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_filter(v) for v in value]
+        if isinstance(value, tuple):
+            return tuple(_filter(v) for v in value)
+        return value
+
+    return {key: _filter(value, top_level=True)
+            for key, value in props.items()}
 
 
 def inactive_not_carried(ws_id, active_ids, ws_map):
@@ -209,4 +256,5 @@ def read_syncable_props(ops, obj, ws_map=None):
     ws_map = _normalize_ws_map(ws_map)
     if ws_map is None:
         return props
-    return filter_props_to_carried_ws(props, _active_ws_ids(ops), ws_map)
+    return filter_props_to_carried_ws(
+        props, _active_ws_ids(ops), ws_map, known_ids=_stored_ws_ids(ops))

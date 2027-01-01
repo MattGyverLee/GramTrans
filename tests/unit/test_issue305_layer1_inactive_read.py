@@ -249,3 +249,120 @@ def test_update_semantic_skip_inactive_alt_no_dropped_flood():
         src_props, {}, tgt_ops, object(), ws_map=ws_map, dropped=drops)
     assert tgt_ops.store["Name"] == {"en": "Sky"}
     assert drops == []
+
+
+# ---- nested multistrings (#305 remainder) --------------------------------
+
+def test_nested_multistring_filtered_like_top_level():
+    props = {
+        "Name": {"en": "Sky", "fr": "Ciel", "es": "Cielo"},
+        "Examples": [
+            {"Example": {"en": "ex", "fr": "ex-fr", "es": "ex-es"},
+             "Translations": [{"Translation": {"en": "t", "fr": "t-fr"}}]},
+        ],
+        "Features": [{"FeatureGuid": "g1", "ValueGuid": "g2"}],
+    }
+    out = filter_props_to_carried_ws(
+        props, {"en"}, {"fr": _SKIPPED_WS_TARGET_ID},
+        known_ids={"en", "fr", "es"})
+    # fr SKIPped and es unmapped-inactive dropped at every level.
+    assert out["Name"] == {"en": "Sky"}
+    assert out["Examples"][0]["Example"] == {"en": "ex"}
+    assert out["Examples"][0]["Translations"][0]["Translation"] == {"en": "t"}
+    # Structural spec dict is not a multistring: untouched.
+    assert out["Features"] == [{"FeatureGuid": "g1", "ValueGuid": "g2"}]
+    # Input not mutated.
+    assert props["Examples"][0]["Example"]["fr"] == "ex-fr"
+
+
+def test_nested_multistring_mapped_inactive_carried():
+    props = {"Examples": [{"Translation": {"fr": "t-fr", "es": "t-es"}}]}
+    out = filter_props_to_carried_ws(
+        props, {"en"}, {"fr": "fr"}, known_ids={"en", "fr", "es"})
+    assert out == {"Examples": [{"Translation": {"fr": "t-fr"}}]}
+
+
+def test_nested_unknown_tag_dict_left_untouched():
+    # No known tag -> cannot prove it is a multistring; never guess away.
+    props = {"Examples": [{"Custom": {"zz": "x", "yy": "y"}}]}
+    out = filter_props_to_carried_ws(
+        props, {"en"}, {}, known_ids={"en", "fr"})
+    assert out == props
+
+
+def test_read_nested_inactive_filtered_via_store_ids():
+    class NestedOps(_Ops):
+        def GetSyncableProperties(self, item, include_stored_inactive=False):
+            return {"Examples": [
+                {"Translation": {"en": "t", "fr": "t-fr", "es": "t-es"}}]}
+
+    props = read_syncable_props(
+        NestedOps(SRC), object(), {"fr": _SKIPPED_WS_TARGET_ID})
+    assert props == {"Examples": [{"Translation": {"en": "t"}}]}
+
+
+def test_update_semantic_nested_skip_no_dropped_flood():
+    ws_map = {"fr": _SKIPPED_WS_TARGET_ID, "es": _SKIPPED_WS_TARGET_ID}
+    src_props = filter_props_to_carried_ws(
+        {"Name": {"en": "Sky", "fr": "Ciel"},
+         "Examples": [{"Translation": {"en": "t", "fr": "t-fr"}}]},
+        {"en"}, ws_map, known_ids={"en", "fr", "es"})
+    tgt_ops = _TargetOps()
+    drops = []
+    conflict.apply_update_semantic(
+        src_props, {}, tgt_ops, object(), ws_map=ws_map, dropped=drops)
+    assert drops == []
+
+
+# ---- plan-compare: SKIPped inactive must not over-plan UPDATE -------------
+
+class _PlanMS:
+    def __init__(self, data):
+        self._d = dict(data)
+
+    def get_String(self, handle):
+        return NS(Text=self._d.get(handle))
+
+
+def _plan_pair(ws_map, tgt_name):
+    guid = "11111111-2222-3333-4444-555555555555"
+    src = NS(guid=guid, Guid=guid,
+             Name=_PlanMS({1: "Sky", 3: "Ciel"}),
+             Abbreviation=_PlanMS({}), Description=_PlanMS({}))
+    tgt = NS(guid=guid, Guid=guid, Name=_PlanMS(tgt_name),
+             Abbreviation=_PlanMS({}), Description=_PlanMS({}))
+    ctx = NS(source_handle=SRC, target_handle=NS(), _ws_map=ws_map)
+    return categories._plan_gold_reserved_edit(
+        src, GrammarCategory.SEMANTIC_DOMAINS, ctx, lambda target: [tgt])
+
+
+def test_plan_skip_inactive_gap_does_not_plan_update():
+    from gramtrans.Lib.models import Skip
+    result = _plan_pair({"fr": _SKIPPED_WS_TARGET_ID}, {1: "Sky"})
+    assert isinstance(result, Skip)
+
+
+def test_plan_unmapped_inactive_gap_does_not_plan_update():
+    from gramtrans.Lib.models import Skip
+    result = _plan_pair({}, {1: "Sky"})
+    assert isinstance(result, Skip)
+
+
+def test_plan_mapped_inactive_gap_still_plans_update():
+    from gramtrans.Lib.models import PlannedOverwrite
+    result = _plan_pair({"fr": "fr"}, {1: "Sky"})
+    assert isinstance(result, PlannedOverwrite)
+
+
+def test_plan_active_divergence_still_plans_update():
+    from gramtrans.Lib.models import PlannedOverwrite
+    result = _plan_pair({"fr": _SKIPPED_WS_TARGET_ID},
+                        {1: "Different", 3: "Ciel"})
+    assert isinstance(result, PlannedOverwrite)
+
+
+def test_plan_without_ws_map_keeps_widened_comparison():
+    # No mapping in scope: never guess an alternative away.
+    from gramtrans.Lib.models import PlannedOverwrite
+    result = _plan_pair(None, {1: "Sky"})
+    assert isinstance(result, PlannedOverwrite)

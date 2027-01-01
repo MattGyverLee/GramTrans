@@ -1169,15 +1169,23 @@ def _plan_gold_reserved_edit(piece, category, context, target_iter_fn):
     source = context.source_handle
     # Issue #305: include stored-but-inactive source writing systems, so a
     # target object missing a mapped inactive alternative plans an UPDATE
-    # instead of skipping as already-present. (No ws_mapping in scope here:
-    # an unmapped/SKIPped inactive gap may over-plan an UPDATE whose write
-    # then filters it -- the same over-plan an unmapped active gap makes;
-    # ws_usage_losses reports the loss either way.)
+    # instead of skipping as already-present. An inactive alternative this
+    # run does NOT carry (SKIPped/unmapped, per the context's _ws_map that
+    # Preview/transfer attach) is excluded from the comparison: it must
+    # not count as divergence or over-plan an UPDATE whose write would
+    # filter it anyway -- ws_usage_losses reports it once per WS. No
+    # _ws_map in scope (None) keeps the widened comparison, never guessing
+    # an alternative away.
+    ws_map = getattr(context, "_ws_map", None)
+    src_active_ids = _active_ws_ids(source)
     ws_list = [(getattr(ws_obj, "Id", str(ws_obj)), ws_obj.Handle)
                for ws_obj in _ws_defs_incl_stored(
                    getattr(source, "WritingSystems", None),
                    include_stored_inactive=True)
-               if getattr(ws_obj, "Handle", None) is not None]
+               if getattr(ws_obj, "Handle", None) is not None
+               and not _inactive_not_carried(
+                   getattr(ws_obj, "Id", str(ws_obj)),
+                   src_active_ids, ws_map)]
 
     all_gaps = []    # (field_name, ws_handle, src_text)
     all_conflicts = []  # (field_name, ws_handle, src_text, tgt_text)
