@@ -791,7 +791,10 @@ class _PageFinish(_FlowPage):
         except gt_api.PreviewStale as e:
             QtWidgets.QMessageBox.critical(self, "GramTrans", str(e))
             return
-        self._stats.set_report(report)
+        # Issue #286: Move shows the plan-record extra sections too
+        # (decisions as previewed), not the summary alone.
+        self._stats.set_report(report, _narrate(
+            plan=plan, extra_kind="move").detail_lines)
         self._move_done = True
         # DR-2b, G3: invalidate Finish page's own cached plan (post-move).
         # Move non-repeatability: a double-click or re-entry cannot re-execute

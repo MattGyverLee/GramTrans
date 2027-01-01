@@ -1256,6 +1256,20 @@ def decide_reference(source_item, target, spec: "ReferenceFieldSpec", cache: dic
         ancestors = _ancestor_chain(source_item)
         if is_planning_cache(cache):
             _record_planned_create(ancestors, target_list, cache)
+            # Issue #286: Preview predicts the CREATE arm's relocations
+            # with the writer's own classification, appended to the same
+            # dropped collector REPORT_DROPPED records use. Report build
+            # partitions them into `relocated_items` (#169 classification,
+            # unchanged), so Preview shows kept-but-relocated text before
+            # Move writes it. Move's cache is never marked planning, so
+            # Move never double-emits: its writer emits the actual record
+            # (and plan records are not folded into the Move report).
+            for record in predict_create_relocations(
+                    ancestors, target, spec, source=source,
+                    ws_map=getattr(context, "_ws_map", None),
+                    owner_guid=og, owner_label=ol,
+                    target_list=target_list):
+                append_dropped_once(dropped, record, context=context)
         return ReferenceDecision(
             action=ReferenceAction.CREATE,
             ancestors_to_create=ancestors,
@@ -1486,6 +1500,140 @@ def _anc_class_name(obj):
         if isinstance(name, str) and name:
             return name
     return None
+
+
+def _classify_create_field(field_name, field_ms, anc, spec, owner_guid,
+                           owner_label, *, ops, source_handle_to_id,
+                           target_ws_by_id, ws_map, source_vern_ids,
+                           source_active_ids):
+    """Classify one fingerprint field of a possibility CREATE (issue #286).
+
+    The ONE classification both the Move writer (`apply_reference` CREATE
+    arm) and Preview prediction (`predict_create_relocations`) consume, so
+    a relocation Preview promises is the relocation Move performs -- same
+    WS mapping, same inactive-WS gate (#305), same vernacular/script
+    guards (#129/#175). Returns ``(field_props, losses, relocations,
+    relocation_fallback, ms_errors)``: target-id-keyed props to write, the
+    per-WS loss records that stand, the ``relocated=True`` records (at most
+    one), the loss records a relocation replaced (losses again if the
+    write fails), and multistring read errors."""
+    ms_errors = []
+    src_id_keyed = _multistring_dict(
+        field_ms, source_handle_to_id, errors=ms_errors)
+    field_props = {}
+    pending_drops = []
+    for src_id, text in src_id_keyed.items():
+        if not text:
+            continue
+        if _inactive_not_carried(src_id, source_active_ids, ws_map):
+            continue  # per-WS loss record (#305)
+        tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
+        if tgt_id not in target_ws_by_id:
+            pending_drops.append(_drop_record(
+                owner_kind=spec.owner_class,
+                owner_guid=owner_guid,
+                owner_label=owner_label,
+                field_name=spec.field_name,
+                item_name=_item_label(anc),
+                item_guid=_guid_str(anc),
+                reason=(
+                    f"source writing system {src_id!r} "
+                    "absent in target"
+                ),
+            ))
+            continue
+        field_props[tgt_id] = text
+    relocations = []
+    relocation_fallback = []
+    if not field_props and pending_drops:
+        # Every source WS dropped. Relocate the best-alt text into the
+        # target's DEFAULT ANALYSIS WS only when (a) that WS resolves
+        # explicitly and (b) the best alt's source WS is known NOT to be
+        # vernacular (vernacular text under an analysis WS is misleading).
+        # Otherwise keep the plain drops and leave the field empty
+        # (issue #129 follow-up). Issue #176: same alternative `_best_text`
+        # picks; `best_src_id` is None for an unresolved handle (unknown
+        # WS) -> never relocated.
+        best_src_id, best_text = _best_alt(field_ms, source_handle_to_id)
+        dest_id = _default_analysis_ws_id(ops, target_ws_by_id)
+        if (best_text and dest_id is not None
+                and best_src_id is not None
+                and source_vern_ids is not None
+                and best_src_id not in source_vern_ids
+                # Issue #175: only relocate within one script; unknown
+                # script -> skip.
+                and _ws_script(best_src_id) is not None
+                and _ws_script(best_src_id) == _ws_script(dest_id)):
+            field_props = {dest_id: best_text}
+            relocations.append(_drop_record(
+                owner_kind=spec.owner_class,
+                owner_guid=owner_guid,
+                owner_label=owner_label,
+                field_name=spec.field_name,
+                item_name=_item_label(anc),
+                item_guid=_guid_str(anc),
+                reason=(
+                    f"relocated: {field_name} text from source "
+                    f"writing system {best_src_id!r} written into "
+                    f"target default analysis writing system "
+                    f"{dest_id!r} (no source writing system "
+                    "present in target)"
+                ),
+                relocated=True,
+            ))
+            relocation_fallback = pending_drops
+            pending_drops = []
+    return field_props, pending_drops, relocations, relocation_fallback, ms_errors
+
+
+def predict_create_relocations(ancestors, target, spec, *, source=None,
+                               ws_map=None, owner_guid="", owner_label="",
+                               target_list=None) -> tuple:
+    """Preview prediction of CREATE-arm relocations (issue #286).
+
+    Read-only twin of the writer's relocation classification: for every
+    ancestor Move would actually create (absent from `target_list`, the
+    same reuse check the CREATE loop makes), classify its fingerprint
+    fields with `_classify_create_field` and return the ``relocated=True``
+    records Move will emit if its write succeeds. Supersedes the #169-era
+    "Preview never shows relocations" posture: classification of records
+    into `relocated_items` still happens once, at report build
+    (`is_relocated_record`), but the records themselves are now decided at
+    plan time, so a Preview report shows them before Move writes.
+
+    Returns ``()`` when the source WS inventory cannot be resolved
+    (`source is None` or no handle table) -- the writer's legacy branch
+    emits no relocation record either, so prediction stays honest."""
+    if source is None:
+        return ()
+    ops = getattr(target, "PossibilityLists", None)
+    if ops is None:
+        return ()
+    source_handle_to_id = _project_handle_to_id(
+        source, include_stored_inactive=True)
+    if not source_handle_to_id:
+        return ()
+    target_ws_by_id = _resolve_target_ws_by_id(ops)
+    source_vern_ids = _source_vernacular_ids(source)
+    source_active_ids = _active_ws_ids(source)
+    predicted = []
+    for anc in ancestors or ():
+        if _find_in_possibility_list(target_list, _guid_str(anc)) is not None:
+            continue  # Move reuses it; no CREATE content copy, no relocation
+        for field_name in _FINGERPRINT_FIELDS:
+            field_ms = getattr(anc, field_name, None)
+            if field_ms is None:
+                continue
+            _props, _losses, relocations, _fallback, _errors = (
+                _classify_create_field(
+                    field_name, field_ms, anc, spec, owner_guid,
+                    owner_label, ops=ops,
+                    source_handle_to_id=source_handle_to_id,
+                    target_ws_by_id=target_ws_by_id, ws_map=ws_map,
+                    source_vern_ids=source_vern_ids,
+                    source_active_ids=source_active_ids))
+            predicted.extend(relocations)
+    return tuple(predicted)
 
 
 def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cache: dict, tag,
@@ -1944,74 +2092,19 @@ def apply_reference(decision, target, owner_obj, spec: "ReferenceFieldSpec", cac
                         continue
                     _ms_errors = []
                     if source_handle_to_id:
-                        src_id_keyed = _multistring_dict(
-                            field_ms, source_handle_to_id, errors=_ms_errors)
-                        field_props = {}
-                        pending_drops = []
-                        for src_id, text in src_id_keyed.items():
-                            if not text:
-                                continue
-                            if _inactive_not_carried(
-                                    src_id, source_active_ids, ws_map):
-                                continue  # per-WS loss record (#305)
-                            tgt_id = ws_map.get(src_id, src_id) if ws_map else src_id
-                            if tgt_id not in target_ws_by_id:
-                                pending_drops.append(_drop_record(
-                                    owner_kind=spec.owner_class,
-                                    owner_guid=owner_guid,
-                                    owner_label=owner_label,
-                                    field_name=spec.field_name,
-                                    item_name=_item_label(anc),
-                                    item_guid=_guid_str(anc),
-                                    reason=(
-                                        f"source writing system {src_id!r} "
-                                        "absent in target"
-                                    ),
-                                ))
-                                continue
-                            field_props[tgt_id] = text
-                        if not field_props and pending_drops:
-                            # Every source WS dropped. Relocate the best-alt
-                            # text into the target's DEFAULT ANALYSIS WS only
-                            # when (a) that WS resolves explicitly and (b) the
-                            # best alt's source WS is known NOT to be
-                            # vernacular (vernacular text under an analysis WS
-                            # is misleading). Otherwise keep the plain drops
-                            # and leave the field empty (issue #129 follow-up).
-                            # Issue #176: same alternative `_best_text` picks;
-                            # `best_src_id` is None for an unresolved handle
-                            # (unknown WS) -> never relocated.
-                            best_src_id, best_text = _best_alt(
-                                field_ms, source_handle_to_id)
-                            dest_id = _default_analysis_ws_id(ops, target_ws_by_id)
-                            if (best_text and dest_id is not None
-                                    and best_src_id is not None
-                                    and source_vern_ids is not None
-                                    and best_src_id not in source_vern_ids
-                                    # Issue #175: only relocate within one
-                                    # script; unknown script -> skip.
-                                    and _ws_script(best_src_id) is not None
-                                    and _ws_script(best_src_id)
-                                    == _ws_script(dest_id)):
-                                field_props = {dest_id: best_text}
-                                item_relocations.append(_drop_record(
-                                    owner_kind=spec.owner_class,
-                                    owner_guid=owner_guid,
-                                    owner_label=owner_label,
-                                    field_name=spec.field_name,
-                                    item_name=_item_label(anc),
-                                    item_guid=_guid_str(anc),
-                                    reason=(
-                                        f"relocated: {field_name} text from source "
-                                        f"writing system {best_src_id!r} written into "
-                                        f"target default analysis writing system "
-                                        f"{dest_id!r} (no source writing system "
-                                        "present in target)"
-                                    ),
-                                    relocated=True,
-                                ))
-                                relocation_fallback.extend(pending_drops)
-                                pending_drops = []
+                        # Issue #286: the shared classification Preview
+                        # prediction consumes (`_classify_create_field`), so
+                        # the relocation Preview shows is the one Move makes.
+                        (field_props, pending_drops, field_relocations,
+                         field_fallback, _ms_errors) = _classify_create_field(
+                            field_name, field_ms, anc, spec, owner_guid,
+                            owner_label, ops=ops,
+                            source_handle_to_id=source_handle_to_id,
+                            target_ws_by_id=target_ws_by_id, ws_map=ws_map,
+                            source_vern_ids=source_vern_ids,
+                            source_active_ids=source_active_ids)
+                        item_relocations.extend(field_relocations)
+                        relocation_fallback.extend(field_fallback)
                         item_losses.extend(pending_drops)
                         if field_props:
                             create_props[field_name] = field_props

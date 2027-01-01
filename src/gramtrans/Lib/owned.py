@@ -1394,7 +1394,8 @@ def _plan_child_ref_decisions(child_refs, src_child, ctx, resolver_cache, droppe
         for item in _iter_ref_items(spec, src_child):
             decision = _references.decide_reference(
                 item, target, spec, resolver_cache, source=source,
-                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped)
+                owner_guid=owner_guid, owner_label=owner_label, dropped=dropped,
+                context=ctx)  # #286: ws_map for relocation prediction
             if decision is None:
                 continue
             src_item = decision.source_item

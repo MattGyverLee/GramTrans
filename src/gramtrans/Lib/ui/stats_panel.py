@@ -152,8 +152,8 @@ class StatsPanel(QtWidgets.QWidget):
         """Render `report`. `extra_lines` (feature 025 P0-2, cycle-6
         remediation) is the Preview-only composed reversal Add/Link plan +
         config-view Add/Overwrite/Skip list from `Lib/preview.py.
-        render_preview_extra_lines` -- optional and empty for Move-mode
-        reports (Move already wrote; there's nothing left to preview)."""
+        render_preview_extra_lines` for Preview, or the move-safe subset
+        (`render_move_extra_lines`, issue #286) after a Move."""
         mode_word = "Preview" if report.mode is RunMode.PREVIEW else "Move"
         self._header.setText(
             f"{mode_word} run · run_id={report.context.run_id} · "
@@ -222,8 +222,11 @@ class StatsPanel(QtWidgets.QWidget):
         if moved:
             extra_lines = tuple(extra_lines) + render_custom_field_fills(
                 report.custom_field_fills, moved=True)
+        # Issue #286: a Move report's extra view carries the plan-record
+        # decision sections plus measured custom-field fills.
         self._extra_label.setText(
-            "Custom-field values:" if moved else self._EXTRA_PREVIEW_LABEL)
+            "Plan detail (decisions as previewed) & custom-field values:"
+            if moved else self._EXTRA_PREVIEW_LABEL)
         if extra_lines:
             self._extra_label.setVisible(True)
             self._extra_view.setVisible(True)

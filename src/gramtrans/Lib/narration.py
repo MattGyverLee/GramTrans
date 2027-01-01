@@ -22,10 +22,18 @@ operator text, section by section, so callers stop stitching:
   summary embeds, standalone, for surfaces that render their own
   layout (the GUI stats panel).
 
-Relocation classification stays where #169 put it (report build); this
-module only renders. Preview therefore still does not predict
-relocations -- that remains a named remainder on #286, not a silent
-change of the #169 ruling.
+Issue #286 remainder, decided 2027-01-01 under Matthew's "Resolve those
+11" directive (superseding the #169-era posture that Preview never shows
+relocations): relocation RECORDS are now decided at plan time --
+`references.decide_reference` on a planning cache predicts CREATE-arm
+relocations with the writer's own classification
+(`predict_create_relocations` / `_classify_create_field`) -- while
+classification of records into `relocated_items` stays where #169 put
+it, at report build (`is_relocated_record`). Move narration shows the
+Preview extra sections computable post-run from plan records
+(`preview.render_move_extra_lines`, `extra_kind="move"`); sections
+classified against the live target are excluded there because they
+would recompute against the written project.
 """
 from __future__ import annotations
 
@@ -64,8 +72,18 @@ class Narration:
         return self.extra_lines + (
             ("[WARN] " + self.warning,) if self.warning else ())
 
+    # Move surfaces render the same detail form (#286); the sections
+    # differ (`extra_kind="move"`), the composition does not.
+    detail_lines = preview_detail_lines
 
-def _default_extra_renderer():
+
+def _default_extra_renderer(extra_kind="preview"):
+    if extra_kind == "move":
+        if __package__:
+            from .preview import render_move_extra_lines
+        else:
+            from preview import render_move_extra_lines  # type: ignore
+        return render_move_extra_lines
     if __package__:
         from .preview import render_preview_extra_lines
     else:
@@ -98,7 +116,8 @@ def preview_detail_lines(plan, render=None) -> Tuple[str, ...]:
     return lines + (("[WARN] " + warning,) if warning else ())
 
 
-def narrate(plan=None, report=None, render_extra=None) -> Narration:
+def narrate(plan=None, report=None, render_extra=None,
+            extra_kind="preview") -> Narration:
     """Compose every narration section for a plan and/or report.
 
     Either argument may be omitted: Preview surfaces pass both (plan for
@@ -106,11 +125,16 @@ def narrate(plan=None, report=None, render_extra=None) -> Narration:
     report, the CLI Preview passes the plan before a report exists.
     ``render_extra`` is the caller's extra-lines renderer name (patched
     renderer honoured, #164); defaults to
-    ``preview.render_preview_extra_lines``."""
+    ``preview.render_preview_extra_lines``. ``extra_kind="move"`` selects
+    the post-run computable sections (`preview.render_move_extra_lines`)
+    when no explicit renderer is passed (#286 decision)."""
     extra_lines: Tuple[str, ...] = ()
     warning = ""
     if plan is not None:
-        extra_lines, warning = safe_extra_lines(plan, render_extra)
+        renderer = render_extra
+        if renderer is None and extra_kind == "move":
+            renderer = _default_extra_renderer("move")
+        extra_lines, warning = safe_extra_lines(plan, renderer)
     if report is None:
         return Narration(extra_lines=extra_lines, warning=warning)
     return Narration(
